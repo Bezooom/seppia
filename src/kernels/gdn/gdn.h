@@ -24,6 +24,7 @@ struct Shape {
     int conv_k = 4;
     float rms_eps = 1e-6f;
     HeadMap head_map = HeadMap::grouped;
+    bool persist_state_l2 = false;
 
     [[nodiscard]] constexpr int key_dim() const noexcept { return k_heads * head_dim; }
     [[nodiscard]] constexpr int value_dim() const noexcept { return v_heads * head_dim; }
@@ -237,5 +238,11 @@ bool rms_norm_gated_sigmoid_strided_q8(const __nv_bfloat16* x, const __nv_bfloat
                                        int z_row_stride, const float* weight, int tokens,
                                        int v_heads, int head_dim, float eps, __nv_bfloat16* out,
                                        int32_t* q8_qs, float* q8_ds, cudaStream_t stream);
+
+namespace detail {
+
+[[nodiscard]] bool device_pdl_enabled();
+
+}  // namespace detail
 
 }  // namespace seppia::kernels::gdn

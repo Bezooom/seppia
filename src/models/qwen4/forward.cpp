@@ -806,7 +806,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
                                                       const DeferredStash* deferred) const {
     const int tokens = x.rows;
     const int hidden = model_.hidden;
-    const kernels::gdn::Shape shape{
+    kernels::gdn::Shape shape{
         .k_heads = model_.gdn_k_heads > 0 ? model_.gdn_k_heads : k_gdn_k_heads,
         .v_heads = model_.gdn_v_heads > 0 ? model_.gdn_v_heads : k_gdn_v_heads,
         .head_dim = model_.gdn_head_dim > 0 ? model_.gdn_head_dim : k_gdn_head_dim,
@@ -814,6 +814,11 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
         .rms_eps = model_.rms_norm_eps,
         .head_map = lw.gdn.head_map,
     };
+    const std::size_t total_gdn_state_bytes =
+        state_->gdn_rec.size() * (shape.recurrent_state_elems() + shape.conv_state_elems()) *
+        sizeof(float);
+    shape.persist_state_l2 =
+        cfg_.facts.l2_bytes > 0 && total_gdn_state_bytes * 10u <= cfg_.facts.l2_bytes * 9u;
     const int qkv_dim = shape.qkv_dim();
     const int val_dim = shape.value_dim();
     const int key_dim = shape.key_dim();

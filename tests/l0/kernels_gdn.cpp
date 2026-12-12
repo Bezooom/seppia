@@ -773,6 +773,37 @@ bool test_strided_and_fused_norm_gated(GpuContext& ctx, Rng& rng) {
                                 hm == gdn::HeadMap::tiled ? "tiled" : "grouped", iter, exact);
                     ok &= exact;
                 }
+                gdn::Shape s_l2 = s;
+                s_l2.persist_state_l2 = true;
+                DeviceArray<float> d_cs_l2(conv_s0);
+                DeviceArray<float> d_sr_l2(state0);
+                DeviceArray<uint16_t> d_out_l2(static_cast<std::size_t>(tok) * val_dim);
+                DeviceArray<int32_t> d_qs_l2(q8_blks * 8);
+                DeviceArray<float> d_ds_l2(q8_blks * 2);
+                DeviceArray<float> d_cs_ev(conv_s0);
+                DeviceArray<float> d_sr_ev(state0);
+                const bool ev_ok = gdn::recurrent_step_conv_norm_gated_q8(
+                    s, q_ptr, d_cw.get(), d_cs_ev.get(), a_ptr, b_ptr, d_a_log.get(), d_dt.get(),
+                    true, d_sr_ev.get(), d_sr_ev.get(), z_ptr, d_nw.get(),
+                    reinterpret_cast<__nv_bfloat16*>(d_out_fus.get()), d_qs_fus.get(),
+                    d_ds_fus.get(), d_cnt.get(), ctx.stream.get());
+                const bool l2_ok = gdn::recurrent_step_conv_norm_gated_q8(
+                    s_l2, q_ptr, d_cw.get(), d_cs_l2.get(), a_ptr, b_ptr, d_a_log.get(),
+                    d_dt.get(), true, d_sr_l2.get(), d_sr_l2.get(), z_ptr, d_nw.get(),
+                    reinterpret_cast<__nv_bfloat16*>(d_out_l2.get()), d_qs_l2.get(), d_ds_l2.get(),
+                    d_cnt.get(), ctx.stream.get());
+                ctx.sync();
+                const bool l2_exact =
+                    ev_ok && l2_ok && (d_out_fus.download() == d_out_l2.download()) &&
+                    (d_qs_fus.download() == d_qs_l2.download()) &&
+                    (d_ds_fus.download() == d_ds_l2.download()) &&
+                    (d_sr_ev.download() == d_sr_l2.download()) &&
+                    (d_cs_ev.download() == d_cs_l2.download()) &&
+                    (d_cnt.download() == zeros);
+                std::printf("%s recurrent_step_conv_norm_gated_q8 persist_state_l2 %s bit-exact=%d\n",
+                            l2_exact ? "PASS" : "FAIL",
+                            hm == gdn::HeadMap::tiled ? "tiled" : "grouped", l2_exact);
+                ok &= l2_exact;
             }
         }
     }
