@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/cuda_check.h"
+#include "core/graph.h"
 #include "core/memory.h"
 #include "core/stream.h"
 #include "core/convert.h"
@@ -20,6 +21,7 @@
 #include <limits>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace seppia::test::l0 {
@@ -69,6 +71,12 @@ class DeviceArray {
     void zero(Stream stream = nullptr) {
         if (count_ > 0) CUDA_CHECK(cudaMemsetAsync(buf_.data(), 0, count_ * sizeof(T), stream));
     }
+
+    void poison(uint8_t byte = 0xFF, Stream stream = nullptr) {
+        if (count_ > 0) CUDA_CHECK(cudaMemsetAsync(buf_.data(), byte, count_ * sizeof(T), stream));
+    }
+
+    void poison_nan(Stream stream = nullptr) { poison(0xFF, stream); }
 
     void upload(std::span<const T> src) {
         SEPPIA_TEST_EQ(src.size(), count_);
@@ -439,6 +447,40 @@ inline double graph_avg_us(Stream stream, int iters, Fn&& fn) {
     CUDA_CHECK(cudaGraphExecDestroy(exec));
     CUDA_CHECK(cudaGraphDestroy(graph));
     return static_cast<double>(ms) * 1000.0 / static_cast<double>(iters);
+}
+
+template <class T, class CaptureFn, class PoisonFn>
+inline void verify_graph_capture_parity(Stream stream, CaptureFn&& fn, DeviceArray<T>& out,
+                                        PoisonFn&& poison_scratch) {
+    out.poison_nan(stream);
+    poison_scratch();
+    fn();
+    cuda::sync_download(stream);
+    const std::vector<T> eager_ref = out.download();
+    if constexpr (std::is_floating_point_v<T>) {
+        for (T v : eager_ref) SEPPIA_TEST_CHECK(std::isfinite(v));
+    }
+    if (!eager_ref.empty()) {
+        const auto bytes = std::as_bytes(std::span<const T>(eager_ref));
+        SEPPIA_TEST_CHECK(
+            std::any_of(bytes.begin(), bytes.end(), [](std::byte b) { return b != std::byte{0xFF}; }));
+    }
+
+    cuda::Graph graph;
+    graph.capture(stream, [&] { fn(); });
+    graph.instantiate(stream);
+
+    for (int replay = 0; replay < 2; ++replay) {
+        out.poison_nan(stream);
+        poison_scratch();
+        graph.launch(stream);
+        cuda::sync_download(stream);
+        const std::vector<T> graph_out = out.download();
+        SEPPIA_TEST_EQ(graph_out.size(), eager_ref.size());
+        SEPPIA_TEST_CHECK(graph_out.empty() ||
+                          std::memcmp(graph_out.data(), eager_ref.data(),
+                                      graph_out.size() * sizeof(T)) == 0);
+    }
 }
 
 }  // namespace seppia::test::l0

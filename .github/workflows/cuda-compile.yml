@@ -1,0 +1,156 @@
+name: CUDA Compile & Spill Check
+
+on:
+  pull_request:
+    paths:
+      - "src/**/*.cu"
+      - "src/**/*.cuh"
+      - "src/**/*.cpp"
+      - "src/**/*.h"
+      - "src/**/*.hpp"
+      - "include/**"
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - "scripts/check_spills.py"
+      - ".github/workflows/cuda-compile.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: cuda-compile-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux-cu128:
+    name: Linux CUDA 12.8 (sm_86;89;120 + spills)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install toolchain (g++-13, Ninja, ccache 4.10.2, CUDA 12.8)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=10 update
+          sudo apt-get -o Acquire::Retries=10 install -y software-properties-common ninja-build curl ca-certificates gnupg xz-utils
+          sudo add-apt-repository -y -n ppa:ubuntu-toolchain-r/test
+          curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
+          sudo dpkg -i /tmp/cuda-keyring.deb
+          for attempt in 1 2 3 4 5; do
+            sudo apt-get -o Acquire::Retries=10 update && sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
+              g++-13 gcc-13 \
+              cuda-nvcc-12-8 \
+              cuda-cuobjdump-12-8 \
+              cuda-nvdisasm-12-8 \
+              cuda-cudart-dev-12-8 \
+              libcublas-dev-12-8 && break
+            if [[ "${attempt}" -eq 5 ]]; then
+              echo "apt failed after 5 attempts" >&2
+              exit 1
+            fi
+            echo "apt attempt ${attempt} failed, retrying in 15s..." >&2
+            sleep 15
+          done
+          curl -fsSL https://github.com/ccache/ccache/releases/download/v4.10.2/ccache-4.10.2-linux-x86_64.tar.xz -o /tmp/ccache.tar.xz
+          tar -xf /tmp/ccache.tar.xz -C /tmp
+          sudo install -m 0755 /tmp/ccache-4.10.2-linux-x86_64/ccache /usr/local/bin/ccache
+          ccache --version
+          /usr/local/cuda-12.8/bin/nvcc --version
+          /usr/local/cuda-12.8/bin/cuobjdump --version
+          /usr/local/cuda-12.8/bin/nvdisasm --version
+          echo "/usr/local/cuda-12.8/bin" >> "$GITHUB_PATH"
+          echo "CC=gcc-13" >> "$GITHUB_ENV"
+          echo "CXX=g++-13" >> "$GITHUB_ENV"
+          echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
+          echo "CUDACXX=/usr/local/cuda-12.8/bin/nvcc" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}" >> "$GITHUB_ENV"
+          echo "CCACHE_NOHASHDIR=true" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPRESSION=true" >> "$GITHUB_ENV"
+          echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_ctime,include_file_mtime,locale" >> "$GITHUB_ENV"
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: cuda-compile-linux-cu128-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}-${{ github.sha }}
+          restore-keys: |
+            cuda-compile-linux-cu128-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}-
+            cuda-compile-linux-cu128-
+
+      - name: Configure CMake (sm_86;89;120)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ccache -z
+          ccache --max-size=4G
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES="86;89;120" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+            -DSEPPIA_BUILD_TESTS=OFF \
+            -DSEPPIA_BUILD_CLI=ON
+
+      - name: Build seppia
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --build build --target seppia --parallel
+          ccache -s
+
+      - name: Static SASS register spill check
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/check_spills.py build --strict-hot
+
+  windows-cu128:
+    name: Windows MSVC 2022 + CUDA 12.8 (sm_89)
+    runs-on: windows-2022
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Windows CUDA 12.8 Toolkit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $installer = "$env:RUNNER_TEMP\cuda_cu128_windows_network.exe"
+          curl.exe -fsSL "https://developer.download.nvidia.com/compute/cuda/12.8.1/network_installers/cuda_12.8.1_windows_network.exe" -o $installer
+          $p = Start-Process -FilePath $installer -ArgumentList "-s nvcc_12.8 cudart_12.8 cublas_12.8 cublas_dev_12.8" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "CUDA 12.8 installer failed with exit code $($p.ExitCode)" }
+          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
+          if (-not (Test-Path "$cudaPath\bin\nvcc.exe")) { throw "nvcc.exe not found at $cudaPath\bin\nvcc.exe" }
+          & "$cudaPath\bin\nvcc.exe" --version
+          "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDA_PATH_V12_8=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDACXX=$cudaPath\bin\nvcc.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Setup MSVC 2022 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure CMake (MSVC + sm_89)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=cl \
+            -DCMAKE_CXX_COMPILER=cl \
+            -DCMAKE_CUDA_ARCHITECTURES="89" \
+            -DSEPPIA_BUILD_TESTS=OFF \
+            -DSEPPIA_BUILD_CLI=ON
+
+      - name: Build seppia
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --build build --target seppia --parallel

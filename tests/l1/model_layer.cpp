@@ -1,6 +1,6 @@
 #include "l1_common.h"
 
-#include "models/inkling2/arch.h"
+#include "models/common/registry.h"
 
 #include <cstdio>
 #include <vector>
@@ -24,13 +24,16 @@ int main() {
         SEPPIA_TEST_CHECK(stats.vram_used_bytes > 0);
         SEPPIA_TEST_CHECK(stats.max_ctx_tokens > 0);
 
+        const int vocab_size = models::detect_model(*model_path).config.vocab_size;
+        SEPPIA_TEST_CHECK(vocab_size > 0);
+
         const std::vector<int32_t> prompt = make_random_ids(101, 64);
         const GenOut g1 = run_generate(*engine, prompt, 16, greedy_sampling());
         SEPPIA_TEST_EQ(g1.tokens.size(), std::size_t{16});
         SEPPIA_TEST_EQ(g1.stats.prompt_tokens, 64);
         SEPPIA_TEST_EQ(g1.stats.generated_tokens, 16);
         for (int32_t tok : g1.tokens) {
-            SEPPIA_TEST_CHECK(tok >= 0 && tok < seppia::models::inkling2::k_vocab_unpadded);
+            SEPPIA_TEST_CHECK(tok >= 0 && tok < vocab_size);
         }
 
         const GenOut g2 = run_generate(*engine, prompt, 16, greedy_sampling());
@@ -44,7 +47,7 @@ int main() {
         const GenOut s1 = run_generate(*engine, make_random_ids(102, 48), 8, sampled);
         SEPPIA_TEST_EQ(s1.tokens.size(), std::size_t{8});
         for (int32_t tok : s1.tokens) {
-            SEPPIA_TEST_CHECK(tok >= 0 && tok < seppia::models::inkling2::k_vocab_unpadded);
+            SEPPIA_TEST_CHECK(tok >= 0 && tok < vocab_size);
         }
 
         std::printf("PASS model_layer: %s (%s) max_ctx=%d first_tok=%d\n",

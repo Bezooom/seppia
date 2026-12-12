@@ -49,60 +49,64 @@ int main() {
     const auto model_path = skip_unless_gpu_and_model();
     if (!model_path) return seppia::test::k_skip_code;
 
-    std::unique_ptr<Engine> spec_engine;
-    try {
-        Options opt = make_base_options(*model_path, 4096, true, false);
-        opt.overrides.drafter = draft::Kind::dspark;
-        spec_engine = open_engine(opt);
-    } catch (const std::exception& e) {
-        std::printf("SKIP: DSpark drafter unavailable (%s)\n", e.what());
-        return seppia::test::k_skip_code;
-    }
-    if (spec_engine->live_stats().drafter != draft::Kind::dspark) {
-        std::printf("SKIP: model opened without DSpark drafter\n");
-        return seppia::test::k_skip_code;
-    }
-
     return seppia::test::run("model_drafter", [&] {
         const std::vector<int32_t> prompt = make_random_ids(501, 128);
         const std::vector<int32_t> suffix = make_random_ids(502, 24);
         const Sampling greedy = greedy_sampling();
 
-        const GenOut spec1 = run_generate(*spec_engine, prompt, 32, greedy);
-        SEPPIA_TEST_EQ(spec1.tokens.size(), std::size_t{32});
-        SEPPIA_TEST_EQ(spec1.stats.finish, FinishReason::length);
-        SEPPIA_TEST_CHECK(spec1.stats.spec_rounds > 0);
-        SEPPIA_TEST_CHECK(spec1.stats.spec_accepted_tokens > 0);
-        const double accept_rate = static_cast<double>(spec1.stats.spec_accepted_tokens) /
-                                   static_cast<double>(spec1.stats.spec_rounds);
-        SEPPIA_TEST_CHECK(accept_rate >= 0.3);
-
-        std::vector<int32_t> follow = prompt;
-        follow.insert(follow.end(), spec1.tokens.begin(), spec1.tokens.end());
-        follow.insert(follow.end(), suffix.begin(), suffix.end());
-        const GenOut spec2 = run_generate(*spec_engine, follow, 16, greedy);
-        SEPPIA_TEST_EQ(spec2.tokens.size(), std::size_t{16});
-        SEPPIA_TEST_EQ(spec2.stats.reuse, ReuseMode::extend);
-        SEPPIA_TEST_CHECK(spec2.stats.reused_tokens >= static_cast<int>(prompt.size()));
-        spec_engine.reset();
-
         Options plain_opt = make_base_options(*model_path, 4096, true, false);
         plain_opt.overrides.drafter = draft::Kind::none;
-        GenOut plain1, plain2;
-        {
-            auto plain_engine = open_engine(plain_opt);
-            plain1 = run_generate(*plain_engine, prompt, 32, greedy);
-            plain2 = run_generate(*plain_engine, follow, 16, greedy);
-        }
+        GenOut plain1;
+        bool has_plain1 = false;
 
-        std::unique_ptr<validate::LogitsSession> logits_session;
-        verify_greedy_parity(plain_opt, prompt, spec1.tokens, plain1.tokens, logits_session);
-        verify_greedy_parity(plain_opt, follow, spec2.tokens, plain2.tokens, logits_session);
-        logits_session.reset();
-        std::printf(
-            "PASS model_drafter: DSpark == plain greedy (%d rounds, %d accepted, %.2f/rnd, next-turn reuse=%s)\n",
-            spec1.stats.spec_rounds, spec1.stats.spec_accepted_tokens, accept_rate,
-            std::string(name_of(spec2.stats.reuse)).c_str());
+        std::unique_ptr<Engine> spec_engine;
+        {
+            Options opt = make_base_options(*model_path, 4096, true, false);
+            opt.overrides.drafter = std::nullopt;
+            spec_engine = open_engine(opt);
+        }
+        const draft::Kind auto_drafter = spec_engine->live_stats().drafter;
+        if (auto_drafter != draft::Kind::none) {
+            const GenOut spec1 = run_generate(*spec_engine, prompt, 32, greedy);
+            SEPPIA_TEST_EQ(spec1.tokens.size(), std::size_t{32});
+            SEPPIA_TEST_EQ(spec1.stats.finish, FinishReason::length);
+            SEPPIA_TEST_CHECK(spec1.stats.spec_rounds > 0);
+            SEPPIA_TEST_CHECK(spec1.stats.spec_accepted_tokens > 0);
+            const double accept_rate = static_cast<double>(spec1.stats.spec_accepted_tokens) /
+                                       static_cast<double>(spec1.stats.spec_rounds);
+            SEPPIA_TEST_CHECK(accept_rate >= 0.3);
+
+            std::vector<int32_t> follow = prompt;
+            follow.insert(follow.end(), spec1.tokens.begin(), spec1.tokens.end());
+            follow.insert(follow.end(), suffix.begin(), suffix.end());
+            const GenOut spec2 = run_generate(*spec_engine, follow, 16, greedy);
+            SEPPIA_TEST_EQ(spec2.tokens.size(), std::size_t{16});
+            SEPPIA_TEST_EQ(spec2.stats.reuse, ReuseMode::extend);
+            SEPPIA_TEST_CHECK(spec2.stats.reused_tokens >= static_cast<int>(prompt.size()));
+            spec_engine.reset();
+
+            GenOut plain2;
+            {
+                auto plain_engine = open_engine(plain_opt);
+                plain1 = run_generate(*plain_engine, prompt, 32, greedy);
+                has_plain1 = true;
+                plain2 = run_generate(*plain_engine, follow, 16, greedy);
+            }
+
+            std::unique_ptr<validate::LogitsSession> logits_session;
+            verify_greedy_parity(plain_opt, prompt, spec1.tokens, plain1.tokens, logits_session);
+            verify_greedy_parity(plain_opt, follow, spec2.tokens, plain2.tokens, logits_session);
+            logits_session.reset();
+            std::printf(
+                "PASS model_drafter: %s == plain greedy (%d rounds, %d accepted, %.2f/rnd, next-turn reuse=%s)\n",
+                std::string(draft::name_of(auto_drafter)).c_str(),
+                spec1.stats.spec_rounds, spec1.stats.spec_accepted_tokens, accept_rate,
+                std::string(name_of(spec2.stats.reuse)).c_str());
+        } else {
+            spec_engine.reset();
+            std::printf("INFO model_drafter: no native neural drafter for %s; testing suffix/dflash2\n",
+                        model_path->filename().string().c_str());
+        }
 
         std::vector<int32_t> rep_prompt = make_random_ids(601, 48);
         const std::vector<int32_t> block = make_random_ids(602, 40);
@@ -156,12 +160,10 @@ int main() {
                         std::string(name_of(suf2.stats.reuse)).c_str());
         }
 
-        const std::filesystem::path dflash_path =
-            model_path->parent_path() / (model_path->filename().string() + "-DFlash2");
-        if (std::filesystem::is_directory(dflash_path)) {
+        if (const auto dflash_path = find_dflash2(*model_path); dflash_path.has_value()) {
             Options df_opt = make_base_options(*model_path, 4096, true, false);
             df_opt.overrides.drafter = draft::Kind::dflash2;
-            df_opt.drafter.weights_path = dflash_path;
+            df_opt.drafter.weights_path = *dflash_path;
             auto df_engine = open_engine(df_opt);
             const GenOut df_greedy = run_generate(*df_engine, prompt, 32, greedy);
             SEPPIA_TEST_EQ(df_greedy.tokens.size(), std::size_t{32});
@@ -178,6 +180,13 @@ int main() {
             SEPPIA_TEST_CHECK(df_topk1.stats.spec_rounds > 0);
             SEPPIA_TEST_CHECK(df_topk1.tokens == df_topk2.tokens);
             df_engine.reset();
+
+            if (!has_plain1) {
+                auto plain_engine = open_engine(plain_opt);
+                plain1 = run_generate(*plain_engine, prompt, 32, greedy);
+                has_plain1 = true;
+            }
+            std::unique_ptr<validate::LogitsSession> logits_session;
             verify_greedy_parity(plain_opt, prompt, df_greedy.tokens, plain1.tokens,
                                  logits_session);
             logits_session.reset();

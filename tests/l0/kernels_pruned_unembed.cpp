@@ -711,6 +711,7 @@ void run_synthetic_q6k_2048_suite(const GpuContext& ctx) {
         compute_ref_logits_and_argmax(ctx, m, rows, cols, w_s8_f32, x_bf16, x_dev, w_desc,
                                       ref_logits, ref_argmax);
 
+        std::vector<int32_t> batch8_pruned_ids;
         if (m <= 8) {
             head::pruned::Index idx_s8 = idx;
             idx_s8.mma_mode = head::pruned::MmaMode::s8;
@@ -729,12 +730,15 @@ void run_synthetic_q6k_2048_suite(const GpuContext& ctx) {
                                        got_topk_vals.get(), ws, ctx.stream.get(), stats_dev.get(),
                                        false);
                     ctx.sync();
-                    verify_topk_rows(m, rows, ptk, ref_logits, got_topk_ids.download(),
+                    const auto p_ids = got_topk_ids.download();
+                    verify_topk_rows(m, rows, ptk, ref_logits, p_ids,
                                      got_topk_vals.download(), 1e-4f);
+                    if (m == 8 && ptk == 20 && cur == &idx) batch8_pruned_ids = p_ids;
                 }
             }
         }
 
+        std::vector<int32_t> batch8_s8_ids;
         for (int top_k : {1, 20, 64}) {
             SEPPIA_TEST_CHECK(dense::supports_s8tc_q6k_topk(w_s8, m, top_k));
             const std::size_t s8_ws_b =
@@ -748,25 +752,48 @@ void run_synthetic_q6k_2048_suite(const GpuContext& ctx) {
             ctx.sync();
             const auto ids_h = out_ids.download();
             const auto vals_h = out_vals.download();
+            if (m == 8 && top_k == 20) batch8_s8_ids = ids_h;
             for (int row_i = 0; row_i < m; ++row_i) {
                 SEPPIA_TEST_EQ(ids_h[static_cast<std::size_t>(row_i) * top_k],
                                ref_argmax[static_cast<std::size_t>(row_i)]);
                 if (top_k > 1) {
-                    const float top0 = vals_h[static_cast<std::size_t>(row_i) * top_k];
-                    const float ref0 = ref_logits[static_cast<std::size_t>(row_i) * rows +
-                                                  ref_argmax[static_cast<std::size_t>(row_i)]];
-                    SEPPIA_TEST_CHECK(std::fabs(top0 - ref0) <=
-                                      5e-2f * std::max(1.0f, std::fabs(ref0)));
-                    for (int k = 1; k < top_k; ++k) {
-                        const float prev = vals_h[static_cast<std::size_t>(row_i) * top_k + k - 1];
-                        const float cur = vals_h[static_cast<std::size_t>(row_i) * top_k + k];
-                        SEPPIA_TEST_CHECK(prev >= cur);
+                    for (int k = 0; k < top_k; ++k) {
+                        const std::size_t off = static_cast<std::size_t>(row_i) * top_k + k;
+                        const float s_ref = ref_logits[static_cast<std::size_t>(row_i) * rows +
+                                                       static_cast<std::size_t>(ids_h[off])];
+                        SEPPIA_TEST_CHECK(std::fabs(vals_h[off] - s_ref) <=
+                                          5e-2f * std::max(1.0f, std::fabs(s_ref)));
+                        if (k > 0) SEPPIA_TEST_CHECK(vals_h[off - 1] >= vals_h[off]);
                     }
                 }
             }
         }
+
+        if (m == 8) {
+            constexpr int k_inv_tk = 20;
+            const std::size_t s8_ws1_b = dense::s8tc_q6k_topk_scratch_bytes(1, cols, rows, k_inv_tk);
+            DeviceArray<uint8_t> s8_ws1(s8_ws1_b);
+            DeviceArray<int32_t> p1_ids(k_inv_tk), s1_ids(k_inv_tk);
+            DeviceArray<float> p1_vals(k_inv_tk), s1_vals(k_inv_tk);
+            for (int r = 0; r < 8; ++r) {
+                DeviceArray<uint16_t> xr_dev(
+                    std::span<const uint16_t>(x_bf16.data() + static_cast<std::size_t>(r) * cols, cols));
+                head::pruned::topk(xr_dev.get(), 1, k_inv_tk, w_s8, idx, p1_ids.get(), p1_vals.get(),
+                                   ws, ctx.stream.get(), stats_dev.get(), false);
+                dense::s8tc_q6k_topk(xr_dev.get(), 1, w_s8, rows, k_inv_tk, s1_ids.get(), s1_vals.get(),
+                                     s8_ws1.get(), s8_ws1_b, ctx.facts, ctx.paths, ctx.stream.get());
+                ctx.sync();
+                const auto p1 = p1_ids.download();
+                const auto s1 = s1_ids.download();
+                for (int k = 0; k < k_inv_tk; ++k) {
+                    const std::size_t off = static_cast<std::size_t>(r) * k_inv_tk + k;
+                    SEPPIA_TEST_EQ(p1[static_cast<std::size_t>(k)], batch8_pruned_ids[off]);
+                    SEPPIA_TEST_EQ(s1[static_cast<std::size_t>(k)], batch8_s8_ids[off]);
+                }
+            }
+        }
     }
-    std::printf("PASS synthetic s8tc_16x32 q6_k cols=2048 (pruned + s8tc_q6k_topk k=1,20,64 M=1,2,7,8,32,128)\n");
+    std::printf("PASS synthetic s8tc_16x32 q6_k cols=2048 (pruned + s8tc_q6k_topk k=1,20,64 M=1,2,7,8,32,128 + M=8/1 row-invariance)\n");
 }
 
 }  // namespace

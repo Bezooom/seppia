@@ -4,6 +4,7 @@
 #include "models/common/spec_helpers.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <numeric>
@@ -1256,6 +1257,145 @@ bool test_wide_verify_policy() {
     return ok;
 }
 
+bool test_rejection_sampling_invariance(const GpuContext& ctx, Rng& rng) {
+    constexpr int k_v = 64;
+    constexpr int k_trials = 20000;
+    const head::SamplingParams sp{
+        .temperature = 0.85f,
+        .top_k = 32,
+        .top_p = 0.92f,
+        .softcap = 0.0f,
+        .min_p = 0.02f,
+    };
+
+    std::vector<float> tgt_logits(static_cast<std::size_t>(2) * k_v);
+    for (int i = 0; i < k_v; ++i) {
+        const double base = (i < 16) ? (2.5 - 0.14 * i) : (-1.0 - 0.08 * (i - 16));
+        tgt_logits[static_cast<std::size_t>(i)] = static_cast<float>(base + rng.normal() * 0.25);
+        tgt_logits[static_cast<std::size_t>(k_v + i)] = static_cast<float>(rng.normal());
+    }
+    const std::vector<double> target_p =
+        probs_oracle(std::vector<float>(tgt_logits.begin(), tgt_logits.begin() + k_v), k_v, sp);
+
+    std::vector<float> q_uniform(k_v, 0.0f);
+    std::vector<float> q_shifted(k_v, 0.0f);
+    std::vector<float> q_peaked_wrong(k_v, -4.0f);
+    for (int i = 0; i < k_v; ++i) {
+        q_shifted[static_cast<std::size_t>((i + 5) % k_v)] = tgt_logits[static_cast<std::size_t>(i)];
+    }
+    q_peaked_wrong[k_v - 1] = 4.0f;
+    q_peaked_wrong[k_v - 2] = 3.0f;
+    q_peaked_wrong[0] = 0.5f;
+
+    const std::array<std::pair<const char*, std::vector<float>>, 3> adversaries = {{
+        {"uniform", q_uniform},
+        {"shifted", q_shifted},
+        {"peaked_wrong", q_peaked_wrong},
+    }};
+
+    DeviceArray<uint8_t> sc;
+    DeviceArray<uint32_t> ct;
+    const head::Workspace ws = alloc_ws(8, sc, ct);
+    DeviceArray<float> probs_dev(head::verify_probs_bytes(8, k_v) / sizeof(float));
+    DeviceArray<float> resid_dev(head::verify_resid_bytes(k_v) / sizeof(float));
+    const head::VerifyScratch vsc{probs_dev.get(), resid_dev.get(), nullptr, nullptr};
+    DeviceArray<float> dtgt(tgt_logits);
+
+    const head::SamplingParams q_sp{
+        .temperature = sp.temperature,
+        .top_k = 0,
+        .top_p = 1.0f,
+        .softcap = 0.0f,
+        .min_p = 0.0f,
+    };
+
+    bool ok = true;
+    uint64_t rng_seed = 0x5E991A77ULL;
+    for (const auto& [label, q_logits] : adversaries) {
+        const std::vector<double> q_probs = probs_oracle(q_logits, k_v, q_sp);
+        std::vector<int32_t> draft_toks(k_trials);
+        for (int t = 0; t < k_trials; ++t) {
+            double u = rng.uniform();
+            int32_t tok = k_v - 1;
+            for (int i = 0; i < k_v; ++i) {
+                if (u < q_probs[static_cast<std::size_t>(i)]) {
+                    tok = i;
+                    break;
+                }
+                u -= q_probs[static_cast<std::size_t>(i)];
+            }
+            draft_toks[static_cast<std::size_t>(t)] = tok;
+        }
+
+        DeviceArray<float> ddlog(q_logits);
+        DeviceArray<int32_t> ddrafts(draft_toks);
+        DeviceArray<head::AcceptResult> dout(k_trials);
+        dout.poison(0xFF, ctx.stream.get());
+
+        head::SamplerRng sr{rng_seed++, 0};
+        for (int t = 0; t < k_trials; ++t) {
+            draft::Proposal prop{};
+            prop.mode = draft::Mode::distribution;
+            prop.tokens_dev = ddrafts.get() + t;
+            prop.logits_dev = ddlog.get();
+            prop.logits_stride_elems = k_v;
+            prop.max_tokens = 1;
+            head::verify_accept(dtgt.get(), 2, k_v, k_v, prop, sp, sr, vsc, dout.get() + t, ws,
+                                ctx.stream.get());
+        }
+        ctx.sync();
+
+        const auto res = dout.download();
+        std::vector<long> counts(k_v, 0);
+        for (int t = 0; t < k_trials; ++t) {
+            const int32_t emitted = (res[static_cast<std::size_t>(t)].accepted == 1)
+                                        ? draft_toks[static_cast<std::size_t>(t)]
+                                        : res[static_cast<std::size_t>(t)].next;
+            SEPPIA_TEST_CHECK(emitted >= 0 && emitted < k_v);
+            SEPPIA_TEST_CHECK(target_p[static_cast<std::size_t>(emitted)] > 0.0);
+            ++counts[static_cast<std::size_t>(emitted)];
+        }
+
+        double l1_tv = 0.0;
+        double chi2 = 0.0;
+        double tail_exp = 0.0;
+        double tail_obs = 0.0;
+        int active_bins = 0;
+        int support_bins = 0;
+        for (int i = 0; i < k_v; ++i) {
+            const double p = target_p[static_cast<std::size_t>(i)];
+            const double obs = static_cast<double>(counts[static_cast<std::size_t>(i)]);
+            l1_tv += 0.5 * std::fabs(obs / static_cast<double>(k_trials) - p);
+            if (p <= 0.0) continue;
+            ++support_bins;
+            const double exp_c = p * static_cast<double>(k_trials);
+            if (exp_c >= 5.0) {
+                const double d = obs - exp_c;
+                chi2 += (d * d) / exp_c;
+                ++active_bins;
+            } else {
+                tail_exp += exp_c;
+                tail_obs += obs;
+            }
+        }
+        if (tail_exp >= 5.0) {
+            const double d = tail_obs - tail_exp;
+            chi2 += (d * d) / tail_exp;
+            ++active_bins;
+        }
+        const int df = std::max(1, active_bins - 1);
+        const double chi2_limit = static_cast<double>(df) + 4.0 * std::sqrt(2.0 * static_cast<double>(df));
+        const double tv_limit = 0.5 * std::sqrt(static_cast<double>(support_bins) / static_cast<double>(k_trials)) +
+                                2.0 / std::sqrt(static_cast<double>(k_trials));
+        const bool pass = (chi2 <= chi2_limit && l1_tv <= tv_limit);
+        std::printf("%s rejection_sampling[%s] (N=%d V=%d supp=%d): TV=%.4f<=%.4f chi2=%.1f<=%.1f (df=%d)\n",
+                    pass ? "PASS" : "FAIL", label, k_trials, k_v, support_bins, l1_tv, tv_limit,
+                    chi2, chi2_limit, df);
+        ok &= pass;
+    }
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1273,6 +1413,7 @@ int main() {
         ok &= test_min_p_sampling(ctx, rng);
         ok &= test_topk_softcap(ctx);
         ok &= test_wide_verify_policy();
+        ok &= test_rejection_sampling_invariance(ctx, rng);
         SEPPIA_TEST_CHECK(ok);
     });
 }

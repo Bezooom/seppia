@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/math.h"
+#include "core/os.h"
 #include "seppia/engine.h"
 #include "test_support.h"
 
@@ -8,29 +9,34 @@
 
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <filesystem>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace seppia::test::l1 {
 
-inline std::optional<std::filesystem::path> skip_unless_gpu_and_model() {
+inline bool skip_without_gpu() noexcept {
     int count = 0;
     const cudaError_t err = cudaGetDeviceCount(&count);
     if (err != cudaSuccess || count <= 0) {
         (void)cudaGetLastError();
         std::printf("SKIP: no CUDA GPU available (%s)\n", cudaGetErrorString(err));
-        return std::nullopt;
+        return true;
     }
     if (cudaSetDevice(0) != cudaSuccess) {
         (void)cudaGetLastError();
         std::printf("SKIP: cudaSetDevice(0) failed\n");
-        return std::nullopt;
+        return true;
     }
-    const char* env = std::getenv("SEPPIA_MODEL_PATH");
-    if (env == nullptr || env[0] == '\0') {
+    return false;
+}
+
+inline std::optional<std::filesystem::path> skip_unless_gpu_and_model() {
+    if (skip_without_gpu()) return std::nullopt;
+    const std::string env = os::env_var("SEPPIA_MODEL_PATH");
+    if (env.empty()) {
         std::printf("SKIP: SEPPIA_MODEL_PATH is not set\n");
         return std::nullopt;
     }
