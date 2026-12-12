@@ -790,11 +790,10 @@ prep_query_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_count,
     const int kt = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
 
-    pdl_wait();
     const auto* xm4 = reinterpret_cast<const uint4*>(
         x_bf16 + static_cast<std::size_t>(m) * H + kt * 256);
     float xf[8];
-    unpack_bf16x8(pdl_load_dep_u4(xm4 + lane), xf);
+    unpack_bf16x8(xm4[lane], xf);
 
     float s_sq = 0.0f;
     float s_max = 0.0f;
