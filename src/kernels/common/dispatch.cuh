@@ -66,6 +66,37 @@ inline void dispatch_m(int m, const char* msg, Fn&& fn) {
     detail::dispatch_m_step<k_min, k_max>(m, msg, std::forward<Fn>(fn));
 }
 
+constexpr int pick_persistent_grid(int total_tasks, int tasks_per_cta, int sms,
+                                   int max_ctas_per_sm) noexcept {
+    const int max_ctas = (total_tasks + tasks_per_cta - 1) / tasks_per_cta;
+    if (sms <= 0 || max_ctas <= sms) return max_ctas;
+    if ((max_ctas % sms) == 0) {
+        const int waves = max_ctas / sms;
+        for (int c = (waves < max_ctas_per_sm ? waves : max_ctas_per_sm); c >= 1; --c) {
+            if ((waves % c) == 0) return sms * c;
+        }
+    }
+    int c = max_ctas / sms;
+    if (c > max_ctas_per_sm) c = max_ctas_per_sm;
+    if (c < 1) c = 1;
+    return sms * c;
+}
+
+constexpr bool has_high_tail(int total, int rows_per_cta, int sms) noexcept {
+    if (sms <= 0 || total <= 0 || rows_per_cta <= 0) return false;
+    const int blocks = (total + rows_per_cta - 1) / rows_per_cta;
+    return ((blocks + sms - 1) / sms) * sms * rows_per_cta > (total * 5) / 4;
+}
+
+static_assert(pick_persistent_grid(9216, 8, 82, 4) == 328);
+static_assert(pick_persistent_grid(9216, 8, 128, 4) == 384);
+static_assert(pick_persistent_grid(9216, 8, 170, 4) == 680);
+static_assert(pick_persistent_grid(9216, 8, 188, 4) == 752);
+static_assert(pick_persistent_grid(2304, 4, 82, 6) == 492);
+static_assert(pick_persistent_grid(2304, 4, 128, 6) == 512);
+static_assert(pick_persistent_grid(2304, 4, 170, 6) == 510);
+static_assert(pick_persistent_grid(2304, 4, 188, 6) == 564);
+
 inline void set_dynamic_smem_once(const void* kernel, std::size_t smem_bytes,
                                   bool max_carveout = false) {
     SEPPIA_CHECK(smem_bytes <= static_cast<std::size_t>((std::numeric_limits<int>::max)()),

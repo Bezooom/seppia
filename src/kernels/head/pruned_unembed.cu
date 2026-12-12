@@ -2300,12 +2300,14 @@ verify_finalize_topk_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_coun
     __shared__ uint8_t wave_masks[16];
     __shared__ bool is_last;
 
+    static_assert(k_max_top_k <= 64);
     const int tid = static_cast<int>(threadIdx.x);
-    for (int i = tid; i < m_count * top_k; i += 256) {
-        const int pm = i / top_k;
-        const int pk = i % top_k;
-        cta_vals[pm][pk] = -CUDART_INF_F;
-        cta_ids[pm][pk] = 0x7FFFFFFF;
+    if ((tid & 63) < top_k) {
+        const int pk = tid & 63;
+        for (int pm = tid >> 6; pm < m_count; pm += 4) {
+            cta_vals[pm][pk] = -CUDART_INF_F;
+            cta_ids[pm][pk] = 0x7FFFFFFF;
+        }
     }
     pdl_wait();
     if (tid < m_count) {
@@ -2393,16 +2395,17 @@ verify_finalize_topk_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_coun
     }
 
     const int n_ctas = static_cast<int>(gridDim.x);
-    for (int i = tid; i < m_count * top_k; i += 256) {
-        const int pm = i / top_k;
-        const int pk = i % top_k;
-        const std::size_t out_off =
-            (static_cast<std::size_t>(pm) * static_cast<std::size_t>(n_ctas) +
-             static_cast<std::size_t>(blockIdx.x)) *
-                static_cast<std::size_t>(top_k) +
-            static_cast<std::size_t>(pk);
-        __stcg(&topk_vals_stage[out_off], cta_vals[pm][pk]);
-        __stcg(&topk_ids_stage[out_off], cta_ids[pm][pk]);
+    if ((tid & 63) < top_k) {
+        const int pk = tid & 63;
+        for (int pm = tid >> 6; pm < m_count; pm += 4) {
+            const std::size_t out_off =
+                (static_cast<std::size_t>(pm) * static_cast<std::size_t>(n_ctas) +
+                 static_cast<std::size_t>(blockIdx.x)) *
+                    static_cast<std::size_t>(top_k) +
+                static_cast<std::size_t>(pk);
+            __stcg(&topk_vals_stage[out_off], cta_vals[pm][pk]);
+            __stcg(&topk_ids_stage[out_off], cta_ids[pm][pk]);
+        }
     }
 
     __syncthreads();

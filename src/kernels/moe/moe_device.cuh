@@ -1893,7 +1893,8 @@ moe_down_m1_stream_nvfp4_kernel(const uint16_t* __restrict__ act, const int32_t*
     constexpr int k_chunks = k_k / 32;
     constexpr int k_steps = (kRows * k_chunks) / k_lanes;
     constexpr int k_sc_u4 = (kRows * k_sb) / 16;
-    static_assert((kRows * k_chunks) % k_lanes == 0 && (kRows * k_sb) % 16 == 0);
+    static_assert((kRows * k_chunks) % k_lanes == 0 && (kRows * k_sb) % 16 == 0 &&
+                  k_sc_u4 <= 2 * k_lanes);
     constexpr int k_batch = (k_steps % 3 == 0) ? 3 : 2;
 
     __shared__ uint4 sc_sh[k_topk][k_sc_u4];
@@ -4333,31 +4334,6 @@ moe_down_q8_multi_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
                                           tree_mask);
 }
 
-constexpr int pick_persistent_grid(int total_tasks, int tasks_per_cta, int sms,
-                                   int max_ctas_per_sm) noexcept {
-    const int max_ctas = (total_tasks + tasks_per_cta - 1) / tasks_per_cta;
-    if (sms <= 0 || max_ctas <= sms) return max_ctas;
-    if ((max_ctas % sms) == 0) {
-        const int waves = max_ctas / sms;
-        for (int c = (waves < max_ctas_per_sm ? waves : max_ctas_per_sm); c >= 1; --c) {
-            if ((waves % c) == 0) return sms * c;
-        }
-    }
-    int c = max_ctas / sms;
-    if (c > max_ctas_per_sm) c = max_ctas_per_sm;
-    if (c < 1) c = 1;
-    return sms * c;
-}
-
-static_assert(pick_persistent_grid(9216, 8, 82, 4) == 328);
-static_assert(pick_persistent_grid(9216, 8, 128, 4) == 384);
-static_assert(pick_persistent_grid(9216, 8, 170, 4) == 680);
-static_assert(pick_persistent_grid(9216, 8, 188, 4) == 752);
-static_assert(pick_persistent_grid(2304, 4, 82, 6) == 492);
-static_assert(pick_persistent_grid(2304, 4, 128, 6) == 512);
-static_assert(pick_persistent_grid(2304, 4, 170, 6) == 510);
-static_assert(pick_persistent_grid(2304, 4, 188, 6) == 564);
-
 template <int kH, int kI, int kExperts, int k_fmt, bool k_softcap>
 inline void launch_up_fast_impl(const uint16_t* x, int m, const int32_t* idx, const Expert& expert,
                                 uint16_t* out, const LaunchPolicy& policy, bool split,
@@ -4445,26 +4421,16 @@ inline void launch_down_fast_impl(const uint16_t* act, int m, const int32_t* idx
         if (m == 1) {
             if constexpr (k_fmt == 0) {
                 const bool use_pipe = (policy.sms > 0 && policy.sms < 100) || (policy.cc >= 100);
-                const int tiles4 = kH / 4;
-                const bool high_tail4 =
-                    (policy.sms > 0) &&
-                    (((tiles4 + policy.sms - 1) / policy.sms) * policy.sms * 4 > kH * 5 / 4);
                 dispatch_bool(use_pipe, [&](auto pipe_c) {
-                    if (high_tail4) {
+                    dispatch_bool(has_high_tail(kH, 4, policy.sms), [&](auto split_c) {
+                        constexpr int k_rows = std::decay_t<decltype(split_c)>::value ? 2 : 4;
                         CUDA_CHECK(pdl_launch(
-                            moe_down_m1_stream_nvfp4_kernel<kH, kI, 2,
+                            moe_down_m1_stream_nvfp4_kernel<kH, kI, k_rows,
                                                             std::decay_t<decltype(evict_c)>::value,
                                                             std::decay_t<decltype(pipe_c)>::value>,
-                            dim3(kH / 2), dim3(64), 0, stream, enable_pdl, act, idx, wts, w, sc, wf,
-                            conv_w, conv_state, out, conv_hist));
-                    } else {
-                        CUDA_CHECK(pdl_launch(
-                            moe_down_m1_stream_nvfp4_kernel<kH, kI, 4,
-                                                            std::decay_t<decltype(evict_c)>::value,
-                                                            std::decay_t<decltype(pipe_c)>::value>,
-                            dim3(tiles4), dim3(128), 0, stream, enable_pdl, act, idx, wts, w, sc,
-                            wf, conv_w, conv_state, out, conv_hist));
-                    }
+                            dim3(kH / k_rows), dim3(k_rows == 4 ? 128 : 64), 0, stream, enable_pdl,
+                            act, idx, wts, w, sc, wf, conv_w, conv_state, out, conv_hist));
+                    });
                 });
             } else if constexpr (kI == 1152) {
                 CUDA_CHECK(pdl_launch(
