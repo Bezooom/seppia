@@ -4420,17 +4420,14 @@ inline void launch_down_fast_impl(const uint16_t* act, int m, const int32_t* idx
     dispatch_evict(evict_first, [&](auto evict_c) {
         if (m == 1) {
             if constexpr (k_fmt == 0) {
-                const bool use_pipe = (policy.sms > 0 && policy.sms < 100) || (policy.cc >= 100);
+                const bool use_pipe = (policy.sms > 0 && policy.sms < 100);
                 dispatch_bool(use_pipe, [&](auto pipe_c) {
-                    dispatch_bool(has_high_tail(kH, 4, policy.sms), [&](auto split_c) {
-                        constexpr int k_rows = std::decay_t<decltype(split_c)>::value ? 2 : 4;
-                        CUDA_CHECK(pdl_launch(
-                            moe_down_m1_stream_nvfp4_kernel<kH, kI, k_rows,
-                                                            std::decay_t<decltype(evict_c)>::value,
-                                                            std::decay_t<decltype(pipe_c)>::value>,
-                            dim3(kH / k_rows), dim3(k_rows == 4 ? 128 : 64), 0, stream, enable_pdl,
-                            act, idx, wts, w, sc, wf, conv_w, conv_state, out, conv_hist));
-                    });
+                    CUDA_CHECK(pdl_launch(
+                        moe_down_m1_stream_nvfp4_kernel<kH, kI, 4,
+                                                        std::decay_t<decltype(evict_c)>::value,
+                                                        std::decay_t<decltype(pipe_c)>::value>,
+                        dim3(kH / 4), dim3(128), 0, stream, enable_pdl,
+                        act, idx, wts, w, sc, wf, conv_w, conv_state, out, conv_hist));
                 });
             } else if constexpr (kI == 1152) {
                 CUDA_CHECK(pdl_launch(

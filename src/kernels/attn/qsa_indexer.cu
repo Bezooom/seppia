@@ -325,7 +325,6 @@ qsa_score_blocks_kernel(const uint16_t* __restrict__ q_idx, const uint8_t* __res
 
     const int mi = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
-    pdl_wait();
     if (done_ctas != nullptr && blockIdx.x == 0 && blockIdx.y == 0 && tid < k_topk_multi_max_m) {
         done_ctas[tid] = 0u;
     }
@@ -378,7 +377,6 @@ qsa_score_blocks_kernel(const uint16_t* __restrict__ q_idx, const uint8_t* __res
                 if (lane == 0) score_row[b] = fmaxf(total * k_rsqrt_d, 0.0f) + 0.0f;
             }
         }
-        pdl_trigger();
         return;
     }
 
@@ -401,7 +399,6 @@ qsa_score_blocks_kernel(const uint16_t* __restrict__ q_idx, const uint8_t* __res
             if (lane == 0) score_row[b] = fmaxf(total * k_rsqrt_d, 0.0f) + 0.0f;
         }
     }
-    pdl_trigger();
 }
 
 __device__ __forceinline__ void stage_qsa_q_head(uint16_t* dst, const uint16_t* __restrict__ q_idx,
@@ -432,7 +429,6 @@ qsa_score_blocks_tc_kernel(const uint16_t* __restrict__ q_idx,
     __shared__ __align__(128) uint16_t s_q[k_score_tc_q_slots][k_score_tc_bm * k_qsa_head_dim];
 
     const int tid = static_cast<int>(threadIdx.x);
-    pdl_wait();
     if (done_ctas != nullptr && blockIdx.x == 0 && blockIdx.y == 0 && tid < k_topk_multi_max_m) {
         done_ctas[tid] = 0u;
     }
@@ -569,7 +565,6 @@ qsa_score_blocks_tc_kernel(const uint16_t* __restrict__ q_idx,
 
         if (b_base + grid_stride < n_blocks_max) __syncthreads();
     }
-    pdl_trigger();
 }
 
 __device__ __forceinline__ void stage_qsa_q_head_64(uint16_t* dst,
@@ -1510,7 +1505,6 @@ qsa_select_topk_fused_kernel(const float* __restrict__ scores, int compress_rati
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    pdl_wait();
 
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
     const int64_t n_vis = (tree_mode ? p0 : (p0 + mi + 1)) / compress_ratio;
@@ -1563,7 +1557,6 @@ qsa_select_topk_fused_kernel(const float* __restrict__ scores, int compress_rati
         }
         finalize_topk_out_512(top_items, hist, out_row, k, top_blocks, sort_output, tid);
         __syncthreads();
-        pdl_trigger();
         return;
     }
 
@@ -1636,7 +1629,6 @@ qsa_select_topk_fused_kernel(const float* __restrict__ scores, int compress_rati
 
     finalize_topk_out_512(top_items, hist, out_row, k, top_blocks, sort_output, tid);
     __syncthreads();
-    pdl_trigger();
 }
 
 }  // namespace
@@ -1882,20 +1874,20 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
             const int x_blocks =
                 (grid_y == 1) ? std::min(raw_x, k_score_tc_max_x_decode) : raw_x;
             const dim3 grid(static_cast<unsigned>(x_blocks), static_cast<unsigned>(grid_y));
-            CUDA_CHECK(pdl_launch(
-                qsa_score_blocks_tc_kernel, grid, dim3(k_score_tc_nt), 0, s, args.use_pdl,
+            qsa_score_blocks_tc_kernel<<<grid, k_score_tc_nt, 0, s>>>(
                 static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8, args.m, args.q_heads,
                 args.compress_ratio, args.pos0, args.pos_dev, max_blocks, scores, fused_done_ctas,
-                args.tree_mode));
+                args.tree_mode);
+            CUDA_CHECK(cudaGetLastError());
         } else {
             const int raw_x = (grid_blocks + k_score_blocks_per_cta - 1) / k_score_blocks_per_cta;
             const dim3 grid(static_cast<unsigned>(std::min(raw_x, k_score_max_x_ctas)),
                             static_cast<unsigned>(args.m));
-            CUDA_CHECK(pdl_launch(
-                qsa_score_blocks_kernel, grid, dim3(k_score_nt), 0, s, args.use_pdl,
+            qsa_score_blocks_kernel<<<grid, k_score_nt, 0, s>>>(
                 static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8, args.q_heads,
                 args.compress_ratio, args.pos0, args.pos_dev, max_blocks, scores, fused_done_ctas,
-                args.tree_mode));
+                args.tree_mode);
+            CUDA_CHECK(cudaGetLastError());
         }
     }
 
@@ -1906,11 +1898,11 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
                          2, k_fused_max_parts)
             : 1;
     const dim3 fgrid(static_cast<unsigned>(parts), static_cast<unsigned>(args.m));
-    CUDA_CHECK(pdl_launch(
-        qsa_select_topk_fused_kernel, fgrid, dim3(k_fused_topk_nt), 0, s, args.use_pdl, scores,
-        args.compress_ratio, top_blocks, args.pos0, args.pos_dev, max_blocks, fused_aux_base,
-        fused_done_ctas, args.selected_blocks, args.selected_counts, args.tree_mode,
-        args.sort_output));
+    qsa_select_topk_fused_kernel<<<fgrid, k_fused_topk_nt, 0, s>>>(
+        scores, args.compress_ratio, top_blocks, args.pos0, args.pos_dev, max_blocks,
+        fused_aux_base, fused_done_ctas, args.selected_blocks, args.selected_counts,
+        args.tree_mode, args.sort_output);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 }  // namespace seppia::kernels::attn

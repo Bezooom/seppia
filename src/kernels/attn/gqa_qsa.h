@@ -170,7 +170,6 @@ struct QsaIndexSelect {
     int32_t* selected_counts = nullptr;
     bool tree_mode = false;
     bool sort_output = true;
-    bool use_pdl = false;
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexSelect>);
 static_assert(!std::is_polymorphic_v<QsaIndexSelect>);
@@ -206,7 +205,6 @@ struct GqaDecode {
     const uint8_t* tree_attn_mask = nullptr;
     GqaShape shape{};
     int sms = 0;
-    bool use_pdl = false;
 };
 static_assert(std::is_trivially_copyable_v<GqaDecode>);
 static_assert(!std::is_polymorphic_v<GqaDecode>);

@@ -1802,12 +1802,10 @@ void test_gqa_decode_188sm_and_pdl(const GpuContext& gpu, uint64_t seed) {
         dec.out = d_out_ref.get();
         dec.shape = shape;
         dec.sms = 0;
-        dec.use_pdl = false;
         attn::gqa_decode(dec, gpu.stream.get());
 
         dec.out = d_out_188.get();
         dec.sms = 188;
-        dec.use_pdl = true;
         attn::gqa_decode(dec, gpu.stream.get());
         gpu.sync();
 

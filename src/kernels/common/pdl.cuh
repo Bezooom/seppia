@@ -56,31 +56,30 @@ __device__ __forceinline__ void pdl_wait_fenced(uint32_t zero_opaque) {
 #endif
 }
 
-// Volatile memory-clobber loads prevent ptxas from hoisting dependent activation/state reads above pdl_wait.
+// Volatile inline-PTX loads stay ordered after griddepcontrol.wait without clobbering K-loop weight loads.
 __device__ __forceinline__ uint4 pdl_load_dep_u4(const void* ptr) {
     uint4 v;
     asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(ptr)
-                 : "memory");
+                 : "l"(ptr));
     return v;
 }
 
 __device__ __forceinline__ int pdl_load_dep_i32(const int* ptr) {
     int v;
-    asm volatile("ld.global.s32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+    asm volatile("ld.global.s32 %0, [%1];" : "=r"(v) : "l"(ptr));
     return v;
 }
 
 __device__ __forceinline__ int64_t pdl_load_dep_i64(const int64_t* ptr) {
     long long v;
-    asm volatile("ld.global.s64 %0, [%1];" : "=l"(v) : "l"(ptr) : "memory");
+    asm volatile("ld.global.s64 %0, [%1];" : "=l"(v) : "l"(ptr));
     return static_cast<int64_t>(v);
 }
 
 __device__ __forceinline__ float pdl_load_dep_f32(const float* ptr) {
     float v;
-    asm volatile("ld.global.f32 %0, [%1];" : "=f"(v) : "l"(ptr) : "memory");
+    asm volatile("ld.global.f32 %0, [%1];" : "=f"(v) : "l"(ptr));
     return v;
 }
 
@@ -103,7 +102,7 @@ __device__ __forceinline__ float pdl_ldg_dep_f32(const float* ptr) {
 __device__ __forceinline__ float2 pdl_ldg_dep_f32x2(const float2* ptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     float2 v;
-    asm volatile("ld.global.v2.f32 {%0,%1}, [%2];" : "=f"(v.x), "=f"(v.y) : "l"(ptr) : "memory");
+    asm volatile("ld.global.v2.f32 {%0,%1}, [%2];" : "=f"(v.x), "=f"(v.y) : "l"(ptr));
     return v;
 #else
     return __ldg(ptr);
@@ -131,7 +130,7 @@ __device__ __forceinline__ uint4 pdl_ldg_dep_u4(const void* ptr) {
 __device__ __forceinline__ __nv_bfloat16 pdl_ldg_dep_bf16(const __nv_bfloat16* ptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     unsigned short bits;
-    asm volatile("ld.global.u16 %0, [%1];" : "=h"(bits) : "l"(ptr) : "memory");
+    asm volatile("ld.global.u16 %0, [%1];" : "=h"(bits) : "l"(ptr));
     return __ushort_as_bfloat16(bits);
 #else
     return __ldg(ptr);

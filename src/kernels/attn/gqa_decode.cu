@@ -1007,7 +1007,6 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
     const int t4 = lane & 3;
     if constexpr (Tag::k_is_seal) fill_seal_lut(sm.s_lut, tid, k_tc_nt);
 
-    pdl_wait();
 
     const int gqa = q_heads / kv_heads;
     const int q_groups = (gqa + 7) / 8;
@@ -1348,7 +1347,6 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
                 out + (static_cast<std::size_t>(mi) * q_heads + hq) * k_gqa_d;
             gqa_store_out<Tag::k_is_seal>(o0, o1, inv_l, gate_ptr, out_ptr, lane);
         }
-        pdl_trigger();
         return;
     }
 
@@ -1369,7 +1367,6 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
             p_row[k_gqa_d + 1] = lv;
         }
     }
-    pdl_trigger();
 }
 
 template <class Tag>
@@ -1395,7 +1392,6 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
         Tag::k_is_seal ? reinterpret_cast<uint16_t*>(smc + S::k_lut_off) : nullptr;
     if constexpr (Tag::k_is_seal) fill_seal_lut(s_lut, tid, k_dm_nt);
 
-    pdl_wait();
 
     const int sp = static_cast<int>(blockIdx.x);
     const int g = static_cast<int>(blockIdx.y);
@@ -1617,7 +1613,6 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
         }
         __syncwarp();
     }
-    pdl_trigger();
 }
 
 template <class Tag>
@@ -1642,7 +1637,6 @@ gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ g
         Tag::k_is_seal ? reinterpret_cast<uint16_t*>(smc + S::k_lut_off) : nullptr;
     if constexpr (Tag::k_is_seal) fill_seal_lut(s_lut, tid, k_gqa_nt);
 
-    pdl_wait();
 
     const int sp = static_cast<int>(blockIdx.x);
     const int g = static_cast<int>(blockIdx.y);
@@ -1789,7 +1783,6 @@ gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ g
             p_row[k_gqa_d + 1] = l_sum;
         }
     }
-    pdl_trigger();
 }
 
 template <bool IsSeal>
@@ -1799,7 +1792,6 @@ gqa_reduce_splits_kernel(const float* __restrict__ partials, const uint16_t* __r
                          int m, int64_t pos0_val, const int64_t* __restrict__ pos_dev,
                          int top_blocks, int compress_ratio, bool has_sparse, bool is_tree,
                          bool coop_mode, bool direct_enabled, uint16_t* __restrict__ out) {
-    pdl_wait();
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
     if (direct_enabled && static_cast<int>(p0 + m) <= k_direct_short_cutoff) {
         return;
@@ -1904,7 +1896,6 @@ gqa_reduce_splits_kernel(const float* __restrict__ partials, const uint16_t* __r
         gqa_store_out<IsSeal>(o0, o1, inv_l, gate_ptr, out_ptr, lane);
     }
     __syncthreads();
-    pdl_trigger();
 }
 
 template <int B>
@@ -2039,39 +2030,39 @@ void run_gqa_decode(const GqaDecode& args, int splits, bool use_tc_dense_m, bool
             static_cast<std::size_t>(GqaTcDenseMSmem<Tag::k_is_seal>::k_bytes);
         const dim3 grid(static_cast<unsigned>(splits), static_cast<unsigned>(args.shape.kv_heads),
                         static_cast<unsigned>(q_groups));
-        CUDA_CHECK(pdl_launch(
-            gqa_decode_tc_dense_m_kernel<Tag>, grid, dim3(k_dm_nt), k_smem, stream, args.use_pdl,
+        gqa_decode_tc_dense_m_kernel<Tag><<<grid, k_dm_nt, k_smem, stream>>>(
             static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate), gate_hs,
             gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink,
             args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads, args.m, splits,
             args.pos0, args.pos_dev, scale_log2e, args.tree_attn_mask,
-            static_cast<float*>(args.scratch), static_cast<uint16_t*>(args.out)));
+            static_cast<float*>(args.scratch), static_cast<uint16_t*>(args.out));
+        CUDA_CHECK(cudaGetLastError());
     } else if (use_tc_split) {
         set_smem_carveout_once(gqa_decode_tc_coop_kernel<Tag>);
         const dim3 grid(static_cast<unsigned>(args.m * q_groups),
                         static_cast<unsigned>(args.shape.kv_heads),
                         static_cast<unsigned>(splits));
-        CUDA_CHECK(pdl_launch(
-            gqa_decode_tc_coop_kernel<Tag>, grid, dim3(k_tc_nt), 0, stream, args.use_pdl,
+        gqa_decode_tc_coop_kernel<Tag><<<grid, k_tc_nt, 0, stream>>>(
             static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate), gate_hs,
             gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink,
             args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads, args.m, splits,
             args.pos0, args.pos_dev, args.selected_blocks, args.top_blocks, args.compress_ratio,
             scale_log2e, args.tree_attn_mask, static_cast<float*>(args.scratch),
-            static_cast<uint16_t*>(args.out)));
+            static_cast<uint16_t*>(args.out));
+        CUDA_CHECK(cudaGetLastError());
     } else {
         constexpr std::size_t k_smem = static_cast<std::size_t>(GqaSmem<Tag::k_is_seal>::k_bytes);
         const int scalar_q_groups = (gqa + k_gqa_nw - 1) / k_gqa_nw;
         const dim3 grid(static_cast<unsigned>(splits), static_cast<unsigned>(args.shape.kv_heads),
                         static_cast<unsigned>(args.m * scalar_q_groups));
-        CUDA_CHECK(pdl_launch(
-            gqa_decode_kernel<Tag>, grid, dim3(k_gqa_nt), k_smem, stream, args.use_pdl,
+        gqa_decode_kernel<Tag><<<grid, k_gqa_nt, k_smem, stream>>>(
             static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate), gate_hs,
             gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink,
             args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads, args.m, splits,
             args.pos0, args.pos_dev, args.selected_blocks, args.top_blocks, args.compress_ratio,
             scale_log2e, args.tree_attn_mask, static_cast<float*>(args.scratch),
-            static_cast<uint16_t*>(args.out)));
+            static_cast<uint16_t*>(args.out));
+        CUDA_CHECK(cudaGetLastError());
     }
 
     if (splits > 1) {
@@ -2079,13 +2070,12 @@ void run_gqa_decode(const GqaDecode& args, int splits, bool use_tc_dense_m, bool
         const bool has_sparse = (args.selected_blocks != nullptr && args.top_blocks > 0);
         const bool direct_enabled =
             !Tag::k_is_seal && use_tc_dense_m && splits >= 4 * args.m;
-        CUDA_CHECK(pdl_launch(
-            gqa_reduce_splits_kernel<Tag::k_is_seal>, dim3(rgrid), dim3(128), 0, stream,
-            args.use_pdl, static_cast<const float*>(args.scratch),
-            static_cast<const uint16_t*>(args.gate), gate_hs, gate_rs, args.shape.q_heads, splits,
-            args.m, args.pos0, args.pos_dev, args.top_blocks, args.compress_ratio, has_sparse,
-            args.tree_attn_mask != nullptr, use_tc_split, direct_enabled,
-            static_cast<uint16_t*>(args.out)));
+        gqa_reduce_splits_kernel<Tag::k_is_seal><<<rgrid, 128, 0, stream>>>(
+            static_cast<const float*>(args.scratch), static_cast<const uint16_t*>(args.gate),
+            gate_hs, gate_rs, args.shape.q_heads, splits, args.m, args.pos0, args.pos_dev,
+            args.top_blocks, args.compress_ratio, has_sparse, args.tree_attn_mask != nullptr,
+            use_tc_split, direct_enabled, static_cast<uint16_t*>(args.out));
+        CUDA_CHECK(cudaGetLastError());
     }
 }
 

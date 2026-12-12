@@ -1348,8 +1348,6 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
 
         if (!c.is_measuring()) {
             const bool is_tree = (deferred != nullptr && deferred->tree_spec != nullptr);
-            const bool use_pdl =
-                (cfg_.profile.precision.paths.pdl == gpu::PdlMode::on) && cfg_.facts.has_pdl;
             if (use_sparse) {
                 kernels::attn::QsaIndexSelect sel{};
                 sel.q_idx = q_idx.data;
@@ -1368,7 +1366,6 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
                 sel.selected_counts = sel_counts.data;
                 sel.tree_mode = is_tree;
                 sel.sort_output = false;
-                sel.use_pdl = use_pdl;
                 kernels::attn::qsa_index_select(sel, c.stream);
             }
 
@@ -1399,7 +1396,6 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
             dec.tree_attn_mask = is_tree ? deferred->tree_spec->attn_mask : nullptr;
             dec.shape = shape;
             dec.sms = cfg_.facts.sms;
-            dec.use_pdl = use_pdl;
             kernels::attn::gqa_decode(dec, c.stream);
         }
     } else {

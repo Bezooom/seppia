@@ -291,7 +291,7 @@ router_softmax_256_fused_kernel(const __nv_bfloat16* __restrict__ x,
 #pragma unroll
         for (int m = 0; m < M; ++m) {
             float xf[8];
-            unpack_bf16x8(__ldg(xu4 + static_cast<std::size_t>(m) * k_hidden_u4 + tid), xf);
+            unpack_bf16x8(pdl_ldg_dep_u4(xu4 + static_cast<std::size_t>(m) * k_hidden_u4 + tid), xf);
             float a = 0.0f;
 #pragma unroll
             for (int j = 0; j < 8; ++j) a = fmaf(wf[j], xf[j], a);
@@ -319,7 +319,7 @@ router_softmax_256_fused_kernel(const __nv_bfloat16* __restrict__ x,
     float acc[k_total_acc];
     if constexpr (M == 1) {
         float xf[8];
-        unpack_bf16x8(__ldg(xu4 + tid), xf);
+        unpack_bf16x8(pdl_ldg_dep_u4(xu4 + tid), xf);
 #pragma unroll
         for (int r = 0; r < k_rows_per_cta; ++r) {
             float wf[8];
@@ -337,7 +337,7 @@ router_softmax_256_fused_kernel(const __nv_bfloat16* __restrict__ x,
 #pragma unroll
             for (int m = 0; m < M; ++m) {
                 float xf[8];
-                unpack_bf16x8(__ldg(xu4 + static_cast<std::size_t>(m) * k_hidden_u4 + tid), xf);
+                unpack_bf16x8(pdl_ldg_dep_u4(xu4 + static_cast<std::size_t>(m) * k_hidden_u4 + tid), xf);
                 float a = 0.0f;
 #pragma unroll
                 for (int j = 0; j < 8; ++j) a = fmaf(wf[j], xf[j], a);

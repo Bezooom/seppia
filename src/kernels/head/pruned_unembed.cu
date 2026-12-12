@@ -5,7 +5,6 @@
 #include "kernels/common/convert.cuh"
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/l2.cuh"
-#include "kernels/common/pdl.cuh"
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/common/topk.cuh"
 
@@ -958,7 +957,6 @@ prep_query_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_count,
             }
         }
     }
-    pdl_trigger();
 }
 
 template <int k_htiles>
@@ -1147,7 +1145,6 @@ pass1_plane01_b1_m1_kernel(const uint4* __restrict__ plane01, const float2* __re
     __shared__ float warp_e[8];
     __shared__ int32_t warp_r[8];
 
-    pdl_wait();
     load_b_smem<k_htiles>(hdr, 1, &b_smem[0][0]);
 
     const float dlt = hdr->h_delta[0];
@@ -1206,7 +1203,6 @@ pass1_plane01_b1_m1_kernel(const uint4* __restrict__ plane01, const float2* __re
     }
 
     finalize_cta_best_m1(best_e, best_r, warp, lane, warp_e, warp_r, hdr);
-    pdl_trigger();
 }
 
 template <int H, int k_m_cap>
@@ -1221,7 +1217,6 @@ pass1_plane012_b1_kernel(int m_count, const uint4* __restrict__ plane01,
     __shared__ float warp_e[k_m_cap][8];
     __shared__ int32_t warp_r[k_m_cap][8];
 
-    pdl_wait();
     if (static_cast<int>(threadIdx.x) < m_count) delta_s[threadIdx.x] = hdr->h_delta[threadIdx.x];
     load_b_smem<k_htiles>(hdr, m_count, &b_smem[0][0][0]);
 
@@ -1337,7 +1332,6 @@ pass1_plane012_b1_kernel(int m_count, const uint4* __restrict__ plane01,
     __syncthreads();
 
     if (warp == 0 && lane < m_count) store_cta_best(warp_e[lane], warp_r[lane], hdr, lane);
-    pdl_trigger();
 }
 
 template <int H>
@@ -1349,7 +1343,6 @@ pass1_plane01_s8_m1_kernel(const uint4* __restrict__ plane01, const float2* __re
     __shared__ float warp_e[8];
     __shared__ int32_t warp_r[8];
 
-    pdl_wait();
     load_b_s8_smem<k_htiles, 1, 8>(hdr, b_smem);
 
     const float dlt = hdr->h_delta[0];
@@ -1406,7 +1399,6 @@ pass1_plane01_s8_m1_kernel(const uint4* __restrict__ plane01, const float2* __re
     }
 
     finalize_cta_best_m1(best_e, best_r, warp, lane, warp_e, warp_r, hdr);
-    pdl_trigger();
 }
 
 template <int H, int k_m_cap>
@@ -1423,7 +1415,6 @@ pass1_plane012_s8_kernel(int m_count, const uint4* __restrict__ plane01,
     __shared__ float warp_e[k_m_cap][8];
     __shared__ int32_t warp_r[k_m_cap][8];
 
-    pdl_wait();
     if (static_cast<int>(threadIdx.x) < m_count) {
         delta_s[threadIdx.x] = hdr->h_delta[threadIdx.x];
         sum_q_s[threadIdx.x] = hdr->h_sum_q[threadIdx.x];
@@ -1529,7 +1520,6 @@ pass1_plane012_s8_kernel(int m_count, const uint4* __restrict__ plane01,
     __syncthreads();
 
     if (warp == 0 && lane < m_count) store_cta_best(warp_e[lane], warp_r[lane], hdr, lane);
-    pdl_trigger();
 }
 
 template <int H, PrunedFmt Fmt>
@@ -1548,7 +1538,6 @@ seed_exact_kernel(const __nv_bfloat16* __restrict__ x_bf16, const uint8_t* __res
     const int lane = tid & 31;
     const int idx = lane * 16 + warp;
 
-    pdl_wait();
     float est = (idx < pass1_ctas) ? hdr->cta_cand_est[m][idx] : -CUDART_INF_F;
     int32_t row = (idx < pass1_ctas) ? hdr->cta_cand_row[m][idx] : -1;
     if (row <= 0) {
@@ -1620,7 +1609,6 @@ seed_exact_kernel(const __nv_bfloat16* __restrict__ x_bf16, const uint8_t* __res
             hdr->thresh_raw[m] = v_floor - k_bound_eps * hn - 1e-4f * fabsf(mu_h) - mu_h;
         }
     }
-    pdl_trigger();
 }
 
 template <int k_stage>
@@ -1631,7 +1619,6 @@ filter_kernel(const uint32_t* __restrict__ rad_w, const float* __restrict__ est_
     __shared__ float thr[k_max_rows];
     __shared__ float hhn[k_max_rows];
     __shared__ float heps[k_max_rows];
-    pdl_wait();
     if (static_cast<int>(threadIdx.x) < m_count) {
         thr[threadIdx.x] = hdr->thresh_raw[threadIdx.x];
         hhn[threadIdx.x] = hdr->h_hat_norm[threadIdx.x];
@@ -1659,7 +1646,6 @@ filter_kernel(const uint32_t* __restrict__ rad_w, const float* __restrict__ est_
         emit_warp_survivors(mask != 0u, r, static_cast<uint8_t>(mask), lane, cnt_ptr, out_rows,
                             out_masks);
     }
-    pdl_trigger();
 }
 
 template <int H>
@@ -1668,11 +1654,9 @@ refine_plane2_b1_m1_kernel(const uint2* __restrict__ plane2, const float* __rest
                            const uint32_t* __restrict__ r3_w, ScratchHeader* __restrict__ hdr,
                            float* __restrict__ est_buf, const int32_t* __restrict__ in_rows,
                            int32_t* __restrict__ out_rows, uint8_t* __restrict__ out_masks) {
-    pdl_wait();
     const uint32_t n_in =
-        static_cast<uint32_t>(pdl_load_dep_i32(reinterpret_cast<const int*>(&hdr->surv2_count)));
+        hdr->surv2_count;
     if (n_in == 0u) {
-        pdl_trigger();
         return;
     }
 
@@ -1725,7 +1709,6 @@ refine_plane2_b1_m1_kernel(const uint2* __restrict__ plane2, const float* __rest
         finish_refine2_m1(t, lane, la, lb, ra, rb, d2a, d2b, meta2, r3_w, hhn, heps, thr, hdr,
                           est_buf, out_rows, out_masks);
     }
-    pdl_trigger();
 }
 
 template <int H, int k_m_cap>
@@ -1735,11 +1718,9 @@ refine_plane3_b1_kernel(int m_count, const uint2* __restrict__ plane3,
                         const float* __restrict__ est_buf, const int32_t* __restrict__ in_rows,
                         const uint8_t* __restrict__ in_masks, int32_t* __restrict__ out_rows,
                         uint8_t* __restrict__ out_masks) {
-    pdl_wait();
     const uint32_t n_in =
-        static_cast<uint32_t>(pdl_load_dep_i32(reinterpret_cast<const int*>(&hdr->surv3_count)));
+        hdr->surv3_count;
     if (n_in == 0u) {
-        pdl_trigger();
         return;
     }
 
@@ -1830,7 +1811,6 @@ refine_plane3_b1_kernel(int m_count, const uint2* __restrict__ plane3,
         emit_warp_survivors(out_mask != 0u, my_r, static_cast<uint8_t>(out_mask), lane,
                             &hdr->surv4_count, out_rows, out_masks);
     }
-    pdl_trigger();
 }
 
 template <int H>
@@ -1839,11 +1819,9 @@ refine_plane2_s8_m1_kernel(const uint2* __restrict__ plane2, const float* __rest
                            const uint32_t* __restrict__ r3_w, ScratchHeader* __restrict__ hdr,
                            float* __restrict__ est_buf, const int32_t* __restrict__ in_rows,
                            int32_t* __restrict__ out_rows, uint8_t* __restrict__ out_masks) {
-    pdl_wait();
     const uint32_t n_in =
-        static_cast<uint32_t>(pdl_load_dep_i32(reinterpret_cast<const int*>(&hdr->surv2_count)));
+        hdr->surv2_count;
     if (n_in == 0u) {
-        pdl_trigger();
         return;
     }
 
@@ -1895,7 +1873,6 @@ refine_plane2_s8_m1_kernel(const uint2* __restrict__ plane2, const float* __rest
         finish_refine2_m1(t, lane, la, lb, ra, rb, d2a, d2b, meta2, r3_w, hhn, heps, thr, hdr,
                           est_buf, out_rows, out_masks);
     }
-    pdl_trigger();
 }
 
 template <int H, int k_m_cap>
@@ -1905,11 +1882,9 @@ refine_plane3_s8_kernel(int m_count, const uint2* __restrict__ plane3,
                         const float* __restrict__ est_buf, const int32_t* __restrict__ in_rows,
                         const uint8_t* __restrict__ in_masks, int32_t* __restrict__ out_rows,
                         uint8_t* __restrict__ out_masks) {
-    pdl_wait();
     const uint32_t n_in =
-        static_cast<uint32_t>(pdl_load_dep_i32(reinterpret_cast<const int*>(&hdr->surv3_count)));
+        hdr->surv3_count;
     if (n_in == 0u) {
-        pdl_trigger();
         return;
     }
 
@@ -2017,7 +1992,6 @@ refine_plane3_s8_kernel(int m_count, const uint2* __restrict__ plane3,
         emit_warp_survivors(my_mask != 0u, my_r, static_cast<uint8_t>(my_mask), lane,
                             &hdr->surv4_count, out_rows, out_masks);
     }
-    pdl_trigger();
 }
 
 template <int H, PrunedFmt Fmt>
@@ -2034,9 +2008,8 @@ verify_finalize_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_count,
     if (static_cast<int>(threadIdx.x) < m_count) cta_best[threadIdx.x] = 0ull;
     __syncthreads();
 
-    pdl_wait();
     const uint32_t n4 =
-        static_cast<uint32_t>(pdl_load_dep_i32(reinterpret_cast<const int*>(&hdr->surv4_count)));
+        hdr->surv4_count;
     const int g16 = threadIdx.x >> 4;
     const int gl = threadIdx.x & 15;
     const uint32_t total_g16 = static_cast<uint32_t>(gridDim.x) * 16u;
@@ -2146,14 +2119,12 @@ seed_topk_exact_kernel(const __nv_bfloat16* __restrict__ x_bf16,
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    pdl_wait();
     if (hdr->h_norm[m] == 0.0f) {
         if (tid < top_k) {
             hdr->seed_topk_vals[m][tid] = 0.0f;
             hdr->seed_topk_ids[m][tid] = tid;
         }
         if (tid == 0) hdr->thresh_raw[m] = 1e30f;
-        pdl_trigger();
         return;
     }
 
@@ -2277,7 +2248,6 @@ seed_topk_exact_kernel(const __nv_bfloat16* __restrict__ x_bf16,
         const float v_floor = round_bf16_out ? bf16_prev(v) : v;
         hdr->thresh_raw[m] = v_floor - k_bound_eps * hn - 1e-4f * fabsf(mu_h) - mu_h;
     }
-    pdl_trigger();
 }
 
 template <int H, PrunedFmt Fmt>
@@ -2309,7 +2279,6 @@ verify_finalize_topk_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_coun
             cta_ids[pm][pk] = 0x7FFFFFFF;
         }
     }
-    pdl_wait();
     if (tid < m_count) {
         floor_v[tid] = hdr->seed_topk_vals[tid][top_k - 1];
         floor_id[tid] = hdr->seed_topk_ids[tid][top_k - 1];
@@ -2317,7 +2286,7 @@ verify_finalize_topk_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_coun
     __syncthreads();
 
     const uint32_t n4 =
-        static_cast<uint32_t>(pdl_load_dep_i32(reinterpret_cast<const int*>(&hdr->surv4_count)));
+        hdr->surv4_count;
     const int g16 = tid >> 4;
     const int gl = tid & 15;
 
@@ -2513,67 +2482,70 @@ bool resolve_use_s8(const Index& idx) {
 }
 
 template <int H, int k_m_cap>
-void launch_pass1_m(int m, int pass1_ctas, bool use_s8, bool use_pdl, const Index& idx,
+void launch_pass1_m(int m, int pass1_ctas, bool use_s8, const Index& idx,
                     const ScratchView& sv, Stream stream) {
     const auto* p01 = reinterpret_cast<const uint4*>(idx.plane01);
     const auto* p2 = reinterpret_cast<const uint2*>(idx.plane2);
     const auto* m01 = reinterpret_cast<const float2*>(idx.meta01);
     const dim3 grid(static_cast<unsigned>(pass1_ctas));
     if (use_s8) {
-        CUDA_CHECK(pdl_launch(pass1_plane012_s8_kernel<H, k_m_cap>, grid, 256, 0, stream, use_pdl,
-                              m, p01, p2, m01, idx.meta2, idx.rows, sv.hdr, sv.est));
+        pass1_plane012_s8_kernel<H, k_m_cap><<<grid, 256, 0, stream>>>(
+            m, p01, p2, m01, idx.meta2, idx.rows, sv.hdr, sv.est);
     } else {
-        CUDA_CHECK(pdl_launch(pass1_plane012_b1_kernel<H, k_m_cap>, grid, 256, 0, stream, use_pdl,
-                              m, p01, p2, m01, idx.meta2, idx.rows, sv.hdr, sv.est));
+        pass1_plane012_b1_kernel<H, k_m_cap><<<grid, 256, 0, stream>>>(
+            m, p01, p2, m01, idx.meta2, idx.rows, sv.hdr, sv.est);
     }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 template <int H, int k_m_cap>
-void launch_refine3(int m, int pass1_ctas, bool use_s8, bool use_pdl, const Index& idx,
+void launch_refine3(int m, int pass1_ctas, bool use_s8, const Index& idx,
                     const ScratchView& sv, Stream stream) {
     const auto* p3 = reinterpret_cast<const uint2*>(idx.plane3);
     const auto* m3 = reinterpret_cast<const float4*>(idx.meta3);
     const dim3 grid(static_cast<unsigned>(pass1_ctas));
     if (use_s8) {
-        CUDA_CHECK(pdl_launch(refine_plane3_s8_kernel<H, k_m_cap>, grid, 256, 0, stream, use_pdl,
-                              m, p3, m3, sv.hdr, sv.est, sv.surv3_rows, sv.surv3_masks,
-                              sv.surv4_rows, sv.surv4_masks));
+        refine_plane3_s8_kernel<H, k_m_cap><<<grid, 256, 0, stream>>>(
+            m, p3, m3, sv.hdr, sv.est, sv.surv3_rows, sv.surv3_masks,
+            sv.surv4_rows, sv.surv4_masks);
     } else {
-        CUDA_CHECK(pdl_launch(refine_plane3_b1_kernel<H, k_m_cap>, grid, 256, 0, stream, use_pdl,
-                              m, p3, m3, sv.hdr, sv.est, sv.surv3_rows, sv.surv3_masks,
-                              sv.surv4_rows, sv.surv4_masks));
+        refine_plane3_b1_kernel<H, k_m_cap><<<grid, 256, 0, stream>>>(
+            m, p3, m3, sv.hdr, sv.est, sv.surv3_rows, sv.surv3_masks,
+            sv.surv4_rows, sv.surv4_masks);
     }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 template <int H, PrunedFmt Fmt, bool IsTopK>
-void launch_seed_step(unsigned blocks, bool use_pdl, const __nv_bfloat16* x_bf16,
+void launch_seed_step(unsigned blocks, const __nv_bfloat16* x_bf16,
                       const uint8_t* w_data, const float* w_scales, int rows, int pass1_ctas,
                       int top_k, float softcap, bool round_bf16_out, const ScratchView& sv,
                       Stream stream) {
     if constexpr (IsTopK) {
         (void)softcap;
-        CUDA_CHECK(pdl_launch(seed_topk_exact_kernel<H, Fmt>, dim3(blocks), 512, 0, stream, use_pdl,
-                              x_bf16, w_data, w_scales, rows, pass1_ctas, top_k, round_bf16_out,
-                              sv.hdr));
+        seed_topk_exact_kernel<H, Fmt><<<blocks, 512, 0, stream>>>(
+            x_bf16, w_data, w_scales, rows, pass1_ctas, top_k, round_bf16_out, sv.hdr);
     } else {
         (void)top_k;
         (void)round_bf16_out;
-        CUDA_CHECK(pdl_launch(seed_exact_kernel<H, Fmt>, dim3(blocks), 512, 0, stream, use_pdl,
-                              x_bf16, w_data, w_scales, rows, pass1_ctas, softcap, sv.hdr));
+        seed_exact_kernel<H, Fmt><<<blocks, 512, 0, stream>>>(
+            x_bf16, w_data, w_scales, rows, pass1_ctas, softcap, sv.hdr);
     }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 template <int H, PrunedFmt Fmt, bool IsTopK, int k_m_cap>
 void launch_multi_stages(const __nv_bfloat16* x_bf16, int m, int pass1_ctas, int n_cands,
-                         bool use_s8, bool use_pdl, int top_k, float softcap, bool round_bf16_out,
+                         bool use_s8, int top_k, float softcap, bool round_bf16_out,
                          const uint8_t* w_data, const float* w_scales, const Index& idx,
                          unsigned filter_grid, const ScratchView& sv, Stream stream) {
-    launch_pass1_m<H, k_m_cap>(m, pass1_ctas, use_s8, use_pdl, idx, sv, stream);
-    launch_seed_step<H, Fmt, IsTopK>(static_cast<unsigned>(m), use_pdl, x_bf16, w_data, w_scales,
+    launch_pass1_m<H, k_m_cap>(m, pass1_ctas, use_s8, idx, sv, stream);
+    launch_seed_step<H, Fmt, IsTopK>(static_cast<unsigned>(m), x_bf16, w_data, w_scales,
                                      idx.rows, n_cands, top_k, softcap, round_bf16_out, sv, stream);
-    CUDA_CHECK(pdl_launch(filter_kernel<3>, dim3(filter_grid), 256, 0, stream, use_pdl, idx.r3_w,
-                          sv.est, m, idx.rows, sv.hdr, sv.surv3_rows, sv.surv3_masks));
-    launch_refine3<H, k_m_cap>(m, pass1_ctas, use_s8, use_pdl, idx, sv, stream);
+    filter_kernel<3><<<filter_grid, 256, 0, stream>>>(
+        idx.r3_w, sv.est, m, idx.rows, sv.hdr, sv.surv3_rows, sv.surv3_masks);
+    CUDA_CHECK(cudaGetLastError());
+    launch_refine3<H, k_m_cap>(m, pass1_ctas, use_s8, idx, sv, stream);
 }
 
 template <int H, PrunedFmt Fmt, bool IsTopK>
@@ -2583,7 +2555,6 @@ void launch_pipeline(const __nv_bfloat16* x_bf16, int m, int top_k, float softca
                      Stats* stats_dev) {
     const int rows = idx.rows;
     const bool use_s8 = resolve_use_s8(idx);
-    const bool use_pdl = (current_device_caps().cc_major >= 9);
     const int pass1_ctas = resolve_pass1_ctas(idx, use_s8);
     const int n_cands = pass1_ctas * std::min(8, k_max_ctas / std::max(1, pass1_ctas));
     const auto* w_data = static_cast<const uint8_t*>(w.data);
@@ -2593,12 +2564,13 @@ void launch_pipeline(const __nv_bfloat16* x_bf16, int m, int top_k, float softca
     constexpr unsigned k_prep_threads = static_cast<unsigned>((H / 256) * 32);
 
     if (use_s8) {
-        CUDA_CHECK(pdl_launch(prep_query_kernel<H, true>, dim3(static_cast<unsigned>(m)),
-                              k_prep_threads, 0, stream, use_pdl, x_bf16, m, idx.mu, sv.hdr));
+        prep_query_kernel<H, true><<<static_cast<unsigned>(m), k_prep_threads, 0, stream>>>(
+            x_bf16, m, idx.mu, sv.hdr);
     } else {
-        CUDA_CHECK(pdl_launch(prep_query_kernel<H, false>, dim3(static_cast<unsigned>(m)),
-                              k_prep_threads, 0, stream, use_pdl, x_bf16, m, idx.mu, sv.hdr));
+        prep_query_kernel<H, false><<<static_cast<unsigned>(m), k_prep_threads, 0, stream>>>(
+            x_bf16, m, idx.mu, sv.hdr);
     }
+    CUDA_CHECK(cudaGetLastError());
 
     if (m == 1) {
         const auto* p01 = reinterpret_cast<const uint4*>(idx.plane01);
@@ -2607,58 +2579,62 @@ void launch_pipeline(const __nv_bfloat16* x_bf16, int m, int top_k, float softca
         const dim3 grid(static_cast<unsigned>(pass1_ctas));
 
         if (use_s8) {
-            CUDA_CHECK(pdl_launch(pass1_plane01_s8_m1_kernel<H>, grid, 256, 0, stream, use_pdl, p01,
-                                  m01, rows, sv.hdr, sv.est));
+            pass1_plane01_s8_m1_kernel<H><<<grid, 256, 0, stream>>>(
+                p01, m01, rows, sv.hdr, sv.est);
         } else {
-            CUDA_CHECK(pdl_launch(pass1_plane01_b1_m1_kernel<H>, grid, 256, 0, stream, use_pdl, p01,
-                                  m01, rows, sv.hdr, sv.est));
+            pass1_plane01_b1_m1_kernel<H><<<grid, 256, 0, stream>>>(
+                p01, m01, rows, sv.hdr, sv.est);
         }
+        CUDA_CHECK(cudaGetLastError());
 
-        launch_seed_step<H, Fmt, IsTopK>(1u, use_pdl, x_bf16, w_data, w_scales, rows, n_cands,
+        launch_seed_step<H, Fmt, IsTopK>(1u, x_bf16, w_data, w_scales, rows, n_cands,
                                          top_k, softcap, round_bf16_out, sv, stream);
 
-        CUDA_CHECK(pdl_launch(filter_kernel<2>, dim3(filter_grid), 256, 0, stream, use_pdl,
-                              idx.r2_w, sv.est, 1, rows, sv.hdr, sv.surv2_rows, sv.surv2_masks));
+        filter_kernel<2><<<filter_grid, 256, 0, stream>>>(
+            idx.r2_w, sv.est, 1, rows, sv.hdr, sv.surv2_rows, sv.surv2_masks);
+        CUDA_CHECK(cudaGetLastError());
 
         if (use_s8) {
-            CUDA_CHECK(pdl_launch(refine_plane2_s8_m1_kernel<H>, grid, 256, 0, stream, use_pdl, p2,
-                                  idx.meta2, idx.r3_w, sv.hdr, sv.est, sv.surv2_rows, sv.surv3_rows,
-                                  sv.surv3_masks));
+            refine_plane2_s8_m1_kernel<H><<<grid, 256, 0, stream>>>(
+                p2, idx.meta2, idx.r3_w, sv.hdr, sv.est, sv.surv2_rows, sv.surv3_rows,
+                sv.surv3_masks);
         } else {
-            CUDA_CHECK(pdl_launch(refine_plane2_b1_m1_kernel<H>, grid, 256, 0, stream, use_pdl, p2,
-                                  idx.meta2, idx.r3_w, sv.hdr, sv.est, sv.surv2_rows, sv.surv3_rows,
-                                  sv.surv3_masks));
+            refine_plane2_b1_m1_kernel<H><<<grid, 256, 0, stream>>>(
+                p2, idx.meta2, idx.r3_w, sv.hdr, sv.est, sv.surv2_rows, sv.surv3_rows,
+                sv.surv3_masks);
         }
+        CUDA_CHECK(cudaGetLastError());
 
-        launch_refine3<H, 1>(1, pass1_ctas, use_s8, use_pdl, idx, sv, stream);
+        launch_refine3<H, 1>(1, pass1_ctas, use_s8, idx, sv, stream);
     } else if (m == 2) {
-        launch_multi_stages<H, Fmt, IsTopK, 2>(x_bf16, m, pass1_ctas, n_cands, use_s8, use_pdl,
+        launch_multi_stages<H, Fmt, IsTopK, 2>(x_bf16, m, pass1_ctas, n_cands, use_s8,
                                                top_k, softcap, round_bf16_out, w_data, w_scales,
                                                idx, filter_grid, sv, stream);
     } else if (m <= 4) {
-        launch_multi_stages<H, Fmt, IsTopK, 4>(x_bf16, m, pass1_ctas, n_cands, use_s8, use_pdl,
+        launch_multi_stages<H, Fmt, IsTopK, 4>(x_bf16, m, pass1_ctas, n_cands, use_s8,
                                                top_k, softcap, round_bf16_out, w_data, w_scales,
                                                idx, filter_grid, sv, stream);
     } else {
-        launch_multi_stages<H, Fmt, IsTopK, 8>(x_bf16, m, pass1_ctas, n_cands, use_s8, use_pdl,
+        launch_multi_stages<H, Fmt, IsTopK, 8>(x_bf16, m, pass1_ctas, n_cands, use_s8,
                                                top_k, softcap, round_bf16_out, w_data, w_scales,
                                                idx, filter_grid, sv, stream);
     }
 
     const dim3 fin_grid(static_cast<unsigned>(pass1_ctas));
     if constexpr (IsTopK) {
-        CUDA_CHECK(pdl_launch(verify_finalize_topk_kernel<H, Fmt>, fin_grid, 256, 0, stream,
-                              use_pdl, x_bf16, m, top_k, round_bf16_out, w_data, w_scales, rows,
-                              sv.hdr, sv.surv4_rows, sv.surv4_masks, sv.topk_vals_stage,
-                              sv.topk_ids_stage, ids_out, vals_out, stats_dev));
+        verify_finalize_topk_kernel<H, Fmt><<<fin_grid, 256, 0, stream>>>(
+            x_bf16, m, top_k, round_bf16_out, w_data, w_scales, rows,
+            sv.hdr, sv.surv4_rows, sv.surv4_masks, sv.topk_vals_stage,
+            sv.topk_ids_stage, ids_out, vals_out, stats_dev);
     } else {
         (void)top_k;
         (void)round_bf16_out;
         (void)vals_out;
-        CUDA_CHECK(pdl_launch(verify_finalize_kernel<H, Fmt>, fin_grid, 256, 0, stream, use_pdl,
-                              x_bf16, m, w_data, w_scales, rows, softcap, sv.hdr, sv.surv4_rows,
-                              sv.surv4_masks, ids_out, stats_dev));
+        verify_finalize_kernel<H, Fmt><<<fin_grid, 256, 0, stream>>>(
+            x_bf16, m, w_data, w_scales, rows, softcap, sv.hdr, sv.surv4_rows,
+            sv.surv4_masks, ids_out, stats_dev);
     }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 template <int H, PrunedFmt Fmt>
