@@ -38,6 +38,7 @@ struct GqaSmem {
     static constexpr int k_lut_off = k_toks_off + k_gqa_tile * 4;
     static constexpr int k_bytes = k_lut_off + (IsSeal ? k_seal_lut_bytes : 0);
 };
+static_assert(GqaSmem<true>::k_bytes <= 49152);
 
 template <int B>
 __device__ __forceinline__ void decode_seal_half_lut(const char* __restrict__ blk_half, int slot,

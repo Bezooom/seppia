@@ -246,17 +246,7 @@ __global__ void __launch_bounds__(k_pack_nt, B == 2 ? 2 : 1) seal_step_kernel(co
     char* const blk = static_cast<char*>(p.cache[kv_idx][fi]) +
                       (static_cast<std::size_t>(bi) * k_hkv + g) * k_blk_bytes;
     auto* const dst_words = reinterpret_cast<uint32_t*>(blk + slot * B * 16);
-    if constexpr (B == 2) {
-        constexpr int k_b2_smem_rows = 80;
-        constexpr int k_b2_warp_bytes = seal_viterbi_b2_smem_bytes<k_b2_smem_rows>();
-        float cb_f[32];
-        seal_precompute_cb_f32_b2(cb_f, lane);
-        char* const vit_smem = smc + warp * k_b2_warp_bytes;
-        seal_viterbi_warp_b2<k_b2_smem_rows>(z, cb_f, dst_words, vit_smem, lane);
-    } else {
-        char* const vit_smem = smc + warp * ViterbiWarpSmem<B>::k_bytes;
-        seal_viterbi_warp<B>(z, dst_words, vit_smem, lane);
-    }
+    seal_step_viterbi_encode<B>(z, dst_words, smc, warp, lane);
     if (lane == 0) reinterpret_cast<uint16_t*>(blk + B * 256)[slot] = a_bf16;
 }
 
@@ -301,8 +291,7 @@ void launch_pack_seal_blocks(const PackBlockParams& p, int kv_count, cudaStream_
 template <int B>
 void launch_seal_step(const SealStepParams& p, int kv_count, cudaStream_t stream) {
     constexpr std::size_t k_smem =
-        (B == 2) ? static_cast<std::size_t>(k_pack_nw * seal_viterbi_b2_smem_bytes<80>())
-                 : static_cast<std::size_t>(k_pack_nw * ViterbiWarpSmem<B>::k_bytes);
+        static_cast<std::size_t>(k_pack_nw * seal_step_viterbi_warp_bytes<B>());
     set_dynamic_smem_once(seal_step_kernel<B>, k_smem, true);
     const int total_warps = p.m * p.count * k_hkv;
     const dim3 grid(static_cast<unsigned>((total_warps + k_pack_nw - 1) / k_pack_nw),

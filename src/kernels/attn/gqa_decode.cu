@@ -588,17 +588,7 @@ __global__ void __launch_bounds__(k_pack_nt, B == 2 ? 2 : 1) gqa_seal_step_kerne
 
     char* const blk = static_cast<char*>(p.cache[kv_idx][li]) + hb * k_blk_bytes;
     auto* const dst_words = reinterpret_cast<uint32_t*>(blk + slot * B * 16);
-    if constexpr (B == 2) {
-        constexpr int k_b2_smem_rows = 80;
-        constexpr int k_b2_warp_bytes = seal_viterbi_b2_smem_bytes<k_b2_smem_rows>();
-        float cb_f[32];
-        seal_precompute_cb_f32_b2(cb_f, lane);
-        char* const vit_smem = smc + warp * k_b2_warp_bytes;
-        seal_viterbi_warp_b2<k_b2_smem_rows>(z, cb_f, dst_words, vit_smem, lane);
-    } else {
-        char* const vit_smem = smc + warp * ViterbiWarpSmem<B>::k_bytes;
-        seal_viterbi_warp<B>(z, dst_words, vit_smem, lane);
-    }
+    seal_step_viterbi_encode<B>(z, dst_words, smc, warp, lane);
     if (lane == 0) reinterpret_cast<uint16_t*>(blk + B * 256)[slot] = a_bf16;
 }
 
@@ -893,16 +883,16 @@ __device__ __forceinline__ void stage_tc_coop_kv_cta(
                 const int slot = tok & 15;
                 const std::size_t hb0 = (static_cast<std::size_t>(bi) * kv_heads + g) * k_gqa_halves;
                 const std::size_t hb1 = hb0 + 1;
-                float mu0[4], mu1[4], x0[4], x1[4];
-                decode_seal_half_aux(ac + hb0 * k_seal_aux_bytes, 0, lane, mu0);
-                decode_seal_half_aux(ac + hb1 * k_seal_aux_bytes, 0, lane, mu1);
-                decode_seal_half_lut<Tag::k_bk>(kc + hb0 * k_kb, slot, s_lut, lane, mu0, x0);
-                decode_seal_half_lut<Tag::k_bk>(kc + hb1 * k_kb, slot, s_lut, lane, mu1, x1);
+                float x0[4], x1[4];
+                decode_seal_half_token<Tag::k_bk>(kc + hb0 * k_kb, ac + hb0 * k_seal_aux_bytes, 0,
+                                                  slot, s_lut, lane, x0);
+                decode_seal_half_token<Tag::k_bk>(kc + hb1 * k_kb, ac + hb1 * k_seal_aux_bytes, 0,
+                                                  slot, s_lut, lane, x1);
                 gqa_tc_store_f32x8_f16(s_k, row, x0, x1, lane);
-                decode_seal_half_aux(ac + hb0 * k_seal_aux_bytes, 1, lane, mu0);
-                decode_seal_half_aux(ac + hb1 * k_seal_aux_bytes, 1, lane, mu1);
-                decode_seal_half_lut<Tag::k_bv>(vc + hb0 * k_vb, slot, s_lut, lane, mu0, x0);
-                decode_seal_half_lut<Tag::k_bv>(vc + hb1 * k_vb, slot, s_lut, lane, mu1, x1);
+                decode_seal_half_token<Tag::k_bv>(vc + hb0 * k_vb, ac + hb0 * k_seal_aux_bytes, 1,
+                                                  slot, s_lut, lane, x0);
+                decode_seal_half_token<Tag::k_bv>(vc + hb1 * k_vb, ac + hb1 * k_seal_aux_bytes, 1,
+                                                  slot, s_lut, lane, x1);
                 gqa_tc_store_f32x8_f16(s_v, row, x0, x1, lane);
             }
         }
@@ -1985,8 +1975,7 @@ void run_pack_gqa_seal(const GqaPackKv& args, cudaStream_t stream) {
 template <int B>
 void launch_gqa_seal_step(const GqaSealStepParams& p, int kv_count, cudaStream_t stream) {
     constexpr std::size_t k_smem =
-        (B == 2) ? static_cast<std::size_t>(k_pack_nw * seal_viterbi_b2_smem_bytes<80>())
-                 : static_cast<std::size_t>(k_pack_nw * ViterbiWarpSmem<B>::k_bytes);
+        static_cast<std::size_t>(k_pack_nw * seal_step_viterbi_warp_bytes<B>());
     set_dynamic_smem_once(gqa_seal_step_kernel<B>, k_smem, true);
     const int total_warps = p.m * p.count * p.kv_heads * k_gqa_halves;
     const dim3 grid(static_cast<unsigned>((total_warps + k_pack_nw - 1) / k_pack_nw),

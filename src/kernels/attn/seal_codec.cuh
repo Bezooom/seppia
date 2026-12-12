@@ -905,6 +905,28 @@ __device__ __forceinline__ void seal_viterbi_warp(const float (&z_lane)[4], uint
     if (lane < 4 * B) dst_words[lane] = s_out[lane];
 }
 
+template <int B>
+__device__ __host__ constexpr int seal_step_viterbi_warp_bytes() {
+    if constexpr (B == 2) {
+        return seal_viterbi_b2_smem_bytes<80>();
+    } else {
+        return ViterbiWarpSmem<B>::k_bytes;
+    }
+}
+
+template <int B>
+__device__ __forceinline__ void seal_step_viterbi_encode(const float (&z)[4], uint32_t* dst_words,
+                                                         char* smc, int warp, int lane) {
+    char* const vit_smem = smc + warp * seal_step_viterbi_warp_bytes<B>();
+    if constexpr (B == 2) {
+        float cb_f[32];
+        seal_precompute_cb_f32_b2(cb_f, lane);
+        seal_viterbi_warp_b2<80>(z, cb_f, dst_words, vit_smem, lane);
+    } else {
+        seal_viterbi_warp<B>(z, dst_words, vit_smem, lane);
+    }
+}
+
 __device__ __forceinline__ void quantize_bms_mean(const float (&mu)[4], uint16_t& m_bf16,
                                                   uint16_t& u_pack, float (&mu_hat)[4]) {
     const float amax = warp_reduce_max(amax4(mu));

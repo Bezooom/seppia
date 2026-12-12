@@ -511,7 +511,7 @@ void decode_m1(const Decode& args, const gpu::Facts& facts, const gpu::Paths& pa
 
     M1Params p{};
     const int cs =
-        use_cluster ? k_cs : std::clamp(facts.sms > 0 ? ((facts.sms * 2) / k_hkv) : k_cs, k_cs, k_max_splits);
+        use_cluster ? k_cs : std::clamp(facts.sms > 0 ? ((facts.sms * 2) / k_hkv) : k_cs, 1, k_max_splits);
     fill_decode_base(p, args, full, cs, use_cluster);
 
     if (!full) {
