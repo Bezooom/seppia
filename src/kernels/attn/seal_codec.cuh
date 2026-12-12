@@ -86,58 +86,28 @@ inline void dispatch_seal_format(kv::Format fmt, Fn&& fn) {
     }
 }
 
-template <int LutMode>
-__device__ __forceinline__ constexpr int seal_lut_bytes() {
-    return LutMode == 1 ? (512 * 32 * 2 * 2) : (1024 * 2);
-}
+inline constexpr int k_seal_lut_entries = 1024;
+inline constexpr int k_seal_lut_bytes = k_seal_lut_entries * 2;
 
-inline constexpr int k_seal_tab64_words = 32 * 32;
-inline constexpr int k_seal_tab64_bytes = k_seal_tab64_words * sizeof(uint32_t);
-
-__device__ __forceinline__ void fill_seal_tab64(uint32_t* tab, int tid, int nt) {
-    for (int i = tid; i < k_seal_tab64_words; i += nt) {
-        const int p = i >> 5;
-        tab[i] = static_cast<uint32_t>(k_cptc10_tab64_f16_c[2 * p]) |
-                 (static_cast<uint32_t>(k_cptc10_tab64_f16_c[2 * p + 1]) << 16);
+__device__ __forceinline__ void fill_seal_lut(uint16_t* s_lut, int tid, int nt) {
+    for (int w = tid; w < k_seal_lut_entries; w += nt) {
+        s_lut[w] = cptc10_f16(static_cast<uint32_t>(w));
     }
 }
 
-__device__ __forceinline__ uint16_t read_seal_tab64(const uint32_t* tab, uint32_t w, int lane) {
-    const uint32_t x0 = ((0x39C0u * w) & 0xFFFFu) >> 10;
-    const uint32_t x1 = ((0x4E00u * w) & 0xFFFFu) >> 10;
-    const uint32_t h = x0 + x1;
-    const uint32_t neg = (h >= 64u) ? 0x8000u : 0u;
-    const uint32_t idx = (h < 64u) ? h : (126u - h);
-    // Bank (addr/4)%32 == lane across 32 replicated banks -> 0% SMEM bank conflicts.
-    const uint32_t pair = tab[((idx >> 1) << 5) | static_cast<uint32_t>(lane)];
-    const uint16_t mag = static_cast<uint16_t>((idx & 1u) ? (pair >> 16) : (pair & 0xFFFFu));
-    return static_cast<uint16_t>(mag | neg);
+__device__ __forceinline__ uint16_t read_seal_lut(const uint16_t* s_lut, uint32_t w) {
+    return s_lut[w];
 }
 
-template <int LutMode>
-__device__ __forceinline__ void fill_seal_lut(uint16_t* lut, int tid, int nt) {
-    if constexpr (LutMode == 1) {
-        auto* const lut32 = reinterpret_cast<uint32_t*>(lut);
-        for (int i = tid; i < 512 * 32; i += nt) {
-            const uint32_t p = static_cast<uint32_t>(i >> 5);
-            const uint32_t pair = static_cast<uint32_t>(cptc10_f16(2u * p)) |
-                                  (static_cast<uint32_t>(cptc10_f16(2u * p + 1u)) << 16);
-            lut32[i] = pair;
-        }
-    } else {
-        for (int w = tid; w < 1024; w += nt) {
-            lut[w] = cptc10_f16(static_cast<uint32_t>(w));
-        }
-    }
-}
-
-template <int LutMode>
-__device__ __forceinline__ uint16_t read_seal_lut(const uint16_t* lut, uint32_t w, int lane) {
-    if constexpr (LutMode == 1) {
-        // Bank (addr/4)%32 == lane with pairs packed per 4B bank word -> 0% bank conflicts.
-        return lut[((w >> 1) << 6) | (static_cast<uint32_t>(lane) << 1) | (w & 1u)];
-    } else {
-        return lut[w];
+__device__ __forceinline__ void decode_seal_half_aux(const char* __restrict__ aux_half, int kv,
+                                                     int lane, float (&mu)[4]) {
+    const uint32_t u_pack =
+        __ldg(reinterpret_cast<const uint16_t*>(aux_half + kv * 64 + 2 * lane));
+    const float m_val =
+        bf16_bits_to_f32(__ldg(reinterpret_cast<const uint16_t*>(aux_half + 128 + kv * 2)));
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        mu[e] = m_val * static_cast<float>(static_cast<int>((u_pack >> (4 * e)) & 0xFu) - 8);
     }
 }
 
@@ -153,9 +123,20 @@ __device__ __forceinline__ uint32_t extract_w10(uint32_t s0, uint32_t s1, uint32
     }
 }
 
-template <int B, int LutMode>
+template <int B>
+__device__ __forceinline__ uint32_t select_cptc_word(const uint32_t (&w)[B], int idx) {
+    if constexpr (B == 2) {
+        return (idx & 1) ? w[1] : w[0];
+    } else if constexpr (B == 3) {
+        return (idx == 0) ? w[0] : ((idx == 1) ? w[1] : w[2]);
+    } else {
+        return (idx < 2) ? ((idx == 0) ? w[0] : w[1]) : ((idx == 2) ? w[2] : w[3]);
+    }
+}
+
+template <int B>
 __device__ __forceinline__ void decode_cptc_slice(const uint32_t (&w0)[B], const uint32_t (&w1)[B],
-                                                  int ks, const uint16_t* lut, int lane,
+                                                  int ks, const uint16_t* s_lut, int lane,
                                                   uint32_t (&a)[4]) {
     const int base_lane = lane & ~3;
     const int t4 = lane & 3;
@@ -165,15 +146,19 @@ __device__ __forceinline__ void decode_cptc_slice(const uint32_t (&w0)[B], const
     const int wi1 = (word0 + 1) % k_nw_tok;
     const int wi2 = (word0 + 2) % k_nw_tok;
 
-    const uint32_t k0_s0 = __shfl_sync(0xFFFFFFFFu, w0[wi0 % B], base_lane | (wi0 / B));
-    const uint32_t k0_s1 = __shfl_sync(0xFFFFFFFFu, w0[wi1 % B], base_lane | (wi1 / B));
-    const uint32_t k1_s0 = __shfl_sync(0xFFFFFFFFu, w1[wi0 % B], base_lane | (wi0 / B));
-    const uint32_t k1_s1 = __shfl_sync(0xFFFFFFFFu, w1[wi1 % B], base_lane | (wi1 / B));
+    const uint32_t k0_s0 =
+        __shfl_sync(0xFFFFFFFFu, select_cptc_word<B>(w0, wi0 % B), base_lane | (wi0 / B));
+    const uint32_t k0_s1 =
+        __shfl_sync(0xFFFFFFFFu, select_cptc_word<B>(w0, wi1 % B), base_lane | (wi1 / B));
+    const uint32_t k1_s0 =
+        __shfl_sync(0xFFFFFFFFu, select_cptc_word<B>(w1, wi0 % B), base_lane | (wi0 / B));
+    const uint32_t k1_s1 =
+        __shfl_sync(0xFFFFFFFFu, select_cptc_word<B>(w1, wi1 % B), base_lane | (wi1 / B));
     uint32_t k0_s2 = 0u;
     uint32_t k1_s2 = 0u;
     if constexpr (B >= 3) {
-        k0_s2 = __shfl_sync(0xFFFFFFFFu, w0[wi2 % B], base_lane | (wi2 / B));
-        k1_s2 = __shfl_sync(0xFFFFFFFFu, w1[wi2 % B], base_lane | (wi2 / B));
+        k0_s2 = __shfl_sync(0xFFFFFFFFu, select_cptc_word<B>(w0, wi2 % B), base_lane | (wi2 / B));
+        k1_s2 = __shfl_sync(0xFFFFFFFFu, select_cptc_word<B>(w1, wi2 % B), base_lane | (wi2 / B));
     }
 
     const int rel_base = (B * 16 * ks) - (32 * word0);
@@ -183,8 +168,8 @@ __device__ __forceinline__ void decode_cptc_slice(const uint32_t (&w0)[B], const
     const int r3 = rel_base + B * (2 * t4 + 9);
 
     auto pack2 = [&](uint32_t s0, uint32_t s1, uint32_t s2, int ra, int rb) -> uint32_t {
-        const uint16_t ha = read_seal_lut<LutMode>(lut, extract_w10<B>(s0, s1, s2, ra), lane);
-        const uint16_t hb = read_seal_lut<LutMode>(lut, extract_w10<B>(s0, s1, s2, rb), lane);
+        const uint16_t ha = read_seal_lut(s_lut, extract_w10<B>(s0, s1, s2, ra));
+        const uint16_t hb = read_seal_lut(s_lut, extract_w10<B>(s0, s1, s2, rb));
         return static_cast<uint32_t>(ha) | (static_cast<uint32_t>(hb) << 16);
     };
 
@@ -195,9 +180,8 @@ __device__ __forceinline__ void decode_cptc_slice(const uint32_t (&w0)[B], const
 }
 
 template <int B, l2::Evict E>
-__device__ __forceinline__ void load_cptc_half_blk(const char* blk, uint32_t (&w0)[B],
-                                                   uint32_t (&w1)[B], uint32_t& sc_pair, int lane,
-                                                   uint64_t pol) {
+__device__ __forceinline__ void load_cptc_words(const char* blk, uint32_t (&w0)[B],
+                                                uint32_t (&w1)[B], int lane, uint64_t pol) {
     if constexpr (B == 4) {
         const uint4 u0 = ld_blk16<true, E>(blk + 16 * lane, pol);
         const uint4 u1 = ld_blk16<true, E>(blk + 512 + 16 * lane, pol);
@@ -218,11 +202,23 @@ __device__ __forceinline__ void load_cptc_half_blk(const char* blk, uint32_t (&w
         w0[0] = u0.x; w0[1] = u0.y;
         w1[0] = u1.x; w1[1] = u1.y;
     }
+}
+
+template <int B>
+__device__ __forceinline__ uint32_t load_cptc_scales(const char* blk, int lane) {
     const int gid = lane >> 2;
     const auto* const sc = reinterpret_cast<const uint16_t*>(blk + B * 256);
     const uint16_t s0 = __ldg(sc + gid);
     const uint16_t s1 = __ldg(sc + gid + 8);
-    sc_pair = static_cast<uint32_t>(s0) | (static_cast<uint32_t>(s1) << 16);
+    return static_cast<uint32_t>(s0) | (static_cast<uint32_t>(s1) << 16);
+}
+
+template <int B, l2::Evict E>
+__device__ __forceinline__ void load_cptc_half_blk(const char* blk, uint32_t (&w0)[B],
+                                                   uint32_t (&w1)[B], uint32_t& sc_pair, int lane,
+                                                   uint64_t pol) {
+    load_cptc_words<B, E>(blk, w0, w1, lane, pol);
+    sc_pair = load_cptc_scales<B>(blk, lane);
 }
 
 template <int Ntn>
@@ -299,20 +295,16 @@ struct SealSoft {
     }
 };
 
-template <int B_K, int B_V, int Ntn, l2::Evict Evict, int LutMode, class QFragFn, class FixFn>
+template <int B_K, int B_V, int Ntn, l2::Evict Evict, class QFragFn, class FixFn>
 __device__ __forceinline__ void attend_seal_block_direct(
     const char* kb, const char* vb, const char* ab, uint64_t pol, const __half* qh_base, int qhs,
-    int n_qrows, float* s_dot_k, const uint16_t* lut, QFragFn&& qfrag, FixFn&& fix,
+    int n_qrows, float* s_dot_k, const uint16_t* s_lut, QFragFn&& qfrag, FixFn&& fix,
     SealSoft<Ntn>& st, int lane) {
     const int gid = lane >> 2;
     const int t4 = lane & 3;
 
-    uint32_t k0[B_K], k1[B_K];
-    uint32_t ks = 0u;
-    load_cptc_half_blk<B_K, Evict>(kb, k0, k1, ks, lane, pol);
     const uint32_t uk = __ldg(reinterpret_cast<const uint16_t*>(ab + 2 * lane));
-    const uint32_t mk_mv = __ldg(reinterpret_cast<const uint32_t*>(ab + 128));
-    const float mk = bf16_bits_to_f32(static_cast<uint16_t>(mk_mv & 0xFFFFu));
+    const float mk = bf16_bits_to_f32(__ldg(reinterpret_cast<const uint16_t*>(ab + 128)));
 
     float muk[4];
 #pragma unroll
@@ -320,6 +312,7 @@ __device__ __forceinline__ void attend_seal_block_direct(
         const int u = static_cast<int>((uk >> (4 * e)) & 0xFu);
         muk[e] = mk * static_cast<float>(u - 8);
     }
+#pragma unroll 1
     for (int row = 0; row < n_qrows; ++row) {
         const uint2 qv = *reinterpret_cast<const uint2*>(qh_base + row * qhs + 4 * lane);
         const float2 q01 = unpack_f16x2(qv.x);
@@ -330,19 +323,23 @@ __device__ __forceinline__ void attend_seal_block_direct(
     }
     __syncwarp();
 
+    uint32_t k0[B_K], k1[B_K];
+    load_cptc_words<B_K, Evict>(kb, k0, k1, lane, pol);
+
     float s[Ntn][4];
 #pragma unroll
     for (int nn = 0; nn < Ntn; ++nn) s[nn][0] = s[nn][1] = s[nn][2] = s[nn][3] = 0.0f;
 #pragma unroll
     for (int ksl = 0; ksl < 8; ++ksl) {
         uint32_t a[4];
-        decode_cptc_slice<B_K, LutMode>(k0, k1, ksl, lut, lane, a);
+        decode_cptc_slice<B_K>(k0, k1, ksl, s_lut, lane, a);
 #pragma unroll
         for (int nn = 0; nn < Ntn; ++nn) {
             mma_m16n8k16_f16(s[nn], a, qfrag(nn, ksl, 0), qfrag(nn, ksl, 1));
         }
     }
 
+    const uint32_t ks = load_cptc_scales<B_K>(kb, lane);
     const float ak0 = bf16_bits_to_f32(static_cast<uint16_t>(ks & 0xFFFFu));
     const float ak1 = bf16_bits_to_f32(static_cast<uint16_t>(ks >> 16));
 #pragma unroll
@@ -360,23 +357,23 @@ __device__ __forceinline__ void attend_seal_block_direct(
 
     st.update_max(s);
 
-    uint32_t v0[B_V], v1[B_V];
-    uint32_t vs = 0u;
-    load_cptc_half_blk<B_V, Evict>(vb, v0, v1, vs, lane, pol);
-    const uint32_t uv_lane = __ldg(reinterpret_cast<const uint16_t*>(ab + 64 + 2 * lane));
-
+    const uint32_t vs = load_cptc_scales<B_V>(vb, lane);
     const float av0 = bf16_bits_to_f32(static_cast<uint16_t>(vs & 0xFFFFu));
     const float av1 = bf16_bits_to_f32(static_cast<uint16_t>(vs >> 16));
     uint32_t pb[Ntn][2];
     float pj[Ntn][2];
     st.exp_weights_scaled(s, av0, av1, pb, pj);
 
-    const float mv = bf16_bits_to_f32(static_cast<uint16_t>(mk_mv >> 16));
+    uint32_t v0[B_V], v1[B_V];
+    load_cptc_words<B_V, Evict>(vb, v0, v1, lane, pol);
+    const uint32_t uv_lane = __ldg(reinterpret_cast<const uint16_t*>(ab + 64 + 2 * lane));
+
+    const float mv = bf16_bits_to_f32(__ldg(reinterpret_cast<const uint16_t*>(ab + 130)));
     const int uv_nib_sh = 4 * (gid & 3);
 #pragma unroll
     for (int dt = 0; dt < 8; ++dt) {
         uint32_t raw[4];
-        decode_cptc_slice<B_V, LutMode>(v0, v1, dt, lut, lane, raw);
+        decode_cptc_slice<B_V>(v0, v1, dt, s_lut, lane, raw);
         uint32_t av[4];
         av[0] = movmatrix_x1(raw[0]);
         av[1] = movmatrix_x1(raw[2]);

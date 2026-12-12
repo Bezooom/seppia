@@ -393,10 +393,10 @@ __global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_ker
     }
 
     float* const w_merge = f32(L::k_qh);
-    for (int row = tid >> 4; row < k_rows; row += k_nt / 16) {
+    for (int row = warp; row < k_rows; row += k_nw) {
         const float* const src = p.part + static_cast<std::size_t>(g * active_cs) * k_rows * k_pstr + row * k_pstr;
-        merge_split_weights_16(src, k_rows * k_pstr, active_cs, tid & 15, f32(L::k_sink)[row] * k_log2e,
-                               w_merge + row * k_max_splits);
+        merge_split_weights<k_max_splits>(src, k_rows * k_pstr, active_cs, lane, f32(L::k_sink)[row] * k_log2e,
+                                          w_merge + row * k_max_splits);
     }
     __syncthreads();
 

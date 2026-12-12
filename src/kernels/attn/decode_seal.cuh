@@ -17,7 +17,7 @@ struct SealDecodeParams : DecodeBaseParams {
     const int8_t* pos_delta;
 };
 
-template <int M, int LutMode>
+template <int M>
 struct SealDecodeSmem {
     static constexpr int k_rows = k_gqa * M;
     static constexpr int k_nrp = ((k_rows + 7) / 8) * 8;
@@ -48,22 +48,22 @@ struct SealDecodeSmem {
     static constexpr int k_own_v = k_own_k + 2 * M * k_d;
     static constexpr int k_dotk = ((k_own_v + 2 * M * k_d) + 15) & ~15;
     static constexpr int k_lut = ((k_dotk + 4 * k_nw * k_nrp) + 15) & ~15;
-    static constexpr int k_end = k_lut + seal_lut_bytes<LutMode>();
+    static constexpr int k_end = ((k_lut + k_seal_lut_bytes) + 15) & ~15;
     static constexpr std::size_t k_bytes = static_cast<std::size_t>(k_end);
     static_assert(k_bytes <= 101376);
     static_assert(static_cast<std::size_t>(k_rows) * k_max_splits * sizeof(float) <=
                   static_cast<std::size_t>(k_sink - k_qh));
 };
 
-template <int M, int B_K, int B_V, int LutMode>
+template <int M, int B_K, int B_V, bool Tree>
 constexpr int seal_min_blocks() {
-    return ((M == 1 || (M == 2 && (B_K + B_V) < 8)) && LutMode == 0) ? 2 : 1;
+    return ((M == 1 && !(B_K == 4 && B_V == 2)) || (M == 2 && !Tree && B_K <= 3)) ? 2 : 1;
 }
 
-template <int M, int B_K, int B_V, l2::Evict Evict, bool Tree, int LutMode>
-__global__ void __launch_bounds__(k_nt, seal_min_blocks<M, B_K, B_V, LutMode>())
+template <int M, int B_K, int B_V, l2::Evict Evict, bool Tree>
+__global__ void __launch_bounds__(k_nt, seal_min_blocks<M, B_K, B_V, Tree>())
 seal_decode_kernel(const SealDecodeParams p) {
-    using L = SealDecodeSmem<M, LutMode>;
+    using L = SealDecodeSmem<M>;
     using Tag = SealTag<B_K, B_V>;
     constexpr int k_rows = L::k_rows;
     constexpr int k_nrp = L::k_nrp;
@@ -84,17 +84,16 @@ seal_decode_kernel(const SealDecodeParams p) {
     if (p0 + M > p.cap) return;
 
     const int nb_total = (p0 + k_seal_blk - 1) / k_seal_blk;
-    const int active_cs = (nb_total <= 64) ? 1 : min(cs, (nb_total + 15) / 16);
+    const int active_cs = (nb_total <= 16) ? 1 : min(cs, (nb_total + 7) / 8);
     if (rank >= active_cs) return;
     const bool owner = (rank == 0);
-    const uint64_t pol = l2::policy<Evict>();
+    auto* const s_lut = reinterpret_cast<uint16_t*>(smc + L::k_lut);
+    fill_seal_lut(s_lut, tid, k_nt);
 
     stage_decode_weights<true>(p, g, tid, owner, f32(L::k_qs), f32(L::k_rs), f32(L::k_w));
     pdl_wait_fenced(p.zero_opaque);
     stage_decode_inputs<M, true>(p, k_proj_cols_full, g, tid, owner, f32(L::k_q), f32(L::k_rel),
                                  f32(L::k_sink), f32(L::k_st), f32(L::k_x), f32(L::k_dyn));
-    auto* const lut = reinterpret_cast<uint16_t*>(smc + L::k_lut);
-    fill_seal_lut<LutMode>(lut, tid, k_nt);
     cp_async_wait_all();
     __syncthreads();
 
@@ -257,12 +256,13 @@ seal_decode_kernel(const SealDecodeParams p) {
         return ac + (static_cast<std::size_t>(b) * k_hkv + g) * Tag::k_aux_block_bytes;
     };
     float* const s_dot_k = f32(L::k_dotk) + warp * k_nrp;
+    const uint64_t pol = l2::policy<Evict>();
 
     int bi = nb_sink + rank * k_nw + warp;
 #pragma unroll 1
     for (; bi < nb_seal_far; bi += stride) {
-        attend_seal_block_direct<B_K, B_V, k_ntn, Evict, LutMode>(
-            blk_k(bi), blk_v(bi), blk_a(bi), pol, qh, L::k_qhs, k_rows, s_dot_k, lut, qfrag,
+        attend_seal_block_direct<B_K, B_V, k_ntn, Evict>(
+            blk_k(bi), blk_v(bi), blk_a(bi), pol, qh, L::k_qhs, k_rows, s_dot_k, s_lut, qfrag,
             [&](int, int row, float sc) {
                 return (k_rows == k_nrp || row < k_rows) ? sc : -INFINITY;
             },
@@ -272,8 +272,8 @@ seal_decode_kernel(const SealDecodeParams p) {
 #pragma unroll 1
     for (; bi < nb_seal_end; bi += stride) {
         const int kbase = bi * k_seal_blk;
-        attend_seal_block_direct<B_K, B_V, k_ntn, Evict, LutMode>(
-            blk_k(bi), blk_v(bi), blk_a(bi), pol, qh, L::k_qhs, k_rows, s_dot_k, lut, qfrag,
+        attend_seal_block_direct<B_K, B_V, k_ntn, Evict>(
+            blk_k(bi), blk_v(bi), blk_a(bi), pol, qh, L::k_qhs, k_rows, s_dot_k, s_lut, qfrag,
             [&](int key, int row, float sc) {
                 return fix_score(key, row, sc, kbase, false, true);
             },
@@ -456,11 +456,12 @@ seal_decode_kernel(const SealDecodeParams p) {
     }
 
     float* const w_merge = f32(L::k_qh);
-    for (int row = tid >> 4; row < k_rows; row += k_nt / 16) {
+    for (int row = warp; row < k_rows; row += k_nw) {
         const float* const src =
             p.part + static_cast<std::size_t>(g * active_cs) * k_rows * k_pstr + row * k_pstr;
-        merge_split_weights_16(src, k_rows * k_pstr, active_cs, tid & 15,
-                               f32(L::k_sink)[row] * k_log2e, w_merge + row * k_max_splits);
+        merge_split_weights<k_max_splits>(src, k_rows * k_pstr, active_cs, lane,
+                                          f32(L::k_sink)[row] * k_log2e,
+                                          w_merge + row * k_max_splits);
     }
     __syncthreads();
 
@@ -487,11 +488,11 @@ seal_decode_kernel(const SealDecodeParams p) {
     if (owner) owner_writes();
 }
 
-template <int M, int B_K, int B_V, l2::Evict Evict, bool Tree, int LutMode>
+template <int M, int B_K, int B_V, l2::Evict Evict, bool Tree>
 inline void launch_seal_decode_impl(SealDecodeParams p, const gpu::Facts& facts, bool use_pdl,
                                     Stream stream) {
-    constexpr std::size_t k_smem = SealDecodeSmem<M, LutMode>::k_bytes;
-    auto fn = seal_decode_kernel<M, B_K, B_V, Evict, Tree, LutMode>;
+    constexpr std::size_t k_smem = SealDecodeSmem<M>::k_bytes;
+    auto fn = seal_decode_kernel<M, B_K, B_V, Evict, Tree>;
     static const int occ = cached_occupancy_blocks(fn, k_smem, k_nt);
     const int sms = facts.sms > 0 ? facts.sms : 1;
     const int max_grid = (sms * occ) / k_hkv;
@@ -511,8 +512,7 @@ template <int B_K, int B_V, int M, bool Tree, bool UseL2>
 inline void dispatch_seal_launch(const SealDecodeParams& p, const gpu::Facts& facts, bool use_pdl,
                                  Stream stream) {
     constexpr l2::Evict k_ev = UseL2 ? l2::Evict::first : l2::Evict::none;
-    constexpr int k_lut_mode = (M <= 2) ? 1 : 0;
-    launch_seal_decode_impl<M, B_K, B_V, k_ev, Tree, k_lut_mode>(p, facts, use_pdl, stream);
+    launch_seal_decode_impl<M, B_K, B_V, k_ev, Tree>(p, facts, use_pdl, stream);
 }
 
 template <int B_K, int B_V>

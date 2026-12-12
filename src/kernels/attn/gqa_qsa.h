@@ -11,9 +11,10 @@
 namespace seppia::kernels::attn {
 
 inline constexpr int k_gqa_max_m = 8;
+inline constexpr int k_gqa_max_seal_step_m = 128;
 inline constexpr int k_gqa_head_dim = 256;
 inline constexpr int k_gqa_seal_halves = 2;
-inline constexpr int k_gqa_max_splits = 64;
+inline constexpr int k_gqa_max_splits = 128;
 inline constexpr int k_qsa_head_dim = 128;
 inline constexpr int k_qsa_compress_ratio = 4;
 inline constexpr int k_qsa_max_top_blocks = 512;
@@ -169,6 +170,7 @@ struct QsaIndexSelect {
     int32_t* selected_counts = nullptr;
     bool tree_mode = false;
     bool sort_output = true;
+    bool use_pdl = false;
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexSelect>);
 static_assert(!std::is_polymorphic_v<QsaIndexSelect>);
@@ -203,6 +205,8 @@ struct GqaDecode {
     void* out = nullptr;
     const uint8_t* tree_attn_mask = nullptr;
     GqaShape shape{};
+    int sms = 0;
+    bool use_pdl = false;
 };
 static_assert(std::is_trivially_copyable_v<GqaDecode>);
 static_assert(!std::is_polymorphic_v<GqaDecode>);
@@ -217,12 +221,30 @@ struct GqaCompactKv {
     int layers = 0;
     void* k_cache[kv::k_max_full_visits]{};
     void* v_cache[kv::k_max_full_visits]{};
+    void* k_sink[kv::k_max_full_visits]{};
+    void* v_sink[kv::k_max_full_visits]{};
+    void* k_win[kv::k_max_full_visits]{};
+    void* v_win[kv::k_max_full_visits]{};
     GqaShape shape{};
 };
 static_assert(std::is_trivially_copyable_v<GqaCompactKv>);
 static_assert(!std::is_polymorphic_v<GqaCompactKv>);
 
 void gqa_compact_kv(const GqaCompactKv& args, const TreeCommit* commit_dev, Stream stream);
+
+struct GqaRestoreSealWin {
+    int64_t begin_pos = 0;
+    int64_t end_pos = 0;
+    int layers = 0;
+    const void* backup_base = nullptr;
+    void* k_win[kv::k_max_full_visits]{};
+    void* v_win[kv::k_max_full_visits]{};
+    GqaShape shape{};
+};
+static_assert(std::is_trivially_copyable_v<GqaRestoreSealWin>);
+static_assert(!std::is_polymorphic_v<GqaRestoreSealWin>);
+
+void gqa_restore_seal_win(const GqaRestoreSealWin& args, Stream stream);
 
 struct GqaPrefill {
     const void* q = nullptr;

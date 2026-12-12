@@ -12,7 +12,7 @@
 namespace seppia::kernels::attn {
 
 inline constexpr int k_max_decode_m = 8;
-inline constexpr int k_max_splits = 16;
+inline constexpr int k_max_splits = 32;
 inline constexpr int k_gqa = 3;
 inline constexpr int k_window = 1024;
 inline constexpr int k_rel_dim = 16;

@@ -730,8 +730,8 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
     float* const w_merge = sm + k_rows * k_d;
     for (int row = tid >> 4; row < k_rows; row += k_nt / 16) {
         const float* const src = p.part + static_cast<std::size_t>(g * cs) * k_rows * k_pstr + row * k_pstr;
-        merge_split_weights_16(src, k_rows * k_pstr, cs, tid & 15, sm[L::k_sink + row] * k_log2e,
-                               w_merge + row * k_cs);
+        merge_split_weights<k_cs>(src, k_rows * k_pstr, cs, tid & 15, sm[L::k_sink + row] * k_log2e,
+                                  w_merge + row * k_cs);
     }
     __syncthreads();
 

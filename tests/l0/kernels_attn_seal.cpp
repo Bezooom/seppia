@@ -13,6 +13,7 @@
 #include <vector>
 
 namespace seppia::test {
+void launch_seal_lut_table(uint16_t* out_dev, cudaStream_t stream);
 void launch_seal_viterbi_b2_80(const float* z_dev, uint32_t* out_dev, int num_vecs,
                                cudaStream_t stream);
 void launch_seal_viterbi_b2_128(const float* z_dev, uint32_t* out_dev, int num_vecs,
@@ -892,6 +893,28 @@ bool test_seal_viterbi_b2_parity(GpuContext& ctx) {
     return ok;
 }
 
+bool test_seal_lut_exact(GpuContext& ctx) {
+    DeviceArray<uint16_t> d_out(1024);
+    seppia::test::launch_seal_lut_table(d_out.get(), ctx.stream.get());
+    ctx.sync();
+    const auto got = d_out.download();
+    int bad = 0;
+    for (uint32_t w = 0; w < 1024u; ++w) {
+        const uint32_t x0 = ((0x39C0u * w) & 0xFFFFu) >> 10;
+        const uint32_t x1 = ((0x4E00u * w) & 0xFFFFu) >> 10;
+        const uint32_t h = x0 + x1;
+        const uint16_t exp = (h < 64u) ? k_cptc10_tab64[h]
+                                       : static_cast<uint16_t>(k_cptc10_tab64[126u - h] | 0x8000u);
+        if (got[w] != exp) ++bad;
+    }
+    if (bad == 0) {
+        std::printf("PASS  %-48s entries=1024 diffs=0\n", "read_seal_lut exact vs cptc10_f16");
+        return true;
+    }
+    std::printf("FAIL  %-48s bad=%d/1024\n", "read_seal_lut exact vs cptc10_f16", bad);
+    return false;
+}
+
 }  // namespace
 
 int main() {
@@ -900,6 +923,7 @@ int main() {
         GpuContext ctx;
         Rng rng(261202036ULL);
         bool ok = true;
+        ok &= test_seal_lut_exact(ctx);
         ok &= test_seal_viterbi_b2_parity(ctx);
         ok &= test_pack_and_seal_step(ctx, rng);
         ok &= test_compact_seal(ctx);

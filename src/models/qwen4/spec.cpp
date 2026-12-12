@@ -456,8 +456,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
                       : (drafter.has_taps() ? state_->dev_taps : nullptr);
 
     const int wide_chunk_cap = prefill_chunk_cap();
-    const bool can_wide_verify = !modifier.has_penalties() && !kv::is_sealed(state_->kv_fmt) &&
-                                 state_->spec_deferred_ready && (wide_chunk_cap > k_max_decode_m);
+    const bool can_wide_verify = !modifier.has_penalties() && state_->spec_deferred_ready &&
+                                 (wide_chunk_cap > k_max_decode_m);
     const bool need_dflash_taps = drafter.has_taps() && num_taps_ > 0;
     const bool supports_fast_greedy =
         (kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, k_max_decode_m, 1) ||
@@ -473,8 +473,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
     const bool supports_tree_verify =
         drafter.supports_tree_mode() && !weights_->embed_on_host &&
         (!state_->has_ple || weights_->ple_uva_dev_ptr != nullptr) &&
-        !kv::is_sealed(state_->kv_fmt) &&
-        (state_->kv_fmt == kv::Format::fp8 || state_->kv_fmt == kv::Format::bf16) &&
+        (state_->kv_fmt == kv::Format::fp8 || state_->kv_fmt == kv::Format::bf16 ||
+         kv::is_sealed(state_->kv_fmt)) &&
         !modifier.is_active() && (supports_fast_greedy || supports_fast_topk);
     const float tree_temp = (sampler.params.temperature <= 0.0f) ? 1.25f : 1.60f;
     const TreeModeGuard tree_guard{drafter};

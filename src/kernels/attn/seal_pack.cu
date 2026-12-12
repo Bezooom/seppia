@@ -188,21 +188,23 @@ constexpr int k_seal_batch_visits = 8;
 struct SealStepParams {
     const int64_t* pos;
     int m;
-    int kv;
+    int kv_base;
     int count;
-    void* cache[k_seal_batch_visits];
+    void* cache[2][k_seal_batch_visits];
     void* aux[k_seal_batch_visits];
-    const void* win[k_seal_batch_visits];
+    const void* win[2][k_seal_batch_visits];
 };
 
 template <int B>
-__global__ void __launch_bounds__(k_pack_nt, 1) seal_step_kernel(const SealStepParams p) {
+__global__ void __launch_bounds__(k_pack_nt, B == 2 ? 2 : 1) seal_step_kernel(const SealStepParams p) {
     constexpr std::size_t k_blk_bytes = static_cast<std::size_t>(B * 256 + 32);
     extern __shared__ __align__(16) char smc[];
 
     const int p0 = static_cast<int>(*p.pos);
     if (p0 - k_seal_delta + p.m - 1 < k_seal_sink) return;
 
+    const int kv_idx = static_cast<int>(blockIdx.y);
+    const int kv = p.kv_base + kv_idx;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int item = blockIdx.x * k_pack_nw + warp;
@@ -219,19 +221,21 @@ __global__ void __launch_bounds__(k_pack_nt, 1) seal_step_kernel(const SealStepP
     const int bi = t >> 4;
     const int slot = t & 15;
     const int rbase = (bi * k_seal_blk - k_seal_sink) & (k_seal_ring - 1);
-    const auto* const win_blk = static_cast<const uint16_t*>(p.win[fi]) +
+    const auto* const win_blk = static_cast<const uint16_t*>(p.win[kv_idx][fi]) +
                                 (static_cast<std::size_t>(g) * k_seal_ring + rbase) * k_d;
 
-    float mu[4], mu_hat[4];
-    pairwise_mean_16(win_blk, lane, mu);
-    uint16_t m_bf16 = 0u;
-    uint16_t u_pack = 0u;
-    quantize_bms_mean(mu, m_bf16, u_pack, mu_hat);
-
-    if (slot == 0) {
-        char* const aux_blk = static_cast<char*>(p.aux[fi]) +
-                              (static_cast<std::size_t>(bi) * k_hkv + g) * k_seal_aux_bytes;
-        write_bms_aux(aux_blk, p.kv, u_pack, m_bf16, lane);
+    char* const aux_blk = static_cast<char*>(p.aux[fi]) +
+                          (static_cast<std::size_t>(bi) * k_hkv + g) * k_seal_aux_bytes;
+    float mu_hat[4];
+    if (k < slot) {
+        decode_seal_half_aux(aux_blk, kv, lane, mu_hat);
+    } else {
+        float mu[4];
+        pairwise_mean_16(win_blk, lane, mu);
+        uint16_t m_bf16 = 0u;
+        uint16_t u_pack = 0u;
+        quantize_bms_mean(mu, m_bf16, u_pack, mu_hat);
+        if (slot == 0) write_bms_aux(aux_blk, kv, u_pack, m_bf16, lane);
     }
 
     float x[4], z[4];
@@ -239,11 +243,20 @@ __global__ void __launch_bounds__(k_pack_nt, 1) seal_step_kernel(const SealStepP
     uint16_t a_bf16 = 0u;
     prepare_residual(x, mu_hat, z, a_bf16);
 
-    char* const blk = static_cast<char*>(p.cache[fi]) +
+    char* const blk = static_cast<char*>(p.cache[kv_idx][fi]) +
                       (static_cast<std::size_t>(bi) * k_hkv + g) * k_blk_bytes;
     auto* const dst_words = reinterpret_cast<uint32_t*>(blk + slot * B * 16);
-    char* const vit_smem = smc + warp * ViterbiWarpSmem<B>::k_bytes;
-    seal_viterbi_warp<B>(z, dst_words, vit_smem, lane);
+    if constexpr (B == 2) {
+        constexpr int k_b2_smem_rows = 80;
+        constexpr int k_b2_warp_bytes = seal_viterbi_b2_smem_bytes<k_b2_smem_rows>();
+        float cb_f[32];
+        seal_precompute_cb_f32_b2(cb_f, lane);
+        char* const vit_smem = smc + warp * k_b2_warp_bytes;
+        seal_viterbi_warp_b2<k_b2_smem_rows>(z, cb_f, dst_words, vit_smem, lane);
+    } else {
+        char* const vit_smem = smc + warp * ViterbiWarpSmem<B>::k_bytes;
+        seal_viterbi_warp<B>(z, dst_words, vit_smem, lane);
+    }
     if (lane == 0) reinterpret_cast<uint16_t*>(blk + B * 256)[slot] = a_bf16;
 }
 
@@ -286,11 +299,14 @@ void launch_pack_seal_blocks(const PackBlockParams& p, int kv_count, cudaStream_
 }
 
 template <int B>
-void launch_seal_step(const SealStepParams& p, cudaStream_t stream) {
-    constexpr std::size_t k_smem = static_cast<std::size_t>(k_pack_nw * ViterbiWarpSmem<B>::k_bytes);
+void launch_seal_step(const SealStepParams& p, int kv_count, cudaStream_t stream) {
+    constexpr std::size_t k_smem =
+        (B == 2) ? static_cast<std::size_t>(k_pack_nw * seal_viterbi_b2_smem_bytes<80>())
+                 : static_cast<std::size_t>(k_pack_nw * ViterbiWarpSmem<B>::k_bytes);
     set_dynamic_smem_once(seal_step_kernel<B>, k_smem, true);
     const int total_warps = p.m * p.count * k_hkv;
-    const unsigned grid = static_cast<unsigned>((total_warps + k_pack_nw - 1) / k_pack_nw);
+    const dim3 grid(static_cast<unsigned>((total_warps + k_pack_nw - 1) / k_pack_nw),
+                    static_cast<unsigned>(kv_count));
     seal_step_kernel<B><<<grid, k_pack_nt, k_smem, stream>>>(p);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -353,27 +369,41 @@ template <int B_K, int B_V>
 void run_seal_step(const SealStep& args, cudaStream_t stream) {
     for (int base = 0; base < args.full_visits; base += k_seal_batch_visits) {
         const int n = std::min(k_seal_batch_visits, args.full_visits - base);
-        SealStepParams pk{};
-        pk.pos = args.pos;
-        pk.m = args.m;
-        pk.kv = 0;
-        pk.count = n;
-        SealStepParams pv{};
-        pv.pos = args.pos;
-        pv.m = args.m;
-        pv.kv = 1;
-        pv.count = n;
-        for (int i = 0; i < n; ++i) {
-            const int src = base + i;
-            pk.cache[i] = args.k_cache[src];
-            pk.aux[i] = args.aux_cache[src];
-            pk.win[i] = args.k_win[src];
-            pv.cache[i] = args.v_cache[src];
-            pv.aux[i] = args.aux_cache[src];
-            pv.win[i] = args.v_win[src];
+        if constexpr (B_K == B_V) {
+            SealStepParams p{};
+            p.pos = args.pos;
+            p.m = args.m;
+            p.kv_base = 0;
+            p.count = n;
+            for (int i = 0; i < n; ++i) {
+                const int src = base + i;
+                p.cache[0][i] = args.k_cache[src];
+                p.cache[1][i] = args.v_cache[src];
+                p.aux[i] = args.aux_cache[src];
+                p.win[0][i] = args.k_win[src];
+                p.win[1][i] = args.v_win[src];
+            }
+            launch_seal_step<B_K>(p, 2, stream);
+        } else {
+            SealStepParams pk{};
+            pk.pos = args.pos;
+            pk.m = args.m;
+            pk.kv_base = 0;
+            pk.count = n;
+            SealStepParams pv = pk;
+            pv.kv_base = 1;
+            for (int i = 0; i < n; ++i) {
+                const int src = base + i;
+                pk.cache[0][i] = args.k_cache[src];
+                pk.aux[i] = args.aux_cache[src];
+                pk.win[0][i] = args.k_win[src];
+                pv.cache[0][i] = args.v_cache[src];
+                pv.aux[i] = args.aux_cache[src];
+                pv.win[0][i] = args.v_win[src];
+            }
+            launch_seal_step<B_K>(pk, 1, stream);
+            launch_seal_step<B_V>(pv, 1, stream);
         }
-        launch_seal_step<B_K>(pk, stream);
-        launch_seal_step<B_V>(pv, stream);
     }
 }
 

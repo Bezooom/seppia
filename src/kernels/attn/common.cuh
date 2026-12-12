@@ -385,18 +385,22 @@ __device__ __forceinline__ void cluster_reduce_decode(const float* part, const f
 }
 #endif
 
-__device__ __forceinline__ void merge_split_weights_16(const float* src, int row_stride, int cs,
-                                                       int q, float sink, float* dst_row) {
+template <int MaxSplits>
+__device__ __forceinline__ void merge_split_weights(const float* src, int row_stride, int cs,
+                                                    int q, float sink, float* dst_row) {
+    static_assert(MaxSplits == 16 || MaxSplits == 32);
     const float2 ql = (q < cs)
                           ? __ldcg(reinterpret_cast<const float2*>(
                                 src + static_cast<std::size_t>(q) * row_stride + k_d))
                           : make_float2(k_neg_init, 0.0f);
     float mx = fmaxf(sink, ql.x);
-    const uint32_t mask = lane_group_mask<16>();
+    const uint32_t mask = (MaxSplits == 32) ? 0xFFFFFFFFu : lane_group_mask<16>();
 #pragma unroll
-    for (int o = 8; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(mask, mx, o));
+    for (int o = MaxSplits / 2; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(mask, mx, o));
     const float f = (q < cs) ? ex2_approx_ftz(ql.x - mx) : 0.0f;
-    const float l = ex2_approx_ftz(sink - mx) + group_reduce_sum<16>(ql.y * f);
+    const float sum_l =
+        (MaxSplits == 32) ? warp_reduce_sum(ql.y * f) : group_reduce_sum<16>(ql.y * f);
+    const float l = ex2_approx_ftz(sink - mx) + sum_l;
     if (q < cs) dst_row[q] = f * __fdividef(1.0f, l);
 }
 

@@ -39,10 +39,10 @@ struct PfSealSmem {
     static constexpr int k_u_end =
         ((std::max({k_qh_end, k_dec_end, k_ob_end}) + 15) & ~15);
 
-    static constexpr int k_lut = k_u_end;
-    static constexpr int k_rel = ((k_lut + seal_lut_bytes<0>()) + 15) & ~15;
-    static constexpr std::size_t k_bytes =
-        static_cast<std::size_t>(k_rel + (FusedRel ? 2 * k_pf_rows * k_rel_dim : 0));
+    static constexpr int k_rel = k_u_end;
+    static constexpr int k_lut =
+        ((k_rel + (FusedRel ? 2 * k_pf_rows * k_rel_dim : 0)) + 15) & ~15;
+    static constexpr std::size_t k_bytes = static_cast<std::size_t>(k_lut + k_seal_lut_bytes);
     static_assert(k_bytes <= 49152);
 };
 
@@ -66,9 +66,9 @@ __global__ void __launch_bounds__(k_pf_nt, 1) seal_prefill_kernel(const Prefill 
     const auto* const q_ptr = static_cast<const uint16_t*>(p.q);
     const auto* const rel_ptr = static_cast<const uint16_t*>(p.rel);
     auto* const rel_s = reinterpret_cast<uint16_t*>(smc + L::k_rel);
-    auto* const lut = reinterpret_cast<uint16_t*>(smc + L::k_lut);
+    auto* const s_lut = reinterpret_cast<uint16_t*>(smc + L::k_lut);
+    fill_seal_lut(s_lut, tid, k_pf_nt);
 
-    fill_seal_lut<0>(lut, tid, k_pf_nt);
     if constexpr (FusedRel) {
         for (int i = tid; i < k_pf_rows * (k_rel_dim / 8); i += k_pf_nt) {
             const int r = i >> 1;
@@ -297,7 +297,7 @@ __global__ void __launch_bounds__(k_pf_nt, 1) seal_prefill_kernel(const Prefill 
 #pragma unroll
                 for (int ks_i = 0; ks_i < 8; ++ks_i) {
                     uint32_t a[4];
-                    decode_cptc_slice<B_K, 0>(k0, k1, ks_i, lut, lane, a);
+                    decode_cptc_slice<B_K>(k0, k1, ks_i, s_lut, lane, a);
                     dst.k_frag[ks_i][lane] = make_uint4(a[0], a[1], a[2], a[3]);
                 }
                 if (t4 == 0) {
@@ -319,7 +319,7 @@ __global__ void __launch_bounds__(k_pf_nt, 1) seal_prefill_kernel(const Prefill 
 #pragma unroll
                 for (int dt = 0; dt < 8; ++dt) {
                     uint32_t raw[4];
-                    decode_cptc_slice<B_V, 0>(v0, v1, dt, lut, lane, raw);
+                    decode_cptc_slice<B_V>(v0, v1, dt, s_lut, lane, raw);
                     dst.v_frag[dt][lane] =
                         make_uint4(movmatrix_x1(raw[0]), movmatrix_x1(raw[2]),
                                    movmatrix_x1(raw[1]), movmatrix_x1(raw[3]));

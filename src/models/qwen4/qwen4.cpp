@@ -886,7 +886,7 @@ void Qwen4Runtime::allocate_scratch() {
         return mp.total_bytes();
     };
     const auto measure_wide = [&](int m_wide) -> std::size_t {
-        if (!state_->spec_deferred_ready || kv::is_sealed(state_->kv_fmt)) return 0;
+        if (!state_->spec_deferred_ready) return 0;
         const int k_heads = model_.gdn_k_heads > 0 ? model_.gdn_k_heads : k_gdn_k_heads;
         const int v_heads = model_.gdn_v_heads > 0 ? model_.gdn_v_heads : k_gdn_v_heads;
         const int head_dim = model_.gdn_head_dim > 0 ? model_.gdn_head_dim : k_gdn_head_dim;
@@ -895,6 +895,10 @@ void Qwen4Runtime::allocate_scratch() {
             model_.indexer_kv_heads > 0 ? model_.indexer_kv_heads : k_idx_kv_heads;
         const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
         nn::Ctx mw = nn::Ctx::measure();
+        if (kv::is_sealed(state_->kv_fmt) && state_->num_full > 0) {
+            (void)mw.alloc_ws(static_cast<std::size_t>(state_->num_full) * 2 *
+                              kv::seal_win_visit_bytes(model_));
+        }
         auto hc_state = mw.alloc<__nv_bfloat16>(m_wide, hc_dim);
         auto hc_norm = mw.alloc<__nv_bfloat16>(m_wide, hc_dim);
         if (num_taps_ > 0) (void)mw.alloc<uint16_t>(m_wide, num_taps_ * model_.hidden);

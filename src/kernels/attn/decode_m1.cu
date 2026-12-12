@@ -28,7 +28,8 @@ struct M1Smem {
     static constexpr int k_gate = (k_nst + 3 * 2 * k_d + 3) & ~3;
     static constexpr int k_red_o = (k_gate + k_rows * k_od + 3) & ~3;
     static constexpr int k_red_ml = k_red_o + k_kw * k_gqa * k_d;
-    static constexpr int k_wmerge_sz = (k_kw * k_gqa * 2 > k_gqa * k_cs) ? (k_kw * k_gqa * 2) : (k_gqa * k_cs);
+    static constexpr int k_wmerge_sz =
+        (k_kw * k_gqa * 2 > k_gqa * k_max_splits) ? (k_kw * k_gqa * 2) : (k_gqa * k_max_splits);
     static constexpr int k_end = k_red_ml + k_wmerge_sz;
     static constexpr std::size_t k_bytes = static_cast<std::size_t>(k_end) * sizeof(float);
 };
@@ -457,18 +458,17 @@ __global__ void __launch_bounds__(k_m1_nt, 4) decode_m1_kernel(const M1Params p)
     }
 
     float* const w_merge = red_ml;
-    if (tid < k_gqa * 16) {
-        const int row = tid >> 4;
-        const float* const src = p.part + static_cast<std::size_t>(g * cs) * k_gqa * k_pstr + row * k_pstr;
-        merge_split_weights_16(src, k_gqa * k_pstr, cs, tid & 15, sm[L::k_sink + row] * k_log2e,
-                               w_merge + row * k_cs);
+    if (warp < k_gqa) {
+        const float* const src = p.part + static_cast<std::size_t>(g * cs) * k_gqa * k_pstr + warp * k_pstr;
+        merge_split_weights<k_max_splits>(src, k_gqa * k_pstr, cs, lane, sm[L::k_sink + warp] * k_log2e,
+                                          w_merge + warp * k_max_splits);
     }
     __syncthreads();
 
     if (tid < k_gqa * (k_d / 4)) {
         const int row = tid / (k_d / 4);
         const int d4 = tid % (k_d / 4);
-        const float* const wr = w_merge + row * k_cs;
+        const float* const wr = w_merge + row * k_max_splits;
         const float* const src = p.part + static_cast<std::size_t>(g * cs) * k_gqa * k_pstr + row * k_pstr;
         float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         for (int q = 0; q < cs; ++q) {
@@ -510,7 +510,8 @@ void decode_m1(const Decode& args, const gpu::Facts& facts, const gpu::Paths& pa
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
 
     M1Params p{};
-    const int cs = use_cluster ? k_cs : std::max(1, std::min(k_cs, facts.sms > 0 ? (facts.sms / k_hkv) : k_cs));
+    const int cs =
+        use_cluster ? k_cs : std::clamp(facts.sms > 0 ? ((facts.sms * 2) / k_hkv) : k_cs, k_cs, k_max_splits);
     fill_decode_base(p, args, full, cs, use_cluster);
 
     if (!full) {
