@@ -37,10 +37,10 @@ Violating any of these five laws is an immediate rejection.
 Read your full `git diff` end-to-end before committing and verify every gate:
 1. Zero fake wrappers, zero copy-pasted sibling loops, zero dead fields, zero prose comments.
 2. Clean Release build with `-Wall -Wextra` (`0` warnings) and MSVC `/W4`-safe C++20 (pure `int` bounds math, declaration-order designated initializers, no unused parameters).
-3. `ptxas -v`: `0` spill stores and `0` spill loads on every touched `.cu` kernel.
+3. `python3 scripts/check_spills.py <build_dir> --strict-hot`: `0` hot spill stores/loads on every touched `.cu` kernel across supported arches (`sm_86`/`sm_89`/`sm_120a`). Build inside `<wt>/build/<preset>` with `CCACHE_BASEDIR=<wt>` (auto-set by `sfumato-guard build`); never use sibling `../build-*` dirs or disable `ccache` globally.
 4. `python3 scripts/perf_lint.py --strict`: `0` violations with all category self-checks non-empty.
-5. Full relevant CPU and GPU test suites pass (`flock -w 900 /tmp/seppia_4090.lock` on RTX 4090).
-6. Run `python3 ~/.agents/skills/unslop/scripts/style_scan.py . --include-tests` (0 tokens, `<0.4 s`).
+5. Full relevant CPU and GPU test suites pass (`sfumato-guard gpu` locally on RTX 4090 / `flock /tmp/seppia_3090_gpu.lock` on RTX 3090).
+6. Run `python3 scripts/style_scan.py . --include-tests` (0 tokens, `<0.4 s`).
 
 ---
 
