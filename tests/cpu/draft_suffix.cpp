@@ -129,11 +129,9 @@ void test_tier1_longest_and_freq() {
 }
 
 void test_tier2_mmap_and_validation() {
-    namespace fs = std::filesystem;
-    const fs::path dir = fs::temp_directory_path() / "seppia_test_suffix_r7";
-    fs::create_directories(dir);
-    const fs::path bin_path = dir / "corpus.bin";
-    const fs::path bad_path = dir / "bad.bin";
+    seppia::test::TempDir tmp("seppia_test_suffix_r7");
+    const auto bin_path = tmp.child("corpus.bin");
+    const auto bad_path = tmp.child("bad.bin");
 
     std::vector<int32_t> corpus = {
         11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, -1,
@@ -265,9 +263,6 @@ void test_tier2_mmap_and_validation() {
             SEPPIA_TEST_CHECK(m_safe.count > 0);
         }
     }
-
-    std::error_code ec;
-    fs::remove_all(dir, ec);
 }
 
 void test_tree_graft_topology() {
@@ -483,40 +478,37 @@ void test_history_opencode_part() {
     SEPPIA_TEST_CHECK(history::parse_opencode_part(R"({"type":"reasoning","text":"think"})", thinking));
 }
 
-void write_text(const std::filesystem::path& p, const std::string& text) {
-    std::filesystem::create_directories(p.parent_path());
-    std::ofstream(p, std::ios::binary) << text;
-}
-
 void test_history_opencode_storage() {
-    namespace fs = std::filesystem;
-    const fs::path root = fs::temp_directory_path() /
-                          ("seppia_history_" + seppia::os::hex_u64(seppia::os::process_id()));
-    fs::remove_all(root);
-    const fs::path storage = root / "storage";
-    write_text(storage / "message" / "ses_1" / "msg_a.json",
-               R"({"id":"msg_a","sessionID":"ses_1","role":"assistant","time":{"created":2000}})");
-    write_text(storage / "message" / "ses_1" / "msg_b.json",
-               R"({"id":"msg_b","sessionID":"ses_1","role":"user","time":{"created":3000}})");
-    write_text(storage / "message" / "ses_1" / "msg_c.json",
-               R"({"id":"msg_c","sessionID":"ses_1","role":"assistant","time":{"created":500}})");
-    write_text(storage / "part" / "msg_a" / "prt_1.json", R"({"type":"text","text":"first part"})");
-    write_text(storage / "part" / "msg_a" / "prt_2.json",
-               R"({"type":"tool","tool":"read","state":{"input":{"filePath":"a.cpp"},"output":"zz"}})");
-    write_text(storage / "part" / "msg_b" / "prt_3.json", R"({"type":"text","text":"user said"})");
-    write_text(storage / "part" / "msg_c" / "prt_4.json", R"({"type":"text","text":"too old"})");
+    seppia::test::TempDir tmp("seppia_history");
+    const auto storage = tmp.child("storage");
+    seppia::test::write_text_file(
+        storage / "message" / "ses_1" / "msg_a.json",
+        R"({"id":"msg_a","sessionID":"ses_1","role":"assistant","time":{"created":2000}})");
+    seppia::test::write_text_file(
+        storage / "message" / "ses_1" / "msg_b.json",
+        R"({"id":"msg_b","sessionID":"ses_1","role":"user","time":{"created":3000}})");
+    seppia::test::write_text_file(
+        storage / "message" / "ses_1" / "msg_c.json",
+        R"({"id":"msg_c","sessionID":"ses_1","role":"assistant","time":{"created":500}})");
+    seppia::test::write_text_file(storage / "part" / "msg_a" / "prt_1.json",
+                                  R"({"type":"text","text":"first part"})");
+    seppia::test::write_text_file(
+        storage / "part" / "msg_a" / "prt_2.json",
+        R"({"type":"tool","tool":"read","state":{"input":{"filePath":"a.cpp"},"output":"zz"}})");
+    seppia::test::write_text_file(storage / "part" / "msg_b" / "prt_3.json",
+                                  R"({"type":"text","text":"user said"})");
+    seppia::test::write_text_file(storage / "part" / "msg_c" / "prt_4.json",
+                                  R"({"type":"text","text":"too old"})");
     history::Filter filter;
     filter.cutoff_ms = 1000;
-    const std::vector<history::Snippet> got = history::read_opencode(root, filter);
+    const std::vector<history::Snippet> got = history::read_opencode(tmp.path(), filter);
     SEPPIA_TEST_EQ(got.size(), std::size_t{2});
     SEPPIA_TEST_EQ(got[0].text, std::string("first part"));
     SEPPIA_TEST_EQ(got[1].text, std::string(R"(read {"filePath":"a.cpp"})"));
     SEPPIA_TEST_EQ(got[0].time_ms, int64_t{2000});
-    fs::remove_all(root);
 }
 
 void test_history_opencode_db() {
-    namespace fs = std::filesystem;
     void* lib = seppia::os::open_library({"libsqlite3.so.0", "libsqlite3.so", "libsqlite3.dylib",
                                           "/usr/lib/libsqlite3.dylib", "winsqlite3.dll", "sqlite3.dll"});
     if (!lib || !history::sqlite_available()) {
@@ -531,12 +523,9 @@ void test_history_opencode_db() {
     const auto close = reinterpret_cast<close_fn>(seppia::os::library_symbol(lib, "sqlite3_close"));
     SEPPIA_TEST_CHECK(open && exec && close);
 
-    const fs::path root = fs::temp_directory_path() /
-                          ("seppia_history_db_" + seppia::os::hex_u64(seppia::os::process_id()));
-    fs::remove_all(root);
-    fs::create_directories(root);
+    seppia::test::TempDir tmp("seppia_history_db");
     void* db = nullptr;
-    SEPPIA_TEST_EQ(open((root / "opencode.db").string().c_str(), &db, 6, nullptr), 0);
+    SEPPIA_TEST_EQ(open(tmp.child("opencode.db").string().c_str(), &db, 6, nullptr), 0);
     const char* sql =
         "CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);"
         "CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);"
@@ -555,19 +544,17 @@ void test_history_opencode_db() {
     history::Filter filter;
     filter.cutoff_ms = 100;
     const std::optional<std::vector<history::Snippet>> got =
-        history::read_opencode_db(root / "opencode.db", filter);
+        history::read_opencode_db(tmp.child("opencode.db"), filter);
     SEPPIA_TEST_CHECK(got.has_value());
     SEPPIA_TEST_EQ(got->size(), std::size_t{3});
     SEPPIA_TEST_EQ((*got)[0].text, std::string("newest answer"));
     SEPPIA_TEST_EQ((*got)[1].text, std::string(R"(edit {"x":1})"));
     SEPPIA_TEST_EQ((*got)[2].text, std::string("older answer"));
     SEPPIA_TEST_EQ((*got)[2].time_ms, int64_t{2000});
-    SEPPIA_TEST_EQ(history::read_opencode(root, filter).size(), std::size_t{3});
-    fs::remove_all(root);
+    SEPPIA_TEST_EQ(history::read_opencode(tmp.path(), filter).size(), std::size_t{3});
 }
 
 void test_wide_lookup_tier1_and_tier2() {
-    namespace fs = std::filesystem;
     draft::SuffixIndex idx;
 
     std::vector<int32_t> stream;
@@ -595,9 +582,8 @@ void test_wide_lookup_tier1_and_tier2() {
     SEPPIA_TEST_EQ(oversized[126], 1126);
     SEPPIA_TEST_EQ(oversized[127], -1);
 
-    const fs::path corpus_path = fs::temp_directory_path() /
-                                 ("seppia_wide_corpus_" +
-                                  seppia::os::hex_u64(seppia::os::process_id()) + ".bin");
+    seppia::test::TempDir tmp("seppia_wide_corpus");
+    const auto corpus_path = tmp.child("corpus.bin");
     std::vector<int32_t> corpus;
     for (int i = 0; i < 12; ++i) corpus.push_back(200 + i);
     for (int i = 0; i < 140; ++i) corpus.push_back(5000 + i);
@@ -634,8 +620,6 @@ void test_wide_lookup_tier1_and_tier2() {
     for (int i = 0; i < 64; ++i) {
         SEPPIA_TEST_EQ(out_t1[static_cast<std::size_t>(i)], 7000 + i);
     }
-
-    fs::remove(corpus_path);
 }
 
 void test_suffix_aimd() {

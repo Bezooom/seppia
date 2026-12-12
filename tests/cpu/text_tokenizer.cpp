@@ -1,4 +1,5 @@
 #include "core/gguf.h"
+#include "gguf_writer.h"
 #include "models/inkling2/prompt_format.h"
 #include "text/chat.h"
 #include "text/tokenizer.h"
@@ -162,83 +163,6 @@ SyntheticVocab build_synthetic_vocab(std::string_view split_pattern = k_split_pa
     return v;
 }
 
-class GgufWriter {
-  public:
-    void u32(std::uint32_t v) { append(&v, sizeof(v)); }
-    void i32(std::int32_t v) { append(&v, sizeof(v)); }
-    void u64(std::uint64_t v) { append(&v, sizeof(v)); }
-
-    void str(std::string_view s) {
-        u64(s.size());
-        append(s.data(), s.size());
-    }
-
-    void kv_string(std::string_view key, std::string_view val) {
-        str(key);
-        u32(static_cast<std::uint32_t>(seppia::gguf::ValueType::string));
-        str(val);
-        ++kv_count_;
-    }
-
-    void kv_u32(std::string_view key, std::uint32_t val) {
-        str(key);
-        u32(static_cast<std::uint32_t>(seppia::gguf::ValueType::uint32));
-        u32(val);
-        ++kv_count_;
-    }
-
-    void kv_string_array(std::string_view key, const std::vector<std::string>& vals) {
-        str(key);
-        u32(static_cast<std::uint32_t>(seppia::gguf::ValueType::array));
-        u32(static_cast<std::uint32_t>(seppia::gguf::ValueType::string));
-        u64(vals.size());
-        for (const auto& s : vals) str(s);
-        ++kv_count_;
-    }
-
-    void kv_i32_array(std::string_view key, const std::vector<std::int32_t>& vals) {
-        str(key);
-        u32(static_cast<std::uint32_t>(seppia::gguf::ValueType::array));
-        u32(static_cast<std::uint32_t>(seppia::gguf::ValueType::int32));
-        u64(vals.size());
-        for (const std::int32_t x : vals) i32(x);
-        ++kv_count_;
-    }
-
-    void write_file(const std::filesystem::path& path) const {
-        std::vector<std::uint8_t> header;
-        const auto put = [&](const void* p, std::size_t n) {
-            const auto* b = static_cast<const std::uint8_t*>(p);
-            header.insert(header.end(), b, b + n);
-        };
-        const char magic[4] = {'G', 'G', 'U', 'F'};
-        const std::uint32_t version = 3;
-        const std::uint64_t tensor_count = 0;
-        put(magic, 4);
-        put(&version, 4);
-        put(&tensor_count, 8);
-        put(&kv_count_, 8);
-
-        std::ofstream out(path, std::ios::binary);
-        SEPPIA_TEST_CHECK(out.good());
-        out.write(reinterpret_cast<const char*>(header.data()), static_cast<std::streamsize>(header.size()));
-        out.write(reinterpret_cast<const char*>(body_.data()), static_cast<std::streamsize>(body_.size()));
-        const std::size_t total = header.size() + body_.size();
-        const std::size_t pad = (32 - (total % 32)) % 32;
-        for (std::size_t i = 0; i < pad; ++i) out.put('\0');
-        SEPPIA_TEST_CHECK(out.good());
-    }
-
-  private:
-    void append(const void* p, std::size_t n) {
-        const auto* b = static_cast<const std::uint8_t*>(p);
-        body_.insert(body_.end(), b, b + n);
-    }
-
-    std::uint64_t kv_count_ = 0;
-    std::vector<std::uint8_t> body_;
-};
-
 }  // namespace
 
 int main() {
@@ -249,16 +173,18 @@ int main() {
         seppia::test::TempDir tmp("seppia_tok_test");
         const auto gguf_path = tmp.child("synthetic.gguf");
         {
-            GgufWriter w;
-            w.kv_string("tokenizer.ggml.model", "gpt2");
-            w.kv_string("tokenizer.ggml.pre", "o200k");
+            seppia::test::GgufWriter w;
+            w.header(0, 8);
+            w.kv_str("tokenizer.ggml.model", "gpt2");
+            w.kv_str("tokenizer.ggml.pre", "o200k");
             w.kv_u32("tokenizer.ggml.bos_token_id", static_cast<std::uint32_t>(sv.bos_id));
             w.kv_u32("tokenizer.ggml.eos_token_id", static_cast<std::uint32_t>(sv.eos_id));
-            w.kv_string_array("tokenizer.ggml.tokens", sv.tokens);
+            w.kv_str_array("tokenizer.ggml.tokens", sv.tokens);
             w.kv_i32_array("tokenizer.ggml.token_type", sv.token_types);
-            w.kv_string_array("tokenizer.ggml.merges", sv.merges);
-            w.kv_string("tokenizer.chat_template", sv.chat_template);
-            w.write_file(gguf_path);
+            w.kv_str_array("tokenizer.ggml.merges", sv.merges);
+            w.kv_str("tokenizer.chat_template", sv.chat_template);
+            w.pad_to(32);
+            w.write_to(gguf_path);
         }
 
         const seppia::gguf::File gfile(gguf_path);
@@ -351,9 +277,11 @@ int main() {
 
         const auto bad_gguf = tmp.child("bad.gguf");
         {
-            GgufWriter w;
-            w.kv_string("tokenizer.ggml.model", "gpt2");
-            w.write_file(bad_gguf);
+            seppia::test::GgufWriter w;
+            w.header(0, 1);
+            w.kv_str("tokenizer.ggml.model", "gpt2");
+            w.pad_to(32);
+            w.write_to(bad_gguf);
         }
         const seppia::gguf::File bad_file(bad_gguf);
         SEPPIA_TEST_THROWS(Tokenizer::from_gguf(bad_file), std::invalid_argument);
@@ -363,13 +291,15 @@ int main() {
         const Tokenizer q4_json_tok = Tokenizer::from_json(q4_sv.hf_json);
         const auto q4_gguf_path = tmp.child("qwen4_tok.gguf");
         {
-            GgufWriter w;
-            w.kv_string("tokenizer.ggml.model", "gpt2");
-            w.kv_string("tokenizer.ggml.pre", "qwen35");
-            w.kv_string_array("tokenizer.ggml.tokens", q4_sv.tokens);
+            seppia::test::GgufWriter w;
+            w.header(0, 5);
+            w.kv_str("tokenizer.ggml.model", "gpt2");
+            w.kv_str("tokenizer.ggml.pre", "qwen35");
+            w.kv_str_array("tokenizer.ggml.tokens", q4_sv.tokens);
             w.kv_i32_array("tokenizer.ggml.token_type", q4_sv.token_types);
-            w.kv_string_array("tokenizer.ggml.merges", q4_sv.merges);
-            w.write_file(q4_gguf_path);
+            w.kv_str_array("tokenizer.ggml.merges", q4_sv.merges);
+            w.pad_to(32);
+            w.write_to(q4_gguf_path);
         }
         const seppia::gguf::File q4_gfile(q4_gguf_path);
         const Tokenizer q4_gguf_tok = Tokenizer::from_gguf(q4_gfile);

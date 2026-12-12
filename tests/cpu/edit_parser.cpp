@@ -292,6 +292,14 @@ int main() {
         SEPPIA_TEST_CHECK(p.kind == Kind::none);
         SEPPIA_TEST_CHECK(p.hash == 0);
         SEPPIA_TEST_CHECK(p.blob.empty());
+
+        Plan a{};
+        a.kind = Kind::steer;
+        a.attn.resize(1);
+        a.attn[0].steer_alpha = 1.0f;
+        Plan b = std::move(a);
+        SEPPIA_TEST_CHECK(!a.is_active() && b.is_active() && a.attn.empty() &&
+                          a.attn_at(0).steer_alpha == 0.0f && b.attn_at(0).steer_alpha == 1.0f);
     }
 
     const std::filesystem::path plain_path = tmp.path() / "plain.safetensors";

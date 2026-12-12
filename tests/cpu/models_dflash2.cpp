@@ -145,17 +145,6 @@ void test_enum_and_config() {
     SEPPIA_TEST_EQ(cfg.num_taps(), 4);
     SEPPIA_TEST_EQ(cfg.effective_ring_slots(65536), 2048);
 
-    const std::filesystem::path real_dir("/home/lurenss/inkling-lab/Inkling-2-Mini-DFlash2");
-    if (std::filesystem::exists(real_dir / "config.json")) {
-        SEPPIA_TEST_CHECK(is_dflash2_checkpoint(real_dir));
-        SEPPIA_TEST_CHECK(is_dflash2_checkpoint(real_dir / "config.json"));
-        const Config disk_cfg = load_config(real_dir);
-        SEPPIA_TEST_EQ(disk_cfg.hidden_size, 2304);
-        SEPPIA_TEST_EQ(disk_cfg.num_layers, 5);
-        SEPPIA_TEST_EQ(disk_cfg.mask_token_id, 200056);
-        SEPPIA_TEST_CHECK(disk_cfg.softcap_mode == SoftcapMode::after_correction);
-    }
-
     const Config q4_cfg = parse_config_json(k_qwen4_dflash2_json);
     SEPPIA_TEST_EQ(q4_cfg.hidden_size, 2048);
     SEPPIA_TEST_EQ(q4_cfg.intermediate_size, 6144);
@@ -179,48 +168,36 @@ void test_enum_and_config() {
     SEPPIA_TEST_EQ(q4_cfg.num_taps(), 5);
     SEPPIA_TEST_EQ(q4_cfg.target_layer_ids[0], 19);
     SEPPIA_TEST_EQ(q4_cfg.target_layer_ids[4], 35);
-
-    const std::filesystem::path q4_dir("/home/lurenss/inkling-lab/Qwen4-35B-A3B/DFlash2");
-    if (std::filesystem::exists(q4_dir / "config.json")) {
-        SEPPIA_TEST_CHECK(is_dflash2_checkpoint(q4_dir));
-        const Config disk_q4 = load_config(q4_dir);
-        SEPPIA_TEST_EQ(disk_q4.hidden_size, 2048);
-        SEPPIA_TEST_EQ(disk_q4.intermediate_size, 6144);
-        SEPPIA_TEST_EQ(disk_q4.vocab_size, 248320);
-        SEPPIA_TEST_EQ(disk_q4.mask_token_id, 248077);
-        SEPPIA_TEST_CHECK(disk_q4.is_causal);
-        SEPPIA_TEST_NEAR(disk_q4.final_logit_softcapping, 0.0, 1e-6);
-        SEPPIA_TEST_EQ(disk_q4.num_taps(), 5);
-        SEPPIA_TEST_EQ(disk_q4.target_layer_ids[0], 19);
-        SEPPIA_TEST_EQ(disk_q4.target_layer_ids[4], 35);
-    }
 }
 
 void test_checkpoint_detection() {
     test::TempDir tmp("dflash2_detect");
-    const std::filesystem::path df_dir = tmp.path() / "df";
-    const std::filesystem::path other_dir = tmp.path() / "other";
-    std::filesystem::create_directories(df_dir);
-    std::filesystem::create_directories(other_dir);
+    const std::filesystem::path df_dir = tmp.child("df");
+    const std::filesystem::path q4_dir = tmp.child("q4");
+    const std::filesystem::path other_dir = tmp.child("other");
 
-    {
-        std::ofstream out(df_dir / "config.json");
-        out << k_inkling_dflash2_json;
-    }
-    {
-        std::ofstream out(other_dir / "config.json");
-        out << R"({"architectures":["Inkling2ForCausalLM"],"hidden_size":2304})";
-    }
-    {
-        std::ofstream out(tmp.path() / "mtp.safetensors");
-        out << "stub";
-    }
+    test::write_text_file(df_dir / "config.json", k_inkling_dflash2_json);
+    test::write_text_file(q4_dir / "config.json", k_qwen4_dflash2_json);
+    test::write_text_file(other_dir / "config.json",
+                          R"({"architectures":["Inkling2ForCausalLM"],"hidden_size":2304})");
+    test::write_text_file(tmp.child("mtp.safetensors"), "stub");
 
     SEPPIA_TEST_CHECK(is_dflash2_checkpoint(df_dir));
     SEPPIA_TEST_CHECK(is_dflash2_checkpoint(df_dir / "config.json"));
+    const Config disk_ink = load_config(df_dir);
+    SEPPIA_TEST_EQ(disk_ink.hidden_size, 2304);
+    SEPPIA_TEST_EQ(disk_ink.mask_token_id, 200056);
+    SEPPIA_TEST_CHECK(disk_ink.softcap_mode == SoftcapMode::after_correction);
+
+    SEPPIA_TEST_CHECK(is_dflash2_checkpoint(q4_dir));
+    const Config disk_q4 = load_config(q4_dir);
+    SEPPIA_TEST_EQ(disk_q4.hidden_size, 2048);
+    SEPPIA_TEST_EQ(disk_q4.mask_token_id, 248077);
+    SEPPIA_TEST_CHECK(disk_q4.is_causal);
+
     SEPPIA_TEST_CHECK(!is_dflash2_checkpoint(other_dir));
-    SEPPIA_TEST_CHECK(!is_dflash2_checkpoint(tmp.path() / "mtp.safetensors"));
-    SEPPIA_TEST_CHECK(!is_dflash2_checkpoint(tmp.path() / "nonexistent"));
+    SEPPIA_TEST_CHECK(!is_dflash2_checkpoint(tmp.child("mtp.safetensors")));
+    SEPPIA_TEST_CHECK(!is_dflash2_checkpoint(tmp.child("nonexistent")));
 }
 
 #ifdef SEPPIA_HAS_CUDA

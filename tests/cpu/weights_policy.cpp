@@ -1,8 +1,7 @@
 #include "seppia/weights_policy.h"
 #include "test_support.h"
 
-#include <cstdio>
-#include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -102,6 +101,15 @@ int main() {
     }
 
     {
+        static_assert(storage_bytes(Storage::nvfp4_ggml, 64, 1) == 36);
+        static_assert(storage_bytes(Storage::q4_k, 2304, 2304) == 9ULL * 144 * 2304);
+        static_assert(!storage_bytes(Storage::q4_k, ModelConfig::inkling2_mini().inter_size, 128 * 2304).has_value());
+        static_assert(storage_bytes(Storage::q4_k, 256, 0) == 0);
+        static_assert(!storage_bytes(Storage::f32, std::numeric_limits<std::size_t>::max() / 2, 2).has_value());
+        static_assert(!storage_bytes(static_cast<Storage>(255), 64, 1).has_value());
+        static_assert(storage_bytes(Storage::q5_0, ModelConfig::inkling2_mini().inter_size, 1).has_value());
+        static_assert(storage_bytes(Storage::q8_0, ModelConfig::inkling2_mini().inter_size, 1).has_value());
+
         SEPPIA_TEST_EQ(storage_bytes(Storage::i16, 128, 4).value(), std::size_t{1024});
         SEPPIA_TEST_CHECK(parse_dense("exl3") == DenseFormat::exl3);
         SEPPIA_TEST_CHECK(parse_expert("exl3") == ExpertFormat::exl3);

@@ -46,26 +46,22 @@ void test_classify_arch() {
 }
 
 void test_detect_config_json() {
-    const auto tmp = std::filesystem::temp_directory_path() / "seppia_test_registry_json";
-    std::filesystem::remove_all(tmp);
-    std::filesystem::create_directories(tmp);
+    test::TempDir tmp("seppia_test_registry_json");
 
-    {
-        std::ofstream f(tmp / "config.json");
-        f << R"({"model_type":"inkling2","hidden_size":2304,"num_hidden_layers":24,"vision_config":{"hidden_size":1024}})";
-    }
-    const models::DetectedModel ink = models::detect_model(tmp);
+    test::write_text_file(
+        tmp.child("config.json"),
+        R"({"model_type":"inkling2","hidden_size":2304,"num_hidden_layers":24,"vision_config":{"hidden_size":1024}})");
+    const models::DetectedModel ink = models::detect_model(tmp.path());
     SEPPIA_TEST_EQ(ink.family, models::ArchFamily::inkling2);
     SEPPIA_TEST_EQ(ink.config.hidden, 2304);
     SEPPIA_TEST_EQ(ink.config.num_layers, 24);
     SEPPIA_TEST_EQ(ink.config.num_visits, 48);
     SEPPIA_TEST_CHECK(ink.config.has_vision);
 
-    {
-        std::ofstream f(tmp / "config.json");
-        f << R"({"model_type":"qwen3","architectures":["Qwen3ForCausalLM"],"hidden_size":2560,"num_hidden_layers":36,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"intermediate_size":9728,"vocab_size":151936,"rope_theta":1000000.0,"rms_norm_eps":1e-6})";
-    }
-    const models::DetectedModel q3 = models::detect_model(tmp);
+    test::write_text_file(
+        tmp.child("config.json"),
+        R"({"model_type":"qwen3","architectures":["Qwen3ForCausalLM"],"hidden_size":2560,"num_hidden_layers":36,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"intermediate_size":9728,"vocab_size":151936,"rope_theta":1000000.0,"rms_norm_eps":1e-6})");
+    const models::DetectedModel q3 = models::detect_model(tmp.path());
     SEPPIA_TEST_EQ(q3.family, models::ArchFamily::qwen3);
     SEPPIA_TEST_EQ(q3.config.hidden, 2560);
     SEPPIA_TEST_EQ(q3.config.num_layers, 36);
@@ -79,23 +75,19 @@ void test_detect_config_json() {
     bool threw = false;
     try {
         models::RuntimeConfig rc{};
-        rc.model_path = tmp;
+        rc.model_path = tmp.path();
         (void)models::open_model(rc, edit::Plan{});
     } catch (const std::runtime_error& e) {
         SEPPIA_TEST_CHECK(std::string_view(e.what()).find("qwen3") != std::string_view::npos);
         threw = true;
     }
     SEPPIA_TEST_CHECK(threw);
-
-    std::filesystem::remove_all(tmp);
 }
 
 void test_detect_gguf() {
-    const auto tmp = std::filesystem::temp_directory_path() / "seppia_test_registry_gguf";
-    std::filesystem::remove_all(tmp);
-    std::filesystem::create_directories(tmp);
+    test::TempDir tmp("seppia_test_registry_gguf");
 
-    const auto qwen_path = tmp / "qwen3_test.gguf";
+    const auto qwen_path = tmp.child("qwen3_test.gguf");
     write_synthetic_gguf(qwen_path, "qwen3");
     const models::DetectedModel q3 = models::detect_model(qwen_path);
     SEPPIA_TEST_EQ(q3.family, models::ArchFamily::qwen3);
@@ -107,13 +99,11 @@ void test_detect_gguf() {
     SEPPIA_TEST_EQ(q3.config.head_dim, 128);
     SEPPIA_TEST_EQ(q3.config.inter_size, 6144);
 
-    const auto ink_path = tmp / "inkling_test.gguf";
+    const auto ink_path = tmp.child("inkling_test.gguf");
     write_synthetic_gguf(ink_path, "inkling2_loop");
     const models::DetectedModel ink = models::detect_model(ink_path);
     SEPPIA_TEST_EQ(ink.family, models::ArchFamily::inkling2);
     SEPPIA_TEST_EQ(ink.config.num_visits, 48);
-
-    std::filesystem::remove_all(tmp);
 }
 
 void test_log_ring_buffer() {
@@ -148,30 +138,23 @@ void test_family_table_and_chat_format() {
     SEPPIA_TEST_EQ(ink->chat_dialect().name, std::string_view("inkling2"));
     SEPPIA_TEST_EQ(q4->chat_dialect().name, std::string_view("chatml"));
 
-    const auto tmp = std::filesystem::temp_directory_path() / "seppia_test_registry_chat";
-    std::filesystem::remove_all(tmp);
+    test::TempDir tmp("seppia_test_registry_chat");
 
-    const auto ink_dir = tmp / "ink";
-    std::filesystem::create_directories(ink_dir);
-    {
-        std::ofstream(ink_dir / "config.json") << R"({"model_type":"inkling2"})";
-        std::ofstream(ink_dir / "tokenizer.json") << test::make_byte_tokenizer_json(test::k_inkling2_specials);
-        std::ofstream(ink_dir / "chat_template.jinja") << "{{ messages[0].content }}";
-    }
+    const auto ink_dir = tmp.child("ink");
+    test::write_text_file(ink_dir / "config.json", R"({"model_type":"inkling2"})");
+    test::write_text_file(ink_dir / "tokenizer.json",
+                          test::make_byte_tokenizer_json(test::k_inkling2_specials));
+    test::write_text_file(ink_dir / "chat_template.jinja", "{{ messages[0].content }}");
     const text::ChatFormat ink_fmt = models::load_chat_format(ink_dir);
     SEPPIA_TEST_EQ(ink_fmt.dialect().name, std::string_view("inkling2"));
 
-    const auto q4_dir = tmp / "q4";
-    std::filesystem::create_directories(q4_dir);
-    {
-        std::ofstream(q4_dir / "config.json") << R"({"model_type":"qwen4_moe"})";
-        std::ofstream(q4_dir / "tokenizer.json") << test::make_byte_tokenizer_json(test::k_qwen4_specials);
-        std::ofstream(q4_dir / "chat_template.jinja") << test::k_qwen4_chat_template;
-    }
+    const auto q4_dir = tmp.child("q4");
+    test::write_text_file(q4_dir / "config.json", R"({"model_type":"qwen4_moe"})");
+    test::write_text_file(q4_dir / "tokenizer.json",
+                          test::make_byte_tokenizer_json(test::k_qwen4_specials));
+    test::write_text_file(q4_dir / "chat_template.jinja", test::k_qwen4_chat_template);
     const text::ChatFormat q4_fmt = models::load_chat_format(q4_dir);
     SEPPIA_TEST_EQ(q4_fmt.dialect().name, std::string_view("chatml"));
-
-    std::filesystem::remove_all(tmp);
 }
 
 }

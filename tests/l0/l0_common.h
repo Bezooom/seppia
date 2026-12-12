@@ -205,7 +205,9 @@ inline double max_abs(const std::vector<T>& got, const std::vector<double>& ref)
     SEPPIA_TEST_EQ(got.size(), ref.size());
     double worst = 0.0;
     for (std::size_t i = 0; i < got.size(); ++i) {
-        worst = std::max(worst, std::fabs(to_f64(got[i]) - ref[i]));
+        const double g = to_f64(got[i]);
+        SEPPIA_TEST_CHECK(std::isfinite(g));
+        worst = std::max(worst, std::fabs(g - ref[i]));
     }
     return worst;
 }

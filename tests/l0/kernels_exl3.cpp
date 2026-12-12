@@ -27,22 +27,11 @@ namespace kq4 = seppia::models::qwen4::kernels_q4;
 
 namespace {
 
-inline float f16_bits_to_f32(uint16_t h) noexcept {
-    __half_raw raw{};
-    raw.x = h;
-    return __half2float(__half(raw));
-}
-
-inline uint16_t f32_to_f16_bits(float v) noexcept {
-    const __half_raw raw = __half_raw(__float2half_rn(v));
-    return raw.x;
-}
-
 inline float decode_mcg_state(uint32_t s) noexcept {
     const uint32_t x = ((s * weights::k_exl3_mcg_mult) & 0x8FFF8FFFu) ^ 0x3B603B60u;
-    const float lo = f16_bits_to_f32(static_cast<uint16_t>(x & 0xFFFFu));
-    const float hi = f16_bits_to_f32(static_cast<uint16_t>(x >> 16));
-    return f16_bits_to_f32(f32_to_f16_bits(lo + hi));
+    const float lo = f16_to_f32(static_cast<uint16_t>(x & 0xFFFFu));
+    const float hi = f16_to_f32(static_cast<uint16_t>(x >> 16));
+    return f16_to_f32(f32_to_f16(lo + hi));
 }
 
 void fwht128_f64(double* x) noexcept {
@@ -122,7 +111,7 @@ std::vector<double> reconstruct_dense_ref_f64(const std::vector<uint32_t>& trell
         for (int n0 = 0; n0 < rows; n0 += 128) {
             double* row = w_kn.data() + static_cast<std::size_t>(r) * rows + n0;
             fwht128_f64(row);
-            for (int j = 0; j < 128; ++j) row[j] *= static_cast<double>(f16_bits_to_f32(svh[n0 + j]));
+            for (int j = 0; j < 128; ++j) row[j] *= static_cast<double>(f16_to_f32(svh[n0 + j]));
         }
     }
     std::vector<double> col_tmp(128);
@@ -135,7 +124,7 @@ std::vector<double> reconstruct_dense_ref_f64(const std::vector<uint32_t>& trell
             fwht128_f64(col_tmp.data());
             for (int j = 0; j < 128; ++j) {
                 w_nk[static_cast<std::size_t>(c) * cols + (k0 + j)] =
-                    col_tmp[j] * static_cast<double>(f16_bits_to_f32(suh[k0 + j]));
+                    col_tmp[j] * static_cast<double>(f16_to_f32(suh[k0 + j]));
             }
         }
     }
@@ -153,19 +142,9 @@ std::vector<uint16_t> make_had_scales(LockGen& gen, int n, float mag = 0.08f) {
     for (int i = 0; i < n; ++i) {
         const float sign = (gen.next() & 1u) ? 1.0f : -1.0f;
         const float v = sign * mag * (0.6f + 0.8f * std::fabs(gen.unit()));
-        out[static_cast<std::size_t>(i)] = f32_to_f16_bits(v);
+        out[static_cast<std::size_t>(i)] = f32_to_f16(v);
     }
     return out;
-}
-
-double max_abs_diff(const std::vector<float>& got, const std::vector<double>& ref) {
-    SEPPIA_TEST_EQ(got.size(), ref.size());
-    double worst = 0.0;
-    for (std::size_t i = 0; i < got.size(); ++i) {
-        SEPPIA_TEST_CHECK(std::isfinite(got[i]));
-        worst = std::max(worst, std::fabs(static_cast<double>(got[i]) - ref[i]));
-    }
-    return worst;
 }
 
 void dirty_fill(DeviceArray<uint8_t>& buf, cudaStream_t stream) {
@@ -201,11 +180,11 @@ void test_dense_suite(const gpu::Facts& facts, cudaStream_t stream) {
         DeviceArray<float> d_rec(static_cast<std::size_t>(rows) * cols);
         kdense::exl3_dequant_rows_f32(w_nat, d_rec.get(), stream);
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        SEPPIA_TEST_CHECK(max_abs_diff(d_rec.download(), w_ref) < 2e-5);
+        SEPPIA_TEST_CHECK(max_abs(d_rec.download(), w_ref) < 2e-5);
 
         kdense::exl3_dequant_rows_f32(w_str, d_rec.get(), stream);
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        SEPPIA_TEST_CHECK(max_abs_diff(d_rec.download(), w_ref) < 2e-5);
+        SEPPIA_TEST_CHECK(max_abs(d_rec.download(), w_ref) < 2e-5);
 
         DeviceArray<uint16_t> d_bf16(static_cast<std::size_t>(rows) * cols);
         kdense::exl3_dequant_rows_bf16(w_str, d_bf16.get(), stream);
@@ -241,7 +220,7 @@ void test_dense_suite(const gpu::Facts& facts, cudaStream_t stream) {
             std::vector<double> y_ref(static_cast<std::size_t>(m) * rows, 0.0);
             for (int r = 0; r < m; ++r) {
                 for (int n = 0; n < rows; ++n) {
-                    double acc = static_cast<double>(f16_bits_to_f32(h_bias[n]));
+                    double acc = static_cast<double>(f16_to_f32(h_bias[n]));
                     for (int k = 0; k < cols; ++k) {
                         acc += static_cast<double>(h_xf[static_cast<std::size_t>(r) * cols + k]) *
                                w_ref[static_cast<std::size_t>(n) * cols + k];
@@ -249,7 +228,7 @@ void test_dense_suite(const gpu::Facts& facts, cudaStream_t stream) {
                     y_ref[static_cast<std::size_t>(r) * rows + n] = acc;
                 }
             }
-            SEPPIA_TEST_CHECK(max_abs_diff(d_yf.download(), y_ref) < 2e-2);
+            SEPPIA_TEST_CHECK(max_abs(d_yf.download(), y_ref) < 2e-2);
 
             if (m == 7) {
                 const int top_k = 8;
@@ -315,7 +294,7 @@ void test_dense_suite(const gpu::Facts& facts, cudaStream_t stream) {
         for (int r = 0; r < rows; ++r) {
             for (int c = 0; c < cols; ++c) {
                 const std::size_t idx = static_cast<std::size_t>(r) * cols + c;
-                const float d = f16_bits_to_f32(h_ds[idx / 32]);
+                const float d = f16_to_f32(h_ds[idx / 32]);
                 const double dq = static_cast<double>(h_qs[idx]) * static_cast<double>(d);
                 worst_q8 = std::max(worst_q8, std::fabs(dq - w_ref[idx]));
             }

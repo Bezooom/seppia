@@ -36,15 +36,10 @@ std::vector<std::byte> make_scales(int rows, float base) {
     return raw;
 }
 
-void write_file(const std::filesystem::path& p, const std::string& content) {
-    std::ofstream out(p, std::ios::binary | std::ios::trunc);
-    out.write(content.data(), static_cast<std::streamsize>(content.size()));
-}
-
 void test_keys_and_fingerprints() {
     test::TempDir tmp("qcache_fp");
     const auto gguf = tmp.child("model.gguf");
-    write_file(gguf, "GGUF-dummy-v1");
+    test::write_text_file(gguf, "GGUF-dummy-v1");
 
     const uint64_t fp1 = qcache::fingerprint(gguf);
     const uint64_t fp2 = qcache::fingerprint(gguf);
@@ -55,14 +50,13 @@ void test_keys_and_fingerprints() {
     SEPPIA_TEST_CHECK(k_int8 != k_fp8);
     SEPPIA_TEST_EQ(k_int8, qcache::key(fp2, weights::DenseFormat::int8));
 
-    write_file(gguf, "GGUF-dummy-v2-longer-content");
+    test::write_text_file(gguf, "GGUF-dummy-v2-longer-content");
     const uint64_t fp3 = qcache::fingerprint(gguf);
     SEPPIA_TEST_CHECK(fp3 != fp1);
 
     const auto st_dir = tmp.child("safetensors_model");
-    std::filesystem::create_directories(st_dir);
-    write_file(st_dir / "model-00001.safetensors", "shard-one");
-    write_file(st_dir / "model-00002.safetensors", "shard-two");
+    test::write_text_file(st_dir / "model-00001.safetensors", "shard-one");
+    test::write_text_file(st_dir / "model-00002.safetensors", "shard-two");
     const uint64_t st_fp1 = qcache::fingerprint(st_dir);
     const uint64_t st_fp2 = qcache::fingerprint(st_dir);
     SEPPIA_TEST_EQ(st_fp1, st_fp2);
@@ -194,7 +188,7 @@ void test_readonly_and_env_defaults() {
     };
 
     const auto blocker = tmp.child("not_a_dir");
-    write_file(blocker, "file");
+    test::write_text_file(blocker, "file");
     SEPPIA_TEST_CHECK(!qcache::save(blocker / "cache.qcache", k, blobs));
 
 #if !defined(_WIN32)
@@ -227,7 +221,7 @@ void test_unicode_paths() {
         "\xE6\xA8\xA1\xE5\x9E\x8B_\xE3\x83\x86\xE3\x82\xB9\xE3\x83\x88_\xF0\x9F\x94\xA5_caf\xC3\xA9.safetensors";
     const std::filesystem::path u8_path = tmp.path() / os::path_from_utf8(utf8_name);
     SEPPIA_TEST_EQ(os::path_utf8(u8_path.filename()), utf8_name);
-    write_file(u8_path, "weights");
+    test::write_text_file(u8_path, "weights");
     const uint64_t fp = qcache::fingerprint(tmp.path());
     SEPPIA_TEST_CHECK(fp != 0);
 }

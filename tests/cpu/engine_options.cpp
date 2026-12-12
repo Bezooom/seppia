@@ -215,20 +215,24 @@ void test_validation_and_resolve() {
     }
 }
 
-}  // namespace
+void parse_argv_with(cli::ArgParser& ap, const std::vector<const char*>& args) {
+    std::vector<std::string> storage(args.begin(), args.end());
+    std::vector<char*> argv;
+    argv.reserve(storage.size());
+    for (std::string& s : storage) argv.push_back(s.data());
+    ap.parse_or_throw(static_cast<int>(argv.size()), argv.data());
+}
+
+Options parse_engine_args(const std::vector<const char*>& args) {
+    cli::ArgParser ap("seppia", "test");
+    cli::EngineFlags flags{};
+    cli::add_engine_flags(ap, flags);
+    parse_argv_with(ap, args);
+    return cli::build_engine_options(ap, flags);
+}
 
 void test_cli_quant_flags() {
-    auto parse_args = [](const std::vector<const char*>& args) {
-        std::vector<std::string> storage(args.begin(), args.end());
-        std::vector<char*> argv;
-        argv.reserve(storage.size());
-        for (std::string& s : storage) argv.push_back(s.data());
-        cli::ArgParser ap("seppia", "test");
-        cli::EngineFlags flags{};
-        cli::add_engine_flags(ap, flags);
-        ap.parse_or_throw(static_cast<int>(argv.size()), argv.data());
-        return cli::build_engine_options(ap, flags);
-    };
+    auto parse_args = [](const std::vector<const char*>& args) { return parse_engine_args(args); };
 
     {
         const Options opt = parse_args(
@@ -325,19 +329,9 @@ void test_cli_quant_flags() {
 }
 
 void test_arg_parser() {
-    auto make_args = [](std::initializer_list<const char*> args) {
-        return std::vector<std::string>(args.begin(), args.end());
+    auto parse = [](std::initializer_list<const char*> args) {
+        return parse_engine_args(std::vector<const char*>(args));
     };
-    auto run = [](std::vector<std::string> storage) {
-        std::vector<char*> argv;
-        for (std::string& s : storage) argv.push_back(s.data());
-        cli::ArgParser ap("seppia", "test");
-        cli::EngineFlags flags{};
-        cli::add_engine_flags(ap, flags);
-        ap.parse_or_throw(static_cast<int>(argv.size()), argv.data());
-        return cli::build_engine_options(ap, flags);
-    };
-    auto parse = [&](std::initializer_list<const char*> args) { return run(make_args(args)); };
     auto error_of = [&](std::initializer_list<const char*> args) -> std::string {
         try {
             (void)parse(args);
@@ -370,12 +364,9 @@ void test_arg_parser() {
         }
         SEPPIA_TEST_CHECK(all.find("advanced options hidden") == std::string::npos);
 
-        std::vector<std::string> storage = make_args({"seppia", "--help-all"});
-        std::vector<char*> argv;
-        for (std::string& s : storage) argv.push_back(s.data());
         bool saw_all = false;
         try {
-            ap.parse_or_throw(static_cast<int>(argv.size()), argv.data());
+            parse_argv_with(ap, {"seppia", "--help-all"});
         } catch (const cli::HelpRequested& h) {
             saw_all = h.all;
         }
@@ -456,10 +447,7 @@ void test_arg_parser() {
         cli::ArgParser ap("seppia suffix-build", "test");
         ap.option("--out", "PATH", "output", &out, {}, true);
         ap.alias("-o", "--out");
-        std::vector<std::string> storage = make_args({"seppia", "-o", "/tmp/out.bin"});
-        std::vector<char*> argv;
-        for (std::string& s : storage) argv.push_back(s.data());
-        ap.parse_or_throw(static_cast<int>(argv.size()), argv.data());
+        parse_argv_with(ap, {"seppia", "-o", "/tmp/out.bin"});
         SEPPIA_TEST_CHECK(out == "/tmp/out.bin");
         SEPPIA_TEST_CHECK(ap.given("--out"));
     }
@@ -508,15 +496,14 @@ void test_warm_prefix() {
     SEPPIA_TEST_THROWS((void)cli::warm::prefix(fmt, cli::warm::preset("none")), std::invalid_argument);
     SEPPIA_TEST_THROWS((void)cli::warm::preset("cursor"), std::invalid_argument);
 
-    const std::filesystem::path file = std::filesystem::temp_directory_path() / "seppia_warm_messages.json";
-    {
-        std::ofstream out(file);
-        out << R"({"messages":[{"role":"system","content":"You are a careful agent."},)"
-               R"({"role":"user","content":"read main.cpp"},{"role":"assistant","content":"ok"}],)"
-               R"("tools":[{"type":"function","function":{"name":"read","parameters":{}}}]})";
-    }
+    test::TempDir warm_tmp("seppia_warm_messages");
+    const std::filesystem::path file = warm_tmp.child("messages.json");
+    test::write_text_file(
+        file,
+        R"({"messages":[{"role":"system","content":"You are a careful agent."},)"
+        R"({"role":"user","content":"read main.cpp"},{"role":"assistant","content":"ok"}],)"
+        R"("tools":[{"type":"function","function":{"name":"read","parameters":{}}}]})");
     const cli::warm::Plan custom = cli::warm::load(file);
-    std::filesystem::remove(file);
     const std::vector<int32_t> custom_ids = cli::warm::prefix(fmt, custom);
     const std::string custom_text = fmt.decode(custom_ids);
     SEPPIA_TEST_CHECK(custom_text.find("[assistant]ok[/]") != std::string::npos);
@@ -781,39 +768,19 @@ void test_doctor_build_info() {
 
 void test_cli_flag_fixes_and_subcommands() {
     auto parse_argv = [](cli::ArgParser& ap, const std::vector<const char*>& args) {
-        std::vector<std::string> storage(args.begin(), args.end());
-        std::vector<char*> argv;
-        argv.reserve(storage.size());
-        for (std::string& s : storage) argv.push_back(s.data());
-        ap.parse_or_throw(static_cast<int>(argv.size()), argv.data());
+        parse_argv_with(ap, args);
     };
-    auto parse_engine = [&](const std::vector<const char*>& args) {
-        cli::ArgParser ap("seppia", "test");
-        cli::EngineFlags flags{};
-        cli::add_engine_flags(ap, flags);
-        parse_argv(ap, args);
-        return cli::build_engine_options(ap, flags);
-    };
+    auto parse_engine = [](const std::vector<const char*>& args) { return parse_engine_args(args); };
 
     const gpu::Facts f4090 = make_4090_facts();
     const gpu::Facts f3090 = make_3090_facts();
 
     {
-        const std::filesystem::path tmp_dir =
-            std::filesystem::temp_directory_path() / "seppia_test_vision_dir";
-        std::filesystem::create_directories(tmp_dir);
-        struct Guard {
-            std::filesystem::path p;
-            ~Guard() {
-                std::error_code ec;
-                std::filesystem::remove_all(p, ec);
-            }
-        } guard{tmp_dir};
-
-        const std::string dir_str = tmp_dir.string();
+        test::TempDir tmp("seppia_test_vision_dir");
+        const std::string dir_str = tmp.path().string();
         test::ScopedEnv e_vis_off("SEPPIA_VISION", "off");
         const Options vp = parse_engine({"seppia", "model", "--vision", dir_str.c_str()});
-        SEPPIA_TEST_CHECK(vp.vision_path == tmp_dir);
+        SEPPIA_TEST_CHECK(vp.vision_path == tmp.path());
         SEPPIA_TEST_CHECK(vp.overrides.has_vision == true);
         SEPPIA_TEST_CHECK(resolve_options(vp, f4090).profile.has_vision);
         SEPPIA_TEST_CHECK(resolve_options(vp, f3090).profile.has_vision);
@@ -1118,6 +1085,8 @@ void test_control_vector_cli_and_env() {
         SEPPIA_TEST_EQ(opt.edit.control_layer_end, 32);
     }
 }
+
+}  // namespace
 
 int main() {
     return seppia::test::run("engine_options", [] {

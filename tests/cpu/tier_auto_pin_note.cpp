@@ -17,20 +17,6 @@ using namespace seppia;
 constexpr std::size_t k_mib = std::size_t{1} << 20;
 constexpr std::size_t k_full_snapshot_bytes = 64 * k_mib;
 
-std::string note_reason(const char* key) {
-    auto& st = perf::state();
-    std::lock_guard lock(st.notes_mu);
-    const auto it = st.notes.find(key);
-    return it == st.notes.end() ? std::string{} : it->second.second;
-}
-
-std::size_t note_count(const char* key) {
-    auto& st = perf::state();
-    std::lock_guard lock(st.notes_mu);
-    const auto it = st.notes.find(key);
-    return it == st.notes.end() ? std::size_t{0} : it->second.first;
-}
-
 void test_refused_parking_pins_leave_no_pageable_note() {
     int devices = 0;
     SEPPIA_TEST_CHECK(cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0);
@@ -48,10 +34,10 @@ void test_refused_parking_pins_leave_no_pageable_note() {
     settings.host_mode = tier::HostMode::auto_size;
     const auto store = tier::make(settings, tier::Fingerprint{}, k_full_snapshot_bytes);
     SEPPIA_TEST_CHECK(store == nullptr);
-    SEPPIA_TEST_EQ(note_count("tier_host_disabled"), std::size_t{1});
-    SEPPIA_TEST_CHECK(note_reason("tier_host_disabled").find("cudaHostRegister") !=
+    SEPPIA_TEST_EQ(test::perf_note_count("tier_host_disabled"), std::size_t{1});
+    SEPPIA_TEST_CHECK(test::perf_note_reason("tier_host_disabled").find("cudaHostRegister") !=
                       std::string::npos);
-    SEPPIA_TEST_EQ(note_count("host_pin_pageable"), std::size_t{0});
+    SEPPIA_TEST_EQ(test::perf_note_count("host_pin_pageable"), std::size_t{0});
 }
 
 }  // namespace

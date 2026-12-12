@@ -1,10 +1,10 @@
 #include "engine/fake.h"
 #include "inkling2_chat_fixture.h"
-#include "models/common/model.h"
 #include "qwen4_chat_fixture.h"
 #include "serve/http.h"
 #include "serve/openai.h"
 #include "serve/protocol.h"
+#include "serve_test_helpers.h"
 #include "test_support.h"
 #include "text/chat.h"
 #include "text/grammar.h"
@@ -25,22 +25,7 @@ namespace {
 using namespace seppia;
 using Json = nlohmann::json;
 
-text::ChatFormat make_inkling_fmt() {
-    constexpr std::string_view k_tmpl =
-        "{%- for m in messages -%}"
-        "{%- if m.role == 'system' -%}"
-        "<|message_system|><|content_text|>{{ m.content }}<|end_message|>"
-        "{%- elif m.role == 'user' -%}"
-        "<|message_user|><|content_text|>{{ m.content }}<|end_message|>"
-        "{%- elif m.role == 'assistant' -%}"
-        "<|message_model|><|content_text|>{{ m.content }}<|end_message|>"
-        "{%- endif -%}"
-        "{%- endfor -%}"
-        "{%- if add_generation_prompt -%}"
-        "{%- if not enable_thinking -%}<|message_model|><|content_text|>{%- endif -%}"
-        "{%- endif -%}";
-    return test::make_inkling2_chat_format(k_tmpl);
-}
+text::ChatFormat make_inkling_fmt() { return test::make_inkling2_test_format(); }
 
 std::vector<Json> parse_openai_sse_chunks(const std::string& body, bool& saw_done) {
     std::vector<Json> chunks;
@@ -62,62 +47,14 @@ std::vector<Json> parse_openai_sse_chunks(const std::string& body, bool& saw_don
     return chunks;
 }
 
-struct NamedSseEvent {
-    std::string event;
-    Json data;
-};
-
-std::vector<NamedSseEvent> parse_named_sse(const std::string& body) {
-    std::vector<NamedSseEvent> out;
-    std::string cur_event;
-    std::size_t pos = 0;
-    while (pos < body.size()) {
-        const std::size_t nl = body.find('\n', pos);
-        std::string line = body.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
-        pos = nl == std::string::npos ? body.size() : nl + 1;
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.starts_with("event: ")) {
-            cur_event = line.substr(7);
-        } else if (line.starts_with("data: ")) {
-            out.push_back(NamedSseEvent{cur_event, Json::parse(line.substr(6))});
-        }
-    }
-    return out;
-}
+using test::NamedSseEvent;
+using test::parse_named_sse;
+using test::TestServer;
 
 bool bitmask_allows(const std::vector<uint32_t>& words, int32_t token_id) {
     if (token_id < 0) return false;
     const std::size_t word_idx = static_cast<std::size_t>(token_id >> 5);
     return word_idx < words.size() && ((words[word_idx] >> (token_id & 31)) & 1u) != 0u;
-}
-
-struct TestServer {
-    FakeEngine engine;
-    serve::Server server;
-    httplib::Client cli;
-
-    TestServer(FakeConfig cfg, const text::ChatFormat& fmt, serve::ServerOptions opts = {})
-        : engine(std::move(cfg)), server(engine, fmt, std::move(opts)), cli("127.0.0.1", bind_port()) {
-        server.start();
-        cli.set_read_timeout(5, 0);
-    }
-
-    ~TestServer() { server.stop(); }
-
-  private:
-    int bind_port() {
-        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
-        return server.port();
-    }
-};
-
-void test_resolve_seed() {
-    SEPPIA_TEST_EQ(models::resolve_seed(42ULL), uint64_t{42});
-    SEPPIA_TEST_EQ(models::resolve_seed(0ULL), uint64_t{0});
-    const uint64_t a = models::resolve_seed(std::nullopt);
-    const uint64_t b = models::resolve_seed(std::nullopt);
-    const uint64_t c = models::resolve_seed(std::nullopt);
-    SEPPIA_TEST_CHECK(a != b || b != c);
 }
 
 void test_sampling_params_and_validation() {
@@ -1132,7 +1069,6 @@ void test_context_length_exceeded_message() {
 
 int main() {
     return seppia::test::run("serve_openai_spec", [] {
-        test_resolve_seed();
         test_sampling_params_and_validation();
         test_tool_choice_and_parallel_tool_calls();
         test_responses_and_anthropic_extensions();

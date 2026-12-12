@@ -18,9 +18,9 @@ void check_bits_eq(float a, float b, int line) {
     const uint32_t ua = std::bit_cast<uint32_t>(a);
     const uint32_t ub = std::bit_cast<uint32_t>(b);
     if (ua != ub) {
-        std::fprintf(stderr, "model_nvfp4_reorder:%d: bit mismatch 0x%08x (%.8g) != 0x%08x (%.8g)\n",
-                     line, ua, a, ub, b);
-        std::exit(EXIT_FAILURE);
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "bit mismatch 0x%08x (%.8g) != 0x%08x (%.8g)", ua, a, ub, b);
+        seppia::test::fail_at(__FILE__, line, msg);
     }
 }
 

@@ -29,4 +29,27 @@ inline text::ChatFormat make_inkling2_chat_format(std::string_view chat_template
     return make_chat_format(k_inkling2_specials, chat_template, models::inkling2::chat_dialect());
 }
 
+inline text::ChatFormat make_inkling2_test_format() {
+    constexpr std::string_view k_tmpl =
+        "{%- for m in messages -%}"
+        "{%- if m.role == 'system' -%}"
+        "<|message_system|><|content_text|>{{ m.content }}<|end_message|>"
+        "{%- elif m.role == 'user' -%}"
+        "<|message_user|>"
+        "{%- if m.content is string -%}<|content_text|>{{ m.content }}"
+        "{%- else -%}{%- for p in m.content -%}"
+        "{%- if p.type == 'text' -%}<|content_text|>{{ p.text }}"
+        "{%- elif p.type == 'image_url' -%}<|content_image|><|unused_200054|>"
+        "{%- endif -%}{%- endfor -%}{%- endif -%}"
+        "<|end_message|>"
+        "{%- elif m.role == 'assistant' -%}"
+        "<|message_model|><|content_text|>{{ m.content }}<|end_message|>"
+        "{%- endif -%}"
+        "{%- endfor -%}"
+        "{%- if add_generation_prompt -%}"
+        "{%- if not enable_thinking -%}<|message_model|><|content_text|>{%- endif -%}"
+        "{%- endif -%}";
+    return make_inkling2_chat_format(k_tmpl);
+}
+
 }

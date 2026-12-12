@@ -9,6 +9,7 @@
 namespace {
 
 using namespace seppia;
+using namespace seppia::test::l0;
 namespace moe = seppia::kernels::moe;
 
 float swiglu_ref(float gate, float up, bool softcap) {
@@ -18,54 +19,25 @@ float swiglu_ref(float gate, float up, bool softcap) {
     return (g * sig) * up;
 }
 
-float bf16_round(float v) { return bf16_to_f32(f32_to_bf16(v)); }
-
-template <class T>
-cuda::DeviceBuffer upload_vec(const std::vector<T>& v, cudaStream_t s) {
-    cuda::DeviceBuffer buf(std::max<std::size_t>(v.size() * sizeof(T), 16u));
-    if (!v.empty()) {
-        CUDA_CHECK(cudaMemcpyAsync(buf.data(), v.data(), v.size() * sizeof(T),
-                                   cudaMemcpyHostToDevice, s));
-    }
-    return buf;
-}
-
-template <class T>
-std::vector<T> download_vec(const void* d_ptr, std::size_t n, cudaStream_t s) {
-    std::vector<T> out(n);
-    if (n > 0) {
-        CUDA_CHECK(cudaMemcpyAsync(out.data(), d_ptr, n * sizeof(T), cudaMemcpyDeviceToHost, s));
-    }
-    CUDA_CHECK(cudaStreamSynchronize(s));
-    return out;
-}
-
-void run_moe_lora_case(bool broadcast, bool softcap, bool with_conv, bool with_tree, int m_dec,
-                       int prefill_tokens) {
+void run_moe_lora_case(const GpuContext& ctx, bool broadcast, bool softcap, bool with_conv,
+                       bool with_tree, int m_dec, int prefill_tokens) {
     constexpr int kH = 2304;
     constexpr int kI = 1152;
     constexpr int kE = 128;
     constexpr int kK = 8;
     constexpr int kR = 32;
     const moe::Shape shape{kH, kI, kE, kK, softcap};
-
-    const gpu::Facts facts = gpu::read(0);
-    const gpu::Paths paths = gpu::pick(facts, gpu::Preset::auto_pick).precision.paths;
-    cudaStream_t stream = nullptr;
+    const cudaStream_t stream = ctx.stream.get();
 
     std::mt19937 rng(broadcast ? 101u : 202u);
     std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
     std::uniform_real_distribution<float> small(-0.08f, 0.08f);
 
-    // Zero base NVFP4 weights -> isolates LoRA delta through full NVFP4 kernels & swiglu epilogue,
-    // plus add non-zero diagonal/constant NVFP4 blocks on active experts so base+LoRA interact nonlinearly.
     const std::size_t w13_code_bytes = std::size_t{kE} * (2 * kI) * (kH / 2);
     const std::size_t w13_sc_bytes = std::size_t{kE} * (2 * kI) * (kH / 16);
     const std::size_t w2_code_bytes = std::size_t{kE} * kH * (kI / 2);
     const std::size_t w2_sc_bytes = std::size_t{kE} * kH * (kI / 16);
 
-    // Use BF16 expert format in this test? No: test BOTH NVFP4 (exact Inkling2 fast path!) with
-    // exact known NVFP4 constants (code=0x22 -> +1.0, scale=0x38 -> 1.0, factor=0.02)!
     std::vector<uint8_t> w13_codes(w13_code_bytes, 0x22u);
     std::vector<uint8_t> w13_scales(w13_sc_bytes, 0x38u);
     std::vector<float> w13_fac(kE, 0.005f);
@@ -73,26 +45,23 @@ void run_moe_lora_case(bool broadcast, bool softcap, bool with_conv, bool with_t
     std::vector<uint8_t> w2_scales(w2_sc_bytes, 0x38u);
     std::vector<float> w2_fac(kE, 0.005f);
 
-    // Vary expert factors slightly so expert routing matters
     for (int e = 0; e < kE; ++e) {
         w13_fac[e] = 0.004f + 0.0001f * static_cast<float>(e % 17);
         w2_fac[e] = 0.004f + 0.0001f * static_cast<float>((e + 5) % 13);
     }
 
-    auto d_w13_c = upload_vec(w13_codes, stream);
-    auto d_w13_s = upload_vec(w13_scales, stream);
-    auto d_w13_f = upload_vec(w13_fac, stream);
-    auto d_w2_c = upload_vec(w2_codes, stream);
-    auto d_w2_s = upload_vec(w2_scales, stream);
-    auto d_w2_f = upload_vec(w2_fac, stream);
+    DeviceArray<uint8_t> d_w13_c(w13_codes), d_w13_s(w13_scales);
+    DeviceArray<float> d_w13_f(w13_fac);
+    DeviceArray<uint8_t> d_w2_c(w2_codes), d_w2_s(w2_scales);
+    DeviceArray<float> d_w2_f(w2_fac);
 
     weights::Expert expert{};
-    expert.w13 = d_w13_c.data();
-    expert.w13_scale = d_w13_s.data();
-    expert.w13_factor = static_cast<const float*>(d_w13_f.data());
-    expert.w2 = d_w2_c.data();
-    expert.w2_scale = d_w2_s.data();
-    expert.w2_factor = static_cast<const float*>(d_w2_f.data());
+    expert.w13 = d_w13_c.get();
+    expert.w13_scale = d_w13_s.get();
+    expert.w13_factor = d_w13_f.get();
+    expert.w2 = d_w2_c.get();
+    expert.w2_scale = d_w2_s.get();
+    expert.w2_factor = d_w2_f.get();
     expert.w13_format = weights::ExpertFormat::nvfp4;
     expert.w2_format = weights::ExpertFormat::nvfp4;
     expert.gate_up = weights::GateUpLayout::interleaved;
@@ -115,32 +84,25 @@ void run_moe_lora_case(bool broadcast, bool softcap, bool with_conv, bool with_t
     const std::vector<uint16_t> w2_a = make_bf16(std::size_t(ea_dn) * kR * kI);
     const std::vector<uint16_t> w2_b = make_bf16(std::size_t(eb_dn) * kH * kR);
 
-    auto d_w1_a = upload_vec(w1_a, stream);
-    auto d_w1_b = upload_vec(w1_b, stream);
-    auto d_w3_a = upload_vec(w3_a, stream);
-    auto d_w3_b = upload_vec(w3_b, stream);
-    auto d_w2_a = upload_vec(w2_a, stream);
-    auto d_w2_b = upload_vec(w2_b, stream);
+    DeviceArray<uint16_t> d_w1_a(w1_a), d_w1_b(w1_b), d_w3_a(w3_a), d_w3_b(w3_b), d_w2_a(w2_a),
+        d_w2_b(w2_b);
 
     const float sc1 = 0.75f;
     const float sc3 = 0.65f;
     const float sc2 = 0.85f;
     moe::ExpertLora lora{};
-    lora.w1[0] = moe::LoraProj{static_cast<const uint16_t*>(d_w1_a.data()),
-                               static_cast<const uint16_t*>(d_w1_b.data()), ea_up, eb_up, kR, sc1};
+    lora.w1[0] = moe::LoraProj{d_w1_a.get(), d_w1_b.get(), ea_up, eb_up, kR, sc1};
     lora.n_w1 = 1;
-    lora.w3[0] = moe::LoraProj{static_cast<const uint16_t*>(d_w3_a.data()),
-                               static_cast<const uint16_t*>(d_w3_b.data()), ea_up, eb_up, kR, sc3};
+    lora.w3[0] = moe::LoraProj{d_w3_a.get(), d_w3_b.get(), ea_up, eb_up, kR, sc3};
     lora.n_w3 = 1;
-    lora.w2[0] = moe::LoraProj{static_cast<const uint16_t*>(d_w2_a.data()),
-                               static_cast<const uint16_t*>(d_w2_b.data()), ea_dn, eb_dn, kR, sc2};
+    lora.w2[0] = moe::LoraProj{d_w2_a.get(), d_w2_b.get(), ea_dn, eb_dn, kR, sc2};
     lora.n_w2 = 1;
 
     nn::MoE mod{};
     mod.experts = expert;
     mod.lora = &lora;
-    mod.facts = &facts;
-    mod.paths = &paths;
+    mod.facts = &ctx.facts;
+    mod.paths = &ctx.paths;
     mod.shape = shape;
 
     auto cpu_moe_tokens = [&](const std::vector<uint16_t>& x_bf16, int toks,
@@ -179,7 +141,7 @@ void run_moe_lora_case(bool broadcast, bool softcap, bool with_conv, bool with_t
                     }
                     const float g = static_cast<float>(base_gu + dg * sc1);
                     const float u = static_cast<float>(base_gu + du * sc3);
-                    act[i] = bf16_round(swiglu_ref(g, u, softcap));
+                    act[i] = round_bf16_f32(swiglu_ref(g, u, softcap));
                     asum += act[i];
                 }
                 std::vector<double> z2(kR, 0.0);
@@ -203,7 +165,6 @@ void run_moe_lora_case(bool broadcast, bool softcap, bool with_conv, bool with_t
         return out;
     };
 
-    // --- 1. Decode check ---
     {
         std::vector<uint16_t> x_h(std::size_t(m_dec) * kH);
         for (auto& v : x_h) v = f32_to_bf16(dist(rng));
@@ -226,39 +187,33 @@ void run_moe_lora_case(bool broadcast, bool softcap, bool with_conv, bool with_t
             for (int t = 1; t < m_dec; ++t) tree_h[t] = static_cast<uint8_t>((1u << t) - 1u);
         }
 
-        auto d_x = upload_vec(x_h, stream);
-        auto d_idx = upload_vec(idx_h, stream);
-        auto d_wts = upload_vec(wts_h, stream);
-        auto d_cw = upload_vec(conv_w_h, stream);
-        auto d_cs = upload_vec(conv_st_h, stream);
-        auto d_tree = upload_vec(tree_h, stream);
-        cuda::DeviceBuffer d_out(std::size_t(m_dec) * kH * sizeof(float));
+        DeviceArray<uint16_t> d_x(x_h);
+        DeviceArray<int32_t> d_idx(idx_h);
+        DeviceArray<float> d_wts(wts_h), d_cw(conv_w_h), d_cs(conv_st_h);
+        DeviceArray<uint8_t> d_tree(tree_h);
+        DeviceArray<float> d_out(std::size_t(m_dec) * kH);
 
         const auto wb = mod.workspace_bytes(m_dec, 0);
-        cuda::DeviceBuffer d_cnt(std::max<std::size_t>(wb.counter_bytes, 256u));
-        CUDA_CHECK(cudaMemsetAsync(d_cnt.data(), 0, d_cnt.bytes(), stream));
+        DeviceArray<uint32_t> d_cnt(std::max<std::size_t>(wb.counter_bytes, 256u) / sizeof(uint32_t));
         moe::Workspace mws{};
-        mws.counters = static_cast<uint32_t*>(d_cnt.data());
+        mws.counters = d_cnt.get();
         mws.counter_bytes = d_cnt.bytes();
 
         nn::Ctx measure = nn::Ctx::measure();
         mod.decode(measure, nn::Tensor<const __nv_bfloat16>{nullptr, m_dec, kH}, nullptr, nullptr,
-                   with_conv ? static_cast<const float*>(d_cw.data()) : nullptr,
-                   with_conv ? static_cast<float*>(d_cs.data()) : nullptr, nullptr, nullptr,
-                   with_tree ? static_cast<const uint8_t*>(d_tree.data()) : nullptr, mws);
+                   with_conv ? d_cw.get() : nullptr, with_conv ? d_cs.get() : nullptr, nullptr,
+                   nullptr, with_tree ? d_tree.get() : nullptr, mws);
         cuda::DeviceBuffer arena_buf(std::max<std::size_t>(measure.peak_bytes, 256u));
         nn::Ctx run_ctx = nn::Ctx::over(arena_buf.data(), arena_buf.bytes(), stream);
         mod.decode(run_ctx,
                    nn::Tensor<const __nv_bfloat16>{
-                       reinterpret_cast<const __nv_bfloat16*>(d_x.data()), m_dec, kH},
-                   static_cast<const int32_t*>(d_idx.data()), static_cast<const float*>(d_wts.data()),
-                   with_conv ? static_cast<const float*>(d_cw.data()) : nullptr,
-                   with_conv ? static_cast<float*>(d_cs.data()) : nullptr,
-                   static_cast<float*>(d_out.data()), nullptr,
-                   with_tree ? static_cast<const uint8_t*>(d_tree.data()) : nullptr, mws);
+                       reinterpret_cast<const __nv_bfloat16*>(d_x.get()), m_dec, kH},
+                   d_idx.get(), d_wts.get(), with_conv ? d_cw.get() : nullptr,
+                   with_conv ? d_cs.get() : nullptr, d_out.get(), nullptr,
+                   with_tree ? d_tree.get() : nullptr, mws);
+        ctx.sync();
 
-        const std::vector<float> got =
-            download_vec<float>(d_out.data(), std::size_t(m_dec) * kH, stream);
+        const std::vector<float> got = d_out.download();
         std::vector<float> ref = cpu_moe_tokens(x_h, m_dec, idx_h, wts_h);
         if (with_conv) {
             std::vector<float> conv_ref(std::size_t(m_dec) * kH, 0.0f);
@@ -294,7 +249,6 @@ void run_moe_lora_case(bool broadcast, bool softcap, bool with_conv, bool with_t
         SEPPIA_TEST_CHECK(max_abs < std::max(0.05f, 0.03f * max_ref));
     }
 
-    // --- 2. Prefill check ---
     if (prefill_tokens > 0) {
         std::vector<uint16_t> x_h(std::size_t(prefill_tokens) * kH);
         for (auto& v : x_h) v = f32_to_bf16(dist(rng));
@@ -310,36 +264,31 @@ void run_moe_lora_case(bool broadcast, bool softcap, bool with_conv, bool with_t
         }
         std::vector<float> rbias_h(kE, 0.0f);
 
-        auto d_x = upload_vec(x_h, stream);
-        auto d_rl = upload_vec(rlog_h, stream);
-        auto d_rb = upload_vec(rbias_h, stream);
-        cuda::DeviceBuffer d_out(std::size_t(prefill_tokens) * kH * sizeof(uint16_t));
-        cuda::DeviceBuffer d_idx_chk(std::size_t(prefill_tokens) * kK * sizeof(int32_t));
-        cuda::DeviceBuffer d_wts_chk(std::size_t(prefill_tokens) * kK * sizeof(float));
+        DeviceArray<uint16_t> d_x(x_h);
+        DeviceArray<float> d_rl(rlog_h), d_rb(rbias_h);
+        DeviceArray<uint16_t> d_out(std::size_t(prefill_tokens) * kH);
+        DeviceArray<int32_t> d_idx_chk(std::size_t(prefill_tokens) * kK);
+        DeviceArray<float> d_wts_chk(std::size_t(prefill_tokens) * kK);
 
-        mod.router_bias = static_cast<const float*>(d_rb.data());
+        mod.router_bias = d_rb.get();
         nn::Ctx measure = nn::Ctx::measure();
         mod.prefill(measure, nn::Tensor<const __nv_bfloat16>{nullptr, prefill_tokens, kH},
-                    static_cast<const float*>(d_rl.data()),
-                    nn::Tensor<__nv_bfloat16>{nullptr, prefill_tokens, kH});
+                    d_rl.get(), nn::Tensor<__nv_bfloat16>{nullptr, prefill_tokens, kH});
         cuda::DeviceBuffer arena_buf(std::max<std::size_t>(measure.peak_bytes, 256u));
         nn::Ctx run_ctx = nn::Ctx::over(arena_buf.data(), arena_buf.bytes(), stream);
         mod.prefill(run_ctx,
                     nn::Tensor<const __nv_bfloat16>{
-                        reinterpret_cast<const __nv_bfloat16*>(d_x.data()), prefill_tokens, kH},
-                    static_cast<const float*>(d_rl.data()),
-                    nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out.data()),
+                        reinterpret_cast<const __nv_bfloat16*>(d_x.get()), prefill_tokens, kH},
+                    d_rl.get(),
+                    nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out.get()),
                                               prefill_tokens, kH});
 
-        moe::topk(static_cast<const float*>(d_rl.data()), static_cast<const float*>(d_rb.data()),
-                  prefill_tokens, static_cast<int32_t*>(d_idx_chk.data()),
-                  static_cast<float*>(d_wts_chk.data()), nullptr, stream, shape, false);
-        const auto idx_h =
-            download_vec<int32_t>(d_idx_chk.data(), std::size_t(prefill_tokens) * kK, stream);
-        const auto wts_h =
-            download_vec<float>(d_wts_chk.data(), std::size_t(prefill_tokens) * kK, stream);
-        const auto got_u16 =
-            download_vec<uint16_t>(d_out.data(), std::size_t(prefill_tokens) * kH, stream);
+        moe::topk(d_rl.get(), d_rb.get(), prefill_tokens, d_idx_chk.get(), d_wts_chk.get(), nullptr,
+                  stream, shape, false);
+        ctx.sync();
+        const auto idx_h = d_idx_chk.download();
+        const auto wts_h = d_wts_chk.download();
+        const auto got_u16 = d_out.download();
         const std::vector<float> ref = cpu_moe_tokens(x_h, prefill_tokens, idx_h, wts_h);
 
         float max_abs = 0.0f;
@@ -358,12 +307,11 @@ void run_moe_lora_case(bool broadcast, bool softcap, bool with_conv, bool with_t
 }  // namespace
 
 int main() {
+    if (skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_moe_lora", [] {
-        run_moe_lora_case(/*broadcast=*/true, /*softcap=*/true, /*with_conv=*/true,
-                          /*with_tree=*/false, /*m_dec=*/1, /*prefill_tokens=*/19);
-        run_moe_lora_case(/*broadcast=*/true, /*softcap=*/true, /*with_conv=*/true,
-                          /*with_tree=*/true, /*m_dec=*/4, /*prefill_tokens=*/0);
-        run_moe_lora_case(/*broadcast=*/false, /*softcap=*/false, /*with_conv=*/false,
-                          /*with_tree=*/false, /*m_dec=*/4, /*prefill_tokens=*/11);
+        GpuContext ctx;
+        run_moe_lora_case(ctx, true, true, true, false, 1, 19);
+        run_moe_lora_case(ctx, true, true, true, true, 4, 0);
+        run_moe_lora_case(ctx, false, false, false, false, 4, 11);
     });
 }

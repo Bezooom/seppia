@@ -1076,73 +1076,50 @@ void run_benchmarks(const GpuContext& gpu) {
         std::printf("  pack_kv seal2 4x1024 (1 layer): %.3f ms (10 layers est: %.2f ms)\n", pack_ms,
                     pack_ms * 10.0);
 
-        for (int ctx : {128, 256, 2048}) {
-            for (int m : {1, 8}) {
-                const auto q_h = randn_bf16(rng, static_cast<std::size_t>(m) * k_hq * k_d, 0.5);
-                DeviceArray<uint16_t> d_q(to_bf16(q_h));
-                DeviceArray<uint16_t> d_o(static_cast<std::size_t>(m) * k_hq * k_d);
-                const std::size_t sc_b = attn::gqa_decode_scratch_bytes(m, shape);
-                DeviceArray<uint8_t> d_sc(sc_b);
-                DeviceArray<int64_t> d_pos(std::vector<int64_t>{ctx - m});
-                const double dec_dev_ms = bench_ms(gpu, [&] {
-                    attn::GqaDecode dec{};
-                    dec.q = d_q.get();
-                    dec.m = m;
-                    dec.format = kv::Format::seal2;
-                    kv_buf.bind(dec);
-                    dec.pos_dev = d_pos.get();
-                    dec.max_ctx_tokens = 32768;
-                    dec.scratch = d_sc.get();
-                    dec.scratch_bytes = sc_b;
-                    dec.out = d_o.get();
-                    dec.shape = shape;
-                    attn::gqa_decode(dec, gpu.stream.get());
-                });
-                const double dec_host_ms = bench_ms(gpu, [&] {
-                    attn::GqaDecode dec{};
-                    dec.q = d_q.get();
-                    dec.m = m;
-                    dec.format = kv::Format::seal2;
-                    kv_buf.bind(dec);
-                    dec.pos0 = ctx - m;
-                    dec.scratch = d_sc.get();
-                    dec.scratch_bytes = sc_b;
-                    dec.out = d_o.get();
-                    dec.shape = shape;
-                    attn::gqa_decode(dec, gpu.stream.get());
-                });
-                std::printf(
-                    "  gqa_decode seal2 ctx=%4d M=%d: pos_dev=%.4f ms (10L=%.3f ms) host=%.4f ms\n",
-                    ctx, m, dec_dev_ms, dec_dev_ms * 10.0, dec_host_ms);
-            }
-        }
-
         PackedKv bf16_buf(kv::Format::bf16, k_tot, k_hkv, k_d);
         bf16_buf.pack_all(gpu, kv::Format::bf16, d_k.get(), d_v.get(), k_tot, shape);
-        for (int ctx : {128, 256, 2048}) {
-            for (int m : {1, 8}) {
-                const auto q_h = randn_bf16(rng, static_cast<std::size_t>(m) * k_hq * k_d, 0.5);
-                DeviceArray<uint16_t> d_q(to_bf16(q_h));
-                DeviceArray<uint16_t> d_o(static_cast<std::size_t>(m) * k_hq * k_d);
-                const std::size_t sc_b = attn::gqa_decode_scratch_bytes(m, shape);
-                DeviceArray<uint8_t> d_sc(sc_b);
-                DeviceArray<int64_t> d_pos(std::vector<int64_t>{ctx - m});
-                const double dec_dev_ms = bench_ms(gpu, [&] {
-                    attn::GqaDecode dec{};
-                    dec.q = d_q.get();
-                    dec.m = m;
-                    dec.format = kv::Format::bf16;
-                    bf16_buf.bind(dec);
-                    dec.pos_dev = d_pos.get();
-                    dec.max_ctx_tokens = 32768;
-                    dec.scratch = d_sc.get();
-                    dec.scratch_bytes = sc_b;
-                    dec.out = d_o.get();
-                    dec.shape = shape;
-                    attn::gqa_decode(dec, gpu.stream.get());
-                });
-                std::printf("  gqa_decode bf16  ctx=%4d M=%d: pos_dev=%.4f ms (10L=%.3f ms)\n",
-                            ctx, m, dec_dev_ms, dec_dev_ms * 10.0);
+        for (kv::Format fmt : {kv::Format::seal2, kv::Format::bf16}) {
+            const PackedKv& buf = (fmt == kv::Format::bf16) ? bf16_buf : kv_buf;
+            for (int ctx : {128, 256, 2048}) {
+                for (int m : {1, 8}) {
+                    const auto q_h = randn_bf16(rng, static_cast<std::size_t>(m) * k_hq * k_d, 0.5);
+                    DeviceArray<uint16_t> d_q(to_bf16(q_h));
+                    DeviceArray<uint16_t> d_o(static_cast<std::size_t>(m) * k_hq * k_d);
+                    const std::size_t sc_b = attn::gqa_decode_scratch_bytes(m, shape);
+                    DeviceArray<uint8_t> d_sc(sc_b);
+                    DeviceArray<int64_t> d_pos(std::vector<int64_t>{ctx - m});
+                    auto make_dec = [&] {
+                        attn::GqaDecode dec{};
+                        dec.q = d_q.get();
+                        dec.m = m;
+                        dec.format = fmt;
+                        buf.bind(dec);
+                        dec.scratch = d_sc.get();
+                        dec.scratch_bytes = sc_b;
+                        dec.out = d_o.get();
+                        dec.shape = shape;
+                        return dec;
+                    };
+                    const double dec_dev_ms = bench_ms(gpu, [&] {
+                        auto dec = make_dec();
+                        dec.pos_dev = d_pos.get();
+                        dec.max_ctx_tokens = 32768;
+                        attn::gqa_decode(dec, gpu.stream.get());
+                    });
+                    if (fmt == kv::Format::seal2) {
+                        const double dec_host_ms = bench_ms(gpu, [&] {
+                            auto dec = make_dec();
+                            dec.pos0 = ctx - m;
+                            attn::gqa_decode(dec, gpu.stream.get());
+                        });
+                        std::printf(
+                            "  gqa_decode seal2 ctx=%4d M=%d: pos_dev=%.4f ms (10L=%.3f ms) host=%.4f ms\n",
+                            ctx, m, dec_dev_ms, dec_dev_ms * 10.0, dec_host_ms);
+                    } else {
+                        std::printf("  gqa_decode bf16  ctx=%4d M=%d: pos_dev=%.4f ms (10L=%.3f ms)\n",
+                                    ctx, m, dec_dev_ms, dec_dev_ms * 10.0);
+                    }
+                }
             }
         }
 
@@ -1824,120 +1801,116 @@ void test_gqa_decode_188sm_and_pdl(const GpuContext& gpu, uint64_t seed) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (skip_without_gpu()) return 0;
-    GpuContext gpu;
+    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    return seppia::test::run("kernels_gqa_qsa", [&] {
+        GpuContext gpu;
 
-    if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
-        run_benchmarks(gpu);
-        return 0;
-    }
+        if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
+            run_benchmarks(gpu);
+            return;
+        }
 
-    std::printf("L0 kernels_gqa_qsa (head_dim=%d q=%d kv=%d)\n", k_d, k_hq, k_hkv);
+        std::printf("L0 kernels_gqa_qsa (head_dim=%d q=%d kv=%d)\n", k_d, k_hq, k_hkv);
 
-    struct DenseCase { kv::Format fmt; int ctx; int m; bool gate; bool interleaved; bool pos_dev; uint64_t seed; };
-    constexpr DenseCase k_dense_cases[] = {
-        {kv::Format::bf16, 192, 1, false, false, false, 101},
-        {kv::Format::bf16, 1050, 1, true, false, false, 111},
-        {kv::Format::bf16, 517, 8, true, true, true, 102},
-        {kv::Format::fp8, 517, 1, true, false, false, 103},
-        {kv::Format::fp8, 517, 8, true, true, true, 104},
-        {kv::Format::seal2, 540, 1, true, false, false, 105},
-        {kv::Format::seal2, 540, 8, true, true, true, 106},
-        {kv::Format::seal3, 540, 1, false, false, false, 107},
-        {kv::Format::seal3, 540, 8, true, true, true, 108},
-        {kv::Format::seal4, 540, 7, true, true, true, 109},
-        {kv::Format::seal42, 540, 8, true, true, false, 110},
-    };
-    for (const auto& c : k_dense_cases) {
-        test_gqa_dense_format(gpu, c.fmt, c.ctx, c.m, c.gate, c.interleaved, c.pos_dev, c.seed);
-    }
+        struct DenseCase { kv::Format fmt; int ctx; int m; bool gate; bool interleaved; bool pos_dev; uint64_t seed; };
+        constexpr DenseCase k_dense_cases[] = {
+            {kv::Format::bf16, 192, 1, false, false, false, 101},
+            {kv::Format::bf16, 1050, 1, true, false, false, 111},
+            {kv::Format::bf16, 517, 8, true, true, true, 102},
+            {kv::Format::fp8, 517, 1, true, false, false, 103},
+            {kv::Format::fp8, 517, 8, true, true, true, 104},
+            {kv::Format::seal2, 540, 1, true, false, false, 105},
+            {kv::Format::seal2, 540, 8, true, true, true, 106},
+            {kv::Format::seal3, 540, 1, false, false, false, 107},
+            {kv::Format::seal3, 540, 8, true, true, true, 108},
+            {kv::Format::seal4, 540, 7, true, true, true, 109},
+            {kv::Format::seal42, 540, 8, true, true, false, 110},
+        };
+        for (const auto& c : k_dense_cases) {
+            test_gqa_dense_format(gpu, c.fmt, c.ctx, c.m, c.gate, c.interleaved, c.pos_dev, c.seed);
+        }
 
-    struct SparseDecodeCase { kv::Format fmt; int m; int ctx; int budget; uint64_t seed; };
-    constexpr SparseDecodeCase k_sparse_decode_cases[] = {
-        {kv::Format::bf16, 1, 145, 256, 200},
-        {kv::Format::bf16, 8, 613, 256, 201},
-        {kv::Format::fp8, 1, 613, 256, 202},
-        {kv::Format::seal2, 8, 613, 256, 203},
-        {kv::Format::seal3, 1, 613, 256, 204},
-        {kv::Format::seal4, 7, 613, 256, 206},
-    };
-    for (const auto& c : k_sparse_decode_cases) {
-        test_qsa_indexer_and_sparse_decode(gpu, c.fmt, c.m, c.ctx, c.budget, c.seed);
-    }
+        struct SparseDecodeCase { kv::Format fmt; int m; int ctx; int budget; uint64_t seed; };
+        constexpr SparseDecodeCase k_sparse_decode_cases[] = {
+            {kv::Format::bf16, 1, 145, 256, 200},
+            {kv::Format::bf16, 8, 613, 256, 201},
+            {kv::Format::fp8, 1, 613, 256, 202},
+            {kv::Format::seal2, 8, 613, 256, 203},
+            {kv::Format::seal3, 1, 613, 256, 204},
+            {kv::Format::seal4, 7, 613, 256, 206},
+        };
+        for (const auto& c : k_sparse_decode_cases) {
+            test_qsa_indexer_and_sparse_decode(gpu, c.fmt, c.m, c.ctx, c.budget, c.seed);
+        }
 
-    struct GridStrideCase { int m; int n_blocks; int budget; uint64_t seed; };
-    constexpr GridStrideCase k_grid_cases[] = {
-        {1, 6144, 256, 250},
-        {7, 17000, 256, 251},
-        {8, 17000, 256, 252},
-    };
-    for (const auto& c : k_grid_cases) {
-        test_qsa_persistent_grid_stride(gpu, c.m, c.n_blocks, c.budget, c.seed);
-    }
+        struct GridStrideCase { int m; int n_blocks; int budget; uint64_t seed; };
+        constexpr GridStrideCase k_grid_cases[] = {
+            {1, 6144, 256, 250},
+            {7, 17000, 256, 251},
+            {8, 17000, 256, 252},
+        };
+        for (const auto& c : k_grid_cases) {
+            test_qsa_persistent_grid_stride(gpu, c.m, c.n_blocks, c.budget, c.seed);
+        }
 
-    test_qsa_fused_topk_exact(gpu, "multi_cta", 4, 20000, 512, 0, 260);
-    test_qsa_fused_topk_exact(gpu, "radix_fallback_single", 2, 5000, 512, 1, 261);
-    test_qsa_fused_topk_exact(gpu, "radix_fallback_multi", 4, 20000, 512, 1, 262);
-    test_qsa_fused_topk_exact(gpu, "cand_eq_ties", 4, 20000, 512, 2, 263);
-    // Prefill-shaped launches (hundreds of rows, one CTA per row) through the radix fallback:
-    // the caller branches on meta[2] right before radix_select_slice_512 rewrites meta[], so a
-    // missing barrier there let slow warps take the wrong path and push n_gt past k (OOB write).
-    test_qsa_fused_topk_exact(gpu, "radix_fallback_prefill_rows", 512, 20000, 512, 1, 264);
-    test_qsa_fused_topk_exact(gpu, "cand_eq_ties_prefill_rows", 512, 20000, 512, 2, 265);
-    test_qsa_fused_topk_exact(gpu, "all_zero_multi_cta", 8, 20000, 512, 3, 266);
-    test_qsa_fused_topk_exact(gpu, "small_300_unsorted", 4, 300, 512, 0, 275, false);
-    test_qsa_fused_topk_exact(gpu, "small_594_sorted", 8, 594, 512, 0, 267, true);
-    test_qsa_fused_topk_exact(gpu, "small_594_unsorted", 8, 594, 512, 0, 268, false);
-    test_qsa_fused_topk_exact(gpu, "small_594_ties_sorted", 64, 594, 512, 1, 269, true);
-    test_qsa_fused_topk_exact(gpu, "small_594_ties_unsorted", 64, 594, 512, 2, 270, false);
-    test_qsa_fused_topk_exact(gpu, "small_2048_ties_unsorted", 16, 2048, 512, 2, 271, false);
-    test_qsa_fused_topk_exact(gpu, "small_594_all_zero", 8, 594, 512, 3, 272, false);
-    test_qsa_fused_topk_exact(gpu, "large_5000_asc_ids", 4, 5000, 512, 0, 273, false);
-    test_qsa_fused_topk_exact(gpu, "multi_20000_asc_ids", 4, 20000, 512, 0, 274, false);
+        test_qsa_fused_topk_exact(gpu, "multi_cta", 4, 20000, 512, 0, 260);
+        test_qsa_fused_topk_exact(gpu, "radix_fallback_single", 2, 5000, 512, 1, 261);
+        test_qsa_fused_topk_exact(gpu, "radix_fallback_multi", 4, 20000, 512, 1, 262);
+        test_qsa_fused_topk_exact(gpu, "cand_eq_ties", 4, 20000, 512, 2, 263);
+        test_qsa_fused_topk_exact(gpu, "radix_fallback_prefill_rows", 512, 20000, 512, 1, 264);
+        test_qsa_fused_topk_exact(gpu, "cand_eq_ties_prefill_rows", 512, 20000, 512, 2, 265);
+        test_qsa_fused_topk_exact(gpu, "all_zero_multi_cta", 8, 20000, 512, 3, 266);
+        test_qsa_fused_topk_exact(gpu, "small_300_unsorted", 4, 300, 512, 0, 275, false);
+        test_qsa_fused_topk_exact(gpu, "small_594_sorted", 8, 594, 512, 0, 267, true);
+        test_qsa_fused_topk_exact(gpu, "small_594_unsorted", 8, 594, 512, 0, 268, false);
+        test_qsa_fused_topk_exact(gpu, "small_594_ties_sorted", 64, 594, 512, 1, 269, true);
+        test_qsa_fused_topk_exact(gpu, "small_594_ties_unsorted", 64, 594, 512, 2, 270, false);
+        test_qsa_fused_topk_exact(gpu, "small_2048_ties_unsorted", 16, 2048, 512, 2, 271, false);
+        test_qsa_fused_topk_exact(gpu, "small_594_all_zero", 8, 594, 512, 3, 272, false);
+        test_qsa_fused_topk_exact(gpu, "large_5000_asc_ids", 4, 5000, 512, 0, 273, false);
+        test_qsa_fused_topk_exact(gpu, "multi_20000_asc_ids", 4, 20000, 512, 0, 274, false);
 
-    struct SparsePrefillCase { kv::Format fmt; int ctx; int pos0; int budget; bool gate; uint64_t seed; };
-    constexpr SparsePrefillCase k_sparse_prefill_cases[] = {
-        {kv::Format::bf16, 333, 0, 256, true, 301},
-        {kv::Format::bf16, 405, 368, 256, false, 302},
-        {kv::Format::fp8, 333, 0, 256, true, 303},
-        {kv::Format::seal2, 333, 0, 256, true, 304},
-        {kv::Format::seal3, 405, 368, 256, true, 305},
-    };
-    for (const auto& c : k_sparse_prefill_cases) {
-        test_qsa_tc_and_sparse_prefill(gpu, c.fmt, c.ctx, c.pos0, c.budget, c.gate, c.seed);
-    }
+        struct SparsePrefillCase { kv::Format fmt; int ctx; int pos0; int budget; bool gate; uint64_t seed; };
+        constexpr SparsePrefillCase k_sparse_prefill_cases[] = {
+            {kv::Format::bf16, 333, 0, 256, true, 301},
+            {kv::Format::bf16, 405, 368, 256, false, 302},
+            {kv::Format::fp8, 333, 0, 256, true, 303},
+            {kv::Format::seal2, 333, 0, 256, true, 304},
+            {kv::Format::seal3, 405, 368, 256, true, 305},
+        };
+        for (const auto& c : k_sparse_prefill_cases) {
+            test_qsa_tc_and_sparse_prefill(gpu, c.fmt, c.ctx, c.pos0, c.budget, c.gate, c.seed);
+        }
 
-    test_gqa_seal_chunked_and_multiturn(gpu, kv::Format::seal2, 401);
-    test_gqa_seal_chunked_and_multiturn(gpu, kv::Format::seal3, 402);
-    test_gqa_seal_step_multilayer(gpu, kv::Format::seal2, 17, 420);
-    test_gqa_seal_step_multilayer(gpu, kv::Format::seal42, 17, 421);
+        test_gqa_seal_chunked_and_multiturn(gpu, kv::Format::seal2, 401);
+        test_gqa_seal_chunked_and_multiturn(gpu, kv::Format::seal3, 402);
+        test_gqa_seal_step_multilayer(gpu, kv::Format::seal2, 17, 420);
+        test_gqa_seal_step_multilayer(gpu, kv::Format::seal42, 17, 421);
 
-    struct ShortCtxCase { kv::Format fmt; int ctx; int m; bool pos_dev; uint64_t seed; };
-    constexpr ShortCtxCase k_short_cases[] = {
-        {kv::Format::seal2, 64, 1, true, 403},
-        {kv::Format::seal2, 128, 8, true, 404},
-        {kv::Format::seal2, 256, 8, false, 405},
-        {kv::Format::bf16, 128, 8, true, 406},
-        {kv::Format::bf16, 16, 1, false, 407},
-        {kv::Format::bf16, 17, 2, true, 408},
-        {kv::Format::fp8, 46, 1, true, 409},
-        {kv::Format::fp8, 256, 1, true, 410},
-        {kv::Format::fp8, 257, 1, true, 411},
-        {kv::Format::fp8, 46, 8, true, 412},
-        {kv::Format::fp8, 256, 8, true, 413},
-        {kv::Format::fp8, 257, 8, true, 414},
-    };
-    for (const auto& c : k_short_cases) {
-        test_gqa_short_ctx_decode(gpu, c.fmt, c.ctx, c.m, c.pos_dev, c.seed);
-    }
+        struct ShortCtxCase { kv::Format fmt; int ctx; int m; bool pos_dev; uint64_t seed; };
+        constexpr ShortCtxCase k_short_cases[] = {
+            {kv::Format::seal2, 64, 1, true, 403},
+            {kv::Format::seal2, 128, 8, true, 404},
+            {kv::Format::seal2, 256, 8, false, 405},
+            {kv::Format::bf16, 128, 8, true, 406},
+            {kv::Format::bf16, 16, 1, false, 407},
+            {kv::Format::bf16, 17, 2, true, 408},
+            {kv::Format::fp8, 46, 1, true, 409},
+            {kv::Format::fp8, 256, 1, true, 410},
+            {kv::Format::fp8, 257, 1, true, 411},
+            {kv::Format::fp8, 46, 8, true, 412},
+            {kv::Format::fp8, 256, 8, true, 413},
+            {kv::Format::fp8, 257, 8, true, 414},
+        };
+        for (const auto& c : k_short_cases) {
+            test_gqa_short_ctx_decode(gpu, c.fmt, c.ctx, c.m, c.pos_dev, c.seed);
+        }
 
-    test_qsa_deferred_partial_accept(gpu, 2, 4, 430);
-    test_qsa_deferred_partial_accept(gpu, 4, 4, 431);
-    test_gqa_compact_and_restore_seal(gpu, kv::Format::seal2, 440);
-    test_gqa_compact_and_restore_seal(gpu, kv::Format::seal42, 441);
-    test_gqa_pack_and_index_append_seal(gpu, 442);
-    test_gqa_decode_188sm_and_pdl(gpu, 443);
-
-    std::printf("PASS: kernels_gqa_qsa\n");
-    return 0;
+        test_qsa_deferred_partial_accept(gpu, 2, 4, 430);
+        test_qsa_deferred_partial_accept(gpu, 4, 4, 431);
+        test_gqa_compact_and_restore_seal(gpu, kv::Format::seal2, 440);
+        test_gqa_compact_and_restore_seal(gpu, kv::Format::seal42, 441);
+        test_gqa_pack_and_index_append_seal(gpu, 442);
+        test_gqa_decode_188sm_and_pdl(gpu, 443);
+    });
 }

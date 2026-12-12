@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/os.h"
+#include "core/perf.h"
 
 #include <atomic>
 #include <chrono>
@@ -8,6 +9,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -74,12 +77,15 @@ struct Timer {
 
 class TempDir {
   public:
-    explicit TempDir(std::string_view prefix = "seppia_test") {
+    explicit TempDir(std::string_view prefix = "seppia_test",
+                     const std::filesystem::path& base_dir = {}) {
         static std::atomic<unsigned long long> seq{0};
         const auto stamp = static_cast<unsigned long long>(
             std::chrono::steady_clock::now().time_since_epoch().count());
         const unsigned long long id = seq.fetch_add(1, std::memory_order_relaxed);
-        path_ = std::filesystem::temp_directory_path() /
+        const std::filesystem::path root =
+            base_dir.empty() ? std::filesystem::temp_directory_path() : base_dir;
+        path_ = root /
                 (std::string(prefix) + "_" + std::to_string(stamp) + "_" + std::to_string(id));
         std::filesystem::create_directories(path_);
     }
@@ -130,6 +136,35 @@ class ScopedEnv {
     std::string prev_;
     bool had_prev_ = false;
 };
+
+inline void write_text_file(const std::filesystem::path& path, std::string_view text) {
+    if (path.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(path.parent_path(), ec);
+    }
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out.good()) {
+        throw Failure("write_text_file: failed to open " + path.string());
+    }
+    out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    if (!out.good()) {
+        throw Failure("write_text_file: failed to write " + path.string());
+    }
+}
+
+inline std::size_t perf_note_count(const char* key) {
+    auto& st = perf::state();
+    std::lock_guard lock(st.notes_mu);
+    const auto it = st.notes.find(key);
+    return it == st.notes.end() ? std::size_t{0} : it->second.first;
+}
+
+inline std::string perf_note_reason(const char* key) {
+    auto& st = perf::state();
+    std::lock_guard lock(st.notes_mu);
+    const auto it = st.notes.find(key);
+    return it == st.notes.end() ? std::string{} : it->second.second;
+}
 
 template <class Fn>
 int run(const char* suite_name, Fn&& fn) {

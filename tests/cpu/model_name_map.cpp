@@ -24,14 +24,12 @@ void check_throws_runtime(Fn&& fn, std::string_view expected_substr, int line) {
         fn();
     } catch (const std::runtime_error& e) {
         if (std::string_view(e.what()).find(expected_substr) != std::string_view::npos) return;
-        std::fprintf(stderr, "model_name_map:%d: unexpected error message: %s\n", line, e.what());
-        std::exit(EXIT_FAILURE);
+        seppia::test::fail_at(__FILE__, line,
+                              std::string("unexpected error message: ") + e.what());
     } catch (...) {
-        std::fprintf(stderr, "model_name_map:%d: wrong exception type\n", line);
-        std::exit(EXIT_FAILURE);
+        seppia::test::fail_at(__FILE__, line, "wrong exception type");
     }
-    std::fprintf(stderr, "model_name_map:%d: expected std::runtime_error\n", line);
-    std::exit(EXIT_FAILURE);
+    seppia::test::fail_at(__FILE__, line, "expected std::runtime_error");
 }
 
 void test_gguf_arch_validation() {

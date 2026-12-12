@@ -36,13 +36,6 @@ std::vector<std::byte> to_bf16_bytes(const std::vector<float>& v) {
     return out;
 }
 
-void write_text_file(const std::filesystem::path& path, std::string_view text) {
-    std::ofstream out(path, std::ios::binary);
-    SEPPIA_TEST_CHECK(static_cast<bool>(out));
-    out.write(text.data(), static_cast<std::streamsize>(text.size()));
-    SEPPIA_TEST_CHECK(static_cast<bool>(out));
-}
-
 struct GgufTensorSpec {
     std::string name;
     std::vector<uint64_t> ne;
@@ -55,19 +48,11 @@ void write_gguf_lora(const std::filesystem::path& path, std::string_view arch, f
                      std::string_view general_type = "adapter",
                      std::string_view adapter_type = "lora") {
     test::GgufWriter w;
-    w.raw("GGUF", 4);
-    w.pod<uint32_t>(3);
-    w.pod<uint64_t>(tensors.size());
-    w.pod<uint64_t>(4);
-
-    w.kv_header("general.type", gguf::ValueType::string);
-    w.str(general_type);
-    w.kv_header("adapter.type", gguf::ValueType::string);
-    w.str(adapter_type);
-    w.kv_header("general.architecture", gguf::ValueType::string);
-    w.str(arch);
-    w.kv_header("adapter.lora.alpha", gguf::ValueType::float32);
-    w.pod<float>(alpha);
+    w.header(tensors.size(), 4);
+    w.kv_str("general.type", general_type);
+    w.kv_str("adapter.type", adapter_type);
+    w.kv_str("general.architecture", arch);
+    w.kv_f32("adapter.lora.alpha", alpha);
 
     uint64_t offset = 0;
     for (const GgufTensorSpec& t : tensors) {
@@ -137,8 +122,8 @@ void test_peft_safetensors_and_config() {
          weights::Storage::f32, {4, 2}, b_bytes},
     };
     safetensors::write_file(dir / "adapter_model.safetensors", tensors);
-    write_text_file(dir / "adapter_config.json",
-                    R"({"r": 2, "lora_alpha": 8, "use_rslora": false})");
+    test::write_text_file(dir / "adapter_config.json",
+                          R"({"r": 2, "lora_alpha": 8, "use_rslora": false})");
 
     const std::vector<lora::Linear> linears = {
         {"blk.0.attn_qkv.weight", 12, 8},
@@ -315,10 +300,11 @@ void test_invalid_inputs_rejected() {
 }  // namespace
 
 int main() {
-    test_key_parsing_and_helpers();
-    test_peft_safetensors_and_config();
-    test_kohya_kron_diff_and_bias();
-    test_gguf_rank1_1d_and_stacking();
-    test_invalid_inputs_rejected();
-    return 0;
+    return seppia::test::run("models_lora", [] {
+        test_key_parsing_and_helpers();
+        test_peft_safetensors_and_config();
+        test_kohya_kron_diff_and_bias();
+        test_gguf_rank1_1d_and_stacking();
+        test_invalid_inputs_rejected();
+    });
 }

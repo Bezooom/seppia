@@ -1,10 +1,12 @@
 #include "core/log.h"
 #include "engine/fake.h"
+#include "serve/auth.h"
 #include "serve/protocol.h"
 #include "serve/http.h"
 #include "text/chat.h"
 #include "inkling2_chat_fixture.h"
 #include "qwen4_chat_fixture.h"
+#include "serve_test_helpers.h"
 #include "test_support.h"
 
 #include <httplib.h>
@@ -24,26 +26,7 @@ namespace {
 using namespace seppia;
 using Json = nlohmann::json;
 
-text::ChatFormat make_test_chat_format() {
-    constexpr std::string_view k_tmpl =
-        "{%- for m in messages -%}"
-        "{%- if m.role == 'user' -%}"
-        "<|message_user|>"
-        "{%- if m.content is string -%}<|content_text|>{{ m.content }}"
-        "{%- else -%}{%- for p in m.content -%}"
-        "{%- if p.type == 'text' -%}<|content_text|>{{ p.text }}"
-        "{%- elif p.type == 'image_url' -%}<|content_image|><|unused_200054|>"
-        "{%- endif -%}{%- endfor -%}{%- endif -%}"
-        "<|end_message|>"
-        "{%- elif m.role == 'assistant' -%}"
-        "<|message_model|><|content_text|>{{ m.content }}<|end_message|>"
-        "{%- endif -%}"
-        "{%- endfor -%}"
-        "{%- if add_generation_prompt -%}"
-        "{%- if not enable_thinking -%}<|message_model|><|content_text|>{%- endif -%}"
-        "{%- endif -%}";
-    return test::make_inkling2_chat_format(k_tmpl);
-}
+text::ChatFormat make_test_chat_format() { return test::make_inkling2_test_format(); }
 
 text::ChatFormat make_qwen_chat_format() { return test::make_qwen4_chat_format(); }
 
@@ -781,36 +764,8 @@ void test_response_format_parsing_and_toggle() {
     server.stop();
 }
 
-struct NamedSseEvent {
-    std::string event;
-    Json data;
-};
-
-std::vector<NamedSseEvent> parse_named_sse(const std::string& body) {
-    std::vector<NamedSseEvent> events;
-    std::size_t start = 0;
-    while (start < body.size()) {
-        std::size_t sep = body.find("\n\n", start);
-        std::string frame = sep == std::string::npos ? body.substr(start) : body.substr(start, sep - start);
-        start = sep == std::string::npos ? body.size() : sep + 2;
-        if (frame.empty()) continue;
-        std::string ev;
-        std::string data;
-        std::size_t line_start = 0;
-        while (line_start < frame.size()) {
-            std::size_t nl = frame.find('\n', line_start);
-            std::string line =
-                nl == std::string::npos ? frame.substr(line_start) : frame.substr(line_start, nl - line_start);
-            line_start = nl == std::string::npos ? frame.size() : nl + 1;
-            if (line.rfind("event: ", 0) == 0) ev = line.substr(7);
-            else if (line.rfind("data: ", 0) == 0) data = line.substr(6);
-        }
-        if (!ev.empty() && !data.empty()) {
-            events.push_back(NamedSseEvent{std::move(ev), Json::parse(data)});
-        }
-    }
-    return events;
-}
+using test::NamedSseEvent;
+using test::parse_named_sse;
 
 void test_anthropic_messages_and_openai_responses() {
     const text::ChatFormat fmt = make_qwen_chat_format();
@@ -1224,6 +1179,39 @@ void test_cached_tokens_usage() {
 }
 
 void test_api_key_auth() {
+    SEPPIA_TEST_CHECK(serve::keys_match("s3cret", "s3cret"));
+    SEPPIA_TEST_CHECK(!serve::keys_match("s3cret", "s3creT"));
+    SEPPIA_TEST_CHECK(!serve::keys_match("s3cre", "s3cret"));
+    SEPPIA_TEST_CHECK(!serve::keys_match("s3crett", "s3cret"));
+    SEPPIA_TEST_CHECK(!serve::keys_match("", "s3cret"));
+    SEPPIA_TEST_CHECK(!serve::keys_match("s3cret", ""));
+    SEPPIA_TEST_CHECK(serve::keys_match("", ""));
+    SEPPIA_TEST_CHECK(!serve::keys_match("aaaaaaab", "aaaaaaaa"));
+    SEPPIA_TEST_CHECK(!serve::keys_match("baaaaaaa", "aaaaaaaa"));
+
+    SEPPIA_TEST_EQ(serve::presented_key("from-x", "Bearer from-auth"), std::string("from-x"));
+    SEPPIA_TEST_EQ(serve::presented_key("", "Bearer tok"), std::string("tok"));
+    SEPPIA_TEST_EQ(serve::presented_key("", "bearer tok"), std::string("tok"));
+    SEPPIA_TEST_EQ(serve::presented_key("", "BEARER tok"), std::string("tok"));
+    SEPPIA_TEST_EQ(serve::presented_key("", "BeArEr tok"), std::string("tok"));
+    SEPPIA_TEST_EQ(serve::presented_key("  spaced  ", ""), std::string("spaced"));
+    SEPPIA_TEST_EQ(serve::presented_key("", "Bearer   tok  "), std::string("tok"));
+    SEPPIA_TEST_EQ(serve::presented_key("", ""), std::string(""));
+    SEPPIA_TEST_EQ(serve::presented_key("   ", ""), std::string(""));
+    SEPPIA_TEST_EQ(serve::presented_key("", "Bearer"), std::string(""));
+    SEPPIA_TEST_EQ(serve::presented_key("", "Bearer "), std::string(""));
+    SEPPIA_TEST_EQ(serve::presented_key("", "Basic dXNlcjpwYXNz"), std::string(""));
+    SEPPIA_TEST_EQ(serve::presented_key("", "tok"), std::string(""));
+    SEPPIA_TEST_EQ(serve::presented_key("", "Bearer a.b-c_d"), std::string("a.b-c_d"));
+
+    for (const char* p : {"/v1/models", "/v1/chat/completions", "/v1/stats", "/v1/logs",
+                          "/v1/models/qwen4-35b-a3b"}) {
+        SEPPIA_TEST_CHECK(serve::route_needs_key(p));
+    }
+    for (const char* p : {"/", "/index.html", "/health", "/v1", "/v10/models", "/api/v1/models", ""}) {
+        SEPPIA_TEST_CHECK(!serve::route_needs_key(p));
+    }
+
     const text::ChatFormat fmt = make_test_chat_format();
     const std::string key = "s3cret-key";
 
@@ -1236,29 +1224,16 @@ void test_api_key_auth() {
     };
 
     {
-        FakeEngine engine(make_cfg());
-        serve::ServerOptions opts;
-        serve::Server server(engine, fmt, opts);
-        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
-        server.start();
-        httplib::Client cli("127.0.0.1", server.port());
-        cli.set_read_timeout(5, 0);
-
-        const auto res = cli.Get("/v1/models");
+        test::TestServer open_ts(make_cfg(), fmt);
+        const auto res = open_ts.cli.Get("/v1/models");
         SEPPIA_TEST_CHECK(res != nullptr);
         SEPPIA_TEST_EQ(res->status, 200);
     }
 
-    FakeEngine engine(make_cfg());
     serve::ServerOptions opts;
     opts.api_key = key;
-    serve::Server server(engine, fmt, opts);
-    SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
-    SEPPIA_TEST_CHECK(server.port() > 0);
-    server.start();
-
-    httplib::Client cli("127.0.0.1", server.port());
-    cli.set_read_timeout(5, 0);
+    test::TestServer ts(make_cfg(), fmt, std::move(opts));
+    auto& cli = ts.cli;
 
     {
         const auto res = cli.Get("/v1/models");

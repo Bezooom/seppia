@@ -202,15 +202,12 @@ int main() {
         SEPPIA_TEST_CHECK(slab.usage().slots_used == before.slots_used);
         SEPPIA_TEST_CHECK(slab.usage().used_bytes == before.used_bytes);
 
-        namespace fs = std::filesystem;
-        const fs::path spill_dir = fs::temp_directory_path() / "seppia_test_tier_spill";
-        std::error_code ec;
-        fs::remove_all(spill_dir, ec);
+        seppia::test::TempDir spill_tmp("seppia_test_tier_spill");
         {
             Fingerprint fp{};
             fp.model_hash = 0x1234u;
             fp.policy_hash = 0x5678u;
-            auto disk = disk::open(spill_dir, 64 * 1024, fp);
+            auto disk = disk::open(spill_tmp.path(), 64 * 1024, fp);
             std::vector<std::byte> payload(2048, std::byte{0x5A});
             const auto disk_id = disk->park_bytes(std::move(oversize), payload);
             SEPPIA_TEST_CHECK(disk_id.has_value());
@@ -224,7 +221,6 @@ int main() {
             SEPPIA_TEST_CHECK(disk->restore_bytes(*disk_id, restored));
             SEPPIA_TEST_CHECK(restored == payload);
         }
-        fs::remove_all(spill_dir, ec);
     }
 
     {

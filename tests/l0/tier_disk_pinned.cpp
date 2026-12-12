@@ -2,34 +2,21 @@
 #include "core/memory.h"
 #include "core/perf.h"
 #include "core/stream.h"
+#include "l0_common.h"
 #include "seppia/tier.h"
-#include "test_support.h"
 #include "tier/disk.h"
 
 #include <cuda_runtime.h>
 
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <filesystem>
-#include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace {
-
-void set_env_var(const char* name, const char* value) {
-#ifdef _WIN32
-    _putenv_s(name, value ? value : "");
-#else
-    if (value) {
-        setenv(name, value, 1);
-    } else {
-        unsetenv(name);
-    }
-#endif
-}
 
 std::vector<std::byte> make_pattern(std::size_t bytes, uint8_t seed) {
     std::vector<std::byte> out(bytes);
@@ -39,30 +26,16 @@ std::vector<std::byte> make_pattern(std::size_t bytes, uint8_t seed) {
     return out;
 }
 
-std::size_t note_count(const char* key) {
-    auto& st = seppia::perf::state();
-    std::lock_guard lock(st.notes_mu);
-    const auto it = st.notes.find(key);
-    return it == st.notes.end() ? 0 : it->second.first;
-}
-
-std::string note_reason(const char* key) {
-    auto& st = seppia::perf::state();
-    std::lock_guard lock(st.notes_mu);
-    const auto it = st.notes.find(key);
-    return it == st.notes.end() ? std::string{} : it->second.second;
-}
-
 }  // namespace
 
 int main() {
+    if (seppia::test::l0::skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("tier_disk_pinned", [] {
         namespace fs = std::filesystem;
         using namespace seppia;
 
-        const fs::path dir = fs::temp_directory_path() / "seppia_test_tier_disk_pinned";
-        std::error_code ec;
-        fs::remove_all(dir, ec);
+        test::TempDir tmp("seppia_test_tier_disk_pinned");
+        const fs::path& dir = tmp.path();
 
         tier::Fingerprint fp{};
         fp.model_hash = 0xCAFEBABE12345678ULL;
@@ -130,12 +103,12 @@ int main() {
             tier::Entry warmed{{10, 20, 30, 40, 50}, {1, 2}, {3, 4}, true};
             const auto id = store->park(std::move(warmed), src_spans, stream.get());
             SEPPIA_TEST_CHECK(id.has_value());
-            SEPPIA_TEST_EQ(note_count("tier_disk_pageable_d2h"), std::size_t{0});
+            SEPPIA_TEST_EQ(test::perf_note_count("tier_disk_pageable_d2h"), std::size_t{0});
 
             dev_dst_c.zero_async(stream.get());
             dev_dst_s.zero_async(stream.get());
             SEPPIA_TEST_CHECK(store->restore(*id, dst_spans, stream.get()));
-            SEPPIA_TEST_EQ(note_count("tier_disk_pageable_h2d"), std::size_t{0});
+            SEPPIA_TEST_EQ(test::perf_note_count("tier_disk_pageable_h2d"), std::size_t{0});
             verify_dst();
         }
 
@@ -160,7 +133,7 @@ int main() {
             dev_dst_c.zero_async(stream.get());
             dev_dst_s.zero_async(stream.get());
             SEPPIA_TEST_CHECK(store->restore(first->id, dst_spans, stream.get()));
-            SEPPIA_TEST_EQ(note_count("tier_disk_pageable_h2d"), std::size_t{0});
+            SEPPIA_TEST_EQ(test::perf_note_count("tier_disk_pageable_h2d"), std::size_t{0});
             SEPPIA_TEST_EQ(store->stats().host->slots_used, 1);
             verify_dst();
 
@@ -171,7 +144,7 @@ int main() {
             dev_dst_c.zero_async(stream.get());
             dev_dst_s.zero_async(stream.get());
             SEPPIA_TEST_CHECK(store->restore(second->id, dst_spans, stream.get()));
-            SEPPIA_TEST_EQ(note_count("tier_disk_pageable_h2d"), std::size_t{0});
+            SEPPIA_TEST_EQ(test::perf_note_count("tier_disk_pageable_h2d"), std::size_t{0});
             verify_dst();
         }
 
@@ -194,7 +167,7 @@ int main() {
             dev_dst_c.zero_async(stream.get());
             dev_dst_s.zero_async(stream.get());
             SEPPIA_TEST_CHECK(store->restore(match->id, dst_spans, stream.get()));
-            SEPPIA_TEST_EQ(note_count("tier_disk_pageable_h2d"), std::size_t{0});
+            SEPPIA_TEST_EQ(test::perf_note_count("tier_disk_pageable_h2d"), std::size_t{0});
             SEPPIA_TEST_EQ(store->stats().host->slots_used, 0);
             verify_dst();
         }
@@ -238,19 +211,21 @@ int main() {
             auto store = tier::make(staged_cfg, fp, k_big_total_bytes);
             SEPPIA_TEST_CHECK(store != nullptr);
 
-            set_env_var("SEPPIA_HOST_PIN_LIMIT_MB", "6");
-            perf::state().reset();
-            const auto id =
-                store->park(tier::Entry{{99, 100, 101, 102}, {}, {}, false}, big_src, stream.get());
-            SEPPIA_TEST_CHECK(id.has_value());
-            SEPPIA_TEST_EQ(note_count("tier_disk_pageable_d2h"), std::size_t{0});
+            std::optional<uint64_t> id;
+            {
+                test::ScopedEnv pin_env("SEPPIA_HOST_PIN_LIMIT_MB", "6");
+                perf::state().reset();
+                id = store->park(tier::Entry{{99, 100, 101, 102}, {}, {}, false}, big_src,
+                                 stream.get());
+                SEPPIA_TEST_CHECK(id.has_value());
+                SEPPIA_TEST_EQ(test::perf_note_count("tier_disk_pageable_d2h"), std::size_t{0});
 
-            d_dst_c.zero_async(stream.get());
-            d_dst_s.zero_async(stream.get());
-            SEPPIA_TEST_CHECK(store->restore(*id, big_dst, stream.get()));
-            SEPPIA_TEST_EQ(note_count("tier_disk_pageable_h2d"), std::size_t{0});
-            cuda::sync_download(stream.get());
-            set_env_var("SEPPIA_HOST_PIN_LIMIT_MB", nullptr);
+                d_dst_c.zero_async(stream.get());
+                d_dst_s.zero_async(stream.get());
+                SEPPIA_TEST_CHECK(store->restore(*id, big_dst, stream.get()));
+                SEPPIA_TEST_EQ(test::perf_note_count("tier_disk_pageable_h2d"), std::size_t{0});
+                cuda::sync_download(stream.get());
+            }
 
             std::vector<std::byte> got_c(k_big_contig_bytes);
             std::vector<std::byte> got_s(k_big_strided_alloc_bytes);
@@ -266,13 +241,14 @@ int main() {
                 }
             }
 
-            set_env_var("SEPPIA_HOST_PIN_LIMIT_MB", "1");
-            perf::state().reset();
-            d_dst_c.zero_async(stream.get());
-            d_dst_s.zero_async(stream.get());
-            SEPPIA_TEST_CHECK(store->restore(*id, big_dst, stream.get()));
-            SEPPIA_TEST_EQ(note_count("tier_disk_pageable_h2d"), std::size_t{1});
-            set_env_var("SEPPIA_HOST_PIN_LIMIT_MB", nullptr);
+            {
+                test::ScopedEnv pin_env("SEPPIA_HOST_PIN_LIMIT_MB", "1");
+                perf::state().reset();
+                d_dst_c.zero_async(stream.get());
+                d_dst_s.zero_async(stream.get());
+                SEPPIA_TEST_CHECK(store->restore(*id, big_dst, stream.get()));
+                SEPPIA_TEST_EQ(test::perf_note_count("tier_disk_pageable_h2d"), std::size_t{1});
+            }
         }
 
         {
@@ -298,11 +274,9 @@ int main() {
             auto_cfg.host_mode = tier::HostMode::auto_size;
             auto store = tier::make(auto_cfg, fp, std::size_t{1} << 20);
             SEPPIA_TEST_CHECK(store == nullptr);
-            SEPPIA_TEST_EQ(note_count("tier_host_disabled"), std::size_t{1});
-            SEPPIA_TEST_CHECK(note_reason("tier_host_disabled").find("exceeds available host RAM") !=
+            SEPPIA_TEST_EQ(test::perf_note_count("tier_host_disabled"), std::size_t{1});
+            SEPPIA_TEST_CHECK(test::perf_note_reason("tier_host_disabled").find("exceeds available host RAM") !=
                               std::string::npos);
         }
-
-        fs::remove_all(dir, ec);
     });
 }

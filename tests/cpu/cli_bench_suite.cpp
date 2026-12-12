@@ -18,40 +18,18 @@ namespace {
 using namespace seppia;
 using Json = nlohmann::json;
 
-text::ChatFormat make_test_chat_format() {
-    constexpr std::string_view k_tmpl =
-        "{%- for m in messages -%}"
-        "{%- if m.role == 'system' -%}"
-        "<|message_system|><|content_text|>{{ m.content }}<|end_message|>"
-        "{%- elif m.role == 'user' -%}"
-        "<|message_user|><|content_text|>{{ m.content }}<|end_message|>"
-        "{%- elif m.role == 'assistant' -%}"
-        "<|message_model|><|content_text|>{{ m.content }}<|end_message|>"
-        "{%- endif -%}"
-        "{%- endfor -%}"
-        "{%- if add_generation_prompt -%}<|message_model|><|content_text|>{%- endif -%}";
-    return test::make_inkling2_chat_format(k_tmpl);
-}
-
-void write_text_file(const std::filesystem::path& path, std::string_view body) {
-    std::ofstream out(path, std::ios::binary);
-    SEPPIA_TEST_CHECK(static_cast<bool>(out));
-    out.write(body.data(), static_cast<std::streamsize>(body.size()));
-    SEPPIA_TEST_CHECK(static_cast<bool>(out));
-}
-
 void write_sample_suite(const std::filesystem::path& dir) {
     std::filesystem::create_directories(dir);
-    write_text_file(dir / "short.jsonl",
-                    R"JSON({"id":"s1","category":"mt_bench","prompt":"Hello 1","max_tokens":32}
+    test::write_text_file(dir / "short.jsonl",
+                          R"JSON({"id":"s1","category":"mt_bench","prompt":"Hello 1","max_tokens":32}
 {"id":"s2","category":"mt_bench","prompt":"Hello 2","max_tokens":32}
 {"id":"s3","category":"qa","prompt":"What is 2+2?","max_tokens":32}
 )JSON");
-    write_text_file(dir / "code.jsonl",
-                    R"JSON({"id":"c1","category":"code (HumanEval)","prompt":"def add(a, b):","max_tokens":48}
+    test::write_text_file(dir / "code.jsonl",
+                          R"JSON({"id":"c1","category":"code (HumanEval)","prompt":"def add(a, b):","max_tokens":48}
 )JSON");
-    write_text_file(dir / "agent.jsonl",
-                    R"JSON({"id":"a1","max_tokens":32,"messages":[{"role":"system","content":"You are helpful."},{"role":"user","content":"Check bug"},{"role":"assistant","content":"The correct answer is (B)."},{"role":"user","content":"Fix line 4"}]}
+    test::write_text_file(dir / "agent.jsonl",
+                          R"JSON({"id":"a1","max_tokens":32,"messages":[{"role":"system","content":"You are helpful."},{"role":"user","content":"Check bug"},{"role":"assistant","content":"The correct answer is (B)."},{"role":"user","content":"Fix line 4"}]}
 )JSON");
     std::string ctx(24000, 'x');
     ctx.replace(0, 5, "HEAD_");
@@ -65,7 +43,7 @@ void write_sample_suite(const std::filesystem::path& dir) {
         {"context", ctx},
         {"max_tokens", 32},
     };
-    write_text_file(dir / "long.jsonl", long_row.dump() + "\n");
+    test::write_text_file(dir / "long.jsonl", long_row.dump() + "\n");
 }
 
 void test_cache_dir_precedence() {
@@ -94,7 +72,7 @@ void test_ensure_suite_download_and_cache_hit() {
     const auto fake_fetch = [&](const std::string& url, const std::filesystem::path& dst) {
         fetched_urls.push_back(url);
         SEPPIA_TEST_CHECK(dst.filename().string().find(".part.") != std::string::npos);
-        write_text_file(dst, "{\"ok\":true}\n");
+        test::write_text_file(dst, "{\"ok\":true}\n");
     };
 
     const std::filesystem::path resolved = bench::ensure_suite(dir, mask, fake_fetch);
@@ -110,7 +88,7 @@ void test_ensure_suite_download_and_cache_hit() {
 
     test::TempDir offline_tmp("bench_offline");
     const auto fail_fetch = [&](const std::string&, const std::filesystem::path& dst) {
-        write_text_file(dst, "partial");
+        test::write_text_file(dst, "partial");
         throw std::runtime_error("network unreachable");
     };
     SEPPIA_TEST_THROWS(bench::ensure_suite(offline_tmp.path(), mask, fail_fetch), std::runtime_error);
@@ -176,7 +154,7 @@ void test_runner_with_fake_engine() {
     write_sample_suite(tmp.path());
     const bench::SuiteMask mask = bench::parse_suite("v3");
     const bench::SuiteData data = bench::load_suite(tmp.path(), mask);
-    const text::ChatFormat fmt = make_test_chat_format();
+    const text::ChatFormat fmt = test::make_inkling2_test_format();
 
     FakeConfig cfg;
     cfg.model_id = "fake-bench-model";

@@ -89,20 +89,7 @@ httplib::Client make_client(int port, int read_timeout_s = 30) {
     return cli;
 }
 
-text::ChatFormat make_inkling2_test_format() {
-    constexpr std::string_view k_tmpl =
-        "{%- for m in messages -%}"
-        "{%- if m.role == 'user' -%}"
-        "<|message_user|><|content_text|>{{ m.content }}<|end_message|>"
-        "{%- elif m.role == 'assistant' -%}"
-        "<|message_model|><|content_text|>{{ m.content }}<|end_message|>"
-        "{%- endif -%}"
-        "{%- endfor -%}"
-        "{%- if add_generation_prompt -%}"
-        "{%- if not enable_thinking -%}<|message_model|><|content_text|>{%- endif -%}"
-        "{%- endif -%}";
-    return test::make_inkling2_chat_format(k_tmpl);
-}
+text::ChatFormat make_inkling2_test_format() { return test::make_inkling2_test_format(); }
 
 void test_kernel_attr_cache_stress() {
     using kernels::KernelAttrKind;
@@ -863,21 +850,12 @@ void test_resolve_seed_stress() {
 }
 
 void test_disk_tier_concurrent_stress() {
-    const std::filesystem::path dir =
-        std::filesystem::temp_directory_path() /
-        ("seppia_conc_disk_" + std::to_string(models::resolve_seed(std::nullopt)));
-    struct DirCleanup {
-        std::filesystem::path path;
-        ~DirCleanup() noexcept {
-            std::error_code ec;
-            std::filesystem::remove_all(path, ec);
-        }
-    } cleanup{dir};
+    test::TempDir tmp("seppia_conc_disk");
 
     tier::Fingerprint fp{};
     fp.model_hash = 0x123456789ABCDEF0ULL;
     fp.kv_format = kv::Format::int8;
-    auto store = tier::disk::open(dir, 16384, fp);
+    auto store = tier::disk::open(tmp.path(), 16384, fp);
 
     constexpr int k_threads = 8;
     StartGate gate(k_threads);

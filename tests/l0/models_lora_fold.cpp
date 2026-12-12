@@ -20,21 +20,11 @@ using namespace seppia;
 using namespace seppia::test::l0;
 
 std::vector<uint16_t> rand_bf16_bits(Rng& rng, std::size_t n, double scale = 0.5) {
-    std::vector<uint16_t> out(n);
-    for (uint16_t& v : out) v = f32_to_bf16(static_cast<float>(scale * rng.normal()));
-    return out;
-}
-
-std::vector<float> rand_f32(Rng& rng, std::size_t n, double scale = 0.5) {
-    std::vector<float> out(n);
-    for (float& v : out) v = static_cast<float>(scale * rng.normal());
-    return out;
+    return to_bf16(randn(rng, n, scale));
 }
 
 std::vector<double> bits_to_f64(const std::vector<uint16_t>& v) {
-    std::vector<double> out(v.size());
-    for (std::size_t i = 0; i < v.size(); ++i) out[i] = static_cast<double>(bf16_to_f32(v[i]));
-    return out;
+    return to_f64(bf16_to_f32_vec(v));
 }
 
 void cpu_fold_lora(std::vector<double>& ref, int cols, const std::vector<uint16_t>& a,
@@ -92,7 +82,7 @@ void test_lora_ranks(Rng& rng, const GpuContext& gpu, void* scratch, std::size_t
         const int cols = 256;
         const float scale = 1.25f;
         const auto w_bf = rand_bf16_bits(rng, static_cast<std::size_t>(rows) * cols, 0.5);
-        const auto w_f32 = rand_f32(rng, static_cast<std::size_t>(rows) * cols, 0.5);
+        const auto w_f32 = randn(rng, static_cast<std::size_t>(rows) * cols, 0.5);
         const auto a = rand_bf16_bits(rng, static_cast<std::size_t>(rank) * cols, 0.25);
         const auto b = rand_bf16_bits(rng, static_cast<std::size_t>(rows) * rank, 0.25);
 
@@ -114,21 +104,11 @@ void test_lora_ranks(Rng& rng, const GpuContext& gpu, void* scratch, std::size_t
                        gpu.stream.get(), scratch, scratch_bytes);
         gpu.sync();
 
-        std::vector<uint16_t> got_bf_bits(w_bf.size());
-        CUDA_CHECK(cudaMemcpy(got_bf_bits.data(), dw_bf.get(),
-                              got_bf_bits.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
-        std::vector<float> got_bf(w_bf.size());
-        for (std::size_t i = 0; i < got_bf.size(); ++i) got_bf[i] = bf16_to_f32(got_bf_bits[i]);
-
-        std::vector<float> got_f32(w_f32.size());
-        CUDA_CHECK(cudaMemcpy(got_f32.data(), dw_f32.get(), got_f32.size() * sizeof(float),
-                              cudaMemcpyDeviceToHost));
-
         char lbl[64];
         std::snprintf(lbl, sizeof(lbl), "lora_bf16 r=%d", rank);
-        check_err(got_bf, ref_bf, 1.0 / 64.0, lbl);
+        check_err(bf16_download(dw_bf), ref_bf, 1.0 / 64.0, lbl);
         std::snprintf(lbl, sizeof(lbl), "lora_f32  r=%d", rank);
-        check_err(got_f32, ref_f32, 1.0 / 64.0, lbl);
+        check_err(dw_f32.download(), ref_f32, 1.0 / 64.0, lbl);
     }
 }
 
@@ -155,9 +135,7 @@ void test_stacking_and_row_offset(Rng& rng, const GpuContext& gpu, void* scratch
     lora::fold_bf16(dw.get(), rows, cols, factors, gpu.stream.get(), scratch, scratch_bytes);
     gpu.sync();
 
-    std::vector<uint16_t> got_bits(w_bf.size());
-    CUDA_CHECK(cudaMemcpy(got_bits.data(), dw.get(), got_bits.size() * sizeof(uint16_t),
-                          cudaMemcpyDeviceToHost));
+    const std::vector<uint16_t> got_bits = dw.download();
     for (int r = 0; r < 16; ++r) {
         for (int c = 0; c < cols; ++c) {
             const std::size_t idx = static_cast<std::size_t>(r) * cols + c;
@@ -170,9 +148,7 @@ void test_stacking_and_row_offset(Rng& rng, const GpuContext& gpu, void* scratch
             SEPPIA_TEST_EQ(got_bits[idx], w_bf[idx]);
         }
     }
-    std::vector<float> got(w_bf.size());
-    for (std::size_t i = 0; i < got.size(); ++i) got[i] = bf16_to_f32(got_bits[i]);
-    check_err(got, ref, 1.0 / 64.0, "multi_factor_row_offset");
+    check_err(bf16_to_f32_vec(got_bits), ref, 1.0 / 64.0, "multi_factor_row_offset");
 }
 
 void test_kron_and_small_strip(Rng& rng, const GpuContext& gpu) {
@@ -199,23 +175,19 @@ void test_kron_and_small_strip(Rng& rng, const GpuContext& gpu) {
     lora::fold_bf16(dw.get(), rows, cols, std::span<const lora::Factors>(&f, 1), gpu.stream.get(),
                     tiny_scratch.data(), tiny_scratch.capacity_bytes());
     gpu.sync();
-
-    std::vector<uint16_t> got_bits(w_bf.size());
-    CUDA_CHECK(cudaMemcpy(got_bits.data(), dw.get(), got_bits.size() * sizeof(uint16_t),
-                          cudaMemcpyDeviceToHost));
-    std::vector<float> got(w_bf.size());
-    for (std::size_t i = 0; i < got.size(); ++i) got[i] = bf16_to_f32(got_bits[i]);
-    check_err(got, ref, 1.0 / 64.0, "kron_swap_small_strip");
+    check_err(bf16_download(dw), ref, 1.0 / 64.0, "kron_swap_small_strip");
 }
 
 }  // namespace
 
 int main() {
-    GpuContext gpu;
-    Rng rng(0x10a455ULL);
-    cuda::Arena scratch(std::size_t{8} << 20);
-    test_lora_ranks(rng, gpu, scratch.data(), scratch.capacity_bytes());
-    test_stacking_and_row_offset(rng, gpu, scratch.data(), scratch.capacity_bytes());
-    test_kron_and_small_strip(rng, gpu);
-    return 0;
+    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    return seppia::test::run("models_lora_fold", [] {
+        GpuContext gpu;
+        Rng rng(0x10a455ULL);
+        cuda::Arena scratch(std::size_t{8} << 20);
+        test_lora_ranks(rng, gpu, scratch.data(), scratch.capacity_bytes());
+        test_stacking_and_row_offset(rng, gpu, scratch.data(), scratch.capacity_bytes());
+        test_kron_and_small_strip(rng, gpu);
+    });
 }
