@@ -1,84 +1,16 @@
 #include "engine/session.h"
 
-#include "models/inkling2/inkling2.h"
-#include "models/qwen4/qwen4.h"
-
-#include <mutex>
-
-#include "core/cuda_check.h"
 #include "core/check.h"
 #include "core/perf.h"
 #include "seppia/kv.h"
 
-#include <cuda_runtime.h>
-
 #include <algorithm>
 #include <memory>
 #include <optional>
-#include <stdexcept>
-#include <string>
 #include <utility>
 #include <vector>
 
 namespace seppia {
-
-void register_builtin_models() {
-    static std::once_flag once;
-    std::call_once(once, [] {
-        models::inkling2::register_family();
-        models::qwen4::register_family();
-    });
-}
-
-models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const gpu::Facts& facts,
-                                         bool allow_pruned_unembed, bool enable_spec) {
-    models::RuntimeConfig cfg{};
-    cfg.model_path = resolved.options.model_path;
-    cfg.vision_path = resolved.options.vision_path;
-    cfg.ple_path = resolved.options.ple_path;
-    cfg.loras = resolved.options.loras;
-    cfg.vision_disabled = resolved.options.overrides.has_vision.has_value() &&
-                          !*resolved.options.overrides.has_vision;
-    cfg.model = ModelConfig{};
-    cfg.facts = facts;
-    cfg.profile = resolved.profile;
-    cfg.policy = resolved.weight_policy;
-    cfg.max_ctx_tokens = resolved.profile.ctx.tokens;
-    cfg.cap_ctx_tokens = resolved.profile.ctx.tokens;
-    cfg.use_cuda_graphs = resolved.options.use_cuda_graphs;
-    cfg.use_pruned_unembed = allow_pruned_unembed;
-    cfg.kv_grow = resolved.options.kv_grow;
-    cfg.enable_spec = enable_spec;
-    cfg.vram_budget_bytes = resolved.vram_budget_bytes;
-    cfg.moe_host_bytes = resolved.options.moe_host_bytes;
-    return cfg;
-}
-
-std::size_t free_vram_bytes() {
-    std::size_t free_bytes = 0;
-    std::size_t total_bytes = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-    return free_bytes;
-}
-
-int fit_ctx_or_throw(const ResolvedOptions& resolved, std::size_t margin_bytes, const char* caller,
-                     const ModelConfig& model, std::optional<kv::Format> kv_override) {
-    const gpu::Profile& profile = resolved.profile;
-    if (profile.ctx.mode != gpu::CtxMode::auto_fit) return profile.ctx.tokens;
-    std::size_t free_bytes = free_vram_bytes();
-    if (resolved.options.vram_budget_bytes > 0 && resolved.free_vram_bytes >= free_bytes) {
-        const std::size_t used = resolved.free_vram_bytes - free_bytes;
-        const std::size_t left = resolved.vram_budget_bytes > used ? resolved.vram_budget_bytes - used : 0;
-        free_bytes = std::min(free_bytes, left + margin_bytes);
-    }
-    const kv::Format kv_fmt = kv_override.value_or(profile.precision.kv);
-    const int fitted = gpu::fit_ctx(free_bytes, margin_bytes, kv_fmt, profile.ctx.tokens, model);
-    if (fitted < 16) {
-        throw std::runtime_error(std::string(caller) +
-                                 ": insufficient free VRAM to fit minimum context");
-    }
-    return fitted;
-}
 
 Session::Session(models::ModelRuntime& runtime, draft::Drafter* drafter, tier::Store* store,
                  int min_park_tokens) noexcept
@@ -87,26 +19,9 @@ Session::Session(models::ModelRuntime& runtime, draft::Drafter* drafter, tier::S
       store_(store),
       min_park_tokens_(std::max(0, min_park_tokens)) {}
 
-Session::~Session() noexcept {
-    if (park_pending_) {
-        cuda::drain_teardown(park_done_event_);
-        park_pending_ = false;
-    }
-}
-
-void Session::wait_pending_park() {
-    if (!park_pending_) return;
-    park_done_event_.wait(runtime_.stream());
-    park_pending_ = false;
-}
-
 bool Session::park_checkpoint(bool warmed_prefix, uint64_t protected_id) {
     if (store_ == nullptr || !has_checkpoint_) return false;
-    if (checkpoint_parked_ && !warmed_prefix) {
-        wait_pending_park();
-        return true;
-    }
-    wait_pending_park();
+    if (checkpoint_parked_ && !warmed_prefix) return true;
     const int n = static_cast<int>(checkpoint_ids_.size());
     if (n < min_park_tokens_) return false;
 
@@ -131,54 +46,7 @@ bool Session::park_checkpoint(bool warmed_prefix, uint64_t protected_id) {
     return ok;
 }
 
-void Session::park_checkpoint_async() {
-    if (store_ == nullptr || !has_checkpoint_ || checkpoint_parked_ ||
-        !runtime_.supports_async_park()) {
-        return;
-    }
-    const int n = static_cast<int>(checkpoint_ids_.size());
-    if (n < min_park_tokens_) return;
-
-    if (!park_stream_) {
-        park_stream_ = cuda::OwnedStream::create();
-        park_ready_event_ = cuda::Event::create();
-        park_draft_ready_event_ = cuda::Event::create();
-        park_done_event_ = cuda::Event::create();
-    }
-    wait_pending_park();
-
-    const Stream main_s = runtime_.stream();
-    const Stream draft_s = runtime_.draft_stream();
-    park_ready_event_.record(main_s);
-    park_ready_event_.wait(park_stream_.get());
-    if (draft_s != main_s) {
-        park_draft_ready_event_.record(draft_s);
-        park_draft_ready_event_.wait(park_stream_.get());
-    }
-
-    tier::Entry entry;
-    entry.tokens = checkpoint_ids_;
-    entry.warmed_prefix = false;
-    entry.runtime_metadata = runtime_.checkpoint_metadata();
-    if (drafter_ != nullptr) {
-        const std::span<const int32_t> ctx = drafter_->context_tokens();
-        entry.drafter_context.assign(ctx.begin(), ctx.end());
-    }
-
-    std::vector<ConstDeviceSpan> src = runtime_.park_read_spans(n);
-    if (drafter_ != nullptr) {
-        const std::vector<ConstDeviceSpan> draft_spans = drafter_->checkpoint_read_spans();
-        src.insert(src.end(), draft_spans.begin(), draft_spans.end());
-    }
-    if (store_->park(std::move(entry), src, park_stream_.get()).has_value()) {
-        park_done_event_.record(park_stream_.get());
-        park_pending_ = true;
-        checkpoint_parked_ = true;
-    }
-}
-
 void Session::reset_all() {
-    wait_pending_park();
     runtime_.reset_state();
     if (drafter_ != nullptr) drafter_->reset(runtime_.stream());
     tokens_in_state_.clear();
@@ -256,7 +124,6 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
         const uint64_t restore_id = parked_match->id;
         const int matched = static_cast<int>(parked_meta->entry.tokens.size());
         park_checkpoint(false, restore_id);
-        wait_pending_park();
 
         std::vector<DeviceSpan> parked_dst = runtime_.park_write_spans(matched);
         if (drafter_ != nullptr) {
@@ -329,7 +196,6 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
         }
 
         auto save_checkpoint_at = [&](std::size_t ckpt_len) {
-            wait_pending_park();
             runtime_.save_device_checkpoint();
             if (drafter_ != nullptr) runtime_.save_drafter_checkpoint(*drafter_);
             checkpoint_ids_.assign(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(ckpt_len));
@@ -390,11 +256,6 @@ void Session::note_decoded(std::span<const int32_t> materialized_tokens, bool dr
 }
 
 void Session::forget_state() noexcept {
-    if (park_pending_) {
-        cuda::drain_teardown(park_done_event_);
-        park_pending_ = false;
-    }
-    cuda::drain_teardown(runtime_.stream());
     tokens_in_state_.clear();
     checkpoint_ids_.clear();
     has_checkpoint_ = false;

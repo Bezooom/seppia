@@ -154,8 +154,6 @@ class ModelRuntime {
         drafter.save_checkpoint(stream());
     }
     virtual void sync_draft_checkpoint() {}
-    virtual Stream draft_stream() const noexcept { return stream(); }
-    virtual bool supports_async_park() const noexcept { return false; }
     virtual void restore_device_checkpoint() = 0;
     virtual std::vector<int32_t> checkpoint_metadata() const { return {}; }
     virtual bool can_adopt_device_checkpoint(std::span<const int32_t> metadata,

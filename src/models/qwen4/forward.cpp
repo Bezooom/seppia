@@ -1,3 +1,4 @@
+#include "models/common/head_policy.h"
 #include "models/qwen4/internal.h"
 
 #include "core/cuda_check.h"
@@ -1837,26 +1838,25 @@ void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool deferred_commit, boo
                                             : nn::Tensor<const __nv_bfloat16>{},
                               nullptr, hc_q8_valid, false, head_taps, num_taps_, last_slot,
                               dummy_q8);
-    if (head_mode == HeadMode::pruned_argmax && state_->pruned_unembed.ready &&
-        m <= kernels::head::pruned::k_max_rows) {
+    const int req_top_k =
+        head_mode == HeadMode::pruned_argmax ? 1
+        : (head_mode == HeadMode::pruned_topk ? pruned_top_k : 0);
+    const models::HeadPath head_path = models::select_head_path({
+        .m = m,
+        .top_k = req_top_k,
+        .pruned_max_m = kernels::head::pruned::k_max_rows,
+        .pruned_max_k = kernels::head::pruned::k_max_top_k,
+        .has_pruned = state_->pruned_unembed.ready,
+        .has_s8tc_q6k = req_top_k > 0 &&
+                        kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, m, req_top_k),
+    });
+    if (head_path == models::HeadPath::pruned_argmax) {
         if (!c.is_measuring()) {
             kernels::head::pruned::argmax(
                 final_h.data, m, state_->pruned_unembed.weights, state_->pruned_unembed.index,
                 state_->dev_argmax, state_->pruned_unembed.ws, c.stream, nullptr, 0.0f);
         }
-    } else if (head_mode == HeadMode::pruned_argmax &&
-               kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, m, 1)) {
-        auto sc = c.scope();
-        auto ws = c.alloc_ws(kernels::dense::s8tc_q6k_topk_scratch_bytes(
-            m, weights_->lm_head.cols, model_.vocab_size, 1));
-        if (!c.is_measuring()) {
-            kernels::dense::s8tc_q6k_topk(final_h.data, m, weights_->lm_head, model_.vocab_size, 1,
-                                          state_->dev_argmax, nullptr, ws.data, ws.bytes,
-                                          cfg_.facts, cfg_.profile.precision.paths, c.stream);
-        }
-    } else if (head_mode == HeadMode::pruned_topk && state_->pruned_unembed.ready &&
-               m <= kernels::head::pruned::k_max_rows && pruned_top_k >= 1 &&
-               pruned_top_k <= kernels::head::pruned::k_max_top_k) {
+    } else if (head_path == models::HeadPath::pruned_topk) {
         if (!c.is_measuring()) {
             kernels::head::pruned::topk(final_h.data, m, pruned_top_k,
                                         state_->pruned_unembed.weights,
@@ -1864,16 +1864,17 @@ void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool deferred_commit, boo
                                         state_->dev_topk_vals, state_->pruned_unembed.ws, c.stream,
                                         nullptr, false);
         }
-    } else if (head_mode == HeadMode::pruned_topk &&
-               kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, m, pruned_top_k)) {
+    } else if (head_path == models::HeadPath::s8tc_q6k_topk) {
         auto sc = c.scope();
         auto ws = c.alloc_ws(kernels::dense::s8tc_q6k_topk_scratch_bytes(
-            m, weights_->lm_head.cols, model_.vocab_size, pruned_top_k));
+            m, weights_->lm_head.cols, model_.vocab_size, req_top_k));
         if (!c.is_measuring()) {
-            kernels::dense::s8tc_q6k_topk(final_h.data, m, weights_->lm_head, model_.vocab_size,
-                                          pruned_top_k, state_->dev_topk_ids, state_->dev_topk_vals,
-                                          ws.data, ws.bytes, cfg_.facts,
-                                          cfg_.profile.precision.paths, c.stream);
+            const bool is_argmax = (req_top_k == 1);
+            kernels::dense::s8tc_q6k_topk(
+                final_h.data, m, weights_->lm_head, model_.vocab_size, req_top_k,
+                is_argmax ? state_->dev_argmax : state_->dev_topk_ids,
+                is_argmax ? nullptr : state_->dev_topk_vals, ws.data, ws.bytes, cfg_.facts,
+                cfg_.profile.precision.paths, c.stream);
         }
     } else {
         make_lm_head().forward(c, final_h, {state_->dev_logits, m, model_.vocab_size});

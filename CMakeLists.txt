@@ -237,6 +237,7 @@ seppia_static_library(seppia_engine_host
   src/engine/fake.cpp
   src/engine/options.cpp
   src/engine/scheduler.cpp
+  src/engine/session.cpp
 )
 seppia_link(seppia_engine_host PUBLIC
   seppia_core_host
@@ -474,7 +475,6 @@ if(SEPPIA_ENABLE_CUDA)
 
   seppia_static_library(seppia_engine_cuda
     src/engine/live.cpp
-    src/engine/session.cpp
     src/engine/validate.cpp
   )
   seppia_link(seppia_engine_cuda PUBLIC
@@ -583,6 +583,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu cli_sampling_defaults tests/cpu/cli_sampling_defaults.cpp seppia_core_host nlohmann_json::nlohmann_json)
   target_sources(test_cli_sampling_defaults PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/sampling_defaults.cpp")
   seppia_add_test(cpu engine_scheduler tests/cpu/engine_scheduler.cpp seppia_engine_host)
+  seppia_add_test(cpu engine_session tests/cpu/engine_session.cpp seppia_engine_host)
   seppia_add_test(cpu serve_stats_http tests/cpu/serve_stats_http.cpp seppia_serve httplib::httplib nlohmann_json::nlohmann_json)
   seppia_add_test(cpu serve_openai_spec tests/cpu/serve_openai_spec.cpp seppia_serve seppia_models_common_host httplib::httplib nlohmann_json::nlohmann_json)
   seppia_add_test(cpu concurrency tests/cpu/concurrency.cpp seppia_serve seppia_tier_host seppia_models_common_host seppia_model_inkling2_host seppia_model_qwen4_host httplib::httplib nlohmann_json::nlohmann_json)

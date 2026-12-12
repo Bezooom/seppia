@@ -6,12 +6,15 @@
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/perf.h"
+#include "core/stream.h"
 #include "engine/session.h"
 #include "engine/options.h"
 #include "image/image.h"
 #include "models/common/dflash2.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
+#include "models/inkling2/inkling2.h"
+#include "models/qwen4/qwen4.h"
 
 #include <cuda_runtime.h>
 
@@ -31,6 +34,65 @@
 #include <vector>
 
 namespace seppia {
+
+void register_builtin_models() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        models::inkling2::register_family();
+        models::qwen4::register_family();
+    });
+}
+
+models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const gpu::Facts& facts,
+                                          bool allow_pruned_unembed, bool enable_spec) {
+    models::RuntimeConfig cfg{};
+    cfg.model_path = resolved.options.model_path;
+    cfg.vision_path = resolved.options.vision_path;
+    cfg.ple_path = resolved.options.ple_path;
+    cfg.loras = resolved.options.loras;
+    cfg.vision_disabled = resolved.options.overrides.has_vision.has_value() &&
+                          !*resolved.options.overrides.has_vision;
+    cfg.model = ModelConfig{};
+    cfg.facts = facts;
+    cfg.profile = resolved.profile;
+    cfg.policy = resolved.weight_policy;
+    cfg.max_ctx_tokens = resolved.profile.ctx.tokens;
+    cfg.cap_ctx_tokens = resolved.profile.ctx.tokens;
+    cfg.use_cuda_graphs = resolved.options.use_cuda_graphs;
+    cfg.use_pruned_unembed = allow_pruned_unembed;
+    cfg.kv_grow = resolved.options.kv_grow;
+    cfg.enable_spec = enable_spec;
+    cfg.vram_budget_bytes = resolved.vram_budget_bytes;
+    cfg.moe_host_bytes = resolved.options.moe_host_bytes;
+    return cfg;
+}
+
+std::size_t free_vram_bytes() {
+    std::size_t free_bytes = 0;
+    std::size_t total_bytes = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+    return free_bytes;
+}
+
+int fit_ctx_or_throw(const ResolvedOptions& resolved, std::size_t margin_bytes, const char* caller,
+                     const ModelConfig& model, std::optional<kv::Format> kv_override) {
+    const gpu::Profile& profile = resolved.profile;
+    if (profile.ctx.mode != gpu::CtxMode::auto_fit) return profile.ctx.tokens;
+    std::size_t free_bytes = free_vram_bytes();
+    if (resolved.options.vram_budget_bytes > 0 && resolved.free_vram_bytes >= free_bytes) {
+        const std::size_t used = resolved.free_vram_bytes - free_bytes;
+        const std::size_t left = resolved.vram_budget_bytes > used ? resolved.vram_budget_bytes - used : 0;
+        free_bytes = std::min(free_bytes, left + margin_bytes);
+    }
+    const kv::Format kv_fmt = kv_override.value_or(profile.precision.kv);
+    const int fitted = gpu::fit_ctx(free_bytes, margin_bytes, kv_fmt, profile.ctx.tokens, model);
+    if (fitted < 16) {
+        throw std::runtime_error(std::string(caller) +
+                                 ": insufficient free VRAM to fit minimum context");
+    }
+    return fitted;
+}
+
 namespace {
 
 constexpr std::size_t k_auto_fit_margin_bytes = std::size_t{320} << 20;
@@ -329,6 +391,7 @@ class LiveEngine final : public Engine {
                 stats.prefill_s = seconds_since(t_req);
                 stats.ttft_s = stats.prefill_s;
                 stats.finish = FinishReason::cancelled;
+                cuda::drain_teardown(runtime_->stream());
                 session_->forget_state();
                 finalize_request_metrics(stats);
                 return stats;
@@ -357,11 +420,7 @@ class LiveEngine final : public Engine {
                     saw_first = true;
                 }
                 generated.insert(generated.end(), chunk.begin(), chunk.end());
-                const bool keep_going = on_tokens ? on_tokens(chunk) : true;
-                if (is_first && keep_going && budget > 1) {
-                    session_->park_checkpoint_async();
-                }
-                return keep_going;
+                return on_tokens ? on_tokens(chunk) : true;
             };
 
             const models::SpecStats dec =
@@ -394,6 +453,7 @@ class LiveEngine final : public Engine {
             finalize_request_metrics(stats);
             return stats;
         } catch (...) {
+            cuda::drain_teardown(runtime_->stream());
             session_->forget_state();
             refresh_vram_cache();
             throw;
@@ -426,6 +486,7 @@ class LiveEngine final : public Engine {
             refresh_vram_cache();
             return out;
         } catch (...) {
+            cuda::drain_teardown(runtime_->stream());
             session_->forget_state();
             refresh_vram_cache();
             throw;

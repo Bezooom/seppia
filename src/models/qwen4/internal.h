@@ -434,11 +434,6 @@ class Qwen4Runtime final : public ModelRuntime {
     void save_device_checkpoint() override;
     void save_drafter_checkpoint(draft::Drafter& drafter) override;
     void sync_draft_checkpoint() override { sync_pending_draft_prompt(); }
-    Stream draft_stream() const noexcept override {
-        return (state_->prefill_draft_pending && state_->aux_stream) ? state_->aux_stream.get()
-                                                                     : stream_.get();
-    }
-    bool supports_async_park() const noexcept override { return !kv::is_sealed(state_->kv_fmt); }
     void restore_device_checkpoint() override;
     std::vector<int32_t> checkpoint_metadata() const override;
     bool can_adopt_device_checkpoint(std::span<const int32_t> metadata,

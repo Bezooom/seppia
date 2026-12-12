@@ -315,6 +315,149 @@ def extract_kernel_name(arg0: str) -> str:
     return s.rsplit("::", 1)[-1].strip()
 
 
+LAMBDA_CONSTEXPR_RE = re.compile(
+    r"\bconstexpr\s+(?:[A-Za-z_][\w:<>]*\s+)+(?:const\s+)?([A-Za-z_]\w*)\s*="
+)
+LAMBDA_PRECEDE_OK = frozenset("(,={;:?&|!+-*/^~<>")
+LAMBDA_PRECEDE_KW = frozenset({"return", "co_return", "else", "do", "case", "throw"})
+
+
+def _prev_token_allows_lambda(s: str, pos: int) -> bool:
+    i = pos - 1
+    while i >= 0 and s[i].isspace():
+        i -= 1
+    if i < 0:
+        return True
+    ch = s[i]
+    if ch in LAMBDA_PRECEDE_OK:
+        return True
+    if ch.isalnum() or ch == "_":
+        j = i
+        while j >= 0 and (s[j].isalnum() or s[j] == "_"):
+            j -= 1
+        return s[j + 1 : i + 1] in LAMBDA_PRECEDE_KW
+    return False
+
+
+def _parse_lambdas(masked: str) -> list[tuple[int, int, int, bool]]:
+    """Return (cap_start, body_start, body_end, is_generic) for every lambda in masked C++/CUDA."""
+    out: list[tuple[int, int, int, bool]] = []
+    n = len(masked)
+    i = 0
+    while i < n:
+        if masked[i] != "[" or not _prev_token_allows_lambda(masked, i):
+            i += 1
+            continue
+        cap_start = i
+        cap_end = _skip_balanced(masked, i, "[", "]")
+        if cap_end <= cap_start + 1 or cap_end > n:
+            i += 1
+            continue
+        # Reject C++ attributes [[...]]
+        if cap_start + 1 < n and masked[cap_start + 1] == "[":
+            i = cap_end
+            continue
+        j = cap_end
+        while j < n and masked[j].isspace():
+            j += 1
+        is_generic = False
+        if j < n and masked[j] == "<":
+            is_generic = True
+            j = _skip_balanced(masked, j, "<", ">")
+            while j < n and masked[j].isspace():
+                j += 1
+        if j < n and masked[j] == "(":
+            p_end = _skip_balanced(masked, j, "(", ")")
+            params = masked[j + 1 : max(j + 1, p_end - 1)]
+            if re.search(r"\bauto\b", params):
+                is_generic = True
+            j = p_end
+        while j < n and masked[j] not in "{;":
+            if masked[j] == "(":
+                j = _skip_balanced(masked, j, "(", ")")
+                continue
+            if masked[j] == "-" and j + 1 < n and masked[j + 1] == ">":
+                j += 2
+                continue
+            if masked[j] in "[]})":
+                break
+            j += 1
+        if j < n and masked[j] == "{":
+            body_end = _skip_balanced(masked, j, "{", "}")
+            out.append((cap_start, j, body_end, is_generic))
+        i = cap_end
+    return out
+
+
+def find_msvc_nested_lambda_captures(
+    rel: str,
+    masked: str,
+    raw_lines: list[str],
+    device_ranges: list[tuple[int, int]] | None = None,
+) -> list[Finding]:
+    """Detect host-side nested lambdas inside generic lambdas referencing outer constexpr locals (MSVC C3495)."""
+    lambdas = _parse_lambdas(masked)
+    if len(lambdas) < 2:
+        return []
+    dev_spans = device_ranges or []
+
+    def in_device_body(line_no: int) -> bool:
+        return any(lo <= line_no <= hi for lo, hi in dev_spans)
+
+    findings: list[Finding] = []
+    for idx_out, (o_cap, o_start, o_end, o_generic) in enumerate(lambdas):
+        if not o_generic:
+            continue
+        o_ln = masked.count("\n", 0, o_cap) + 1
+        if in_device_body(o_ln):
+            continue
+        children = [
+            (i_cap, i_start, i_end)
+            for idx_in, (i_cap, i_start, i_end, _) in enumerate(lambdas)
+            if idx_in != idx_out and o_start < i_cap and i_end <= o_end
+        ]
+        if not children:
+            continue
+        # Extract constexpr locals declared in the outer lambda outside any child lambda
+        outer_chars = list(masked[o_start:o_end])
+        for i_cap, _, i_end in children:
+            for k in range(max(0, i_cap - o_start), min(len(outer_chars), i_end - o_start)):
+                if outer_chars[k] != "\n":
+                    outer_chars[k] = " "
+        outer_own = "".join(outer_chars)
+        outer_consts = [
+            m.group(1)
+            for m in LAMBDA_CONSTEXPR_RE.finditer(outer_own)
+            if not m.group(1).startswith("__")
+        ]
+        if not outer_consts:
+            continue
+        for i_cap, i_start, i_end in children:
+            inner_body = masked[i_start:i_end]
+            inner_redeclared = {m.group(1) for m in LAMBDA_CONSTEXPR_RE.finditer(inner_body)}
+            cap_ln = masked.count("\n", 0, i_cap) + 1
+            for cname in outer_consts:
+                if cname in inner_redeclared:
+                    continue
+                hit = re.search(rf"\b{re.escape(cname)}\b", inner_body)
+                if not hit:
+                    continue
+                hit_ln = masked.count("\n", 0, i_start + hit.start()) + 1
+                if is_allowed(raw_lines, hit_ln - 1) or is_allowed(raw_lines, cap_ln - 1):
+                    continue
+                findings.append(
+                    Finding(
+                        rel,
+                        hit_ln,
+                        "msvc-nested-lambda-capture",
+                        f"nested lambda references outer generic lambda constexpr '{cname}' "
+                        "(MSVC C3495 in nvcc host code); re-declare constexpr inside inner lambda "
+                        "or use a function pointer",
+                    )
+                )
+    return findings
+
+
 def resolve_pdl_waits(
     funcs_by_file: dict[str, list[CudaFunc]],
 ) -> tuple[dict[tuple[str, str], bool], dict[str, bool]]:
@@ -519,6 +662,13 @@ def scan_tree(root: Path = ROOT) -> tuple[list[Finding], dict[str, int]]:
 
         dev_spans = [(fn.start_line, fn.end_line) for fn in funcs_by_file.get(rel, ())]
         findings.extend(scan_file(path, root=root, device_ranges=dev_spans, lines=raw_lines_by_file.get(rel)))
+
+        if rel in masked_by_file:
+            findings.extend(
+                find_msvc_nested_lambda_captures(
+                    rel, masked_by_file[rel], raw_lines_by_file[rel], device_ranges=dev_spans
+                )
+            )
 
         if (
             rel in masked_by_file
