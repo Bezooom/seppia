@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <limits>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -53,12 +54,28 @@ inline void dispatch_m_step(int m, const char* msg, Fn&& fn) {
     }
 }
 
+template <class Fn, class... Cs>
+inline void bool_pack_step(Fn&& fn, std::tuple<Cs...>) {
+    fn(Cs{}...);
+}
+
+template <class Fn, class... Cs, class... Rest>
+inline void bool_pack_step(Fn&& fn, std::tuple<Cs...>, bool b, Rest... rest) {
+    if (b) bool_pack_step(fn, std::tuple<Cs..., std::true_type>{}, rest...);
+    else bool_pack_step(fn, std::tuple<Cs..., std::false_type>{}, rest...);
+}
+
 }  // namespace detail
 
 template <class Fn>
 inline void dispatch_bool(bool flag, Fn&& fn) {
     if (flag) fn(std::true_type{});
     else fn(std::false_type{});
+}
+
+template <class Fn, class... Bools>
+inline void for_bools(Fn&& fn, Bools... bs) {
+    detail::bool_pack_step(std::forward<Fn>(fn), std::tuple<>{}, static_cast<bool>(bs)...);
 }
 
 template <int k_min = 1, int k_max = 8, class Fn>

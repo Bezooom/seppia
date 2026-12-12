@@ -203,22 +203,23 @@ void s8tc_dequant_fp8_rows(const weights::Dense& w, void* out_fp8, float* out_sc
                            Stream stream);
 
 void s8tc_gemv_q8(const weights::Dense& w, int m, const int32_t* q8_qs, const float2* q8_ds,
-                  void* out_bf16, float* out_f32, int sms, bool use_l2, Stream stream,
+                  void* out_bf16, float* out_f32, int sms, bool use_pdl, bool use_l2, Stream stream,
                   float* split_partial = nullptr, uint32_t* split_done = nullptr);
 
 void s8tc_gated_mix_q8(const weights::Dense& w, int m, const int32_t* q8_qs, const float2* q8_ds,
-                       const __nv_bfloat16* xn, uint16_t* out_bf16, int32_t* q8_qs_out,
-                       float2* q8_ds_out, const GatedMixSpec& spec, int sms, bool use_l2,
-                       Stream stream);
+                       const __nv_bfloat16* xn, float* split_partial, uint32_t* split_done,
+                       uint16_t* out_bf16, int32_t* q8_qs_out, float2* q8_ds_out,
+                       const GatedMixSpec& spec, int sms, bool use_pdl, bool use_l2, Stream stream);
 
 void s8tc_silu_q8_fused(const weights::Dense& w, int m, const int32_t* q8_qs, const float2* q8_ds,
                         float* split_partial, uint32_t* split_done, uint16_t* silu_bf16_out,
                         float* tail_out, int32_t* q8_qs_out, float2* q8_ds_out,
-                        const SiluQ8Spec& spec, int sms, bool use_l2, Stream stream);
+                        const SiluQ8Spec& spec, int sms, bool use_pdl, bool use_l2, Stream stream);
 
 void s8tc_swiglu_q8(const weights::Dense& w_gate, const weights::Dense& w_up, int m,
                     const int32_t* q8_qs, const float2* q8_ds, float* split_partial,
                     uint32_t* split_done, uint16_t* out_bf16, int32_t* q8_qs_out,
-                    float2* q8_ds_out, bool emit_q8, int sms, bool use_l2, Stream stream);
+                    float2* q8_ds_out, bool emit_q8, int sms, bool use_pdl, bool use_l2,
+                    Stream stream);
 
 }  // namespace seppia::kernels::dense::detail

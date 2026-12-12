@@ -239,10 +239,4 @@ bool rms_norm_gated_sigmoid_strided_q8(const __nv_bfloat16* x, const __nv_bfloat
                                        int v_heads, int head_dim, float eps, __nv_bfloat16* out,
                                        int32_t* q8_qs, float* q8_ds, cudaStream_t stream);
 
-namespace detail {
-
-[[nodiscard]] bool device_pdl_enabled();
-
-}  // namespace detail
-
 }  // namespace seppia::kernels::gdn

@@ -2037,6 +2037,21 @@ bool test_s8tc_16x32(const GpuContext& ctx, Rng& rng) {
             ok &= check_dp4a_parity("s8tc silu_q8 silu", bf16_download(silu_s8), sr_d);
             ok &= check_dp4a_parity("s8tc silu_q8 tail", tail_s8.download(), tr_d);
             ok &= check_dp4a_parity("s8tc gated_mix", bf16_download(mix_s8), mr_d);
+
+            if (m == 1) {
+                for (int test_sms : {82, 128, 188}) {
+                    gpu::Facts f_sms = ctx.facts;
+                    f_sms.sms = test_sms;
+                    dense::gemv_silu_q8(dxn.get(), m, cols, w_dn, sspec, false, silu_s8.get(),
+                                        tail_s8.get(), f_sms, ctx.paths, ctx.stream.get());
+                    dense::gemv_gated_mix(silu_s8.get(), dxn.get(), m, 256, w_up, mspec, true,
+                                          mix_s8.get(), f_sms, ctx.paths, ctx.stream.get());
+                    ctx.sync();
+                    ok &= check_dp4a_parity("s8tc silu_q8 sms", bf16_download(silu_s8), sr_d);
+                    ok &= check_dp4a_parity("s8tc silu_q8 tail sms", tail_s8.download(), tr_d);
+                    ok &= check_dp4a_parity("s8tc gated_mix split_s", bf16_download(mix_s8), mr_d);
+                }
+            }
         }
 
         {

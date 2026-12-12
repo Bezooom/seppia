@@ -132,6 +132,22 @@ bool can_prefill_int8_sm86(const weights::Dense& w, int m) noexcept {
     return m >= 256 && w.rows >= 512 && w.cols >= 2048 && can_prefill_quant_dense(w, m);
 }
 
+kernels::gdn::Shape make_gdn_shape(const ModelConfig& model, std::size_t num_gdn_layers,
+                                   std::size_t l2_bytes, kernels::gdn::HeadMap head_map) noexcept {
+    kernels::gdn::Shape shape{
+        .k_heads = model.gdn_k_heads > 0 ? model.gdn_k_heads : k_gdn_k_heads,
+        .v_heads = model.gdn_v_heads > 0 ? model.gdn_v_heads : k_gdn_v_heads,
+        .head_dim = model.gdn_head_dim > 0 ? model.gdn_head_dim : k_gdn_head_dim,
+        .conv_k = model.gdn_conv_k > 0 ? model.gdn_conv_k : k_gdn_conv_k,
+        .rms_eps = model.rms_norm_eps,
+        .head_map = head_map,
+    };
+    const std::size_t total_gdn_state_bytes =
+        num_gdn_layers * (shape.recurrent_state_elems() + shape.conv_state_elems()) * sizeof(float);
+    shape.persist_state_l2 = l2_bytes > 0 && total_gdn_state_bytes * 10u <= l2_bytes * 9u;
+    return shape;
+}
+
 static_assert(draft::k_suffix_wide_max_tokens + 1 < kv::k_seal_distance_tokens);
 
 }  // namespace
@@ -806,19 +822,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
                                                       const DeferredStash* deferred) const {
     const int tokens = x.rows;
     const int hidden = model_.hidden;
-    kernels::gdn::Shape shape{
-        .k_heads = model_.gdn_k_heads > 0 ? model_.gdn_k_heads : k_gdn_k_heads,
-        .v_heads = model_.gdn_v_heads > 0 ? model_.gdn_v_heads : k_gdn_v_heads,
-        .head_dim = model_.gdn_head_dim > 0 ? model_.gdn_head_dim : k_gdn_head_dim,
-        .conv_k = model_.gdn_conv_k > 0 ? model_.gdn_conv_k : k_gdn_conv_k,
-        .rms_eps = model_.rms_norm_eps,
-        .head_map = lw.gdn.head_map,
-    };
-    const std::size_t total_gdn_state_bytes =
-        state_->gdn_rec.size() * (shape.recurrent_state_elems() + shape.conv_state_elems()) *
-        sizeof(float);
-    shape.persist_state_l2 =
-        cfg_.facts.l2_bytes > 0 && total_gdn_state_bytes * 10u <= cfg_.facts.l2_bytes * 9u;
+    const kernels::gdn::Shape shape =
+        make_gdn_shape(model_, state_->gdn_rec.size(), cfg_.facts.l2_bytes, lw.gdn.head_map);
     const int qkv_dim = shape.qkv_dim();
     const int val_dim = shape.value_dim();
     const int key_dim = shape.key_dim();
@@ -2028,14 +2033,8 @@ void Qwen4Runtime::commit_decode_deferred(int linear_count,
                 break;
             }
         }
-        const kernels::gdn::Shape shape{
-            .k_heads = model_.gdn_k_heads > 0 ? model_.gdn_k_heads : k_gdn_k_heads,
-            .v_heads = model_.gdn_v_heads > 0 ? model_.gdn_v_heads : k_gdn_v_heads,
-            .head_dim = model_.gdn_head_dim > 0 ? model_.gdn_head_dim : k_gdn_head_dim,
-            .conv_k = model_.gdn_conv_k > 0 ? model_.gdn_conv_k : k_gdn_conv_k,
-            .rms_eps = model_.rms_norm_eps,
-            .head_map = hm,
-        };
+        const kernels::gdn::Shape shape =
+            make_gdn_shape(model_, state_->gdn_rec.size(), cfg_.facts.l2_bytes, hm);
         kernels::gdn::commit_all_layers(shape, state_->dev_gdn_commit_descs, state_->num_gdn,
                                         commit_dev, linear_count, s);
     }
@@ -2117,14 +2116,8 @@ void Qwen4Runtime::commit_wide_deferred(const WideDeferredStash& ws, int keep_to
             state_->dev_wide_commit_descs, state_->host_wide_commit_descs_pinned,
             static_cast<std::size_t>(state_->num_gdn) * sizeof(kernels::gdn::CommitLayerDesc),
             cudaMemcpyHostToDevice, stream_.get()));
-        const kernels::gdn::Shape shape{
-            .k_heads = k_heads,
-            .v_heads = v_heads,
-            .head_dim = head_dim,
-            .conv_k = model_.gdn_conv_k > 0 ? model_.gdn_conv_k : k_gdn_conv_k,
-            .rms_eps = model_.rms_norm_eps,
-            .head_map = hm,
-        };
+        const kernels::gdn::Shape shape =
+            make_gdn_shape(model_, state_->gdn_rec.size(), cfg_.facts.l2_bytes, hm);
         kernels::gdn::commit_all_layers(shape, state_->dev_wide_commit_descs, state_->num_gdn,
                                         nullptr, keep_tokens, stream_.get());
     }

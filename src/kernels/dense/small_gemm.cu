@@ -173,9 +173,10 @@ void small_gemm_bf16(const void* x_bf16, int m, int cols, const weights::Dense& 
                        std::size_t{256});
     const auto* qs = reinterpret_cast<const int32_t*>(ws);
     const auto* ds = reinterpret_cast<const float2*>(static_cast<const std::byte*>(ws) + qs_bytes);
+    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
-    detail::s8tc_gemv_q8(w, m, qs, ds, static_cast<uint16_t*>(out_bf16), nullptr, facts.sms, use_l2,
-                         stream);
+    detail::s8tc_gemv_q8(w, m, qs, ds, static_cast<uint16_t*>(out_bf16), nullptr, facts.sms,
+                         use_pdl, use_l2, stream);
 }
 
 bool supports_small_gemm_hc_mix(const weights::Dense& down_w, const weights::Dense& up_w, int m,
@@ -255,8 +256,10 @@ void small_gemm_hc_mix(const void* xn_bf16, int m, int hc_dim, const weights::De
     }
     CUDA_CHECK(cudaGetLastError());
 
+    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
-    detail::s8tc_gemv_q8(down_w, m, in_qs, in_ds, nullptr, part, facts.sms, use_l2, stream);
+    detail::s8tc_gemv_q8(down_w, m, in_qs, in_ds, nullptr, part, facts.sms, use_pdl, use_l2,
+                         stream);
 
     const dim3 rgrid(static_cast<unsigned>(m), static_cast<unsigned>((silu_rows + 255) / 256));
     small_gemm_silu_q8_emit_kernel<<<rgrid, 256, 0, stream>>>(
@@ -271,8 +274,9 @@ void small_gemm_hc_mix(const void* xn_bf16, int m, int hc_dim, const weights::De
     mix_spec.tap_out = tap_out;
     mix_spec.tap_row_elems = tap_row_elems;
     mix_spec.tap_col_offset = tap_col_offset;
-    detail::s8tc_gated_mix_q8(up_w, m, lo_qs, lo_ds, xn_ptr, static_cast<uint16_t*>(out_bf16),
-                              nullptr, nullptr, mix_spec, facts.sms, use_l2, stream);
+    detail::s8tc_gated_mix_q8(up_w, m, lo_qs, lo_ds, xn_ptr, nullptr, nullptr,
+                              static_cast<uint16_t*>(out_bf16), nullptr, nullptr, mix_spec,
+                              facts.sms, use_pdl, use_l2, stream);
 }
 
 bool supports_bf16_row1_dot(const weights::Dense& w) noexcept {

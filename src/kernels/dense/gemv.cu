@@ -3678,10 +3678,11 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
                      "dense::gemv: invalid s8tc_16x32 descriptor");
         prepare_q8_1(x_bf16, m, k, q8_1_needs_sum(w.format), stream, 0);
         const Q8ScratchDev q8 = slot_of(q8_scratch_for_current_device(), 0);
+        const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
         const bool use_l2 =
             (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
-        detail::s8tc_gemv_q8(w, m, q8.qs, q8.ds, out_bf16, out_f32, facts.sms, use_l2, stream,
-                             q8.split_partial, q8.split_done);
+        detail::s8tc_gemv_q8(w, m, q8.qs, q8.ds, out_bf16, out_f32, facts.sms, use_pdl, use_l2,
+                             stream, q8.split_partial, q8.split_done);
         return;
     }
     auto make = [&](auto mc) {
@@ -3786,8 +3787,8 @@ void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dens
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
     if (w.layout == weights::DenseLayout::s8tc_16x32) {
-        detail::s8tc_gemv_q8(w, m, q8.qs, q8.ds, out_bf16, nullptr, facts.sms, use_l2, stream,
-                             q8.split_partial, q8.split_done);
+        detail::s8tc_gemv_q8(w, m, q8.qs, q8.ds, out_bf16, nullptr, facts.sms, use_pdl, use_l2,
+                             stream, q8.split_partial, q8.split_done);
         return;
     }
     dispatch_m(m, "dense::gemv_bf16_prepared: m must be in 1..8", [&](auto mc) {
@@ -3818,13 +3819,14 @@ void gemv_silu_q8(const void* x_bf16, int m, int cols, const weights::Dense& w,
     const Q8ScratchDev base_q8 = q8_scratch_for_current_device();
     const Q8ScratchDev q8_in = slot_of(base_q8, spec.q8_in_slot);
     const Q8ScratchDev q8_out = slot_of(base_q8, spec.q8_out_slot);
+    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
     auto* out_u16 = static_cast<uint16_t*>(silu_bf16_out);
     if (w.layout == weights::DenseLayout::s8tc_16x32 && s8tc_supports_format(w.format) &&
         w.row_map == nullptr) {
         detail::s8tc_silu_q8_fused(w, m, q8_in.qs, q8_in.ds, q8_in.split_partial, q8_in.split_done,
-                                   out_u16, tail_out, q8_out.qs, q8_out.ds, spec, facts.sms, use_l2,
-                                   stream);
+                                   out_u16, tail_out, q8_out.qs, q8_out.ds, spec, facts.sms,
+                                   use_pdl, use_l2, stream);
         return;
     }
     dispatch_m(m, "dense::gemv_silu_q8: m must be in 1..8", [&](auto mc) {
@@ -3867,12 +3869,14 @@ void gemv_gated_mix(const void* x_bf16, const void* xn_bf16, int m, int cols,
     const Q8ScratchDev base_q8 = q8_scratch_for_current_device();
     const Q8ScratchDev q8_in = slot_of(base_q8, spec.q8_in_slot);
     const Q8ScratchDev q8_out = slot_of(base_q8, spec.q8_out_slot);
+    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
     auto* out_u16 = static_cast<uint16_t*>(out_bf16);
     const auto* xn = static_cast<const __nv_bfloat16*>(xn_bf16);
     if (w.layout == weights::DenseLayout::s8tc_16x32 && spec.groups == 4) {
-        detail::s8tc_gated_mix_q8(w, m, q8_in.qs, q8_in.ds, xn, out_u16, q8_out.qs, q8_out.ds, spec,
-                                  facts.sms, use_l2, stream);
+        detail::s8tc_gated_mix_q8(w, m, q8_in.qs, q8_in.ds, xn, q8_in.split_partial,
+                                  q8_in.split_done, out_u16, q8_out.qs, q8_out.ds, spec, facts.sms,
+                                  use_pdl, use_l2, stream);
         return;
     }
     dispatch_m(m, "dense::gemv_gated_mix: m must be in 1..8", [&](auto mc) {
@@ -3928,6 +3932,7 @@ bool gemv_swiglu_bf16_prepared(const void* x_bf16, int m, int cols, const weight
     validate_weight(w_up, cols, false);
     const Q8ScratchDev base_q8 = q8_scratch_for_current_device();
     const Q8ScratchDev q8_in = slot_of(base_q8, q8_in_slot);
+    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
     auto* out_u16 = static_cast<uint16_t*>(out_bf16);
     if (w_gate.layout == weights::DenseLayout::s8tc_16x32 &&
@@ -3939,7 +3944,7 @@ bool gemv_swiglu_bf16_prepared(const void* x_bf16, int m, int cols, const weight
         const Q8ScratchDev q8_out = emit ? slot_of(base_q8, q8_out_slot) : Q8ScratchDev{};
         detail::s8tc_swiglu_q8(w_gate, w_up, m, q8_in.qs, q8_in.ds, q8_in.split_partial,
                                q8_in.split_done, out_u16, q8_out.qs, q8_out.ds, emit, facts.sms,
-                               use_l2, stream);
+                               use_pdl, use_l2, stream);
         return emit;
     }
     if (q8_out_slot >= 0 && can_gemv_swiglu_q8(w_gate, w_up, m)) {
@@ -3952,7 +3957,6 @@ bool gemv_swiglu_bf16_prepared(const void* x_bf16, int m, int cols, const weight
         return true;
     }
     SEPPIA_CHECK(out_bf16 != nullptr, "dense::gemv_swiglu_bf16_prepared: null output");
-    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const int nchunks = cols >> 8;
     const int target = (facts.sms > 0 ? facts.sms : 82) * 4;
     dispatch_m(m, "dense::gemv_swiglu_bf16_prepared: m must be in 1..8", [&](auto mc) {

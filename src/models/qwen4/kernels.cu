@@ -7,7 +7,6 @@
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/quant_blocks.cuh"
-#include "kernels/gdn/gdn.h"
 
 #include <cuda_fp16.h>
 
@@ -20,37 +19,14 @@ namespace {
 
 constexpr int k_threads = 256;
 
-inline bool q4_pdl_on() {
-    return seppia::kernels::gdn::detail::device_pdl_enabled();
-}
-
-__device__ __forceinline__ float ld_dep_f32(const float* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    return seppia::kernels::pdl_load_dep_f32(p);
-#else
-    return __ldg(p);
-#endif
-}
-
-__device__ __forceinline__ float4 ld_dep_f32x4(const float4* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    const uint4 u = seppia::kernels::pdl_load_dep_u4(p);
-    return make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z),
-                       __uint_as_float(u.w));
-#else
-    return __ldg(p);
-#endif
-}
-
-__device__ __forceinline__ __nv_bfloat16 ld_dep_bf16(const __nv_bfloat16* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    unsigned short bits;
-    asm volatile("ld.global.u16 %0, [%1];" : "=h"(bits) : "l"(p) : "memory");
-    return __ushort_as_bfloat16(bits);
-#else
-    return __ldg(p);
-#endif
-}
+using seppia::kernels::pdl_device_enabled;
+using seppia::kernels::pdl_ldg_dep_bf16;
+using seppia::kernels::pdl_ldg_dep_f32;
+using seppia::kernels::pdl_ldg_dep_f32x4;
+using seppia::kernels::pdl_ldg_dep_i32;
+using seppia::kernels::pdl_ldg_dep_u4;
+using seppia::kernels::sigmoid_f32;
+using seppia::kernels::silu_f32;
 
 struct alignas(16) Bf16x8 {
     __nv_bfloat162 p0;
@@ -60,16 +36,15 @@ struct alignas(16) Bf16x8 {
 };
 static_assert(sizeof(Bf16x8) == 16 && alignof(Bf16x8) == 16);
 
+__device__ __forceinline__ Bf16x8 ld_dep_bf16x8(const Bf16x8* p) {
+    const uint4 u = pdl_ldg_dep_u4(p);
+    Bf16x8 v{};
+    *reinterpret_cast<uint4*>(&v) = u;
+    return v;
+}
+
 inline bool is_aligned_16(const void* p) noexcept {
     return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
-}
-
-__device__ __forceinline__ float sigmoid_f32(float x) {
-    return 1.0f / (1.0f + expf(-x));
-}
-
-__device__ __forceinline__ float silu_f32(float x) {
-    return x / (1.0f + expf(-x));
 }
 
 __device__ __forceinline__ int32_t pack_q8x4(int32_t q0, int32_t q1, int32_t q2, int32_t q3) {
@@ -496,10 +471,10 @@ hc_post_combine_vec8_kernel(Bf16x8* __restrict__ hc_state, const float4* __restr
     }
 
     seppia::kernels::pdl_wait();
-    const float inj = ld_dep_f32(inject_w + tc);
+    const float inj = pdl_ldg_dep_f32(inject_w + tc);
     float sh_g = 0.0f;
     if constexpr (HasShared) {
-        sh_g = sigmoid_f32(__bfloat162float(ld_dep_bf16(shared_gate_logit + t)));
+        sh_g = sigmoid_f32(__bfloat162float(pdl_ldg_dep_bf16(shared_gate_logit + t)));
     }
 
     Bf16x8 h_new{};
@@ -508,7 +483,7 @@ hc_post_combine_vec8_kernel(Bf16x8* __restrict__ hc_state, const float4* __restr
         const Bf16x8 h_old = hc_state[hc_vec_off];
         Bf16x8 s_val{};
         if constexpr (HasShared) {
-            s_val = shared_out[blk_vec_off];
+            s_val = ld_dep_bf16x8(shared_out + blk_vec_off);
         }
         float4 b0{0.0f, 0.0f, 0.0f, 0.0f};
         float4 b1{0.0f, 0.0f, 0.0f, 0.0f};
@@ -517,27 +492,22 @@ hc_post_combine_vec8_kernel(Bf16x8* __restrict__ hc_state, const float4* __restr
             const std::size_t row_f4 = static_cast<std::size_t>(n_vec) * 2;
             const std::size_t col_f4 = static_cast<std::size_t>(tid) * 2;
             for (int k = 0; k < top_k; ++k) {
-                const int e =
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-                    seppia::kernels::pdl_load_dep_i32(slot_idx + slot_base + k);
-#else
-                    __ldg(slot_idx + slot_base + k);
-#endif
+                const int e = pdl_ldg_dep_i32(slot_idx + slot_base + k);
                 if (static_cast<unsigned>(e) < static_cast<unsigned>(experts)) {
                     const std::size_t f4_off =
                         static_cast<std::size_t>(slot_base + k) * row_f4 + col_f4;
-                    const float4 s0 = ld_dep_f32x4(block_f32 + f4_off);
-                    const float4 s1 = ld_dep_f32x4(block_f32 + f4_off + 1);
+                    const float4 s0 = pdl_ldg_dep_f32x4(block_f32 + f4_off);
+                    const float4 s1 = pdl_ldg_dep_f32x4(block_f32 + f4_off + 1);
                     b0.x += s0.x; b0.y += s0.y; b0.z += s0.z; b0.w += s0.w;
                     b1.x += s1.x; b1.y += s1.y; b1.z += s1.z; b1.w += s1.w;
                 }
             }
         } else if constexpr (BlockIsF32) {
             const std::size_t f4_off = blk_vec_off * 2;
-            b0 = ld_dep_f32x4(block_f32 + f4_off);
-            b1 = ld_dep_f32x4(block_f32 + f4_off + 1);
+            b0 = pdl_ldg_dep_f32x4(block_f32 + f4_off);
+            b1 = pdl_ldg_dep_f32x4(block_f32 + f4_off + 1);
         } else {
-            const Bf16x8 b = block_bf16[blk_vec_off];
+            const Bf16x8 b = ld_dep_bf16x8(block_bf16 + blk_vec_off);
             b0 = make_float4(__low2float(b.p0), __high2float(b.p0),
                              __low2float(b.p1), __high2float(b.p1));
             b1 = make_float4(__low2float(b.p2), __high2float(b.p2),
@@ -654,7 +624,7 @@ bool launch_hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
                             int32_t* q8_qs, float* q8_ds, const float* cvec_dir = nullptr,
                             const int32_t* slot_idx = nullptr, int top_k = 0, int experts = 0) {
     const unsigned grid = static_cast<unsigned>(tokens * hc_count);
-    const bool use_pdl = (tokens <= 16) && q4_pdl_on();
+    const bool use_pdl = (tokens <= 16) && pdl_device_enabled();
     const bool aligned =
         is_aligned_16(hc_state) &&
         (!(BlockIsF32 || FromSlots) || is_aligned_16(block_f32)) &&
@@ -838,6 +808,7 @@ ple_dilated_conv_k4d3_kernel(const __nv_bfloat16* __restrict__ x_norm,
     float s8 = state_in ? state_in[8 * C + c] : 0.0f;
 
     const int commit_at = (commit_tokens >= 0 && commit_tokens <= tokens) ? commit_tokens : tokens;
+    seppia::kernels::pdl_wait();
     if (commit_at == 0 && state_out != nullptr && state_out != state_in) {
         state_out[0 * C + c] = s0;
         state_out[1 * C + c] = s1;
@@ -850,7 +821,6 @@ ple_dilated_conv_k4d3_kernel(const __nv_bfloat16* __restrict__ x_norm,
         state_out[8 * C + c] = s8;
     }
 
-    seppia::kernels::pdl_wait();
     for (int t = 0; t < tokens; ++t) {
         const std::size_t off = static_cast<std::size_t>(t) * C + c;
         const float xt = __bfloat162float(x_norm[off]);
@@ -1440,7 +1410,7 @@ void launch_scale_unpad(const SrcT* src, int src_ld, __nv_bfloat16* dst, int dst
 void broadcast_hc_init(const __nv_bfloat16* embed, __nv_bfloat16* hc_state, int tokens, int hidden,
                        int hc_count, cudaStream_t stream) {
     if (tokens <= 0) return;
-    const bool use_pdl = (tokens <= 16) && q4_pdl_on();
+    const bool use_pdl = (tokens <= 16) && pdl_device_enabled();
     if ((hidden & 7) == 0 && is_aligned_16(embed) && is_aligned_16(hc_state)) {
         const int n_vec = hidden >> 3;
         const std::size_t total = static_cast<std::size_t>(tokens) * hc_count * n_vec;
@@ -1463,7 +1433,7 @@ bool grouped_rms_norm_bf16(const __nv_bfloat16* x, const float* w, __nv_bfloat16
                            int32_t* q8_qs, float* q8_ds) {
     if (tokens <= 0) return false;
     const unsigned grid = static_cast<unsigned>(tokens * groups);
-    const bool use_pdl = (tokens <= 16) && q4_pdl_on();
+    const bool use_pdl = (tokens <= 16) && pdl_device_enabled();
     if (group_dim > 0 && group_dim <= 8 * k_threads && (group_dim & 7) == 0 &&
         is_aligned_16(x) && is_aligned_16(w) && is_aligned_16(out)) {
         const bool emit_q8 = (q8_qs != nullptr) && (q8_ds != nullptr) && ((group_dim & 31) == 0);
@@ -1486,7 +1456,7 @@ bool hc_silu_div_and_inject(const __nv_bfloat16* src, const __nv_bfloat16* raw_i
                             int32_t* q8_qs, float* q8_ds) {
     if (tokens <= 0) return false;
     const bool emit_q8 = (q8_qs != nullptr) && (q8_ds != nullptr) && (lo_dim == k_threads);
-    const bool use_pdl = (tokens <= 16) && q4_pdl_on();
+    const bool use_pdl = (tokens <= 16) && pdl_device_enabled();
     CUDA_CHECK(seppia::kernels::pdl_launch(
         hc_silu_div_and_inject_kernel, dim3(static_cast<unsigned>(tokens)), dim3(k_threads), 0,
         stream, use_pdl, src, raw_inject, lo_out, inject_out, lo_dim, hc_count, merged_inject,
@@ -1506,7 +1476,7 @@ bool hc_pre_mix(const __nv_bfloat16* xn, const __nv_bfloat16* gate, __nv_bfloat1
         const bool emit_q8 = (q8_qs != nullptr) && (q8_ds != nullptr) && ((hidden & 255) == 0);
         const dim3 grid(static_cast<unsigned>(hidden >> 6), static_cast<unsigned>(tokens));
         CUDA_CHECK(seppia::kernels::pdl_launch(
-            hc_pre_mix_wide_kernel, grid, dim3(64), 0, stream, q4_pdl_on(), xn, gate, mixed,
+            hc_pre_mix_wide_kernel, grid, dim3(64), 0, stream, pdl_device_enabled(), xn, gate, mixed,
             hidden, hc_count, write_tap ? reinterpret_cast<__nv_bfloat16*>(taps) : nullptr,
             num_taps, tap_slot, emit_q8 ? q8_qs : nullptr,
             emit_q8 ? reinterpret_cast<float2*>(q8_ds) : nullptr));
@@ -1652,7 +1622,7 @@ void ple_gate_value(const __nv_bfloat16* key_normed, const __nv_bfloat16* query_
     if (tokens <= 0) return;
     const unsigned grid = static_cast<unsigned>(tokens * hc_count);
     const float inv_sqrt_h = 1.0f / std::sqrt(static_cast<float>(hidden));
-    const bool use_pdl = (tokens <= 16) && q4_pdl_on();
+    const bool use_pdl = (tokens <= 16) && pdl_device_enabled();
     CUDA_CHECK(seppia::kernels::pdl_launch(ple_gate_value_kernel, dim3(grid), dim3(k_threads), 0,
                                            stream, use_pdl, key_normed, query_normed, value,
                                            gated_out, hc_count, hidden, inv_sqrt_h));
@@ -1669,7 +1639,7 @@ void ple_dilated_conv1d_silu_add(const __nv_bfloat16* x_norm, const __nv_bfloat1
     SEPPIA_CHECK(snap_tokens <= tokens, "qwen4: ple_dilated_conv1d_silu_add snap_tokens > tokens");
     const int eff_snap = snap_tokens < 0 ? tokens : snap_tokens;
     const unsigned grid = static_cast<unsigned>(math::ceil_div(channels, k_threads));
-    const bool use_pdl = (tokens <= 16) && q4_pdl_on();
+    const bool use_pdl = (tokens <= 16) && pdl_device_enabled();
     CUDA_CHECK(seppia::kernels::pdl_launch(
         ple_dilated_conv_k4d3_kernel, dim3(grid), dim3(k_threads), 0, stream, use_pdl, x_norm,
         gated_val, conv_w, state_in, state_out, hc_state, tokens, channels, state_snapshots,
@@ -1686,7 +1656,7 @@ void ple_dilated_conv1d_silu_add_deferred(const __nv_bfloat16* x_norm,
     SEPPIA_CHECK(conv_k == 4 && dilation == 3,
                  "qwen4: ple_dilated_conv1d_silu_add_deferred requires conv_k=4, dilation=3");
     const unsigned grid = static_cast<unsigned>(math::ceil_div(channels, k_threads));
-    const bool use_pdl = (tokens <= 16) && q4_pdl_on();
+    const bool use_pdl = (tokens <= 16) && pdl_device_enabled();
     if (tree_spec != nullptr) {
         SEPPIA_CHECK(tokens <= kernels::k_max_tree_nodes,
                      "qwen4: ple_dilated_conv1d_silu_add_deferred tree tokens > 8");
@@ -1778,16 +1748,14 @@ ple_uva_gather_dequant_iq4_nl_hd128_kernel(const uint8_t* __restrict__ table_dev
     const int tok_idx = row_linear / params.n_heads;
     const int head = row_linear - tok_idx * params.n_heads;
 
-    const uint64_t row_id = [&]() {
-        uint64_t r = 0;
-        seppia::kernels::pdl_wait();
-        if (lane == 0) {
-            r = ple_hash_row_id(params, tokens_dev, prev_tokens_dev, tree_parent_dev, tok_idx, head);
-        }
-        const uint32_t row_lo = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(r), 0);
-        const uint32_t row_hi = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(r >> 32), 0);
-        return (static_cast<uint64_t>(row_hi) << 32) | static_cast<uint64_t>(row_lo);
-    }();
+    seppia::kernels::pdl_wait();
+    uint64_t row_id = 0;
+    if (lane == 0) {
+        row_id = ple_hash_row_id(params, tokens_dev, prev_tokens_dev, tree_parent_dev, tok_idx, head);
+    }
+    const uint32_t row_lo = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(row_id), 0);
+    const uint32_t row_hi = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(row_id >> 32), 0);
+    row_id = (static_cast<uint64_t>(row_hi) << 32) | static_cast<uint64_t>(row_lo);
     if (row_id >= params.total_rows) {
         seppia::kernels::pdl_trigger();
         return;
@@ -1884,7 +1852,7 @@ void ple_uva_gather_dequant_iq4_nl(const void* table_dev, const PleDeviceParams&
     const unsigned grid =
         static_cast<unsigned>(math::ceil_div(total_out_rows, k_ple_uva_warps));
     const auto* table_u8 = static_cast<const uint8_t*>(table_dev);
-    const bool use_pdl = (tokens <= 16) && q4_pdl_on();
+    const bool use_pdl = (tokens <= 16) && pdl_device_enabled();
     if (params.head_dim == 128 && (reinterpret_cast<std::uintptr_t>(table_u8) & 3u) == 0u) {
         CUDA_CHECK(seppia::kernels::pdl_launch(
             ple_uva_gather_dequant_iq4_nl_hd128_kernel, dim3(grid), dim3(k_ple_uva_threads), 0,
@@ -2025,7 +1993,7 @@ void mtp_concat_eh_bf16(const __nv_bfloat16* e_norm, const __nv_bfloat16* h_norm
     SEPPIA_CHECK(e_norm != nullptr && h_norm != nullptr && out != nullptr,
                  "qwen4::mtp_concat_eh_bf16: null pointer");
     const int total_rows = tokens * hc_count;
-    const bool use_pdl = (tokens <= 16) && q4_pdl_on();
+    const bool use_pdl = (tokens <= 16) && pdl_device_enabled();
     if ((hidden & 7) == 0 && is_aligned_16(e_norm) && is_aligned_16(h_norm) &&
         is_aligned_16(out)) {
         const int n_vec = hidden >> 3;
@@ -2078,7 +2046,7 @@ void mtp_add_broadcast_bf16(const __nv_bfloat16* h_proj, const __nv_bfloat16* e_
     const std::size_t total =
         static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(hidden);
     const unsigned grid = static_cast<unsigned>(math::ceil_div(total, std::size_t{k_threads}));
-    const bool use_pdl = (tokens <= 16) && q4_pdl_on();
+    const bool use_pdl = (tokens <= 16) && pdl_device_enabled();
     CUDA_CHECK(seppia::kernels::pdl_launch(mtp_add_broadcast_kernel, dim3(grid), dim3(k_threads), 0,
                                            stream, use_pdl, h_proj, e_proj, out, total_rows, hidden,
                                            hc_count));
@@ -2107,7 +2075,7 @@ void qsa_qkv_prep_bf16(const __nv_bfloat16* qg, int qg_row_stride, const __nv_bf
                                  static_cast<double>(rotary_dim))
             : 0.0f;
     const unsigned grid = static_cast<unsigned>(tokens * total_slots);
-    const bool use_pdl = (tokens <= 16) && q4_pdl_on();
+    const bool use_pdl = (tokens <= 16) && pdl_device_enabled();
     CUDA_CHECK(seppia::kernels::pdl_launch(
         qsa_qkv_prep_bf16_kernel, dim3(grid), dim3(k_threads), 0, stream, use_pdl, qg,
         qg_row_stride, k_src, k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w, q_out, k_out,
@@ -2139,7 +2107,7 @@ void qsa_idx_prep_bf16(const __nv_bfloat16* qk_src, int src_row_stride, const fl
                                  static_cast<double>(rotary_dim))
             : 0.0f;
     const unsigned grid = static_cast<unsigned>(tokens * total_slots);
-    const bool use_pdl = (tokens <= 16) && q4_pdl_on();
+    const bool use_pdl = (tokens <= 16) && pdl_device_enabled();
     CUDA_CHECK(seppia::kernels::pdl_launch(
         qsa_idx_prep_bf16_kernel, dim3(grid), dim3(k_idx_threads), 0, stream, use_pdl, qk_src,
         src_row_stride, q_norm_w, q_out, k_out, idx_q_heads, idx_kv_heads, q_slots, total_slots,

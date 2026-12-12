@@ -47,13 +47,13 @@ conv1d_decode_m1_kernel(const __nv_bfloat16* __restrict__ x, const WeightT* __re
     float w[k_conv];
     load_weights<WeightT, k_conv>(weight, c, w);
 
+    pdl_wait();
     float hist[k_conv - 1];
 #pragma unroll
     for (int j = 0; j < k_conv - 1; ++j) {
         hist[j] = state_in[static_cast<std::size_t>(j) * channels + c];
     }
 
-    pdl_wait();
     const float xt = __bfloat162float(x[c]);
     float acc = w[0] * hist[0];
 #pragma unroll
@@ -83,6 +83,7 @@ conv1d_decode_kernel(const __nv_bfloat16* __restrict__ x, int x_row_stride,
     float w[k_conv];
     load_weights<WeightT, k_conv>(weight, c, w);
 
+    pdl_wait();
     float hist[k_conv - 1];
     float commit_hist[k_conv - 1];
 #pragma unroll
@@ -92,7 +93,6 @@ conv1d_decode_kernel(const __nv_bfloat16* __restrict__ x, int x_row_stride,
         commit_hist[j] = v;
     }
 
-    pdl_wait();
     for (int t = 0; t < tokens; ++t) {
         const std::size_t x_idx = static_cast<std::size_t>(t) * x_row_stride + c;
         const std::size_t out_idx = static_cast<std::size_t>(t) * channels + c;
@@ -219,15 +219,15 @@ void launch_conv1d_k(const __nv_bfloat16* x, int x_row_stride, const WeightT* we
         state_out != nullptr && out != nullptr) {
         const int grid_c = math::ceil_div(channels, k_decode_threads);
         CUDA_CHECK(pdl_launch(conv1d_decode_m1_kernel<WeightT, k_conv>, dim3(grid_c),
-                              dim3(k_decode_threads), 0, stream, detail::device_pdl_enabled(), x,
-                              weight, state_in, state_out, out, channels));
+                              dim3(k_decode_threads), 0, stream, pdl_device_enabled(), x, weight,
+                              state_in, state_out, out, channels));
         return;
     }
 
     if (tokens <= k_decode_max_tokens || state_snapshots != nullptr || out == nullptr) {
         const int grid_c = math::ceil_div(channels, k_decode_threads);
         CUDA_CHECK(pdl_launch(conv1d_decode_kernel<WeightT, k_conv>, dim3(grid_c),
-                              dim3(k_decode_threads), 0, stream, detail::device_pdl_enabled(), x,
+                              dim3(k_decode_threads), 0, stream, pdl_device_enabled(), x,
                               x_row_stride, weight, state_in, state_out, out, state_snapshots,
                               tokens, channels, eff_commit, eff_snap));
         return;
@@ -438,14 +438,14 @@ void launch_conv1d_deferred_k(const __nv_bfloat16* x, int x_row_stride, const fl
                      "gdn::conv1d_silu_deferred: tree mode requires conv_k=4 and tokens<=8");
         const int grid_c = math::ceil_div(channels, k_decode_threads);
         CUDA_CHECK(pdl_launch(conv1d_deferred_tree_k4_kernel, dim3(grid_c), dim3(k_decode_threads),
-                              0, stream, detail::device_pdl_enabled(), x, x_row_stride, weight,
-                              state_in, out, conv_in_stash, tokens, channels, tree_spec));
+                              0, stream, pdl_device_enabled(), x, x_row_stride, weight, state_in,
+                              out, conv_in_stash, tokens, channels, tree_spec));
         return;
     }
     if (tokens <= k_decode_max_tokens) {
         const int grid_c = math::ceil_div(channels, k_decode_threads);
         CUDA_CHECK(pdl_launch(conv1d_deferred_decode_kernel<k_conv>, dim3(grid_c),
-                              dim3(k_decode_threads), 0, stream, detail::device_pdl_enabled(), x,
+                              dim3(k_decode_threads), 0, stream, pdl_device_enabled(), x,
                               x_row_stride, weight, state_in, out, conv_in_stash, tokens,
                               channels));
         return;
@@ -547,7 +547,7 @@ void commit_conv_all_layers(const CommitLayerDesc* layers_dev, int num_layers, i
     SEPPIA_CHECK(layers_dev != nullptr, "gdn::commit_conv_all_layers: null layers_dev");
     const dim3 grid(static_cast<unsigned>(math::ceil_div(channels, k_prefill_threads)),
                     static_cast<unsigned>(num_layers));
-    const bool use_pdl = detail::device_pdl_enabled();
+    const bool use_pdl = pdl_device_enabled();
     switch (conv_k) {
         case 2:
             CUDA_CHECK(pdl_launch(commit_conv_all_layers_kernel<2>, grid, dim3(k_prefill_threads),
