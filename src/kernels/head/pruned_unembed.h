@@ -46,8 +46,8 @@ struct IndexBytes {
     std::size_t plane01_bytes = 0;
     std::size_t plane2_bytes = 0;
     std::size_t plane3_bytes = 0;
-    std::size_t meta012_bytes = 0;
-    std::size_t meta2b_bytes = 0;
+    std::size_t meta01_bytes = 0;
+    std::size_t meta2_bytes = 0;
     std::size_t meta3_bytes = 0;
     std::size_t mu_bytes = 0;
     std::size_t total_bytes = 0;
@@ -57,8 +57,8 @@ struct Index {
     uint32_t* plane01 = nullptr;
     uint32_t* plane2 = nullptr;
     uint32_t* plane3 = nullptr;
-    float* meta012 = nullptr;
-    float* meta2b = nullptr;
+    float* meta01 = nullptr;
+    float* meta2 = nullptr;
     uint32_t* r2_w = nullptr;
     uint32_t* r3_w = nullptr;
     float* meta3 = nullptr;
@@ -105,13 +105,14 @@ constexpr IndexBytes index_bytes(int rows, int cols = k_hidden) noexcept {
     const std::size_t p1 = math::align_up(v * words_per_plane * sizeof(uint32_t), k_align_bytes);
     const std::size_t m4 = math::align_up(v * 4 * sizeof(float), k_align_bytes);
     const std::size_t m2 = math::align_up(v * 2 * sizeof(float), k_align_bytes);
+    const std::size_t m1 = math::align_up(v * sizeof(float), k_align_bytes);
     const std::size_t rw = math::align_up(v * sizeof(uint32_t), k_align_bytes);
     const std::size_t mu_b =
         math::align_up(static_cast<std::size_t>(cols) * sizeof(float), k_align_bytes);
     const std::size_t acc_b =
         math::align_up(static_cast<std::size_t>(cols) * sizeof(double), k_align_bytes);
-    return IndexBytes{p01, p1, p1, m4, m2, m4, mu_b,
-                      p01 + 2 * p1 + 2 * m4 + m2 + 2 * rw + mu_b + acc_b};
+    return IndexBytes{p01, p1, p1, m2, m1, m4, mu_b,
+                      p01 + 2 * p1 + m4 + m2 + m1 + 2 * rw + mu_b + acc_b};
 }
 
 inline constexpr std::size_t k_bplanes_bytes =
@@ -128,8 +129,8 @@ inline constexpr std::size_t k_header_bytes = math::align_up(
 constexpr std::size_t workspace_bytes(int max_m, int rows) noexcept {
     if (max_m <= 0 || max_m > k_max_rows || rows <= 0) return 0;
     const std::size_t v = static_cast<std::size_t>(rows);
-    const std::size_t est_slots = static_cast<std::size_t>(max_m < 2 ? 2 : max_m);
-    const std::size_t est = math::align_up(est_slots * v * sizeof(float), k_align_bytes);
+    const std::size_t est =
+        math::align_up(static_cast<std::size_t>(max_m) * v * sizeof(float), k_align_bytes);
     const std::size_t surv_rows = math::align_up(3 * v * sizeof(int32_t), k_align_bytes);
     const std::size_t surv_masks = math::align_up(3 * v * sizeof(uint8_t), k_align_bytes);
     const std::size_t topk_elems = static_cast<std::size_t>(max_m) * k_max_ctas * k_max_top_k;
@@ -156,10 +157,10 @@ inline Index bind_index(void* base, std::size_t bytes, int rows, int cols = k_hi
     p += b.plane2_bytes;
     idx.plane3 = reinterpret_cast<uint32_t*>(p);
     p += b.plane3_bytes;
-    idx.meta012 = reinterpret_cast<float*>(p);
-    p += b.meta012_bytes;
-    idx.meta2b = reinterpret_cast<float*>(p);
-    p += b.meta2b_bytes;
+    idx.meta01 = reinterpret_cast<float*>(p);
+    p += b.meta01_bytes;
+    idx.meta2 = reinterpret_cast<float*>(p);
+    p += b.meta2_bytes;
     idx.r2_w = reinterpret_cast<uint32_t*>(p);
     p += rw;
     idx.r3_w = reinterpret_cast<uint32_t*>(p);

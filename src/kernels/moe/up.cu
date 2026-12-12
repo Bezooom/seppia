@@ -487,9 +487,11 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& ex
                     constexpr bool k_sp = std::decay_t<decltype(split_c)>::value;
                     constexpr l2::Evict k_e = std::decay_t<decltype(evict_c)>::value;
                     if (m == 1) {
+                        const int grid_x =
+                            pick_persistent_grid(k_topk * kI, 8, policy.sms, 3);
                         CUDA_CHECK(pdl_launch(
                             moe_up_q8_m1_fast_kernel<kH, kI, k_f, k_sp, k_softcap, k_e>,
-                            dim3(kI / 16, k_topk), dim3(256), 0, stream, enable_pdl, x_bf16, idx, w,
+                            dim3(grid_x), dim3(256), 0, stream, enable_pdl, x_bf16, idx, w,
                             out_bf16));
                     } else {
                         launch_up_q8_multi_cpasync<kH, kI, kExperts, k_f, k_sp, k_softcap, k_e>(

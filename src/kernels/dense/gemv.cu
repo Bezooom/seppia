@@ -337,25 +337,24 @@ __device__ __forceinline__ void unpack_vec_weights(uint4 wv, float (&wf)[Epc]) {
 }
 
 #if SEPPIA_HAS_BLACKWELL_FP8_BF16_CVT || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890)
-__device__ __forceinline__ float dot_fp8_u32_bf16(uint32_t w, uint32_t xlo, uint32_t xhi) {
+__device__ __forceinline__ float dot_fp8_u32_bf16(uint32_t w, uint32_t xlo, uint32_t xhi,
+                                                  float acc) {
 #if SEPPIA_HAS_BLACKWELL_FP8_BF16_CVT
     const uint32_t wlo = fp8x::e4m3x2_to_bf16x2(w & 0xFFFFu);
+    acc = fmaf(bf16_lo_to_f32(wlo), bf16_lo_to_f32(xlo), acc);
+    acc = fmaf(bf16_hi_to_f32(wlo), bf16_hi_to_f32(xlo), acc);
     const uint32_t whi = fp8x::e4m3x2_to_bf16x2(w >> 16);
-    uint32_t prod;
-    asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(prod) : "r"(wlo), "r"(xlo));
-    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(prod) : "r"(whi), "r"(xhi), "r"(prod));
-    return bf16_lo_to_f32(prod) + bf16_hi_to_f32(prod);
+    acc = fmaf(bf16_lo_to_f32(whi), bf16_lo_to_f32(xhi), acc);
+    acc = fmaf(bf16_hi_to_f32(whi), bf16_hi_to_f32(xhi), acc);
+    return acc;
 #else
-    const uint32_t wlo_u = fp8x::e4m3x2_to_f16x2(w & 0xFFFFu);
-    const uint32_t whi_u = fp8x::e4m3x2_to_f16x2(w >> 16);
-    const uint32_t xlo_h = bf16x2_to_f16x2_clamped(xlo);
-    const uint32_t xhi_h = bf16x2_to_f16x2_clamped(xhi);
-    const __half2 prod = __hfma2(*reinterpret_cast<const __half2*>(&whi_u),
-                                 *reinterpret_cast<const __half2*>(&xhi_h),
-                                 __hmul2(*reinterpret_cast<const __half2*>(&wlo_u),
-                                         *reinterpret_cast<const __half2*>(&xlo_h)));
-    const float2 f = __half22float2(prod);
-    return f.x + f.y;
+    const float2 wlo = fp8x::e4m3x2_to_f32x2(static_cast<uint16_t>(w & 0xFFFFu));
+    acc = fmaf(wlo.x, bf16_lo_to_f32(xlo), acc);
+    acc = fmaf(wlo.y, bf16_hi_to_f32(xlo), acc);
+    const float2 whi = fp8x::e4m3x2_to_f32x2(static_cast<uint16_t>(w >> 16));
+    acc = fmaf(whi.x, bf16_lo_to_f32(xhi), acc);
+    acc = fmaf(whi.y, bf16_hi_to_f32(xhi), acc);
+    return acc;
 #endif
 }
 #endif
@@ -383,7 +382,8 @@ __device__ __forceinline__ float dot_vec_weights(const float (&wf)[Epc], const _
 
 template <weights::DenseFormat Fmt, int K, int M, int Lanes, int k_ch, int k_batch, l2::Evict Evict>
 __device__ __forceinline__ void vec_k_accum(const uint8_t* wr, const __nv_bfloat16* x, int col_base,
-                                            uint64_t wpol, uint32_t zero_opaque, float (&acc)[M]) {
+                                            uint64_t wpol, uint32_t zero_opaque, float (&acc)[M],
+                                            bool do_pdl = true) {
     static_assert(k_ch % k_batch == 0);
     auto load_w = [&](int s) {
         return l2::ld_stream_256b<Evict>(wr + static_cast<std::size_t>(s) * Lanes * 16, wpol);
@@ -396,13 +396,17 @@ __device__ __forceinline__ void vec_k_accum(const uint8_t* wr, const __nv_bfloat
 #pragma unroll
             for (int m = 0; m < M; ++m) {
                 const __nv_bfloat16* xm = x + static_cast<std::size_t>(m) * K + col;
-                const uint4 x0 = load_x_u4(xm);
-                const uint4 x1 = load_x_u4(xm + 8);
                 float a = acc[m];
-                a += dot_fp8_u32_bf16(wv.x, x0.x, x0.y);
-                a += dot_fp8_u32_bf16(wv.y, x0.z, x0.w);
-                a += dot_fp8_u32_bf16(wv.z, x1.x, x1.y);
-                a += dot_fp8_u32_bf16(wv.w, x1.z, x1.w);
+                {
+                    const uint4 x0 = load_x_u4(xm);
+                    a = dot_fp8_u32_bf16(wv.x, x0.x, x0.y, a);
+                    a = dot_fp8_u32_bf16(wv.y, x0.z, x0.w, a);
+                }
+                {
+                    const uint4 x1 = load_x_u4(xm + 8);
+                    a = dot_fp8_u32_bf16(wv.z, x1.x, x1.y, a);
+                    a = dot_fp8_u32_bf16(wv.w, x1.z, x1.w, a);
+                }
                 acc[m] = a;
             }
         } else
@@ -421,7 +425,7 @@ __device__ __forceinline__ void vec_k_accum(const uint8_t* wr, const __nv_bfloat
         uint4 wv[k_batch];
 #pragma unroll
         for (int b = 0; b < k_batch; ++b) wv[b] = load_w(base + b);
-        if (base == 0) pdl_fence_and_launch(zero_opaque);
+        if (do_pdl && base == 0) pdl_fence_and_launch(zero_opaque);
 #pragma unroll
         for (int b = 0; b < k_batch; ++b) accum_one(wv[b], base + b);
     };
@@ -431,7 +435,7 @@ __device__ __forceinline__ void vec_k_accum(const uint8_t* wr, const __nv_bfloat
         uint4 ring[k_batch];
 #pragma unroll
         for (int b = 0; b < k_batch; ++b) ring[b] = load_w(b);
-        pdl_fence_and_launch(zero_opaque);
+        if (do_pdl) pdl_fence_and_launch(zero_opaque);
 #pragma unroll 1
         for (int base = 0; base < k_ch; base += k_batch) {
 #pragma unroll
@@ -448,37 +452,27 @@ __device__ __forceinline__ void vec_k_accum(const uint8_t* wr, const __nv_bfloat
     }
 }
 
-template <weights::DenseFormat Fmt, int K, int M, int Lanes, int Block, class Epi, bool Gather,
-          l2::Evict Evict>
-__global__ void __launch_bounds__(Block) gemv_vec_kernel(const uint8_t* __restrict__ w,
-                                                         const float* __restrict__ scales, int rows,
-                                                         uint32_t zero_opaque, Epi epi,
-                                                         const int32_t* __restrict__ row_map) {
+template <weights::DenseFormat Fmt, int K, int M, int Lanes, int k_ch, int k_batch, class Epi,
+          bool Gather, l2::Evict Evict>
+__device__ __forceinline__ void gemv_vec_row(const uint8_t* __restrict__ w,
+                                             const float* __restrict__ scales, uint32_t zero_opaque,
+                                             const Epi& epi, const int32_t* __restrict__ row_map,
+                                             int row, int gl, uint64_t wpol, bool do_pdl) {
     constexpr int k_epc = (Fmt != weights::DenseFormat::bf16) ? 16 : 8;
-    constexpr int k_ch = K / (k_epc * Lanes);
-    static_assert(K % (k_epc * Lanes) == 0);
-    constexpr int k_batch =
-        (M == 1) ? ((Fmt == weights::DenseFormat::fp8 && k_ch > 6 && (k_ch % 3) == 0) ? 3 : k_ch)
-                 : ((M <= 4 && k_ch % 3 == 0) ? 3 : 1);
     constexpr std::size_t k_row_bytes =
         static_cast<std::size_t>(K) * (Fmt != weights::DenseFormat::bf16 ? 1 : 2);
-
-    const int gid = static_cast<int>(threadIdx.x) / Lanes;
-    const int gl = static_cast<int>(threadIdx.x) % Lanes;
-    const int row = static_cast<int>(blockIdx.x) * (Block / Lanes) + gid;
-    if (row >= rows) return;
     const int in = epi.input_of(row);
     if (in < 0) return;
     const __nv_bfloat16* x = epi.x_of(in);
     const std::size_t wrow =
         Gather ? static_cast<std::size_t>(__ldg(row_map + row)) : static_cast<std::size_t>(row);
     const uint8_t* wr = w + wrow * k_row_bytes + static_cast<std::size_t>(gl) * 16;
-    const uint64_t wpol = l2::policy<Evict>();
 
     float acc[M];
 #pragma unroll
     for (int m = 0; m < M; ++m) acc[m] = 0.0f;
-    vec_k_accum<Fmt, K, M, Lanes, k_ch, k_batch, Evict>(wr, x, gl * k_epc, wpol, zero_opaque, acc);
+    vec_k_accum<Fmt, K, M, Lanes, k_ch, k_batch, Evict>(wr, x, gl * k_epc, wpol, zero_opaque, acc,
+                                                        do_pdl);
 
     const float scale = native_row_scale<Fmt>(scales, wrow);
     float v[M];
@@ -491,6 +485,42 @@ __global__ void __launch_bounds__(Block) gemv_vec_kernel(const uint8_t* __restri
         }
     } else {
         epi.store(row, v, gl, lane_group_mask<Lanes>());
+    }
+}
+
+template <weights::DenseFormat Fmt, int K, int M, int Lanes, int Block, class Epi, bool Gather,
+          l2::Evict Evict>
+__global__ void __launch_bounds__(Block) gemv_vec_kernel(const uint8_t* __restrict__ w,
+                                                         const float* __restrict__ scales, int rows,
+                                                         uint32_t zero_opaque, Epi epi,
+                                                         const int32_t* __restrict__ row_map) {
+    constexpr int k_epc = (Fmt != weights::DenseFormat::bf16) ? 16 : 8;
+    constexpr int k_ch = K / (k_epc * Lanes);
+    static_assert(K % (k_epc * Lanes) == 0);
+    constexpr int k_batch =
+        (M == 1) ? ((Fmt == weights::DenseFormat::fp8 && k_ch > 6 && (k_ch % 3) == 0) ? 3 : k_ch)
+                 : 1;
+    constexpr int k_rpc = Block / Lanes;
+
+    const int gid = static_cast<int>(threadIdx.x) / Lanes;
+    const int gl = static_cast<int>(threadIdx.x) % Lanes;
+    const uint64_t wpol = l2::policy<Evict>();
+
+    if constexpr (M == 1) {
+        const int grid_x = static_cast<int>(gridDim.x);
+        const int stride = k_rpc * grid_x;
+        const int row0 = gid * grid_x + static_cast<int>(blockIdx.x);
+#pragma unroll 1
+        for (int row = row0; row < rows; row += stride) {
+            gemv_vec_row<Fmt, K, M, Lanes, k_ch, k_batch, Epi, Gather, Evict>(
+                w, scales, zero_opaque, epi, row_map, row, gl, wpol, row == row0);
+        }
+    } else {
+        const int row = static_cast<int>(blockIdx.x) * k_rpc + gid;
+        if (row < rows) {
+            gemv_vec_row<Fmt, K, M, Lanes, k_ch, k_batch, Epi, Gather, Evict>(
+                w, scales, zero_opaque, epi, row_map, row, gl, wpol, true);
+        }
     }
 }
 
@@ -824,9 +854,11 @@ gemv_wo_vec_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scal
     constexpr std::size_t k_elem_bytes = (Fmt != weights::DenseFormat::bf16) ? 1 : 2;
     constexpr std::size_t k_row_bytes = static_cast<std::size_t>(K) * k_elem_bytes;
 
-    const int row = static_cast<int>(blockIdx.x) * k_wpb + (static_cast<int>(threadIdx.x) >> 5);
-    if (row >= rows) return;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row = static_cast<int>(blockIdx.x) * k_wpb + warp;
+    if (row >= rows) return;
+
     const uint64_t wpol = l2::policy<Evict>();
     const __nv_bfloat16* x = epi.x_of(0);
     const uint8_t* wr =
@@ -2291,40 +2323,44 @@ void launch_tile_format(const weights::Dense& w, int sms, bool use_pdl, bool use
     });
 }
 
-constexpr int wave_row_cost(int rows, int rows_per_cta, int sms) noexcept {
-    const int blocks = (rows + rows_per_cta - 1) / rows_per_cta;
-    return ((blocks + sms - 1) / sms) * rows_per_cta;
+constexpr int pick_persistent_grid(int rows, int rows_per_cta, int sms,
+                                         int max_ctas_per_sm) noexcept {
+    const int max_ctas = (rows + rows_per_cta - 1) / rows_per_cta;
+    if (sms <= 0 || max_ctas <= sms) return max_ctas;
+    if ((max_ctas % sms) == 0) {
+        const int waves = max_ctas / sms;
+        for (int c = (waves < max_ctas_per_sm ? waves : max_ctas_per_sm); c >= 1; --c) {
+            if ((waves % c) == 0) return sms * c;
+        }
+    }
+    int c = max_ctas / sms;
+    if (c > max_ctas_per_sm) c = max_ctas_per_sm;
+    if (c < 1) c = 1;
+    return sms * c;
 }
 
 template <weights::DenseFormat k_f, int K, class E, l2::Evict k_evict>
 void launch_wo_vec(int rows, int sms, bool use_pdl, Stream stream, const uint8_t* wp,
                    const float* sc, E epi) {
-    auto launch = [&](auto block_c) {
-        constexpr int k_block = decltype(block_c)::value;
-        constexpr int k_wpb = k_block >> 5;
-        const int blocks = (rows + k_wpb - 1) / k_wpb;
-        launch_dense(gemv_wo_vec_kernel<k_f, K, k_block, E, k_evict>,
-                     dim3(static_cast<unsigned>(blocks)), k_block, 0, 1, false, use_pdl, stream, wp,
-                     sc, rows, 0u, epi);
-    };
     if (sms > 0 && (rows % 6) == 0 && ((rows / 6) % sms) == 0) {
-        launch(std::integral_constant<int, 192>{});
+        launch_dense(gemv_wo_vec_kernel<k_f, K, 192, E, k_evict>,
+                     dim3(static_cast<unsigned>(rows / 6)), 192, 0, 1, false, use_pdl, stream, wp,
+                     sc, rows, 0u, epi);
         return;
     }
-    if (sms >= 144) {
-        const int c192 = wave_row_cost(rows, 6, sms);
-        const int c128 = wave_row_cost(rows, 4, sms);
-        const int c64 = wave_row_cost(rows, 2, sms);
-        if (c192 <= c128 && c192 <= c64) {
-            launch(std::integral_constant<int, 192>{});
-        } else if (c128 <= c64) {
-            launch(std::integral_constant<int, 128>{});
-        } else {
-            launch(std::integral_constant<int, 64>{});
-        }
+    const int blocks128 = (rows + 3) / 4;
+    const bool high_tail =
+        (sms > 0) && (((blocks128 + sms - 1) / sms) * sms * 4 > rows * 5 / 4);
+    if (high_tail) {
+        const int blocks64 = (rows + 1) / 2;
+        launch_dense(gemv_wo_vec_kernel<k_f, K, 64, E, k_evict>,
+                     dim3(static_cast<unsigned>(blocks64)), 64, 0, 1, false, use_pdl, stream, wp,
+                     sc, rows, 0u, epi);
         return;
     }
-    launch(std::integral_constant<int, 128>{});
+    launch_dense(gemv_wo_vec_kernel<k_f, K, 128, E, k_evict>,
+                 dim3(static_cast<unsigned>(blocks128)), 128, 0, 1, false, use_pdl, stream, wp, sc,
+                 rows, 0u, epi);
 }
 
 template <weights::DenseFormat k_f, int K, int k_m, int k_sk, int k_u, class E, l2::Evict k_evict>
@@ -2338,11 +2374,12 @@ void launch_wo_mma(int grid_x, int rows, bool use_pdl, Stream stream, const uint
 template <weights::DenseFormat k_f, int K, int k_m, int k_t, int k_b, class E, bool Gather,
           l2::Evict k_evict>
 void launch_vec(int rows, bool use_pdl, Stream stream, const uint8_t* wp, const float* sc, E epi,
-                const int32_t* rm) {
+                const int32_t* rm, int grid_override = 0) {
     constexpr int k_rpc = k_b / k_t;
-    const dim3 blocks(static_cast<unsigned>((rows + k_rpc - 1) / k_rpc));
-    launch_dense(gemv_vec_kernel<k_f, K, k_m, k_t, k_b, E, Gather, k_evict>, blocks, k_b, 0, 1,
-                 false, use_pdl, stream, wp, sc, rows, 0u, epi, rm);
+    const int nblocks = (grid_override > 0) ? grid_override : ((rows + k_rpc - 1) / k_rpc);
+    launch_dense(gemv_vec_kernel<k_f, K, k_m, k_t, k_b, E, Gather, k_evict>,
+                 dim3(static_cast<unsigned>(nblocks)), k_b, 0, 1, false, use_pdl, stream, wp, sc,
+                 rows, 0u, epi, rm);
 }
 
 template <int K, int Block, int SplitK, int Uq, class E, bool Gather, bool AllowInt8TcHint,
@@ -2438,19 +2475,14 @@ void launch_gemv_native(const weights::Dense& w, const gpu::Facts& facts, const 
         }
         constexpr int k_t = (k_f == weights::DenseFormat::bf16) ? 32 : 16;
         if constexpr (k_f != weights::DenseFormat::bf16 && Block == 256 && E::k_inputs > 1) {
-            bool use_128 = facts.cc() < 89;
-            if constexpr (k_f == weights::DenseFormat::fp8) {
-                if (!use_128 && facts.sms >= 144) {
-                    use_128 =
-                        wave_row_cost(rows, 8, facts.sms) <= wave_row_cost(rows, 4, facts.sms);
-                }
-            }
-            if (use_128) {
+            if (facts.cc() < 89 || facts.cc() >= 100) {
+                const int grid_x = pick_persistent_grid(rows, 8, facts.sms, 8);
                 launch_vec<k_f, K, k_m, k_t, 128, E, Gather, k_evict>(rows, use_pdl, stream, wp, sc,
-                                                                      epi, rm);
+                                                                      epi, rm, grid_x);
             } else {
+                const int grid_x = pick_persistent_grid(rows, 4, facts.sms, 16);
                 launch_vec<k_f, K, k_m, k_t, 64, E, Gather, k_evict>(rows, use_pdl, stream, wp, sc,
-                                                                     epi, rm);
+                                                                     epi, rm, grid_x);
             }
             return;
         }

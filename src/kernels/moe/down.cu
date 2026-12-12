@@ -770,13 +770,13 @@ void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, co
     const auto* w = static_cast<const uint8_t*>(expert.w2);
     if (m == 1) {
         if constexpr (kF == ExpertFormat::q4_k) {
-            CUDA_CHECK(pdl_launch(moe_down_q4k_m1_direct_kernel<kH, kI, kE>, dim3(kH / 4),
-                                  dim3(128), 0, stream, enable_pdl, act_bf16, idx, wts, w, conv_w,
-                                  conv_state, out_f32, conv_hist_f32));
+            CUDA_CHECK(pdl_launch(moe_down_q4k_m1_direct_kernel<kH, kI, kE>, dim3(kH / 2), dim3(64),
+                                  0, stream, enable_pdl, act_bf16, idx, wts, w, conv_w, conv_state,
+                                  out_f32, conv_hist_f32));
         } else if constexpr (kF == ExpertFormat::q5_k ||
                              kF == ExpertFormat::q6_k) {
-            CUDA_CHECK(pdl_launch(moe_down_kquant_m1_direct_kernel<kH, kI, kF, kE>, dim3(kH / 4),
-                                  dim3(128), 0, stream, enable_pdl, act_bf16, idx, wts, w, conv_w,
+            CUDA_CHECK(pdl_launch(moe_down_kquant_m1_direct_kernel<kH, kI, kF, kE>, dim3(kH / 2),
+                                  dim3(64), 0, stream, enable_pdl, act_bf16, idx, wts, w, conv_w,
                                   conv_state, out_f32, conv_hist_f32));
         } else {
             CUDA_CHECK(pdl_launch(moe_down_q8_m1_fast_kernel<kH, kI, kF, kE>, dim3(kH / 8),
