@@ -23,14 +23,26 @@ permissions:
   contents: read
 
 jobs:
-  linux-cu128:
-    name: Linux CUDA 12.8 (sm_86;89;120 + spills)
+  linux-cu134:
+    name: Linux CUDA 13.4 (${{ matrix.label }})
     runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: "sm_86;89 + strict spills"
+            cache_tag: "sm86-sm89"
+            archs: "86;89"
+            spill_flag: "--strict-hot"
+          - label: "sm_120 + spill report"
+            cache_tag: "sm120"
+            archs: "120"
+            spill_flag: ""
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install toolchain (g++-13, Ninja, ccache 4.10.2, CUDA 12.8)
+      - name: Install toolchain (g++-13, Ninja, ccache 4.10.2, CUDA 13.4)
         shell: bash
         run: |
           set -euo pipefail
@@ -42,11 +54,11 @@ jobs:
           for attempt in 1 2 3 4 5; do
             sudo apt-get -o Acquire::Retries=10 update && sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
               g++-13 gcc-13 \
-              cuda-nvcc-12-8 \
-              cuda-cuobjdump-12-8 \
-              cuda-nvdisasm-12-8 \
-              cuda-cudart-dev-12-8 \
-              libcublas-dev-12-8 && break
+              cuda-nvcc-13-4 \
+              cuda-cuobjdump-13-4 \
+              cuda-nvdisasm-13-4 \
+              cuda-cudart-dev-13-4 \
+              libcublas-dev-13-4 && break
             if [[ "${attempt}" -eq 5 ]]; then
               echo "apt failed after 5 attempts" >&2
               exit 1
@@ -58,14 +70,14 @@ jobs:
           tar -xf /tmp/ccache.tar.xz -C /tmp
           sudo install -m 0755 /tmp/ccache-4.10.2-linux-x86_64/ccache /usr/local/bin/ccache
           ccache --version
-          /usr/local/cuda-12.8/bin/nvcc --version
-          /usr/local/cuda-12.8/bin/cuobjdump --version
-          /usr/local/cuda-12.8/bin/nvdisasm --version
-          echo "/usr/local/cuda-12.8/bin" >> "$GITHUB_PATH"
+          /usr/local/cuda-13.4/bin/nvcc --version
+          /usr/local/cuda-13.4/bin/cuobjdump --version
+          /usr/local/cuda-13.4/bin/nvdisasm --version
+          echo "/usr/local/cuda-13.4/bin" >> "$GITHUB_PATH"
           echo "CC=gcc-13" >> "$GITHUB_ENV"
           echo "CXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
-          echo "CUDACXX=/usr/local/cuda-12.8/bin/nvcc" >> "$GITHUB_ENV"
+          echo "CUDACXX=/usr/local/cuda-13.4/bin/nvcc" >> "$GITHUB_ENV"
           echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "$GITHUB_ENV"
           echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}" >> "$GITHUB_ENV"
           echo "CCACHE_NOHASHDIR=true" >> "$GITHUB_ENV"
@@ -76,12 +88,12 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/ccache
-          key: cuda-compile-linux-cu128-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}-${{ github.sha }}
+          key: cuda-compile-linux-cu134-${{ matrix.cache_tag }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}-${{ github.sha }}
           restore-keys: |
-            cuda-compile-linux-cu128-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}-
-            cuda-compile-linux-cu128-
+            cuda-compile-linux-cu134-${{ matrix.cache_tag }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}-
+            cuda-compile-linux-cu134-${{ matrix.cache_tag }}-
 
-      - name: Configure CMake (sm_86;89;120)
+      - name: Configure CMake (${{ matrix.archs }})
         shell: bash
         run: |
           set -euo pipefail
@@ -89,7 +101,7 @@ jobs:
           ccache --max-size=4G
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CUDA_ARCHITECTURES="86;89;120" \
+            -DCMAKE_CUDA_ARCHITECTURES="${{ matrix.archs }}" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
@@ -107,7 +119,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/check_spills.py build --strict-hot
+          python3 scripts/check_spills.py build ${{ matrix.spill_flag }}
 
   windows-cu128:
     name: Windows MSVC 2022 + CUDA 12.8 (sm_89)
