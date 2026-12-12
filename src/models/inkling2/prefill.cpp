@@ -337,7 +337,7 @@ void Inkling2Runtime::prefill_embed_chunk(nn::Ctx& c, int t_len, const ResidualB
 
     const std::size_t tok_bytes = static_cast<std::size_t>(t_len) * sizeof(int32_t);
     if (scratch_->token_stage_host) {
-        if (scratch_->token_stage_busy) scratch_->token_stage_done.sync();
+        if (scratch_->token_stage_busy) cuda::sync_stage(scratch_->token_stage_done);
         std::memcpy(scratch_->token_stage_host.data(), chunk_tokens.data(), tok_bytes);
         CUDA_CHECK(cudaMemcpyAsync(tokens_i32.data, scratch_->token_stage_host.data(), tok_bytes,
                                    cudaMemcpyHostToDevice, c.stream));

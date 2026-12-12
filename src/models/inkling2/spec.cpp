@@ -55,7 +55,7 @@ ctrl::VerifyRecord unpack_verify_record(const MappedControlBlock* host_blk,
 
 int32_t read_chain_token(const MappedControlBlock* host_blk, cuda::Event& done, Stream s) {
     done.record(s);
-    done.sync();
+    cuda::sync_download(done);
     return static_cast<const volatile int32_t*>(host_blk->chain_tokens)[0];
 }
 
@@ -607,7 +607,7 @@ int Inkling2Runtime::finish_linear_verify(int m, MappedControlBlock* host_blk,
                          &scratch_->accept_result_dev->next, scratch_->token_dev,
                          &dev_blk->verify_record, s);
     chain_done_[0].record(s);
-    chain_done_[0].sync();
+    cuda::sync_download(chain_done_[0]);
     return unpack_verify_record(host_blk, round_tokens).accepted;
 }
 
@@ -694,7 +694,7 @@ void Inkling2Runtime::verify_linear_round(
     if (can_switch) {
         verify_switch_graph_.launch(s);
         chain_done_[0].record(s);
-        chain_done_[0].sync();
+        cuda::sync_download(chain_done_[0]);
         m = static_cast<const volatile int32_t&>(host_blk->selected_width);
         if (use_pruned_topk) {
             run_pruned_topk_head(m);
@@ -718,7 +718,7 @@ void Inkling2Runtime::verify_linear_round(
                                 k_default_spec_threshold, widths, scratch_->token_dev,
                                 &dev_blk->selected_width, 0, s);
             chain_done_[0].record(s);
-            chain_done_[0].sync();
+            cuda::sync_download(chain_done_[0]);
             m = static_cast<const volatile int32_t&>(host_blk->selected_width);
             while (m > rem_ctx) {
                 int smaller = 1;
@@ -887,7 +887,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
     int32_t anchor = 0;
     if (forced) {
         chain_done_[0].record(s);
-        chain_done_[0].sync();
+        cuda::sync_download(chain_done_[0]);
         anchor = sampling.forced[0];
     } else {
         const float* modified_first = modifier.apply(first_logits_dev, scratch_->out(1).logits,
@@ -1090,7 +1090,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
                 tree_spec_.accept_graph.launch(s);
                 chain_done_[0].record(s);
                 if (overlap) prop = drafter.advance_device(pos, s);
-                chain_done_[0].sync();
+                cuda::sync_download(chain_done_[0]);
 
                 kernels::draft::TreeAcceptRecord trec{};
                 std::memcpy(&trec, tree_spec_.record_host_ptr(), sizeof(trec));
@@ -1108,7 +1108,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
                 scratch_->greedy_accept_graph.launch(s);
                 chain_done_[0].record(s);
                 if (overlap) prop = drafter.advance_device(pos, s);
-                chain_done_[0].sync();
+                cuda::sync_download(chain_done_[0]);
 
                 const ctrl::VerifyRecord rec = unpack_verify_record(host_blk, round_tokens);
                 m = rec.m;

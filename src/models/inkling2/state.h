@@ -227,7 +227,7 @@ struct ScratchArena {
     bool has_greedy_accept_graph = false;
 
     ~ScratchArena() noexcept {
-        if (token_stage_busy) token_stage_done.sync_noexcept();
+        if (token_stage_busy) cuda::drain_teardown(token_stage_done);
     }
 
     static std::unique_ptr<ScratchArena> create(const gpu::Facts& facts, const gpu::Profile& profile,

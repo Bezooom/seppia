@@ -37,7 +37,7 @@ class HostRam final : public Store {
 
     ~HostRam() noexcept override {
         std::lock_guard lock(mu_);
-        for (auto& [id, ev] : events_) ev.sync_noexcept();
+        for (auto& [id, ev] : events_) cuda::drain_teardown(ev);
         events_.clear();
     }
 
@@ -191,7 +191,7 @@ class HostRam final : public Store {
                 "tier::HostRam::restore_bytes: out_blob size mismatch payload_bytes");
         }
         if (auto it = events_.find(id); it != events_.end()) {
-            it->second.sync();
+            cuda::sync_download(it->second);
         }
         if (alloc->payload_bytes > 0) {
             std::memcpy(out_blob.data(), pinned_.data() + alloc->offset_bytes,
@@ -208,7 +208,7 @@ class HostRam final : public Store {
             return;
         }
         if (auto it = events_.find(id); it != events_.end()) {
-            it->second.sync();
+            cuda::drain_teardown(it->second);
             events_.erase(it);
         }
         (void)slab_.free(id);
@@ -216,7 +216,7 @@ class HostRam final : public Store {
 
     void clear() override {
         std::lock_guard lock(mu_);
-        for (auto& [id, ev] : events_) ev.sync();
+        for (auto& [id, ev] : events_) cuda::drain_teardown(ev);
         events_.clear();
         (void)slab_.clear();
         if (spill_tier_) spill_tier_->clear();
@@ -235,7 +235,7 @@ class HostRam final : public Store {
                                 uint64_t disk_protected = 0) {
         for (const SlabEvicted& ev : evicted) {
             if (auto it = events_.find(ev.id); it != events_.end()) {
-                it->second.sync();
+                cuda::drain_teardown(it->second);
                 events_.erase(it);
             }
             if (!ev.superseded) {

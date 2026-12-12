@@ -480,7 +480,7 @@ int32_t Inkling2Runtime::sample_host_token(const float* logits_dev, const head::
                                            Stream s) {
     sample_one_row(logits_dev, sp, rng, &dev_blk->chain_tokens[0], s);
     done.record(s);
-    done.sync();
+    cuda::sync_download(done);
     return static_cast<const volatile int32_t*>(host_blk->chain_tokens)[0];
 }
 

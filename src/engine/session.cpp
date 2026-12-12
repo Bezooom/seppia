@@ -89,7 +89,7 @@ Session::Session(models::ModelRuntime& runtime, draft::Drafter* drafter, tier::S
 
 Session::~Session() noexcept {
     if (park_pending_) {
-        park_done_event_.sync_noexcept();
+        cuda::drain_teardown(park_done_event_);
         park_pending_ = false;
     }
 }
@@ -391,7 +391,7 @@ void Session::note_decoded(std::span<const int32_t> materialized_tokens, bool dr
 
 void Session::forget_state() noexcept {
     if (park_pending_) {
-        park_done_event_.sync_noexcept();
+        cuda::drain_teardown(park_done_event_);
         park_pending_ = false;
     }
     cuda::drain_teardown(runtime_.stream());

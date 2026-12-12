@@ -195,7 +195,7 @@ SpecStats Inkling2Runtime::run_plain_decode_forced(
         if (static_cast<std::size_t>(i) < sampling.forced.size()) {
             if (i == 0) {
                 chain_done_[0].record(s);
-                chain_done_[0].sync();
+                cuda::sync_download(chain_done_[0]);
             }
             tok = sampling.forced[static_cast<std::size_t>(i)];
         } else {
@@ -269,7 +269,7 @@ SpecStats Inkling2Runtime::run_plain_decode_constrained(
             CUDA_CHECK(cudaMemcpyAsync(&dev_blk->chain_tokens[0], scratch_->sampled_dev,
                                        sizeof(int32_t), cudaMemcpyDeviceToDevice, s));
             chain_done_[0].record(s);
-            chain_done_[0].sync();
+            cuda::sync_download(chain_done_[0]);
             tok = static_cast<const volatile int32_t*>(host_blk->chain_tokens)[0];
         }
         if (constraint != nullptr) constraint->accept(tok);
@@ -377,7 +377,7 @@ SpecStats Inkling2Runtime::run_plain_decode(
 
     for (int i = 0; i < max_new_tokens; ++i) {
         const int slot = inflight_step ? (inflight_pos & 1) : 0;
-        chain_done_[static_cast<std::size_t>(slot)].sync();
+        cuda::sync_download(chain_done_[static_cast<std::size_t>(slot)]);
         const int32_t tok = static_cast<const volatile int32_t*>(host_blk->chain_tokens)[slot];
         ++stats.generated_tokens;
 

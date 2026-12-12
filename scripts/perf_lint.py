@@ -57,6 +57,34 @@ DEVICE_SYNC_RE = re.compile(r"\bcudaDeviceSynchronize\s*\(")
 HOT_SYNC_ALLOC_RE = re.compile(
     r"\b(cudaStreamSynchronize|cudaMalloc|cudaFree|cudaMallocAsync|cudaFreeAsync|cudaMallocManaged)\s*\("
 )
+HOT_EVENT_SYNC_RE = re.compile(r"\bcudaEventSynchronize\s*\(")
+HOT_DOT_SYNC_RE = re.compile(r"(?<!\.)\.\s*sync(?:_nothrow|_noexcept)?\s*\(")
+PDL_WAIT_RE = re.compile(r"\bpdl_wait(?:_fenced)?\s*\(|griddepcontrol\.wait\b")
+PDL_LAUNCH_RE = re.compile(r"\b(pdl_launch|launch_pdl)\s*\(")
+LOCAL_KERNEL_ALIAS_RE = re.compile(
+    r"\b(?:constexpr\s+)?(?:const\s+)?auto\s+([A-Za-z_]\w*)\s*=\s*&?\s*([A-Za-z_][\w:]*)"
+)
+CUDA_QUAL_RE = re.compile(r"\b(__global__|__device__)\b")
+COMMENT_OR_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"|(?<![0-9A-Fa-f])\'(?:\\.|[^\'\\\n])*\'|//[^\n]*|/\*[\s\S]*?\*/')
+CALL_IDENT_RE = re.compile(r"\b([A-Za-z_]\w*)\s*(?:<[^;{}()]*>\s*)?\(")
+CUDA_SIG_SKIP = frozenset(
+    {
+        "__launch_bounds__",
+        "alignas",
+        "decltype",
+        "noexcept",
+        "requires",
+        "__attribute__",
+        "if",
+        "for",
+        "while",
+        "switch",
+        "sizeof",
+        "static_assert",
+        "operator",
+        "return",
+    }
+)
 LT_HEURISTIC_RE = re.compile(r"\bcublasLtMatmulAlgoGetHeuristic\s*\(")
 HOT_GETENV_RE = re.compile(r"\b(?:std::)?getenv\s*\(")
 STATIC_DEV_MAILBOX_RE = re.compile(
@@ -106,6 +134,214 @@ class Finding(NamedTuple):
     message: str
 
 
+class CudaFunc(NamedTuple):
+    kind: str
+    name: str
+    start_line: int
+    end_line: int
+    direct_wait: bool
+    callees: frozenset[str]
+
+
+def strip_comments_and_mask(text: str) -> tuple[str, str]:
+    """Return (comment_free, masked_strings) preserving 1:1 line numbers and offsets."""
+    cf_parts: list[str] = []
+    mk_parts: list[str] = []
+    pos = 0
+    for m in COMMENT_OR_STR_RE.finditer(text):
+        if m.start() > pos:
+            chunk = text[pos : m.start()]
+            cf_parts.append(chunk)
+            mk_parts.append(chunk)
+        tok = m.group(0)
+        if tok.startswith("//"):
+            pass
+        elif tok.startswith("/*"):
+            nls = "\n" * tok.count("\n")
+            cf_parts.append(nls)
+            mk_parts.append(nls)
+        else:
+            cf_parts.append(tok)
+            mk_parts.append("".join("\n" if ch == "\n" else " " for ch in tok))
+        pos = m.end()
+    if pos < len(text):
+        tail = text[pos:]
+        cf_parts.append(tail)
+        mk_parts.append(tail)
+    return "".join(cf_parts), "".join(mk_parts)
+
+
+def _skip_balanced(s: str, i: int, open_ch: str, close_ch: str) -> int:
+    depth = 1
+    i += 1
+    n = len(s)
+    while i < n and depth > 0:
+        ch = s[i]
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+        i += 1
+    return i
+
+
+def index_cuda_functions(comment_free: str, masked: str) -> list[CudaFunc]:
+    """Parse __global__ and __device__ function bodies for PDL wait & device-scope checks."""
+    funcs: list[CudaFunc] = []
+    n = len(masked)
+    cursor = 0
+    for m in CUDA_QUAL_RE.finditer(masked):
+        if m.start() < cursor:
+            continue
+        kind = m.group(1)
+        i = m.end()
+        func_name: str | None = None
+        last_ident: str | None = None
+        body_start = -1
+        while i < n:
+            ch = masked[i]
+            if ch in ";=":
+                break
+            if ch == "{":
+                if func_name:
+                    body_start = i
+                break
+            if ch == "(":
+                if last_ident in ("__launch_bounds__", "alignas", "decltype", "noexcept", "requires", "__attribute__"):
+                    i = _skip_balanced(masked, i, "(", ")")
+                    last_ident = None
+                    continue
+                if last_ident and last_ident not in CUDA_SIG_SKIP:
+                    func_name = last_ident
+                i = _skip_balanced(masked, i, "(", ")")
+                last_ident = None
+                continue
+            if ch == "<":
+                i = _skip_balanced(masked, i, "<", ">")
+                continue
+            if ch.isalpha() or ch == "_":
+                j = i + 1
+                while j < n and (masked[j].isalnum() or masked[j] == "_"):
+                    j += 1
+                ident = masked[i:j]
+                if ident in ("__global__", "__device__") and ident == "__global__":
+                    kind = "__global__"
+                elif ident not in ("__host__", "__forceinline__", "__noinline__", "const", "constexpr", "inline", "static", "volatile"):
+                    last_ident = ident
+                i = j
+                continue
+            i += 1
+        if body_start < 0 or not func_name:
+            continue
+        body_end = _skip_balanced(masked, body_start, "{", "}")
+        start_line = masked.count("\n", 0, body_start) + 1
+        end_line = masked.count("\n", 0, body_end) + 1
+        body_cf = comment_free[body_start:body_end]
+        body_mk = masked[body_start:body_end]
+        direct_wait = bool(PDL_WAIT_RE.search(body_cf))
+        callees = frozenset(cm.group(1) for cm in CALL_IDENT_RE.finditer(body_mk) if cm.group(1) not in CUDA_SIG_SKIP)
+        funcs.append(CudaFunc(kind, func_name, start_line, end_line, direct_wait, callees))
+        cursor = body_end
+    return funcs
+
+
+def parse_pdl_launch_calls(masked: str) -> list[tuple[str, int, int, list[str]]]:
+    """Return (callee, start_line, end_line, args) for each pdl_launch/launch_pdl call."""
+    calls: list[tuple[str, int, int, list[str]]] = []
+    n = len(masked)
+    for m in PDL_LAUNCH_RE.finditer(masked):
+        prefix = masked[max(0, m.start() - 32) : m.start()].rstrip()
+        if prefix.endswith(("cudaError_t", "void", "auto")):
+            continue
+        callee = m.group(1)
+        min_args = 5 if callee == "launch_pdl" else 6
+        i = m.end()
+        paren = 1
+        brace = 0
+        bracket = 0
+        angle = 0
+        start = i
+        args: list[str] = []
+        while i < n and paren > 0:
+            ch = masked[i]
+            if ch == "(":
+                paren += 1
+            elif ch == ")":
+                paren -= 1
+                if paren == 0:
+                    args.append(masked[start:i].strip())
+                    break
+            elif ch == "{":
+                brace += 1
+            elif ch == "}" and brace > 0:
+                brace -= 1
+            elif ch == "[":
+                bracket += 1
+            elif ch == "]" and bracket > 0:
+                bracket -= 1
+            elif paren == 1 and brace == 0 and bracket == 0 and len(args) == 0:
+                if ch == "<":
+                    angle += 1
+                elif ch == ">" and angle > 0:
+                    angle -= 1
+                elif ch == "," and angle == 0:
+                    args.append(masked[start:i].strip())
+                    start = i + 1
+            elif ch == "," and paren == 1 and brace == 0 and bracket == 0:
+                args.append(masked[start:i].strip())
+                start = i + 1
+            i += 1
+        if paren == 0 and len(args) >= min_args:
+            start_line = masked.count("\n", 0, m.start()) + 1
+            end_line = masked.count("\n", 0, i) + 1
+            calls.append((callee, start_line, end_line, args))
+    return calls
+
+
+def resolve_local_kernel_alias(masked_lines: list[str], start_ln: int, kname: str) -> str:
+    """Resolve `auto fn = some_kernel<...>;` within the preceding 24 lines."""
+    lo = max(0, start_ln - 25)
+    window = "\n".join(masked_lines[lo : start_ln - 1])
+    resolved = kname
+    for m in LOCAL_KERNEL_ALIAS_RE.finditer(window):
+        if m.group(1) == kname:
+            resolved = m.group(2).rsplit("::", 1)[-1].strip()
+    return resolved
+
+
+def extract_kernel_name(arg0: str) -> str:
+    s = arg0.lstrip("& \t\r\n")
+    s = s.split("<", 1)[0].strip()
+    return s.rsplit("::", 1)[-1].strip()
+
+
+def resolve_pdl_waits(
+    funcs_by_file: dict[str, list[CudaFunc]],
+) -> tuple[dict[tuple[str, str], bool], dict[str, bool]]:
+    """Compute transitive pdl_wait reachability across __device__ helpers and __global__ kernels."""
+    device_funcs = [fn for fns in funcs_by_file.values() for fn in fns if fn.kind == "__device__"]
+    wait_helpers = {fn.name for fn in device_funcs if fn.direct_wait}
+    changed = True
+    while changed:
+        changed = False
+        for fn in device_funcs:
+            if fn.name not in wait_helpers and (fn.callees & wait_helpers):
+                wait_helpers.add(fn.name)
+                changed = True
+
+    by_file: dict[tuple[str, str], bool] = {}
+    by_name: dict[str, bool] = {}
+    for rel, fns in funcs_by_file.items():
+        for fn in fns:
+            if fn.kind != "__global__":
+                continue
+            has_wait = fn.direct_wait or bool(fn.callees & wait_helpers)
+            key = (rel, fn.name)
+            by_file[key] = has_wait if key not in by_file else (by_file[key] and has_wait)
+            by_name[fn.name] = has_wait if fn.name not in by_name else (by_name[fn.name] and has_wait)
+    return by_file, by_name
+
+
 def strip_line_comment(raw: str) -> str:
     in_str = False
     esc = False
@@ -129,8 +365,11 @@ def strip_line_comment(raw: str) -> str:
 
 
 def is_allowed(lines: list[str], idx: int) -> bool:
-    for j in (idx, idx - 1):
-        if 0 <= j < len(lines) and (m := ALLOW_RE.search(lines[j])) and any(g and g.strip() for g in m.groups()):
+    if 0 <= idx < len(lines):
+        if (m := ALLOW_RE.search(lines[idx])) and any(g and g.strip() for g in m.groups()):
+            return True
+    if idx - 1 >= 0 and lines[idx - 1].lstrip().startswith("//"):
+        if (m := ALLOW_RE.search(lines[idx - 1])) and any(g and g.strip() for g in m.groups()):
             return True
     return False
 
@@ -153,9 +392,15 @@ def layer_of(rel: str) -> str | None:
     return None
 
 
-def scan_file(path: Path) -> list[Finding]:
-    rel = path.relative_to(ROOT).as_posix()
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+def scan_file(
+    path: Path,
+    root: Path = ROOT,
+    device_ranges: list[tuple[int, int]] | None = None,
+    lines: list[str] | None = None,
+) -> list[Finding]:
+    rel = path.relative_to(root).as_posix()
+    if lines is None:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     out: list[Finding] = []
     in_block = False
     is_hot = rel.startswith(HOT_DIRS)
@@ -165,6 +410,10 @@ def scan_file(path: Path) -> list[Finding]:
     is_kernel_nn = rel.startswith(KERNEL_NN_DIRS)
     is_text = rel.startswith(TEXT_DIRS)
     layer = layer_of(rel)
+    dev_spans = device_ranges or []
+
+    def in_device_body(line_no: int) -> bool:
+        return any(lo <= line_no <= hi for lo, hi in dev_spans)
 
     for idx, raw in enumerate(lines):
         s = raw.strip()
@@ -205,6 +454,10 @@ def scan_file(path: Path) -> list[Finding]:
         if is_hot:
             if m := HOT_SYNC_ALLOC_RE.search(code):
                 out.append(Finding(rel, ln, "hot-path-sync-alloc", f"{m.group(1)}() in hot-path file (use core/ semantic helpers)"))
+            if "cudaEventSynchronize" in code and HOT_EVENT_SYNC_RE.search(code):
+                out.append(Finding(rel, ln, "hot-event-sync", "cudaEventSynchronize() in hot-path file (use core/ semantic helpers)"))
+            elif "sync" in code and HOT_DOT_SYNC_RE.search(code) and not in_device_body(ln):
+                out.append(Finding(rel, ln, "hot-event-sync", "host event .sync()/.sync_noexcept() in hot-path file (use core/ semantic helpers)"))
             if rel not in LT_ALLOWED_FILES and LT_HEURISTIC_RE.search(code):
                 out.append(Finding(rel, ln, "uncached-lt-heuristic", "cublasLtMatmulAlgoGetHeuristic() outside src/kernels/blas/blas.cpp"))
         if is_getenv_forbidden and HOT_GETENV_RE.search(code):
@@ -217,7 +470,7 @@ def scan_file(path: Path) -> list[Finding]:
     return out
 
 
-def scan_tree() -> tuple[list[Finding], dict[str, int]]:
+def scan_tree(root: Path = ROOT) -> tuple[list[Finding], dict[str, int]]:
     counts = {
         "kernel_files": 0,
         "nn_files": 0,
@@ -226,27 +479,76 @@ def scan_tree() -> tuple[list[Finding], dict[str, int]]:
         "hot_files": 0,
         "pin_files": 0,
     }
-    findings: list[Finding] = []
-    for root in SCAN_ROOTS:
-        if not root.is_dir():
+    scan_roots = (root / "src", root / "include")
+    files: list[tuple[Path, str]] = []
+    funcs_by_file: dict[str, list[CudaFunc]] = {}
+    masked_by_file: dict[str, str] = {}
+    raw_lines_by_file: dict[str, list[str]] = {}
+
+    for scan_root in scan_roots:
+        if not scan_root.is_dir():
             continue
-        for path in sorted(root.rglob("*")):
+        for path in sorted(scan_root.rglob("*")):
             if path.suffix not in {".cpp", ".cu", ".h", ".cuh"} or not path.is_file():
                 continue
-            rel = path.relative_to(ROOT).as_posix()
-            if rel.startswith("src/kernels/"):
-                counts["kernel_files"] += 1
-            if rel.startswith("src/nn/"):
-                counts["nn_files"] += 1
-            if rel.startswith("src/text/"):
-                counts["text_files"] += 1
-            if rel.startswith(COMMON_MODELS_DIR):
-                counts["common_files"] += 1
-            if rel.startswith(HOT_DIRS):
-                counts["hot_files"] += 1
-            if rel.startswith(PIN_DIRS):
-                counts["pin_files"] += 1
-            findings.extend(scan_file(path))
+            rel = path.relative_to(root).as_posix()
+            files.append((path, rel))
+            if path.suffix in {".cu", ".cuh"}:
+                text = path.read_text(encoding="utf-8", errors="replace")
+                cf, mk = strip_comments_and_mask(text)
+                funcs_by_file[rel] = index_cuda_functions(cf, mk)
+                masked_by_file[rel] = mk
+                raw_lines_by_file[rel] = text.splitlines()
+
+    wait_by_file, wait_global = resolve_pdl_waits(funcs_by_file)
+
+    findings: list[Finding] = []
+    for path, rel in files:
+        if rel.startswith("src/kernels/"):
+            counts["kernel_files"] += 1
+        if rel.startswith("src/nn/"):
+            counts["nn_files"] += 1
+        if rel.startswith("src/text/"):
+            counts["text_files"] += 1
+        if rel.startswith(COMMON_MODELS_DIR):
+            counts["common_files"] += 1
+        if rel.startswith(HOT_DIRS):
+            counts["hot_files"] += 1
+        if rel.startswith(PIN_DIRS):
+            counts["pin_files"] += 1
+
+        dev_spans = [(fn.start_line, fn.end_line) for fn in funcs_by_file.get(rel, ())]
+        findings.extend(scan_file(path, root=root, device_ranges=dev_spans, lines=raw_lines_by_file.get(rel)))
+
+        if (
+            rel in masked_by_file
+            and rel not in {"src/kernels/common/pdl.cuh", "src/models/inkling2/kernels/draft/device.cuh"}
+            and ("pdl_launch" in masked_by_file[rel] or "launch_pdl" in masked_by_file[rel])
+        ):
+            raw_lines = raw_lines_by_file[rel]
+            masked_lines = masked_by_file[rel].splitlines()
+            for callee, start_ln, end_ln, args in parse_pdl_launch_calls(masked_by_file[rel]):
+                if any(is_allowed(raw_lines, ln - 1) for ln in range(start_ln, end_ln + 1)):
+                    continue
+                enable_idx = 4 if callee == "launch_pdl" else 5
+                if re.fullmatch(r"(?:false|0)", args[enable_idx].strip()):
+                    continue
+                kname = extract_kernel_name(args[0])
+                has_wait = wait_by_file.get((rel, kname), wait_global.get(kname, False))
+                if not has_wait:
+                    resolved = resolve_local_kernel_alias(masked_lines, start_ln, kname)
+                    if resolved != kname:
+                        kname = resolved
+                        has_wait = wait_by_file.get((rel, kname), wait_global.get(kname, False))
+                if not has_wait:
+                    findings.append(
+                        Finding(
+                            rel,
+                            start_ln,
+                            "pdl-missing-wait",
+                            f"{callee}({kname}, ...) enables PDL but kernel lacks pdl_wait()/pdl_wait_fenced()",
+                        )
+                    )
     return findings, counts
 
 

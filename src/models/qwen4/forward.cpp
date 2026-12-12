@@ -559,7 +559,7 @@ void Qwen4Runtime::stage_ple_async(std::span<const int32_t> tokens,
     const std::size_t slot = static_cast<std::size_t>(state_->ple_ring_slot);
     state_->ple_ring_slot ^= 1;
     if (state_->ple_host_in_flight[slot]) {
-        state_->ple_host_done[slot].sync();
+        cuda::sync_stage(state_->ple_host_done[slot]);
         state_->ple_host_in_flight[slot] = false;
     }
     std::byte* host_dst = state_->ple_host_ring[slot].data();

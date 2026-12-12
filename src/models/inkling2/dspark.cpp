@@ -217,7 +217,7 @@ Dspark::Dspark(const Settings& settings, const gpu::Facts& facts, bool use_cuda_
 }
 
 Dspark::~Dspark() noexcept {
-    if (note_inflight_) note_done_.sync_noexcept();
+    if (note_inflight_) cuda::drain_teardown(note_done_);
     cuda::drain_teardown(last_stream_);
 }
 
@@ -799,7 +799,7 @@ void Dspark::fold_shortlist_rows(int dst_row, int count, Stream stream) {
 
 std::byte* Dspark::acquire_note_stage() {
     if (note_inflight_) {
-        note_done_.sync();
+        cuda::sync_stage(note_done_);
         note_inflight_ = false;
     }
     return note_stage_pinned_.has_value() ? note_stage_pinned_->data() : note_stage_fallback_.data();
@@ -1299,7 +1299,7 @@ class SuffixDrafter final : public Drafter {
     }
 
     ~SuffixDrafter() noexcept override {
-        if (upload_inflight_) upload_done_.sync_noexcept();
+        if (upload_inflight_) cuda::drain_teardown(upload_done_);
         cuda::drain_teardown(last_stream_);
     }
 
@@ -1404,7 +1404,7 @@ class SuffixDrafter final : public Drafter {
 
     int32_t* stage_ptr() {
         if (upload_inflight_) {
-            upload_done_.sync();
+            cuda::sync_stage(upload_done_);
             upload_inflight_ = false;
         }
         return stage_pinned_.has_value()
