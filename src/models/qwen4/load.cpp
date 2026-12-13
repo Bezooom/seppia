@@ -1922,7 +1922,8 @@ ResidencyPlan plan_moe_residency(const checkpoint::Bundle& bundle, bool is_gguf,
         return kv::total_bytes(kv_fmt, ctx_tokens, model) + kv::fixed_bytes(kv_fmt, model) +
                qsa_index_bytes(ctx_tokens, model) + ckpt_win_est;
     };
-    const bool kv_grow_active = cfg.kv_grow && cfg.profile.ctx.tokens > k_kv_grow_init_tokens;
+    const bool kv_grow_active =
+        cfg.kv_grow && cuda::vmm_supported() && cfg.profile.ctx.tokens > k_kv_grow_init_tokens;
     const int ctx_est = (kv_grow_active || cfg.profile.ctx.mode != gpu::CtxMode::fixed)
                             ? std::min(cfg.profile.ctx.tokens, k_kv_grow_init_tokens)
                             : cfg.profile.ctx.tokens;
@@ -2046,7 +2047,7 @@ std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int slots, in
         if (src[i] == nullptr) continue;
         const std::size_t stride = total[i] / e;
         const std::size_t pool = static_cast<std::size_t>(slots) * stride;
-        if (pool >= k_vmm_plane_min_bytes) {
+        if (cuda::vmm_supported() && pool >= k_vmm_plane_min_bytes) {
             MoeCachePlane mp{};
             mp.stride_bytes = stride;
             mp.heap.reserve(pool);

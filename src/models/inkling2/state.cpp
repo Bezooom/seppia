@@ -254,6 +254,18 @@ void State::map_ctx(int fitted_ctx_tokens, Stream stream) {
 
     for (int i = 0; i < k_full_visits; ++i) {
         const auto idx = static_cast<std::size_t>(i);
+        if (k_full[idx] == nullptr) {
+            k_heaps[idx].reserve(kb);
+            k_full[idx] = k_heaps[idx].reserve_slice(kb, 256);
+        }
+        if (v_full[idx] == nullptr) {
+            v_heaps[idx].reserve(vb);
+            v_full[idx] = v_heaps[idx].reserve_slice(vb, 256);
+        }
+        if (ab > 0 && aux_full[idx] == nullptr) {
+            aux_heaps[idx].reserve(ab);
+            aux_full[idx] = aux_heaps[idx].reserve_slice(ab, 256);
+        }
         grow_and_zero(k_heaps[idx], k_full[idx], kb, stream);
         grow_and_zero(v_heaps[idx], v_full[idx], vb, stream);
         if (ab > 0) grow_and_zero(aux_heaps[idx], aux_full[idx], ab, stream);
@@ -401,18 +413,20 @@ std::unique_ptr<State> State::create(int cap_ctx_tokens, kv::Format kv_format, S
     CUDA_CHECK(cudaMemsetAsync(st->v_ring, 0, k_ring_bytes, stream));
     st->reset(stream);
 
-    const std::size_t k_cap_bytes = kv::k_bytes(kv_format, cap_ctx_tokens);
-    const std::size_t v_cap_bytes = kv::v_bytes(kv_format, cap_ctx_tokens);
-    const std::size_t aux_cap_bytes = kv::aux_bytes(kv_format, cap_ctx_tokens);
-    for (int i = 0; i < k_full_visits; ++i) {
-        const auto idx = static_cast<std::size_t>(i);
-        st->k_heaps[idx].reserve(k_cap_bytes);
-        st->k_full[idx] = st->k_heaps[idx].reserve_slice(k_cap_bytes, 256);
-        st->v_heaps[idx].reserve(v_cap_bytes);
-        st->v_full[idx] = st->v_heaps[idx].reserve_slice(v_cap_bytes, 256);
-        if (aux_cap_bytes > 0) {
-            st->aux_heaps[idx].reserve(aux_cap_bytes);
-            st->aux_full[idx] = st->aux_heaps[idx].reserve_slice(aux_cap_bytes, 256);
+    if (cuda::vmm_supported()) {
+        const std::size_t k_cap_bytes = kv::k_bytes(kv_format, cap_ctx_tokens);
+        const std::size_t v_cap_bytes = kv::v_bytes(kv_format, cap_ctx_tokens);
+        const std::size_t aux_cap_bytes = kv::aux_bytes(kv_format, cap_ctx_tokens);
+        for (int i = 0; i < k_full_visits; ++i) {
+            const auto idx = static_cast<std::size_t>(i);
+            st->k_heaps[idx].reserve(k_cap_bytes);
+            st->k_full[idx] = st->k_heaps[idx].reserve_slice(k_cap_bytes, 256);
+            st->v_heaps[idx].reserve(v_cap_bytes);
+            st->v_full[idx] = st->v_heaps[idx].reserve_slice(v_cap_bytes, 256);
+            if (aux_cap_bytes > 0) {
+                st->aux_heaps[idx].reserve(aux_cap_bytes);
+                st->aux_full[idx] = st->aux_heaps[idx].reserve_slice(aux_cap_bytes, 256);
+            }
         }
     }
     return st;

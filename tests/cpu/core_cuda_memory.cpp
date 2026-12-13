@@ -1,11 +1,19 @@
+#include "core/heap.h"
 #include "core/memory.h"
 #include "core/os.h"
 #include "core/perf.h"
 #include "test_support.h"
 
+#include <cuda_runtime.h>
+
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <mutex>
+#include <new>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -77,8 +85,221 @@ void test_try_pin_contract() {
     }
 }
 
+bool has_cuda_device() noexcept {
+    int count = 0;
+    return cudaGetDeviceCount(&count) == cudaSuccess && count > 0;
+}
+
+void check_gpu_roundtrip(void* dev_ptr, std::size_t bytes, uint8_t seed) {
+    std::vector<uint8_t> src(bytes);
+    for (std::size_t i = 0; i < bytes; ++i) {
+        src[i] = static_cast<uint8_t>((seed + i * 31u) & 0xFFu);
+    }
+    SEPPIA_TEST_EQ(cudaMemcpy(dev_ptr, src.data(), bytes, cudaMemcpyHostToDevice), cudaSuccess);
+    std::vector<uint8_t> dst(bytes, 0);
+    SEPPIA_TEST_EQ(cudaMemcpy(dst.data(), dev_ptr, bytes, cudaMemcpyDeviceToHost), cudaSuccess);
+    SEPPIA_TEST_CHECK(dst == src);
+}
+
+void test_heap_reserve_policy() {
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+    constexpr std::size_t k_mib = std::size_t{1} << 20;
+
+    SEPPIA_TEST_EQ(cuda::choose_default_reserve_bytes(16 * k_gib), 16 * k_gib);
+    SEPPIA_TEST_EQ(cuda::choose_default_reserve_bytes(16 * k_gib, 200 * k_mib), 16 * k_gib);
+    SEPPIA_TEST_EQ(cuda::choose_default_reserve_bytes(16 * k_gib, 24 * k_gib), 24 * k_gib);
+    SEPPIA_TEST_EQ(cuda::choose_default_reserve_bytes(0, 0), std::size_t{0});
+    SEPPIA_TEST_EQ(cuda::choose_default_reserve_bytes(0, 64 * k_mib), 64 * k_mib);
+
+    const std::size_t gran = 2 * k_mib;
+    const std::size_t floor = 200 * k_mib;
+    const std::vector<std::size_t> expected = {
+        8 * k_gib, 4 * k_gib, 2 * k_gib, 1 * k_gib, 512 * k_mib, 256 * k_mib, 200 * k_mib, 0,
+    };
+    std::size_t cur = 16 * k_gib;
+    for (const std::size_t want : expected) {
+        cur = cuda::next_reserve_retry_bytes(cur, floor, gran);
+        SEPPIA_TEST_EQ(cur, want);
+    }
+    SEPPIA_TEST_EQ(cuda::next_reserve_retry_bytes(floor, floor, gran), std::size_t{0});
+    SEPPIA_TEST_EQ(cuda::next_reserve_retry_bytes(16 * k_gib, floor, 0), std::size_t{0});
+    SEPPIA_TEST_EQ(cuda::next_reserve_retry_bytes(6 * k_mib, 4 * k_mib, gran), 4 * k_mib);
+    SEPPIA_TEST_EQ(cuda::next_reserve_retry_bytes(4 * k_mib, 4 * k_mib, gran), std::size_t{0});
+}
+
+void test_vmm_supported_probe() {
+    const bool ok = cuda::vmm_supported();
+    if (has_cuda_device()) {
+        SEPPIA_TEST_EQ(ok, cuda::vmm_supported(0));
+    }
+}
+
+void test_heap_fallback_slab_alloc() {
+    if (!has_cuda_device()) return;
+
+    perf::state().reset();
+    cuda::Heap heap = cuda::Heap::make_fallback();
+    SEPPIA_TEST_CHECK(heap.is_fallback());
+
+    struct Allocation {
+        void* ptr = nullptr;
+        std::size_t bytes = 0;
+        std::size_t align_bytes = 0;
+        uint8_t seed = 0;
+    };
+    std::vector<Allocation> allocs = {
+        {nullptr, 4096, 256, 0x11},
+        {nullptr, 1024, 512, 0x22},
+        {nullptr, std::size_t{20} << 20, 4096, 0x33},
+        {nullptr, 8192, 256, 0x44},
+    };
+    for (Allocation& a : allocs) {
+        a.ptr = heap.alloc(a.bytes, a.align_bytes);
+        SEPPIA_TEST_CHECK(a.ptr != nullptr);
+        SEPPIA_TEST_EQ(reinterpret_cast<std::uintptr_t>(a.ptr) % a.align_bytes, std::size_t{0});
+    }
+    SEPPIA_TEST_EQ(test::perf_note_count("vmm_fallback"), std::size_t{1});
+    SEPPIA_TEST_CHECK(heap.used_bytes() > 0);
+    SEPPIA_TEST_CHECK(heap.used_bytes() <= heap.mapped_bytes());
+    SEPPIA_TEST_CHECK(heap.granularity_bytes() > 0);
+
+    for (std::size_t i = 0; i < allocs.size(); ++i) {
+        const auto a_lo = reinterpret_cast<std::uintptr_t>(allocs[i].ptr);
+        const auto a_hi = a_lo + allocs[i].bytes;
+        for (std::size_t j = i + 1; j < allocs.size(); ++j) {
+            const auto b_lo = reinterpret_cast<std::uintptr_t>(allocs[j].ptr);
+            const auto b_hi = b_lo + allocs[j].bytes;
+            SEPPIA_TEST_CHECK(a_hi <= b_lo || b_hi <= a_lo);
+        }
+    }
+
+    for (const Allocation& a : allocs) {
+        check_gpu_roundtrip(a.ptr, std::min<std::size_t>(a.bytes, 4096), a.seed);
+    }
+
+    const std::size_t saved_used = heap.used_bytes();
+    const std::size_t saved_mapped = heap.mapped_bytes();
+
+    cuda::Heap moved(std::move(heap));
+    SEPPIA_TEST_EQ(heap.used_bytes(), std::size_t{0});
+    SEPPIA_TEST_EQ(heap.mapped_bytes(), std::size_t{0});
+    SEPPIA_TEST_EQ(moved.used_bytes(), saved_used);
+    SEPPIA_TEST_EQ(moved.mapped_bytes(), saved_mapped);
+
+    cuda::Heap assigned;
+    assigned = std::move(moved);
+    SEPPIA_TEST_EQ(moved.used_bytes(), std::size_t{0});
+    SEPPIA_TEST_EQ(moved.mapped_bytes(), std::size_t{0});
+    SEPPIA_TEST_EQ(assigned.used_bytes(), saved_used);
+    SEPPIA_TEST_EQ(assigned.mapped_bytes(), saved_mapped);
+
+    assigned.trim();
+    assigned.shrink(0);
+    check_gpu_roundtrip(allocs[0].ptr, 1024, 0x55);
+
+    assigned.release();
+    SEPPIA_TEST_EQ(assigned.base(), nullptr);
+    SEPPIA_TEST_EQ(assigned.used_bytes(), std::size_t{0});
+    SEPPIA_TEST_EQ(assigned.mapped_bytes(), std::size_t{0});
+    SEPPIA_TEST_EQ(assigned.granularity_bytes(), std::size_t{0});
+    SEPPIA_TEST_CHECK(assigned.is_fallback());
+
+    void* reused = assigned.alloc(4096, 256);
+    SEPPIA_TEST_CHECK(reused != nullptr);
+    check_gpu_roundtrip(reused, 4096, 0x66);
+    assigned.release();
+}
+
+void test_heap_fallback_contiguous_reserve() {
+    if (!has_cuda_device()) return;
+
+    constexpr std::size_t k_mib = std::size_t{1} << 20;
+    constexpr std::size_t k_total = 4 * k_mib;
+
+    cuda::Heap heap = cuda::Heap::make_fallback();
+    heap.reserve(k_total);
+    SEPPIA_TEST_CHECK(heap.base() != nullptr);
+    SEPPIA_TEST_EQ(heap.mapped_bytes(), std::size_t{0});
+    SEPPIA_TEST_CHECK(heap.granularity_bytes() > 0);
+
+    void* slice_a = heap.reserve_slice(1 * k_mib, 256);
+    void* slice_b = heap.reserve_slice(2 * k_mib, 512);
+    SEPPIA_TEST_EQ(slice_a, heap.base());
+    const auto base_addr = reinterpret_cast<std::uintptr_t>(heap.base());
+    const auto b_addr = reinterpret_cast<std::uintptr_t>(slice_b);
+    SEPPIA_TEST_CHECK(b_addr >= base_addr + 1 * k_mib);
+    SEPPIA_TEST_CHECK(b_addr + 2 * k_mib <= base_addr + k_total);
+    SEPPIA_TEST_EQ(b_addr % 512, std::size_t{0});
+    SEPPIA_TEST_EQ(heap.mapped_bytes(), std::size_t{0});
+
+    heap.grow(1 * k_mib);
+    SEPPIA_TEST_EQ(heap.mapped_bytes(), 1 * k_mib);
+    heap.grow(k_total);
+    SEPPIA_TEST_EQ(heap.mapped_bytes(), k_total);
+
+    bool threw_bad_alloc = false;
+    try {
+        heap.grow(k_total + 1);
+    } catch (const std::bad_alloc&) {
+        threw_bad_alloc = true;
+    }
+    SEPPIA_TEST_CHECK(threw_bad_alloc);
+
+    check_gpu_roundtrip(slice_a, 4096, 0x77);
+    check_gpu_roundtrip(slice_b, 4096, 0x88);
+
+    heap.release();
+    SEPPIA_TEST_EQ(heap.base(), nullptr);
+    SEPPIA_TEST_EQ(heap.mapped_bytes(), std::size_t{0});
+    SEPPIA_TEST_EQ(heap.used_bytes(), std::size_t{0});
+
+    heap.reserve(k_mib);
+    void* fixed_a = heap.alloc(4096, 256);
+    void* fixed_b = heap.alloc(8192, 512);
+    SEPPIA_TEST_EQ(fixed_a, heap.base());
+    SEPPIA_TEST_EQ(reinterpret_cast<std::uintptr_t>(fixed_b) % 512, std::size_t{0});
+    SEPPIA_TEST_CHECK(heap.mapped_bytes() >= 4096 + 8192);
+    check_gpu_roundtrip(fixed_a, 4096, 0x91);
+    check_gpu_roundtrip(fixed_b, 4096, 0x92);
+    heap.release();
+}
+
+void test_heap_vmm_lifecycle() {
+    if (!has_cuda_device() || !cuda::vmm_supported()) return;
+
+    cuda::Heap heap;
+    SEPPIA_TEST_CHECK(!heap.is_fallback());
+    void* p1 = heap.alloc(4096, 256);
+    SEPPIA_TEST_CHECK(p1 != nullptr);
+    SEPPIA_TEST_CHECK(heap.base() != nullptr);
+    const std::size_t gran = heap.granularity_bytes();
+    SEPPIA_TEST_CHECK(gran > 0);
+    SEPPIA_TEST_CHECK(heap.mapped_bytes() >= gran);
+    check_gpu_roundtrip(p1, 4096, 0x99);
+
+    heap.grow(gran * 3, gran);
+    SEPPIA_TEST_EQ(heap.mapped_bytes(), gran * 3);
+    heap.shrink(gran);
+    SEPPIA_TEST_EQ(heap.mapped_bytes(), gran);
+    heap.trim();
+    SEPPIA_TEST_EQ(heap.mapped_bytes(), gran);
+    check_gpu_roundtrip(p1, 4096, 0xAA);
+
+    heap.release();
+    SEPPIA_TEST_EQ(heap.base(), nullptr);
+    SEPPIA_TEST_EQ(heap.mapped_bytes(), std::size_t{0});
+    SEPPIA_TEST_EQ(heap.used_bytes(), std::size_t{0});
+}
+
 }  // namespace
 
 int main() {
-    return seppia::test::run("core_cuda_memory", [] { test_try_pin_contract(); });
+    return seppia::test::run("core_cuda_memory", [] {
+        test_try_pin_contract();
+        test_heap_reserve_policy();
+        test_vmm_supported_probe();
+        test_heap_fallback_slab_alloc();
+        test_heap_fallback_contiguous_reserve();
+        test_heap_vmm_lifecycle();
+    });
 }

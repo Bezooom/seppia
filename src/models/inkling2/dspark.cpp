@@ -204,7 +204,7 @@ Dspark::Dspark(const Settings& settings, const gpu::Facts& facts, bool use_cuda_
     min_confidence_explicit_ = settings.min_confidence_explicit;
     tree_opt_in_ = env::flag("SEPPIA_TREE_SPEC").value_or(false);
 
-    heap_.reserve(k_heap_va_reserve_bytes);
+    if (cuda::vmm_supported()) heap_.reserve(k_heap_va_reserve_bytes);
     const std::filesystem::path weights_file = resolve_weights_file(settings, model_path);
     load_weights(weights_file, stream);
     init_scratch_and_shortlist(settings.shortlist_path, stream);

@@ -373,7 +373,11 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         }
     }
 
-    state_->kv_grow_active = cfg_.kv_grow && ctx_tokens > k_kv_grow_init_tokens;
+    const bool has_vmm = cuda::vmm_supported();
+    if (cfg_.kv_grow && !has_vmm) {
+        perf::state().note("vmm_fallback", "qwen4: VMM unavailable; disabled --kv-grow");
+    }
+    state_->kv_grow_active = cfg_.kv_grow && has_vmm && ctx_tokens > k_kv_grow_init_tokens;
     state_->init_mapped_ctx = state_->kv_grow_active ? k_kv_grow_init_tokens : ctx_tokens;
     state_->mapped_ctx = 0;
     set_kv_mapped_tokens(state_->init_mapped_ctx);

@@ -1,6 +1,7 @@
 #include "seppia/engine.h"
 
 #include "core/cuda_check.h"
+#include "core/heap.h"
 #include "core/log.h"
 #include "core/math.h"
 #include "core/os.h"
@@ -61,6 +62,16 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
     cfg.use_cuda_graphs = resolved.options.use_cuda_graphs;
     cfg.use_pruned_unembed = allow_pruned_unembed;
     cfg.kv_grow = resolved.options.kv_grow;
+    if (cfg.kv_grow && !cuda::vmm_supported()) {
+        cfg.kv_grow = false;
+        static std::once_flag vmm_warn_once;
+        std::call_once(vmm_warn_once, [] {
+            log::info("cuda: VMM unavailable on device (e.g. Windows TCC); disabling --kv-grow "
+                      "and using contiguous cudaMalloc fallback");
+        });
+        perf::state().note("vmm_fallback",
+                           "cuda: VMM unavailable on device; disabled --kv-grow");
+    }
     cfg.enable_spec = enable_spec;
     cfg.vram_budget_bytes = resolved.vram_budget_bytes;
     cfg.moe_host_bytes = resolved.options.moe_host_bytes;

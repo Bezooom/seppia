@@ -3,11 +3,15 @@
 #include "core/cuda_check.h"
 #include "core/math.h"
 #include "core/os.h"
+#include "core/perf.h"
 
 #include <cuda.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <limits>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -17,8 +21,15 @@
 namespace seppia::cuda {
 namespace {
 
+constexpr std::size_t k_fallback_granularity_bytes = 256;
+constexpr std::size_t k_fallback_slab_bytes = std::size_t{16} << 20;
+constexpr int k_max_cached_devices = 64;
+
 struct DriverApi {
+    CUresult(CUDAAPI* init)(unsigned int) = nullptr;
     CUresult(CUDAAPI* get_error_name)(CUresult, const char**) = nullptr;
+    CUresult(CUDAAPI* device_get)(CUdevice*, int) = nullptr;
+    CUresult(CUDAAPI* device_get_attribute)(int*, CUdevice_attribute, CUdevice) = nullptr;
     CUresult(CUDAAPI* mem_create)(CUmemGenericAllocationHandle*, std::size_t,
                                   const CUmemAllocationProp*, unsigned long long) = nullptr;
     CUresult(CUDAAPI* mem_map)(CUdeviceptr, std::size_t, std::size_t, CUmemGenericAllocationHandle,
@@ -34,29 +45,57 @@ struct DriverApi {
                                            unsigned long long) = nullptr;
 };
 
-const DriverApi& driver() {
-    static const DriverApi api = [] {
+struct DriverLoad {
+    DriverApi api{};
+    const char* missing_sym = nullptr;
+    bool lib_missing = false;
+    bool loaded = false;
+};
+
+const DriverLoad& load_driver() noexcept {
+    static const DriverLoad state = []() noexcept {
+        DriverLoad out{};
         void* lib = os::open_library({"nvcuda.dll", "libcuda.so.1"});
-        if (!lib) throw std::runtime_error("cuda::Heap: cannot load CUDA driver library");
-        auto load = [&](auto& fn, const char* sym) {
-            fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(os::library_symbol(lib, sym));
+        if (!lib) {
+            out.lib_missing = true;
+            return out;
+        }
+        auto load = [&](auto& fn, const char* sym) noexcept -> bool {
+            fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(
+                os::library_symbol(lib, sym));
             if (!fn) {
-                throw std::runtime_error(std::string("cuda::Heap: missing driver symbol ") + sym);
+                out.missing_sym = sym;
+                return false;
             }
+            return true;
         };
-        DriverApi d;
-        load(d.get_error_name, "cuGetErrorName");
-        load(d.mem_create, "cuMemCreate");
-        load(d.mem_map, "cuMemMap");
-        load(d.mem_release, "cuMemRelease");
-        load(d.mem_set_access, "cuMemSetAccess");
-        load(d.mem_unmap, "cuMemUnmap");
-        load(d.mem_address_free, "cuMemAddressFree");
-        load(d.mem_get_granularity, "cuMemGetAllocationGranularity");
-        load(d.mem_address_reserve, "cuMemAddressReserve");
-        return d;
+        DriverApi& d = out.api;
+        if (!load(d.init, "cuInit") ||
+            !load(d.get_error_name, "cuGetErrorName") ||
+            !load(d.device_get, "cuDeviceGet") ||
+            !load(d.device_get_attribute, "cuDeviceGetAttribute") ||
+            !load(d.mem_create, "cuMemCreate") ||
+            !load(d.mem_map, "cuMemMap") ||
+            !load(d.mem_release, "cuMemRelease") ||
+            !load(d.mem_set_access, "cuMemSetAccess") ||
+            !load(d.mem_unmap, "cuMemUnmap") ||
+            !load(d.mem_address_free, "cuMemAddressFree") ||
+            !load(d.mem_get_granularity, "cuMemGetAllocationGranularity") ||
+            !load(d.mem_address_reserve, "cuMemAddressReserve")) {
+            return out;
+        }
+        out.loaded = true;
+        return out;
     }();
-    return api;
+    return state;
+}
+
+const DriverApi& driver() {
+    const DriverLoad& dl = load_driver();
+    if (dl.loaded) return dl.api;
+    if (dl.lib_missing) throw std::runtime_error("cuda::Heap: cannot load CUDA driver library");
+    throw std::runtime_error(std::string("cuda::Heap: missing driver symbol ") +
+                             (dl.missing_sym ? dl.missing_sym : "unknown"));
 }
 
 void check_driver(CUresult result, const char* what) {
@@ -73,6 +112,29 @@ CUmemAllocationProp make_prop(int device) noexcept {
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     prop.location.id = device;
     return prop;
+}
+
+bool probe_vmm(int device) noexcept {
+    const DriverLoad& dl = load_driver();
+    if (!dl.loaded) return false;
+    if (dl.api.init(0) != CUDA_SUCCESS) return false;
+    CUdevice cu_dev = 0;
+    if (dl.api.device_get(&cu_dev, device) != CUDA_SUCCESS) return false;
+    int supported = 0;
+    if (dl.api.device_get_attribute(
+            &supported, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, cu_dev) !=
+            CUDA_SUCCESS ||
+        supported == 0) {
+        return false;
+    }
+    const CUmemAllocationProp prop = make_prop(device);
+    std::size_t gran = 0;
+    if (dl.api.mem_get_granularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) !=
+            CUDA_SUCCESS ||
+        gran == 0) {
+        return false;
+    }
+    return true;
 }
 
 CUmemGenericAllocationHandle map_chunk(std::uintptr_t addr, std::size_t bytes, int device) {
@@ -99,6 +161,35 @@ CUmemGenericAllocationHandle map_chunk(std::uintptr_t addr, std::size_t bytes, i
 
 }  // namespace
 
+std::size_t choose_default_reserve_bytes(std::size_t total_vram_bytes,
+                                         std::size_t min_bytes) noexcept {
+    return std::max(total_vram_bytes, min_bytes);
+}
+
+std::size_t next_reserve_retry_bytes(std::size_t current_bytes, std::size_t floor_bytes,
+                                     std::size_t granularity_bytes) noexcept {
+    if (granularity_bytes == 0 || current_bytes <= floor_bytes) return 0;
+    const std::size_t halved = math::align_up(current_bytes / 2, granularity_bytes);
+    const std::size_t next = (halved < current_bytes) ? std::max(floor_bytes, halved) : floor_bytes;
+    return next < current_bytes ? next : 0;
+}
+
+bool vmm_supported(int device) noexcept {
+    if (device < 0) {
+        if (cudaGetDevice(&device) != cudaSuccess || device < 0) return false;
+    }
+    if (device >= k_max_cached_devices) return probe_vmm(device);
+    static std::array<std::atomic<int8_t>, k_max_cached_devices> cache{};
+    const int8_t cached = cache[static_cast<std::size_t>(device)].load(std::memory_order_acquire);
+    if (cached != 0) return cached == 2;
+    const bool ok = probe_vmm(device);
+    cache[static_cast<std::size_t>(device)].store(ok ? int8_t{2} : int8_t{1},
+                                                  std::memory_order_release);
+    return ok;
+}
+
+Heap Heap::make_fallback() noexcept { return Heap(true); }
+
 Heap::~Heap() noexcept { release(); }
 
 Heap::Heap(Heap&& other) noexcept
@@ -108,8 +199,12 @@ Heap::Heap(Heap&& other) noexcept
       used_bytes_(std::exchange(other.used_bytes_, 0)),
       granularity_bytes_(std::exchange(other.granularity_bytes_, 0)),
       device_(std::exchange(other.device_, 0)),
+      is_fallback_(std::exchange(other.is_fallback_, false)),
+      force_fallback_(std::exchange(other.force_fallback_, false)),
+      fallback_noted_(std::exchange(other.fallback_noted_, false)),
       handles_(std::move(other.handles_)),
-      chunk_bytes_(std::move(other.chunk_bytes_)) {}
+      chunk_bytes_(std::move(other.chunk_bytes_)),
+      slabs_(std::move(other.slabs_)) {}
 
 Heap& Heap::operator=(Heap&& other) noexcept {
     if (this != &other) {
@@ -120,10 +215,23 @@ Heap& Heap::operator=(Heap&& other) noexcept {
         used_bytes_ = std::exchange(other.used_bytes_, 0);
         granularity_bytes_ = std::exchange(other.granularity_bytes_, 0);
         device_ = std::exchange(other.device_, 0);
+        is_fallback_ = std::exchange(other.is_fallback_, false);
+        force_fallback_ = std::exchange(other.force_fallback_, false);
+        fallback_noted_ = std::exchange(other.fallback_noted_, false);
         handles_ = std::move(other.handles_);
         chunk_bytes_ = std::move(other.chunk_bytes_);
+        slabs_ = std::move(other.slabs_);
     }
     return *this;
+}
+
+void Heap::enter_fallback() noexcept {
+    is_fallback_ = true;
+    granularity_bytes_ = k_fallback_granularity_bytes;
+    if (!fallback_noted_) {
+        fallback_noted_ = true;
+        perf::state().note("vmm_fallback", "cuda: VMM unavailable; using cudaMalloc fallback");
+    }
 }
 
 void Heap::reserve(std::size_t bytes) {
@@ -132,12 +240,30 @@ void Heap::reserve(std::size_t bytes) {
         if (bytes <= reserved_bytes_) return;
         throw std::logic_error("cuda::Heap::reserve: already reserved with smaller VA range");
     }
-    const DriverApi& cu = driver();
+    if (!slabs_.empty()) {
+        throw std::logic_error("cuda::Heap::reserve: already allocated in fallback slab mode");
+    }
     CUDA_CHECK(cudaGetDevice(&device_));
+    if (force_fallback_ || !vmm_supported(device_)) {
+        enter_fallback();
+        void* ptr = nullptr;
+        CUDA_CHECK(cudaMalloc(&ptr, bytes));
+        base_ = reinterpret_cast<std::uintptr_t>(ptr);
+        reserved_bytes_ = bytes;
+        mapped_bytes_ = 0;
+        return;
+    }
+    const DriverApi& cu = driver();
     const CUmemAllocationProp prop = make_prop(device_);
     check_driver(cu.mem_get_granularity(&granularity_bytes_, &prop,
                                         CU_MEM_ALLOC_GRANULARITY_MINIMUM),
                  "cuMemGetAllocationGranularity");
+    if (granularity_bytes_ == 0) {
+        throw std::runtime_error("cuda::Heap: zero VMM allocation granularity");
+    }
+    const std::size_t max_alignable =
+        std::numeric_limits<std::size_t>::max() - (granularity_bytes_ - 1);
+    if (bytes > max_alignable) throw std::bad_alloc();
     reserved_bytes_ = math::align_up(bytes, granularity_bytes_);
     CUdeviceptr ptr = 0;
     check_driver(cu.mem_address_reserve(&ptr, reserved_bytes_, granularity_bytes_, 0, 0),
@@ -145,22 +271,66 @@ void Heap::reserve(std::size_t bytes) {
     base_ = static_cast<std::uintptr_t>(ptr);
 }
 
-void Heap::ensure_reserved() {
-    if (base_ != 0) return;
+void Heap::ensure_reserved(std::size_t min_bytes) {
+    if (base_ != 0 || (is_fallback_ && fallback_noted_)) return;
+    CUDA_CHECK(cudaGetDevice(&device_));
+    if (force_fallback_ || is_fallback_ || !vmm_supported(device_)) {
+        enter_fallback();
+        return;
+    }
+    const DriverApi& cu = driver();
+    const CUmemAllocationProp prop = make_prop(device_);
+    check_driver(cu.mem_get_granularity(&granularity_bytes_, &prop,
+                                        CU_MEM_ALLOC_GRANULARITY_MINIMUM),
+                 "cuMemGetAllocationGranularity");
+    if (granularity_bytes_ == 0) {
+        throw std::runtime_error("cuda::Heap: zero VMM allocation granularity");
+    }
     std::size_t free_bytes = 0;
     std::size_t total_bytes = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-    reserve(total_bytes + os::host_mem_info().total_bytes);
+    const std::size_t max_alignable =
+        std::numeric_limits<std::size_t>::max() - (granularity_bytes_ - 1);
+    if (min_bytes > max_alignable) throw std::bad_alloc();
+    const std::size_t floor_bytes =
+        math::align_up(std::max(min_bytes, granularity_bytes_), granularity_bytes_);
+    const std::size_t desired =
+        std::min(choose_default_reserve_bytes(total_bytes, min_bytes), max_alignable);
+    std::size_t target = math::align_up(std::max(desired, floor_bytes), granularity_bytes_);
+    CUdeviceptr ptr = 0;
+    for (;;) {
+        const CUresult r = cu.mem_address_reserve(&ptr, target, granularity_bytes_, 0, 0);
+        if (r == CUDA_SUCCESS) {
+            reserved_bytes_ = target;
+            base_ = static_cast<std::uintptr_t>(ptr);
+            return;
+        }
+        const std::size_t next =
+            (r == CUDA_ERROR_OUT_OF_MEMORY)
+                ? next_reserve_retry_bytes(target, floor_bytes, granularity_bytes_)
+                : 0;
+        if (next == 0) check_driver(r, "cuMemAddressReserve");
+        target = next;
+    }
 }
 
 void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes) {
     if (target_bytes == 0) return;
-    ensure_reserved();
+    ensure_reserved(target_bytes);
+    if (is_fallback_) {
+        if (!slabs_.empty()) {
+            throw std::logic_error("cuda::Heap::grow: unsupported after fallback slab alloc");
+        }
+        if (base_ == 0) reserve(target_bytes);
+        if (target_bytes > reserved_bytes_) throw std::bad_alloc();
+        if (target_bytes > mapped_bytes_) mapped_bytes_ = target_bytes;
+        return;
+    }
     const std::size_t aligned_target = math::align_up(target_bytes, granularity_bytes_);
     if (aligned_target > reserved_bytes_) throw std::bad_alloc();
     if (aligned_target <= mapped_bytes_) return;
-    const std::size_t step =
-        chunk_bytes > 0 ? math::align_up(chunk_bytes, granularity_bytes_) : (aligned_target - mapped_bytes_);
+    const std::size_t step = chunk_bytes > 0 ? math::align_up(chunk_bytes, granularity_bytes_)
+                                             : (aligned_target - mapped_bytes_);
     const std::size_t prev_chunks = handles_.size();
     const std::size_t extra_chunks = math::ceil_div(aligned_target - mapped_bytes_, step);
     handles_.reserve(prev_chunks + extra_chunks);
@@ -180,7 +350,7 @@ void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes) {
 }
 
 void Heap::shrink(std::size_t target_bytes) {
-    if (handles_.empty()) return;
+    if (is_fallback_ || handles_.empty()) return;
     const std::size_t keep_bytes = std::max(target_bytes, used_bytes_);
     std::size_t keep_chunks = 0;
     std::size_t covered = 0;
@@ -192,17 +362,19 @@ void Heap::shrink(std::size_t target_bytes) {
 
 void Heap::unmap_from(std::size_t keep_chunks, bool is_nothrow) {
     if (keep_chunks >= handles_.size()) return;
-    const DriverApi& cu = driver();
+    const DriverLoad& dl = load_driver();
     const cudaError_t sync_err = cudaDeviceSynchronize();  // perf-lint-ok: cold VMM teardown before cuMemUnmap
     if (!is_nothrow) CUDA_CHECK(sync_err);
 
     std::size_t offset = 0;
     for (std::size_t i = 0; i < keep_chunks; ++i) offset += chunk_bytes_[i];
-    std::size_t cursor = offset;
-    for (std::size_t i = keep_chunks; i < handles_.size(); ++i) {
-        (void)cu.mem_unmap(CUdeviceptr(base_ + cursor), chunk_bytes_[i]);
-        (void)cu.mem_release(static_cast<CUmemGenericAllocationHandle>(handles_[i]));
-        cursor += chunk_bytes_[i];
+    if (dl.loaded) {
+        std::size_t cursor = offset;
+        for (std::size_t i = keep_chunks; i < handles_.size(); ++i) {
+            (void)dl.api.mem_unmap(CUdeviceptr(base_ + cursor), chunk_bytes_[i]);
+            (void)dl.api.mem_release(static_cast<CUmemGenericAllocationHandle>(handles_[i]));
+            cursor += chunk_bytes_[i];
+        }
     }
     handles_.resize(keep_chunks);
     chunk_bytes_.resize(keep_chunks);
@@ -212,9 +384,25 @@ void Heap::unmap_from(std::size_t keep_chunks, bool is_nothrow) {
 void Heap::trim() { shrink(used_bytes_); }
 
 void Heap::release() noexcept {
+    if (is_fallback_) {
+        if (base_ != 0) (void)cudaFree(reinterpret_cast<void*>(base_));
+        for (const Slab& slab : slabs_) {
+            if (slab.base != 0) (void)cudaFree(reinterpret_cast<void*>(slab.base));
+        }
+        slabs_.clear();
+        base_ = 0;
+        reserved_bytes_ = 0;
+        mapped_bytes_ = 0;
+        used_bytes_ = 0;
+        granularity_bytes_ = 0;
+        is_fallback_ = force_fallback_;
+        fallback_noted_ = false;
+        return;
+    }
     if (base_ == 0) return;
     unmap_from(0, true);
-    (void)driver().mem_address_free(CUdeviceptr(base_), reserved_bytes_);
+    const DriverLoad& dl = load_driver();
+    if (dl.loaded) (void)dl.api.mem_address_free(CUdeviceptr(base_), reserved_bytes_);
     base_ = 0;
     reserved_bytes_ = 0;
     mapped_bytes_ = 0;
@@ -222,12 +410,69 @@ void Heap::release() noexcept {
     granularity_bytes_ = 0;
 }
 
-void* Heap::bump_alloc(std::size_t bytes, std::size_t align_bytes, bool commit, const char* op) {
-    if (bytes == 0) throw std::invalid_argument(std::string("cuda::Heap::") + op + ": bytes must be nonzero");
-    if (!math::is_pow2(align_bytes)) {
-        throw std::invalid_argument(std::string("cuda::Heap::") + op + ": align_bytes must be a power of two");
+void* Heap::fallback_slab_alloc(std::size_t bytes, std::size_t align_bytes) {
+    if (!slabs_.empty()) {
+        Slab& cur = slabs_.back();
+        const std::uintptr_t cur_end = cur.base + cur.used_bytes;
+        const std::uintptr_t aligned_addr = math::align_up(cur_end, align_bytes);
+        const std::size_t offset = aligned_addr - cur.base;
+        if (aligned_addr >= cur_end && bytes <= cur.size_bytes &&
+            offset <= cur.size_bytes - bytes) {
+            const std::size_t prev_used = cur.used_bytes;
+            cur.used_bytes = offset + bytes;
+            used_bytes_ += cur.used_bytes - prev_used;
+            return reinterpret_cast<void*>(aligned_addr);
+        }
     }
-    ensure_reserved();
+    const std::size_t pad = align_bytes > k_fallback_granularity_bytes ? align_bytes : 0;
+    if (bytes > std::numeric_limits<std::size_t>::max() - pad) throw std::bad_alloc();
+    const std::size_t min_slab_bytes = bytes + pad;
+    std::size_t slab_bytes = std::max(min_slab_bytes, k_fallback_slab_bytes);
+    void* ptr = nullptr;
+    cudaError_t err = cudaMalloc(&ptr, slab_bytes);
+    if (err == cudaErrorMemoryAllocation && slab_bytes > min_slab_bytes) {
+        (void)cudaGetLastError();
+        slab_bytes = min_slab_bytes;
+        err = cudaMalloc(&ptr, slab_bytes);
+    }
+    CUDA_CHECK(err);
+    const auto base_addr = reinterpret_cast<std::uintptr_t>(ptr);
+    const std::uintptr_t aligned_addr = math::align_up(base_addr, align_bytes);
+    const std::size_t slab_used = (aligned_addr - base_addr) + bytes;
+    try {
+        slabs_.push_back(Slab{base_addr, slab_bytes, slab_used});
+    } catch (...) {
+        (void)cudaFree(ptr);
+        throw;
+    }
+    mapped_bytes_ += slab_bytes;
+    used_bytes_ += slab_used;
+    return reinterpret_cast<void*>(aligned_addr);
+}
+
+void* Heap::bump_alloc(std::size_t bytes, std::size_t align_bytes, bool commit, const char* op) {
+    if (bytes == 0) {
+        throw std::invalid_argument(std::string("cuda::Heap::") + op + ": bytes must be nonzero");
+    }
+    if (!math::is_pow2(align_bytes)) {
+        throw std::invalid_argument(std::string("cuda::Heap::") + op +
+                                    ": align_bytes must be a power of two");
+    }
+    const std::size_t aligned_used =
+        used_bytes_ == 0 ? 0 : math::align_up(used_bytes_, align_bytes);
+    if (aligned_used < used_bytes_ ||
+        bytes > std::numeric_limits<std::size_t>::max() - aligned_used) {
+        throw std::bad_alloc();
+    }
+    ensure_reserved(aligned_used + bytes);
+    if (is_fallback_) {
+        if (base_ == 0 && commit) return fallback_slab_alloc(bytes, align_bytes);
+        if (base_ == 0) {
+            const std::size_t pad = align_bytes > k_fallback_granularity_bytes ? align_bytes : 0;
+            if (bytes > std::numeric_limits<std::size_t>::max() - pad) throw std::bad_alloc();
+            reserve(bytes + pad);
+        }
+    }
     const std::size_t offset = math::align_up(base_ + used_bytes_, align_bytes) - base_;
     if (bytes > reserved_bytes_ || offset > reserved_bytes_ - bytes) throw std::bad_alloc();
     const std::size_t end = offset + bytes;
