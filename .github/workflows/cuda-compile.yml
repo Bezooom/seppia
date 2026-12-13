@@ -13,6 +13,19 @@ on:
       - "cmake/**"
       - "scripts/check_spills.py"
       - ".github/workflows/cuda-compile.yml"
+  push:
+    branches: [main]
+    paths:
+      - "src/**/*.cu"
+      - "src/**/*.cuh"
+      - "src/**/*.cpp"
+      - "src/**/*.h"
+      - "src/**/*.hpp"
+      - "include/**"
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - "scripts/check_spills.py"
+      - ".github/workflows/cuda-compile.yml"
   workflow_dispatch:
 
 concurrency:
