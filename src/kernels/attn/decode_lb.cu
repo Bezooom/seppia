@@ -77,7 +77,12 @@ __global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_ker
     const int active_cs = (nb <= 64) ? 1 : min(cs, (nb + 15) / 16);
     if (rank >= active_cs) return;
     const bool owner = (rank == 0);
-    const uint64_t pol = l2::policy<Evict>();
+    __shared__ int s_meta[3];
+    if (tid == 0) {
+        s_meta[0] = p0;
+        s_meta[1] = active_cs;
+        s_meta[2] = g;
+    }
 
     stage_decode_weights<true>(p, g, tid, owner, f32(L::k_qs), f32(L::k_rs), f32(L::k_w));
     pdl_wait_fenced(p.zero_opaque);
@@ -93,7 +98,7 @@ __global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_ker
     auto* const vc = static_cast<char*>(p.v_cache);
     auto blk_k = [&](int bi) { return kc + (static_cast<std::size_t>(bi) * k_hkv + g) * Codec::k_key_block_bytes; };
     auto blk_v = [&](int bi) { return vc + (static_cast<std::size_t>(bi) * k_hkv + g) * Codec::k_val_block_bytes; };
-    if (b < nb) cur.template load<true, Evict>(blk_k(b), blk_v(b), lane, pol);
+    if (b < nb) cur.template load<true, Evict>(blk_k(b), blk_v(b), lane, l2::policy<Evict>());
 
     const TreePack tree = TreePack::load<M, Tree>(p.tree_mask, p.pos_delta);
     auto tau_of = [&](int t) { return log_scale_tau(p0 + tree.delta<Tree>(t), true); };
@@ -107,7 +112,7 @@ __global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_ker
         }
         rotate_row(x, lane);
         const float qs = store_f16_row(x, qh + row * L::k_qhs, lane);
-        if (lane == 0) f32(L::k_qsum)[row] = qs;
+        if (lane == 0) f32(L::k_qsum)[row] = koff_of<Codec>(qs);
     }
     for (int rr = warp * 2 + (lane >> 4); rr < k_nrp; rr += 2 * k_nw) {
         const int c = lane & 15;
@@ -147,8 +152,10 @@ __global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_ker
     }
     __syncthreads();
 
-    uint32_t qb[k_ntn == 1 ? 8 : 1][2];
-    if constexpr (k_ntn == 1) {
+    // Skip register-caching Q for 100B BlockRegs (k8v4) so M=1,2 stay within 128 regs at 2 CTAs/SM.
+    constexpr bool k_cache_q = (k_ntn == 1 && sizeof(Regs) < 100);
+    uint32_t qb[k_cache_q ? 8 : 1][2];
+    if constexpr (k_cache_q) {
 #pragma unroll
         for (int ks = 0; ks < 8; ++ks) {
             qb[ks][0] = *reinterpret_cast<const uint32_t*>(qh + gid * L::k_qhs + 16 * ks + 2 * t4);
@@ -156,15 +163,17 @@ __global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_ker
         }
     }
     auto qfrag = [&](int nn, int ks, int h) {
-        if constexpr (k_ntn == 1) return qb[ks][h];
+        if constexpr (k_cache_q) return qb[ks][h];
         return *reinterpret_cast<const uint32_t*>(qh + (8 * nn + gid) * L::k_qhs + 16 * ks + 2 * t4 + 8 * h);
     };
 
     LbSoft<k_ntn> st;
-    st.init([&](int row) { return koff_of<Codec>(f32(L::k_qsum)[row]); }, lane);
+    st.init([](int) { return 0.0f; }, lane);
+    const float* const qsum_smem = f32(L::k_qsum);
 
     auto consume = [&](const Regs& r, int kbase, bool own) {
-        const bool near = own || (p0 - kbase - (k_lb_blk - 1) < k_rel_extent);
+        const int p0_cur = s_meta[0];
+        const bool near = own || (p0_cur - kbase - (k_lb_blk - 1) < k_rel_extent);
         attend_lb_block<Codec, k_ntn>(
             r, qfrag,
             [&](int key, int row, float sc) {
@@ -179,12 +188,12 @@ __global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_ker
                         ok = row < k_rows && valid_key &&
                              (((tree.mask(t) >> key) & 1u) != 0u) && d >= 0;
                     } else {
-                        d = p0 + dt - (kbase + key);
-                        ok = row < k_rows && (kbase + key < p0);
+                        d = p0_cur + dt - (kbase + key);
+                        ok = row < k_rows && (kbase + key < p0_cur);
                     }
                 } else {
-                    d = own ? (t - key) : (p0 + t - (kbase + key));
-                    ok = row < k_rows && (own ? (key <= t) : (kbase + key < p0));
+                    d = own ? (t - key) : (p0_cur + t - (kbase + key));
+                    ok = row < k_rows && (own ? (key <= t) : (kbase + key < p0_cur));
                 }
                 if (near && ok && d < k_rel_extent) {
                     const float* rl = f32(L::k_reld) + row * k_rel_dim;
@@ -197,34 +206,38 @@ __global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_ker
                 }
                 return ok ? sc : -INFINITY;
             },
-            st, lane);
+            st, lane, qsum_smem);
     };
 
     if (owner && warp == k_nw - 1) {
         Regs own;
-        own.template load<false, Evict>(kimg, vimg, lane, pol);
+        own.template load<false, Evict>(kimg, vimg, lane, 0ull);
         consume(own, 0, true);
     }
 
-    const int nb_far = (p0 > k_rel_extent + k_lb_blk - 1) ? ((p0 - k_rel_extent) / k_lb_blk) : 0;
+    const int nb_far = (s_meta[0] > k_rel_extent + k_lb_blk - 1)
+                           ? ((s_meta[0] - k_rel_extent) / k_lb_blk)
+                           : 0;
 #pragma unroll 1
     for (; b < nb_far; b += stride) {
         if (b + stride < nb) {
-            nxt.template load<true, Evict>(blk_k(b + stride), blk_v(b + stride), lane, pol);
+            nxt.template load<true, Evict>(blk_k(b + stride), blk_v(b + stride), lane,
+                                           l2::policy<Evict>());
         }
         attend_lb_block<Codec, k_ntn>(
             cur, qfrag,
             [&](int, int row, float sc) {
                 return (k_rows == k_nrp || row < k_rows) ? sc : -INFINITY;
             },
-            st, lane);
+            st, lane, qsum_smem);
         cur = nxt;
     }
 
 #pragma unroll 1
     for (; b < nb; b += stride) {
         if (b + stride < nb) {
-            nxt.template load<true, Evict>(blk_k(b + stride), blk_v(b + stride), lane, pol);
+            nxt.template load<true, Evict>(blk_k(b + stride), blk_v(b + stride), lane,
+                                           l2::policy<Evict>());
         }
         consume(cur, b * k_lb_blk, false);
         cur = nxt;
@@ -301,31 +314,37 @@ __global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_ker
         __syncthreads();
     }
 
+    const int g_ep = s_meta[2];
     auto owner_writes = [&]() {
+        const int p0_w = s_meta[0];
         for (int m = warp; m < M; m += k_nw) {
-            const int pos = p0 + m;
-            Codec::copy_k_slot(kimg, m, blk_k(pos / k_lb_blk), pos % k_lb_blk, lane);
-            Codec::copy_v_slot(vimg, m, blk_v(pos / k_lb_blk), pos % k_lb_blk, lane);
+            const int pos = p0_w + m;
+            const std::size_t bi = static_cast<std::size_t>(pos / k_lb_blk);
+            char* const dst_k = kc + (bi * k_hkv + g_ep) * Codec::k_key_block_bytes;
+            char* const dst_v = vc + (bi * k_hkv + g_ep) * Codec::k_val_block_bytes;
+            Codec::copy_k_slot(kimg, m, dst_k, pos % k_lb_blk, lane);
+            Codec::copy_v_slot(vimg, m, dst_v, pos % k_lb_blk, lane);
         }
-        if constexpr (!Tree) store_conv_state(f32(L::k_nst), p.conv_k, p.conv_v, g, tid);
+        if constexpr (!Tree) store_conv_state(f32(L::k_nst), p.conv_k, p.conv_v, g_ep, tid);
     };
     auto write_out = [&]() {
         for (int row = warp; row < k_rows; row += k_nw) {
             float x[4];
 #pragma unroll
             for (int e = 0; e < 4; ++e) x[e] = red[row * k_d + 4 * lane + e];
-            const std::size_t h = static_cast<std::size_t>(row / k_gqa) * k_hq + g * k_gqa + (row % k_gqa);
+            const std::size_t h = static_cast<std::size_t>(row / k_gqa) * k_hq + g_ep * k_gqa + (row % k_gqa);
             write_lb_row<Codec>(
                 x, p.out + h * k_d,
                 [&](int dim) {
                     return __ldcg(p.proj + static_cast<std::size_t>(row / k_gqa) * k_proj_cols_full +
-                                  k_off_gate + (g * k_gqa + (row % k_gqa)) * k_d + dim);
+                                  k_off_gate + (g_ep * k_gqa + (row % k_gqa)) * k_d + dim);
                 },
                 lane);
         }
     };
 
-    if (active_cs == 1) {
+    const int active_cs_ep = s_meta[1];
+    if (active_cs_ep == 1) {
         if (warp == 0) {
 #pragma unroll
             for (int nn = 0; nn < k_ntn; ++nn) {
@@ -353,7 +372,7 @@ __global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_ker
         return;
     }
 
-    float* part = p.part + static_cast<std::size_t>(g * active_cs + rank) * k_rows * k_pstr;
+    float* part = p.part + static_cast<std::size_t>(g_ep * active_cs_ep + rank) * k_rows * k_pstr;
     if (warp == 0) {
 #pragma unroll
         for (int dt = 0; dt < 8; ++dt)
@@ -387,16 +406,17 @@ __global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_ker
     }
 
     __shared__ uint32_t s_last;
-    if (!split_barrier_last(p.counters + 1 + g, active_cs, tid, s_last)) {
+    if (!split_barrier_last(p.counters + 1 + g_ep, active_cs_ep, tid, s_last)) {
         if (owner) owner_writes();
         return;
     }
 
     float* const w_merge = f32(L::k_qh);
     for (int row = warp; row < k_rows; row += k_nw) {
-        const float* const src = p.part + static_cast<std::size_t>(g * active_cs) * k_rows * k_pstr + row * k_pstr;
-        merge_split_weights<k_max_splits>(src, k_rows * k_pstr, active_cs, lane, f32(L::k_sink)[row] * k_log2e,
-                                          w_merge + row * k_max_splits);
+        const float* const src =
+            p.part + static_cast<std::size_t>(g_ep * active_cs_ep) * k_rows * k_pstr + row * k_pstr;
+        merge_split_weights<k_max_splits>(src, k_rows * k_pstr, active_cs_ep, lane,
+                                          f32(L::k_sink)[row] * k_log2e, w_merge + row * k_max_splits);
     }
     __syncthreads();
 
@@ -404,9 +424,10 @@ __global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_ker
         const int row = idx / (k_d / 4);
         const int d4 = idx % (k_d / 4);
         const float* const wr = w_merge + row * k_max_splits;
-        const float* const src = p.part + static_cast<std::size_t>(g * active_cs) * k_rows * k_pstr + row * k_pstr;
+        const float* const src =
+            p.part + static_cast<std::size_t>(g_ep * active_cs_ep) * k_rows * k_pstr + row * k_pstr;
         float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        for (int q = 0; q < active_cs; ++q) {
+        for (int q = 0; q < active_cs_ep; ++q) {
             const float f = wr[q];
             const float4 v = __ldcg(reinterpret_cast<const float4*>(src + q * k_rows * k_pstr) + d4);
             a.x = fmaf(v.x, f, a.x);

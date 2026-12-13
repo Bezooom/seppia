@@ -151,23 +151,30 @@ route_coop_kernel(const int32_t* __restrict__ idx, int tokens, int experts, int 
     int* tile0 = offs + experts;
     __shared__ int warp_c[8];
     __shared__ int warp_t[8];
+    __shared__ int sh_p4[2];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int b = static_cast<int>(blockIdx.x);
     const int g_n = static_cast<int>(gridDim.x);
     if (tid < experts) sh_counts[tid] = 0;
+    if (tid == 0) {
+        const int total_pairs4 = (tokens * k_topk) >> 2;
+        sh_p4[0] = (b * total_pairs4) / g_n;
+        sh_p4[1] = ((b + 1) * total_pairs4) / g_n;
+    }
     __syncthreads();
 
-    const int total_pairs4 = (tokens * k_topk) >> 2;
-    const int p4_beg = (b * total_pairs4) / g_n;
-    const int p4_end = ((b + 1) * total_pairs4) / g_n;
     const auto* idx4 = reinterpret_cast<const int4*>(idx);
-    for (int p4 = p4_beg + tid; p4 < p4_end; p4 += 256) {
-        const int4 v = __ldg(idx4 + p4);
-        atomicAdd(&sh_counts[v.x], 1);
-        atomicAdd(&sh_counts[v.y], 1);
-        atomicAdd(&sh_counts[v.z], 1);
-        atomicAdd(&sh_counts[v.w], 1);
+    {
+        const int p4_beg = sh_p4[0];
+        const int p4_end = sh_p4[1];
+        for (int p4 = p4_beg + tid; p4 < p4_end; p4 += 256) {
+            const int4 v = __ldg(idx4 + p4);
+            atomicAdd(&sh_counts[v.x], 1);
+            atomicAdd(&sh_counts[v.y], 1);
+            atomicAdd(&sh_counts[v.z], 1);
+            atomicAdd(&sh_counts[v.w], 1);
+        }
     }
     __syncthreads();
     if (tid < experts) w.pair_dst[b * experts + tid] = sh_counts[tid];
@@ -205,6 +212,8 @@ route_coop_kernel(const int32_t* __restrict__ idx, int tokens, int experts, int 
 
     cg::this_grid().sync();
 
+    const int p4_beg = sh_p4[0];
+    const int p4_end = sh_p4[1];
     for (int p4 = p4_beg + tid; p4 < p4_end; p4 += 256) {
         const int4 v = __ldg(idx4 + p4);
         const int p0 = p4 << 2;

@@ -235,7 +235,6 @@ moe_up_q8_multi_cpasync_kernel(const uint16_t* __restrict__ x, const int32_t* __
     const int sb_a = lane >> 3;
     const int sb_b = 4 + sb_a;
     const int l8 = lane & 7;
-    const uint64_t pol = l2::policy<E>();
 
     pdl_wait();
     if (warp == 0) {
@@ -262,6 +261,8 @@ moe_up_q8_multi_cpasync_kernel(const uint16_t* __restrict__ x, const int32_t* __
     };
 
     auto cp_async_row = [&](std::size_t row_idx) {
+        // Compute policy on demand so it is not held live across the 48-reg dot loops on sm_120.
+        const uint64_t pol = l2::policy<E>();
         const uint8_t* src_ptr = w + row_idx * k_rb;
         uint8_t* dst_ptr = reinterpret_cast<uint8_t*>(s_w[warp]);
 #pragma unroll

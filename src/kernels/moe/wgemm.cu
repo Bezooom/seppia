@@ -139,6 +139,64 @@ __device__ __forceinline__ void load_w_stage_8bit(unsigned char* w_smem, uint32_
     }
 }
 
+template <ExpertFormat k_fmt>
+__device__ __forceinline__ void decode_kquant_chunk32_lane4(const uint8_t* row_data, int chunk32,
+                                                            int c, uint32_t (&b_out)[4]) {
+    if constexpr (k_fmt == ExpertFormat::q4_k || k_fmt == ExpertFormat::q5_k) {
+        constexpr bool k_q5 = (k_fmt == ExpertFormat::q5_k);
+        const int sb = chunk32 >> 3;
+        const int sub = chunk32 & 7;
+        const uint8_t* blk = row_data + static_cast<std::size_t>(sb) *
+                                            (k_q5 ? sizeof(BlockQ5_K) : sizeof(BlockQ4_K));
+        uint8_t sc = 0, m = 0;
+        decode_k4_scale_min(sub, blk + 4, sc, m);
+        const float d_sub = quant_f16_to_f32(load_u16_unaligned(blk)) * static_cast<float>(sc);
+        const float m_sub = quant_f16_to_f32(load_u16_unaligned(blk + 2)) * static_cast<float>(m);
+        const uint8_t* qh = blk + 16;
+        const uint8_t* ql = blk + (k_q5 ? 48 : 16) + (sub >> 1) * 32;
+        const bool hi_nib = (sub & 1) != 0;
+        const uint8_t u_mask = static_cast<uint8_t>(1u << sub);
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int l0 = p * 8 + 2 * c;
+            const int l1 = l0 + 1;
+            const int lo0 = hi_nib ? static_cast<int>(ql[l0] >> 4) : static_cast<int>(ql[l0] & 0x0Fu);
+            const int lo1 = hi_nib ? static_cast<int>(ql[l1] >> 4) : static_cast<int>(ql[l1] & 0x0Fu);
+            const int hi0 = (k_q5 && (qh[l0] & u_mask)) ? 16 : 0;
+            const int hi1 = (k_q5 && (qh[l1] & u_mask)) ? 16 : 0;
+            b_out[p] = pack_bf16x2(d_sub * static_cast<float>(lo0 + hi0) - m_sub,
+                                   d_sub * static_cast<float>(lo1 + hi1) - m_sub);
+        }
+    } else {
+        const int sb = chunk32 >> 3;
+        const int sub = chunk32 & 7;
+        const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * sizeof(BlockQ6_K);
+        const int half = sub >> 2;
+        const int q_idx = sub & 3;
+        const uint8_t* ql = blk + half * 64 + ((q_idx & 1) ? 32 : 0);
+        const uint8_t* qh = blk + 128 + half * 32;
+        const auto* sc_base = reinterpret_cast<const int8_t*>(blk + 192) + half * 8 + q_idx * 2;
+        const float d = quant_f16_to_f32(load_u16_unaligned(blk + 208));
+        const bool hi_nib = q_idx >= 2;
+        const int qh_shift = q_idx * 2;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int l0 = p * 8 + 2 * c;
+            const int l1 = l0 + 1;
+            const float ds = d * static_cast<float>(sc_base[p >> 1]);
+            const uint8_t lo0 = hi_nib ? static_cast<uint8_t>(ql[l0] >> 4)
+                                       : static_cast<uint8_t>(ql[l0] & 0x0Fu);
+            const uint8_t lo1 = hi_nib ? static_cast<uint8_t>(ql[l1] >> 4)
+                                       : static_cast<uint8_t>(ql[l1] & 0x0Fu);
+            const uint8_t hi0 = static_cast<uint8_t>((qh[l0] >> qh_shift) & 3u);
+            const uint8_t hi1 = static_cast<uint8_t>((qh[l1] >> qh_shift) & 3u);
+            const int q0 = static_cast<int>(lo0 | (hi0 << 4)) - 32;
+            const int q1 = static_cast<int>(lo1 | (hi1 << 4)) - 32;
+            b_out[p] = pack_bf16x2(ds * static_cast<float>(q0), ds * static_cast<float>(q1));
+        }
+    }
+}
+
 template <int kH, int kI, ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, int k_k,
           int k_tm, bool k_softcap, bool k_has_delta = false>
 __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g,
@@ -182,23 +240,21 @@ __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g,
         global_row[nt] = static_cast<std::size_t>(e) * ne + row;
     }
 
-    const uint16_t* arow[k_tm / 32];
+    const uint16_t* arow[k_mode == WgemmMode::up ? (k_tm / 32) : 1];
+    if constexpr (k_mode == WgemmMode::up) {
 #pragma unroll
-    for (int i = 0; i < k_tm / 32; ++i) {
-        const int r = (tid >> 3) + 32 * i;
-        const int rr = r < n ? r : 0;
-        if constexpr (k_mode == WgemmMode::up) {
+        for (int i = 0; i < k_tm / 32; ++i) {
+            const int r = (tid >> 3) + 32 * i;
+            const int rr = r < n ? r : 0;
             arow[i] = g.a + static_cast<std::size_t>(g.w.pair_token[pb + rr]) * k_cols;
-        } else {
-            arow[i] = g.a + static_cast<std::size_t>(pb + rr) * k_cols;
         }
+    } else {
+        arow[0] = g.a + static_cast<std::size_t>(pb) * k_cols;
     }
 
-    uint32_t a_off[k_bk / 16];
-#pragma unroll
-    for (int kk = 0; kk < k_bk / 16; ++kk) {
-        a_off[kk] = static_cast<uint32_t>(2 * swizzle_chunk<k_kch>(lane & 15, kk * 2 + (lane >> 4)));
-    }
+    // (kk*2 + (lane>>4)) ^ (row&7) == ((lane>>4) ^ (row&7)) ^ (kk*2) since bit 0 and bits 2:1 are disjoint.
+    const uint32_t a_off0 =
+        static_cast<uint32_t>(2 * swizzle_chunk<k_kch>(lane & 15, lane >> 4));
     const uint32_t a_smem_addr = smem_addr(a_smem);
 
     float acc[k_tm / 16][2][4];
@@ -211,7 +267,13 @@ __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g,
             const int ch = tid & 7;
             auto* dst = reinterpret_cast<uint4*>(a_smem + swizzle_chunk<k_kch>(r, ch));
             if (r < n) {
-                *dst = *reinterpret_cast<const uint4*>(arow[i] + ks * k_bk + ch * 8);
+                const uint16_t* src_row = nullptr;
+                if constexpr (k_mode == WgemmMode::up) {
+                    src_row = arow[i];
+                } else {
+                    src_row = arow[0] + static_cast<std::size_t>(r) * k_cols;
+                }
+                *dst = *reinterpret_cast<const uint4*>(src_row + ks * k_bk + ch * 8);
             } else {
                 *dst = make_uint4(0u, 0u, 0u, 0u);
             }
@@ -221,34 +283,52 @@ __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g,
 #pragma unroll
         for (int sub = 0; sub < 2; ++sub) {
             const int chunk32 = ks * 2 + sub;
-            uint32_t w16[2][16];
-#pragma unroll
-            for (int nt = 0; nt < 2; ++nt) {
-                decode_row_chunk32<k_fmt>(g.codes + global_row[nt] * rb, g.scales, g.factors, e,
-                                          global_row[nt], k_cols, chunk32, w16[nt]);
-            }
-            auto sel4 = [c](uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3) {
-                return c == 0 ? v0 : (c == 1 ? v1 : (c == 2 ? v2 : v3));
-            };
-#pragma unroll
-            for (int sk = 0; sk < 2; ++sk) {
+            auto mma_sub_k = [&](int sk, uint32_t b00, uint32_t b01, uint32_t b10, uint32_t b11) {
                 const int kk = sub * 2 + sk;
-                const uint32_t b00 =
-                    sel4(w16[0][sk * 8 + 0], w16[0][sk * 8 + 1], w16[0][sk * 8 + 2], w16[0][sk * 8 + 3]);
-                const uint32_t b01 =
-                    sel4(w16[0][sk * 8 + 4], w16[0][sk * 8 + 5], w16[0][sk * 8 + 6], w16[0][sk * 8 + 7]);
-                const uint32_t b10 =
-                    sel4(w16[1][sk * 8 + 0], w16[1][sk * 8 + 1], w16[1][sk * 8 + 2], w16[1][sk * 8 + 3]);
-                const uint32_t b11 =
-                    sel4(w16[1][sk * 8 + 4], w16[1][sk * 8 + 5], w16[1][sk * 8 + 6], w16[1][sk * 8 + 7]);
+                const uint32_t a_kk = a_smem_addr + (a_off0 ^ static_cast<uint32_t>(kk << 5));
 #pragma unroll
                 for (int mt = 0; mt < k_tm / 16; ++mt) {
                     if (mt >= mact) break;
                     uint32_t a_frag[4];
-                    ldmatrix_x4(a_frag, a_smem_addr + a_off[kk] +
-                                            static_cast<uint32_t>(mt * 16 * k_bk * 2));
+                    ldmatrix_x4(a_frag, a_kk + static_cast<uint32_t>(mt * 16 * k_bk * 2));
                     mma_m16n8k16_bf16(acc[mt][0], a_frag, b00, b01);
                     mma_m16n8k16_bf16(acc[mt][1], a_frag, b10, b11);
+                }
+            };
+            if constexpr (k_fmt == ExpertFormat::q4_k || k_fmt == ExpertFormat::q5_k ||
+                          k_fmt == ExpertFormat::q6_k) {
+                uint32_t b_lane[2][4];
+#pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    decode_kquant_chunk32_lane4<k_fmt>(g.codes + global_row[nt] * rb, chunk32, c,
+                                                       b_lane[nt]);
+                }
+#pragma unroll
+                for (int sk = 0; sk < 2; ++sk) {
+                    mma_sub_k(sk, b_lane[0][sk * 2 + 0], b_lane[0][sk * 2 + 1],
+                              b_lane[1][sk * 2 + 0], b_lane[1][sk * 2 + 1]);
+                }
+            } else {
+                uint32_t w16[2][16];
+#pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    decode_row_chunk32<k_fmt>(g.codes + global_row[nt] * rb, g.scales, g.factors, e,
+                                              global_row[nt], k_cols, chunk32, w16[nt]);
+                }
+                auto sel4 = [c](uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3) {
+                    return c == 0 ? v0 : (c == 1 ? v1 : (c == 2 ? v2 : v3));
+                };
+#pragma unroll
+                for (int sk = 0; sk < 2; ++sk) {
+                    mma_sub_k(sk,
+                              sel4(w16[0][sk * 8 + 0], w16[0][sk * 8 + 1], w16[0][sk * 8 + 2],
+                                   w16[0][sk * 8 + 3]),
+                              sel4(w16[0][sk * 8 + 4], w16[0][sk * 8 + 5], w16[0][sk * 8 + 6],
+                                   w16[0][sk * 8 + 7]),
+                              sel4(w16[1][sk * 8 + 0], w16[1][sk * 8 + 1], w16[1][sk * 8 + 2],
+                                   w16[1][sk * 8 + 3]),
+                              sel4(w16[1][sk * 8 + 4], w16[1][sk * 8 + 5], w16[1][sk * 8 + 6],
+                                   w16[1][sk * 8 + 7]));
                 }
             }
         }
@@ -1669,8 +1749,7 @@ wgemm_q8_kernel(const WgemmQ8Args g) {
     const int tile_idx = blk / ntiles_n;
     const int tiles_n = *g.w.tiles_n;
     if (tile_idx >= tiles_n) return;
-    const TileDesc tile = g.w.tiles[tile_idx];
-    const int e = tile.expert;
+    const int e = __ldg(&g.w.tiles[tile_idx].expert);
 
     const int n_tile = blk % ntiles_n;
     const int n0 = n_tile * k_tn;
@@ -1693,10 +1772,10 @@ wgemm_q8_kernel(const WgemmQ8Args g) {
     const int ds_cols = g.k / 32;
 
 #pragma unroll 1
-    for (int sub = 0; sub < tile.pairs; sub += k_tm) {
+    for (int sub = 0; sub < __ldg(&g.w.tiles[tile_idx].pairs); sub += k_tm) {
             if (sub > 0) __syncthreads();
-            const int pb = tile.pair_begin + sub;
-            const int n = min(k_tm, tile.pairs - sub);
+            const int pb = __ldg(&g.w.tiles[tile_idx].pair_begin) + sub;
+            const int n = min(k_tm, __ldg(&g.w.tiles[tile_idx].pairs) - sub);
             const int mact = (n + 15) / 16;
 
             const int8_t* asrc[k_tm / 32];

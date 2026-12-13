@@ -309,7 +309,7 @@ __device__ __forceinline__ float amax4(const float (&y)[4]) {
     return fmaxf(fmaxf(fabsf(y[0]), fabsf(y[1])), fmaxf(fabsf(y[2]), fabsf(y[3])));
 }
 
-// Decodes 8 int4 nibbles to 4 FP16 pairs holding (n - 8) via 1024.0 mantissa OR; +0.5 offset folds into Qsum/l.
+// IEEE FP16 1024.0 mantissa-OR yields (n - 8); +0.5 offset folds into Qsum/l.
 __device__ __forceinline__ void dq4(uint32_t w, uint32_t (&h)[4]) {
     constexpr uint32_t k_ex = 0x64006400u;
     const __half2 sub = h2_of(0x64086408u);
@@ -1272,7 +1272,7 @@ struct LbSoft {
 template <class Codec, int Ntn, class QFragFn, class FixFn>
 __device__ __forceinline__ void attend_lb_block(const typename Codec::BlockRegs& r,
                                                 QFragFn&& qfrag, FixFn&& fix, LbSoft<Ntn>& st,
-                                                int lane) {
+                                                int lane, const float* qsum_smem = nullptr) {
     const int gid = lane >> 2;
     const int t4 = lane & 3;
     float s[Ntn][4];
@@ -1298,7 +1298,9 @@ __device__ __forceinline__ void attend_lb_block(const typename Codec::BlockRegs&
             const int key = gid + (v >> 1) * 8;
             const int row = 8 * nn + 2 * t4 + (v & 1);
             float sc = s[nn][v];
-            if constexpr (Codec::k_key_offset != 0.0f) sc += st.qsum[nn][v & 1];
+            if constexpr (Codec::k_key_offset != 0.0f) {
+                sc += (qsum_smem != nullptr) ? qsum_smem[row] : st.qsum[nn][v & 1];
+            }
             s[nn][v] = fix(key, row, sc * ((v >> 1) ? ks1 : ks0));
         }
     }

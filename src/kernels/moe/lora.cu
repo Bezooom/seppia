@@ -331,21 +331,21 @@ down_b_expert_add_kernel(const float* __restrict__ z, const int32_t* __restrict_
         const int slot = base_slot + k;
         const int src_pos = k_routed ? __ldg(slot_to_pos + slot) : slot;
         const int e = __ldg(idx + slot);
-        const float w = __ldg(wts + slot);
-        const float* z_row = z + static_cast<std::size_t>(src_pos) * rank;
         const uint16_t* b_row =
             (ch < hidden) ? (b + (static_cast<std::size_t>(e) * hidden + ch) * rank) : nullptr;
         float acc = 0.0f;
         for (int r0 = 0; r0 < rank; r0 += k_z_tile) {
             const int r_end = min(rank - r0, k_z_tile);
-            if (tid < r_end) sh_z[tid] = __ldg(z_row + r0 + tid);
+            if (tid < r_end) {
+                sh_z[tid] = __ldg(z + static_cast<std::size_t>(src_pos) * rank + r0 + tid);
+            }
             __syncthreads();
             if (b_row != nullptr) {
                 acc += dot_b_row_chunk(b_row + r0, sh_z, r_end, lane8, vec8);
             }
             __syncthreads();
         }
-        total = fmaf(w, acc, total);
+        total = fmaf(__ldg(wts + slot), acc, total);
     }
 
     total = reduce_group8(total);

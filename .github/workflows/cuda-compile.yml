@@ -34,10 +34,10 @@ jobs:
             cache_tag: "sm86-sm89"
             archs: "86;89"
             spill_flag: "--strict-hot"
-          - label: "sm_120 + spill report"
+          - label: "sm_120 + strict spills"
             cache_tag: "sm120"
             archs: "120"
-            spill_flag: ""
+            spill_flag: "--strict-hot"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
