@@ -252,23 +252,23 @@ void State::map_ctx(int fitted_ctx_tokens, Stream stream) {
     const std::size_t vb = kv::v_bytes(kv_format, fitted_ctx_tokens);
     const std::size_t ab = kv::aux_bytes(kv_format, fitted_ctx_tokens);
 
+    auto map_plane = [&](cuda::Heap& heap, void*& ptr, std::size_t bytes) {
+        if (ptr != nullptr && heap.is_fallback() && bytes > heap.mapped_bytes()) {
+            cuda::sync_setup(stream);
+            heap.release();
+            ptr = nullptr;
+        }
+        if (ptr == nullptr) {
+            heap.reserve(bytes);
+            ptr = heap.reserve_slice(bytes, 256);
+        }
+        grow_and_zero(heap, ptr, bytes, stream);
+    };
     for (int i = 0; i < k_full_visits; ++i) {
         const auto idx = static_cast<std::size_t>(i);
-        if (k_full[idx] == nullptr) {
-            k_heaps[idx].reserve(kb);
-            k_full[idx] = k_heaps[idx].reserve_slice(kb, 256);
-        }
-        if (v_full[idx] == nullptr) {
-            v_heaps[idx].reserve(vb);
-            v_full[idx] = v_heaps[idx].reserve_slice(vb, 256);
-        }
-        if (ab > 0 && aux_full[idx] == nullptr) {
-            aux_heaps[idx].reserve(ab);
-            aux_full[idx] = aux_heaps[idx].reserve_slice(ab, 256);
-        }
-        grow_and_zero(k_heaps[idx], k_full[idx], kb, stream);
-        grow_and_zero(v_heaps[idx], v_full[idx], vb, stream);
-        if (ab > 0) grow_and_zero(aux_heaps[idx], aux_full[idx], ab, stream);
+        map_plane(k_heaps[idx], k_full[idx], kb);
+        map_plane(v_heaps[idx], v_full[idx], vb);
+        if (ab > 0) map_plane(aux_heaps[idx], aux_full[idx], ab);
     }
     max_ctx_tokens = fitted_ctx_tokens;
 }

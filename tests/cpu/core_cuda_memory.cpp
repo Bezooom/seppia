@@ -9,7 +9,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <mutex>
+#include <limits>
 #include <new>
 #include <string>
 #include <utility>
@@ -128,9 +128,12 @@ void test_heap_reserve_policy() {
 }
 
 void test_vmm_supported_probe() {
+    SEPPIA_TEST_CHECK(!cuda::vmm_supported(-2));
     const bool ok = cuda::vmm_supported();
     if (has_cuda_device()) {
-        SEPPIA_TEST_EQ(ok, cuda::vmm_supported(0));
+        int dev = 0;
+        SEPPIA_TEST_EQ(cudaGetDevice(&dev), cudaSuccess);
+        SEPPIA_TEST_EQ(ok, cuda::vmm_supported(dev));
     }
 }
 
@@ -161,6 +164,7 @@ void test_heap_fallback_slab_alloc() {
     SEPPIA_TEST_EQ(test::perf_note_count("vmm_fallback"), std::size_t{1});
     SEPPIA_TEST_CHECK(heap.used_bytes() > 0);
     SEPPIA_TEST_CHECK(heap.used_bytes() <= heap.mapped_bytes());
+    SEPPIA_TEST_CHECK(heap.mapped_bytes() <= (std::size_t{36} << 20) + 4096);
     SEPPIA_TEST_CHECK(heap.granularity_bytes() > 0);
 
     for (std::size_t i = 0; i < allocs.size(); ++i) {
@@ -284,6 +288,15 @@ void test_heap_vmm_lifecycle() {
     heap.trim();
     SEPPIA_TEST_EQ(heap.mapped_bytes(), gran);
     check_gpu_roundtrip(p1, 4096, 0xAA);
+
+    bool threw_bad_alloc = false;
+    try {
+        heap.grow(std::numeric_limits<std::size_t>::max());
+    } catch (const std::bad_alloc&) {
+        threw_bad_alloc = true;
+    }
+    SEPPIA_TEST_CHECK(threw_bad_alloc);
+    SEPPIA_TEST_EQ(heap.mapped_bytes(), gran);
 
     heap.release();
     SEPPIA_TEST_EQ(heap.base(), nullptr);

@@ -127,7 +127,7 @@ bool probe_vmm(int device) noexcept {
         supported == 0) {
         return false;
     }
-    const CUmemAllocationProp prop = make_prop(device);
+    const CUmemAllocationProp prop = make_prop(static_cast<int>(cu_dev));
     std::size_t gran = 0;
     if (dl.api.mem_get_granularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) !=
             CUDA_SUCCESS ||
@@ -135,6 +135,21 @@ bool probe_vmm(int device) noexcept {
         return false;
     }
     return true;
+}
+
+std::size_t query_granularity(const DriverApi& cu, int device) {
+    const CUmemAllocationProp prop = make_prop(device);
+    std::size_t gran = 0;
+    check_driver(cu.mem_get_granularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM),
+                 "cuMemGetAllocationGranularity");
+    if (gran == 0) throw std::runtime_error("cuda::Heap: zero VMM allocation granularity");
+    return gran;
+}
+
+std::size_t fallback_padded_bytes(std::size_t bytes, std::size_t align_bytes) {
+    const std::size_t pad = align_bytes > k_fallback_granularity_bytes ? align_bytes : 0;
+    if (bytes > std::numeric_limits<std::size_t>::max() - pad) throw std::bad_alloc();
+    return bytes + pad;
 }
 
 CUmemGenericAllocationHandle map_chunk(std::uintptr_t addr, std::size_t bytes, int device) {
@@ -175,9 +190,13 @@ std::size_t next_reserve_retry_bytes(std::size_t current_bytes, std::size_t floo
 }
 
 bool vmm_supported(int device) noexcept {
-    if (device < 0) {
-        if (cudaGetDevice(&device) != cudaSuccess || device < 0) return false;
+    if (device == -1) {
+        if (cudaGetDevice(&device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
     }
+    if (device < 0) return false;
     if (device >= k_max_cached_devices) return probe_vmm(device);
     static std::array<std::atomic<int8_t>, k_max_cached_devices> cache{};
     const int8_t cached = cache[static_cast<std::size_t>(device)].load(std::memory_order_acquire);
@@ -225,7 +244,7 @@ Heap& Heap::operator=(Heap&& other) noexcept {
     return *this;
 }
 
-void Heap::enter_fallback() noexcept {
+void Heap::enter_fallback() {
     is_fallback_ = true;
     granularity_bytes_ = k_fallback_granularity_bytes;
     if (!fallback_noted_) {
@@ -245,29 +264,23 @@ void Heap::reserve(std::size_t bytes) {
     }
     CUDA_CHECK(cudaGetDevice(&device_));
     if (force_fallback_ || !vmm_supported(device_)) {
-        enter_fallback();
         void* ptr = nullptr;
         CUDA_CHECK(cudaMalloc(&ptr, bytes));
         base_ = reinterpret_cast<std::uintptr_t>(ptr);
         reserved_bytes_ = bytes;
         mapped_bytes_ = 0;
+        enter_fallback();
         return;
     }
     const DriverApi& cu = driver();
-    const CUmemAllocationProp prop = make_prop(device_);
-    check_driver(cu.mem_get_granularity(&granularity_bytes_, &prop,
-                                        CU_MEM_ALLOC_GRANULARITY_MINIMUM),
-                 "cuMemGetAllocationGranularity");
-    if (granularity_bytes_ == 0) {
-        throw std::runtime_error("cuda::Heap: zero VMM allocation granularity");
-    }
-    const std::size_t max_alignable =
-        std::numeric_limits<std::size_t>::max() - (granularity_bytes_ - 1);
+    const std::size_t gran = query_granularity(cu, device_);
+    const std::size_t max_alignable = std::numeric_limits<std::size_t>::max() - (gran - 1);
     if (bytes > max_alignable) throw std::bad_alloc();
-    reserved_bytes_ = math::align_up(bytes, granularity_bytes_);
+    const std::size_t aligned = math::align_up(bytes, gran);
     CUdeviceptr ptr = 0;
-    check_driver(cu.mem_address_reserve(&ptr, reserved_bytes_, granularity_bytes_, 0, 0),
-                 "cuMemAddressReserve");
+    check_driver(cu.mem_address_reserve(&ptr, aligned, gran, 0, 0), "cuMemAddressReserve");
+    granularity_bytes_ = gran;
+    reserved_bytes_ = aligned;
     base_ = static_cast<std::uintptr_t>(ptr);
 }
 
@@ -279,36 +292,28 @@ void Heap::ensure_reserved(std::size_t min_bytes) {
         return;
     }
     const DriverApi& cu = driver();
-    const CUmemAllocationProp prop = make_prop(device_);
-    check_driver(cu.mem_get_granularity(&granularity_bytes_, &prop,
-                                        CU_MEM_ALLOC_GRANULARITY_MINIMUM),
-                 "cuMemGetAllocationGranularity");
-    if (granularity_bytes_ == 0) {
-        throw std::runtime_error("cuda::Heap: zero VMM allocation granularity");
-    }
+    const std::size_t gran = query_granularity(cu, device_);
     std::size_t free_bytes = 0;
     std::size_t total_bytes = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-    const std::size_t max_alignable =
-        std::numeric_limits<std::size_t>::max() - (granularity_bytes_ - 1);
+    const std::size_t max_alignable = std::numeric_limits<std::size_t>::max() - (gran - 1);
     if (min_bytes > max_alignable) throw std::bad_alloc();
-    const std::size_t floor_bytes =
-        math::align_up(std::max(min_bytes, granularity_bytes_), granularity_bytes_);
+    const std::size_t floor_bytes = math::align_up(std::max(min_bytes, gran), gran);
     const std::size_t desired =
         std::min(choose_default_reserve_bytes(total_bytes, min_bytes), max_alignable);
-    std::size_t target = math::align_up(std::max(desired, floor_bytes), granularity_bytes_);
+    std::size_t target = math::align_up(std::max(desired, floor_bytes), gran);
     CUdeviceptr ptr = 0;
     for (;;) {
-        const CUresult r = cu.mem_address_reserve(&ptr, target, granularity_bytes_, 0, 0);
+        const CUresult r = cu.mem_address_reserve(&ptr, target, gran, 0, 0);
         if (r == CUDA_SUCCESS) {
+            granularity_bytes_ = gran;
             reserved_bytes_ = target;
             base_ = static_cast<std::uintptr_t>(ptr);
             return;
         }
-        const std::size_t next =
-            (r == CUDA_ERROR_OUT_OF_MEMORY)
-                ? next_reserve_retry_bytes(target, floor_bytes, granularity_bytes_)
-                : 0;
+        const std::size_t next = (r == CUDA_ERROR_OUT_OF_MEMORY)
+                                     ? next_reserve_retry_bytes(target, floor_bytes, gran)
+                                     : 0;
         if (next == 0) check_driver(r, "cuMemAddressReserve");
         target = next;
     }
@@ -326,13 +331,15 @@ void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes) {
         if (target_bytes > mapped_bytes_) mapped_bytes_ = target_bytes;
         return;
     }
+    if (target_bytes > reserved_bytes_) throw std::bad_alloc();
     const std::size_t aligned_target = math::align_up(target_bytes, granularity_bytes_);
-    if (aligned_target > reserved_bytes_) throw std::bad_alloc();
     if (aligned_target <= mapped_bytes_) return;
-    const std::size_t step = chunk_bytes > 0 ? math::align_up(chunk_bytes, granularity_bytes_)
-                                             : (aligned_target - mapped_bytes_);
+    const std::size_t remain = aligned_target - mapped_bytes_;
+    const std::size_t step =
+        chunk_bytes > 0 ? math::align_up(std::min(chunk_bytes, remain), granularity_bytes_)
+                        : remain;
     const std::size_t prev_chunks = handles_.size();
-    const std::size_t extra_chunks = math::ceil_div(aligned_target - mapped_bytes_, step);
+    const std::size_t extra_chunks = math::ceil_div(remain, step);
     handles_.reserve(prev_chunks + extra_chunks);
     chunk_bytes_.reserve(prev_chunks + extra_chunks);
     try {
@@ -390,19 +397,15 @@ void Heap::release() noexcept {
             if (slab.base != 0) (void)cudaFree(reinterpret_cast<void*>(slab.base));
         }
         slabs_.clear();
-        base_ = 0;
-        reserved_bytes_ = 0;
-        mapped_bytes_ = 0;
-        used_bytes_ = 0;
-        granularity_bytes_ = 0;
         is_fallback_ = force_fallback_;
         fallback_noted_ = false;
+    } else if (base_ != 0) {
+        unmap_from(0, true);
+        const DriverLoad& dl = load_driver();
+        if (dl.loaded) (void)dl.api.mem_address_free(CUdeviceptr(base_), reserved_bytes_);
+    } else {
         return;
     }
-    if (base_ == 0) return;
-    unmap_from(0, true);
-    const DriverLoad& dl = load_driver();
-    if (dl.loaded) (void)dl.api.mem_address_free(CUdeviceptr(base_), reserved_bytes_);
     base_ = 0;
     reserved_bytes_ = 0;
     mapped_bytes_ = 0;
@@ -411,8 +414,8 @@ void Heap::release() noexcept {
 }
 
 void* Heap::fallback_slab_alloc(std::size_t bytes, std::size_t align_bytes) {
-    if (!slabs_.empty()) {
-        Slab& cur = slabs_.back();
+    for (auto it = slabs_.rbegin(); it != slabs_.rend(); ++it) {
+        Slab& cur = *it;
         const std::uintptr_t cur_end = cur.base + cur.used_bytes;
         const std::uintptr_t aligned_addr = math::align_up(cur_end, align_bytes);
         const std::size_t offset = aligned_addr - cur.base;
@@ -424,9 +427,7 @@ void* Heap::fallback_slab_alloc(std::size_t bytes, std::size_t align_bytes) {
             return reinterpret_cast<void*>(aligned_addr);
         }
     }
-    const std::size_t pad = align_bytes > k_fallback_granularity_bytes ? align_bytes : 0;
-    if (bytes > std::numeric_limits<std::size_t>::max() - pad) throw std::bad_alloc();
-    const std::size_t min_slab_bytes = bytes + pad;
+    const std::size_t min_slab_bytes = fallback_padded_bytes(bytes, align_bytes);
     std::size_t slab_bytes = std::max(min_slab_bytes, k_fallback_slab_bytes);
     void* ptr = nullptr;
     cudaError_t err = cudaMalloc(&ptr, slab_bytes);
@@ -467,13 +468,12 @@ void* Heap::bump_alloc(std::size_t bytes, std::size_t align_bytes, bool commit, 
     ensure_reserved(aligned_used + bytes);
     if (is_fallback_) {
         if (base_ == 0 && commit) return fallback_slab_alloc(bytes, align_bytes);
-        if (base_ == 0) {
-            const std::size_t pad = align_bytes > k_fallback_granularity_bytes ? align_bytes : 0;
-            if (bytes > std::numeric_limits<std::size_t>::max() - pad) throw std::bad_alloc();
-            reserve(bytes + pad);
-        }
+        if (base_ == 0) reserve(fallback_padded_bytes(bytes, align_bytes));
     }
-    const std::size_t offset = math::align_up(base_ + used_bytes_, align_bytes) - base_;
+    const std::uintptr_t cur = base_ + used_bytes_;
+    const std::uintptr_t aligned = math::align_up(cur, align_bytes);
+    if (aligned < cur) throw std::bad_alloc();
+    const std::size_t offset = aligned - base_;
     if (bytes > reserved_bytes_ || offset > reserved_bytes_ - bytes) throw std::bad_alloc();
     const std::size_t end = offset + bytes;
     if (commit) grow(end);

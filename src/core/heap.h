@@ -49,7 +49,7 @@ class Heap {
     explicit Heap(bool force_fallback) noexcept
         : is_fallback_(force_fallback), force_fallback_(force_fallback) {}
 
-    void enter_fallback() noexcept;
+    void enter_fallback();
     void ensure_reserved(std::size_t min_bytes);
     void* fallback_slab_alloc(std::size_t bytes, std::size_t align_bytes);
     void* bump_alloc(std::size_t bytes, std::size_t align_bytes, bool commit, const char* op);
