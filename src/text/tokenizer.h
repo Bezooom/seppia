@@ -63,6 +63,8 @@ class Tokenizer {
     enum class SplitRule : uint8_t { gpt4_o200k, qwen2 };
     static Tokenizer load(const std::filesystem::path& model_path);
     static Tokenizer from_json(std::string_view tokenizer_json);
+    static Tokenizer from_tiktoken(std::string_view tiktoken_model,
+                                   std::string_view tokenizer_config_json = {});
     static Tokenizer from_gguf(const gguf::File& file);
 
     std::vector<int32_t> encode(std::string_view text, bool special) const;
@@ -109,6 +111,7 @@ class Tokenizer {
     std::optional<int32_t> eos_id_;
     SplitRule split_rule_ = SplitRule::gpt4_o200k;
     std::string pre_tokenizer_;
+    bool rank_bpe_ = false;
 };
 
 }

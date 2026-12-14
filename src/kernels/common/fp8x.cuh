@@ -30,11 +30,6 @@ __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t u) {
     uint32_t r;
     asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(static_cast<unsigned short>(u)));
     return r;
-#elif __CUDA_ARCH__ >= 890
-    const uint32_t h = e4m3x2_to_f16x2(u);
-    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h));
-    const __nv_bfloat162 b = __floats2bfloat162_rn(f.x, f.y);
-    return *reinterpret_cast<const uint32_t*>(&b);
 #else
     // Bit-places E4M3 fields into BF16 (2^-120 scaled, subnormals preserved); FMA by 2^120 (+ -0.0) is exact.
     const uint32_t w = __byte_perm(u, 0u, 0x4140u);

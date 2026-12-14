@@ -172,8 +172,16 @@ void check_model(const std::string& model) {
     print_row("path", fs::absolute(path, ec).string() + (gguf ? "  (gguf)" : "  (safetensors)"));
     if (!gguf) {
         print_row("config", "config.json", fs::is_regular_file(path / "config.json", ec));
-        print_row("tokenizer", "tokenizer.json", fs::is_regular_file(path / "tokenizer.json", ec));
-        print_row("template", "chat_template.jinja", fs::is_regular_file(path / "chat_template.jinja", ec));
+        const bool has_tok_json = fs::is_regular_file(path / "tokenizer.json", ec);
+        const bool has_tiktoken = fs::is_regular_file(path / "tiktoken.model", ec);
+        print_row("tokenizer",
+                  has_tok_json ? "tokenizer.json"
+                               : (has_tiktoken ? "tiktoken.model" : "tokenizer.json / tiktoken.model"),
+                  has_tok_json || has_tiktoken);
+        const bool has_jinja = fs::is_regular_file(path / "chat_template.jinja", ec);
+        print_row("template",
+                  has_jinja ? "chat_template.jinja" : "builtin dialect fallback (no chat_template.jinja)",
+                  true);
         const bool mtp_sidecar = fs::is_regular_file(path / "mtp.safetensors", ec);
         const bool mtp_inline = !mtp_sidecar && has_shard_mtp(path);
         print_row("mtp",

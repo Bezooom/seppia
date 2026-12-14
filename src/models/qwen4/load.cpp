@@ -492,6 +492,7 @@ class Loader {
     std::size_t mixed_gate_up_bytes() const noexcept { return mixed_gate_up_bytes_; }
 
     int exl3_dense_count() const noexcept { return exl3_dense_count_; }
+    weights::DenseFormat target_dense() const noexcept { return target_dense_; }
     int exl3_transcoded_count() const noexcept { return exl3_transcoded_count_; }
     int exl3_stacked_hc_di() const noexcept { return exl3_stacked_hc_di_; }
     int exl3_stacked_qkv_z() const noexcept { return exl3_stacked_qkv_z_; }
@@ -857,36 +858,125 @@ class Loader {
         return out;
     }
 
-    weights::Dense load_stacked_bf16_2(std::string_view name_a, int rows_a,
-                                       std::string_view name_b, int rows_b, int cols) {
-        const int total_rows = rows_a + rows_b;
+    struct StackedPart {
+        std::string_view name;
+        int rows = 0;
+    };
+
+    bool can_stack_float(std::initializer_list<StackedPart> parts) const {
+        for (const StackedPart& p : parts) {
+            if (p.rows <= 0 || has_lora(p.name)) return false;
+            const checkpoint::TensorInfo* ti = bundle_.find(p.name);
+            if (ti == nullptr || !is_float_storage(ti->storage)) return false;
+        }
+        return parts.size() > 0;
+    }
+
+    weights::Dense load_stacked_float(std::initializer_list<StackedPart> parts, int cols,
+                                      std::optional<weights::DenseFormat> force_fmt = std::nullopt) {
+        int total_rows = 0;
+        for (const StackedPart& p : parts) total_rows += p.rows;
+        SEPPIA_CHECK(total_rows > 0 && cols > 0, "qwen4 load: invalid stacked float dims");
+        const weights::DenseFormat req = force_fmt.value_or(target_dense_);
+        const bool quantize =
+            (req == weights::DenseFormat::fp8 || req == weights::DenseFormat::int8) &&
+            total_rows >= 32 && (cols % 16) == 0;
         const std::size_t row_b = static_cast<std::size_t>(cols) * sizeof(uint16_t);
-        auto* d = static_cast<std::byte*>(heap_.alloc(static_cast<std::size_t>(total_rows) * row_b,
-                                                      256));
-        auto put = [&](std::string_view nm, int r_cnt, int r_off) {
-            const checkpoint::TensorInfo& ti = bundle_.require(nm);
-            std::byte* dst = d + static_cast<std::size_t>(r_off) * row_b;
-            const std::size_t elems = static_cast<std::size_t>(r_cnt) * cols;
-            if (ti.storage == weights::Storage::bf16) {
-                SEPPIA_CHECK(ti.bytes == elems * sizeof(uint16_t),
-                             "qwen4 load: stacked bf16 size mismatch for " + std::string(nm));
-                queue_slice(ti, dst);
-            } else {
-                const std::vector<float> vals = bundle_.read_f32(nm);
-                SEPPIA_CHECK(vals.size() == elems,
-                             "qwen4 load: stacked float numel mismatch for " + std::string(nm));
-                std::vector<uint16_t> bf(elems);
-                for (std::size_t i = 0; i < elems; ++i) bf[i] = f32_to_bf16(vals[i]);
-                host_stage_.stage_bytes(dst, bf.data(), elems * sizeof(uint16_t), uploader_,
-                                        stream_);
+        const std::size_t elems =
+            static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols);
+
+        if (!quantize) {
+            auto* d = static_cast<std::byte*>(heap_.alloc(elems * sizeof(uint16_t), 256));
+            int r_off = 0;
+            for (const StackedPart& p : parts) {
+                const checkpoint::TensorInfo& ti = bundle_.require(p.name);
+                std::byte* dst = d + static_cast<std::size_t>(r_off) * row_b;
+                const std::size_t part_elems =
+                    static_cast<std::size_t>(p.rows) * static_cast<std::size_t>(cols);
+                if (ti.storage == weights::Storage::bf16) {
+                    SEPPIA_CHECK(ti.bytes == part_elems * sizeof(uint16_t),
+                                 "qwen4 load: stacked bf16 size mismatch for " +
+                                     std::string(p.name));
+                    queue_slice(ti, dst);
+                } else {
+                    const std::vector<float> vals = bundle_.read_f32(p.name);
+                    SEPPIA_CHECK(vals.size() == part_elems,
+                                 "qwen4 load: stacked float numel mismatch for " +
+                                     std::string(p.name));
+                    std::vector<uint16_t> bf(part_elems);
+                    for (std::size_t i = 0; i < part_elems; ++i) bf[i] = f32_to_bf16(vals[i]);
+                    host_stage_.stage_bytes(dst, bf.data(), part_elems * sizeof(uint16_t),
+                                            uploader_, stream_);
+                }
+                r_off += p.rows;
+            }
+            return weights::Dense{d, nullptr, nullptr, nullptr, total_rows, cols, 0,
+                                  weights::DenseFormat::bf16};
+        }
+
+        const std::size_t stage_bytes = elems * sizeof(uint16_t);
+        auto upload_stage = [&](void* stage_ptr) {
+            auto* base = static_cast<std::byte*>(stage_ptr);
+            std::vector<cuda::UploadSlice> slices;
+            slices.reserve(parts.size());
+            int r_off = 0;
+            for (const StackedPart& p : parts) {
+                const checkpoint::TensorInfo& ti = bundle_.require(p.name);
+                std::byte* dst = base + static_cast<std::size_t>(r_off) * row_b;
+                const std::size_t part_elems =
+                    static_cast<std::size_t>(p.rows) * static_cast<std::size_t>(cols);
+                if (ti.storage == weights::Storage::bf16) {
+                    SEPPIA_CHECK(ti.bytes == part_elems * sizeof(uint16_t),
+                                 "qwen4 load: stacked bf16 size mismatch for " +
+                                     std::string(p.name));
+                    slices.push_back(cuda::UploadSlice{ti.mapped, ti.file_offset, ti.bytes, dst,
+                                                       ti.mapped ? nullptr : ti.data});
+                } else {
+                    const std::vector<float> vals = bundle_.read_f32(p.name);
+                    SEPPIA_CHECK(vals.size() == part_elems,
+                                 "qwen4 load: stacked quantize numel mismatch for " +
+                                     std::string(p.name));
+                    host_stage_.upload_bf16_to(dst, vals, uploader_, stream_);
+                }
+                r_off += p.rows;
+            }
+            if (!slices.empty()) {
+                uploader_.upload(std::span<const cuda::UploadSlice>(slices.data(), slices.size()),
+                                 stream_);
             }
         };
-        put(name_a, rows_a, 0);
-        put(name_b, rows_b, rows_a);
-        ++exl3_stacked_ba_;
-        return weights::Dense{d, nullptr, nullptr, nullptr, total_rows, cols, 0,
-                              weights::DenseFormat::bf16};
+
+        void* q_dev = heap_.alloc(elems, 256);
+        void* sc_dev = heap_.alloc(static_cast<std::size_t>(total_rows) * sizeof(float), 256);
+        auto run_quant = [&](const void* stage_ptr) {
+            if (req == weights::DenseFormat::int8) {
+                kernels::dense::quantize_int8_rows(stage_ptr, total_rows, cols, q_dev,
+                                                   static_cast<float*>(sc_dev), stream_);
+            } else {
+                kernels::dense::quantize_fp8_rows(stage_ptr, total_rows, cols, q_dev,
+                                                  static_cast<float*>(sc_dev), stream_);
+            }
+        };
+
+        if (stage_bytes <= k_quant_stage_retain_bytes) {
+            if (quant_stage_.bytes() < stage_bytes) {
+                if (quant_stage_) cuda::sync_setup(stream_);
+                const std::size_t alloc_bytes = std::min(
+                    k_quant_stage_retain_bytes, std::max(stage_bytes, std::size_t{32} << 20));
+                quant_stage_ = cuda::DeviceBuffer(alloc_bytes);
+            }
+            upload_stage(quant_stage_.data());
+            run_quant(quant_stage_.data());
+        } else {
+            cuda::DeviceBuffer temp_stage(stage_bytes);
+            upload_stage(temp_stage.data());
+            run_quant(temp_stage.data());
+            cuda::sync_setup(stream_);
+        }
+        return weights::Dense{q_dev, sc_dev, nullptr, nullptr, total_rows, cols, 0, req};
     }
+
+    void note_exl3_stacked_ba() noexcept { ++exl3_stacked_ba_; }
 
     weights::Dense dense(std::string_view name, int rows, int cols,
                          std::optional<weights::DenseFormat> force_fmt = std::nullopt,
@@ -1630,6 +1720,91 @@ class Loader {
                 }
                 return ex;
             }
+            if (bundle_.contains(pfx + "0.gate_proj.weight") &&
+                bundle_.contains(pfx + "0.gate_proj.weight_scale_inv")) {
+                const Fp8BlockExpertPlanes planes =
+                    fp8_block_expert_planes(num_experts, inter, hidden);
+                SEPPIA_CHECK(planes.w13_total_bytes > 0,
+                             "qwen4 load: fp8_block experts require inter and hidden % 128 == 0");
+
+                std::byte* w13_dst = nullptr;
+                std::byte* w13_sc_dst = nullptr;
+                std::byte* w2_dst = nullptr;
+                std::byte* w2_sc_dst = nullptr;
+                if (on_host) {
+                    cuda::PinnedHost& m_w13 = alloc_host(planes.w13_total_bytes, pfx + "w13");
+                    cuda::PinnedHost& m_w13_sc =
+                        alloc_host(planes.w13_scale_total_bytes, pfx + "w13_scale");
+                    cuda::PinnedHost& m_w2 = alloc_host(planes.w2_total_bytes, pfx + "w2");
+                    cuda::PinnedHost& m_w2_sc =
+                        alloc_host(planes.w2_scale_total_bytes, pfx + "w2_scale");
+                    w13_dst = m_w13.data();
+                    w13_sc_dst = m_w13_sc.data();
+                    w2_dst = m_w2.data();
+                    w2_sc_dst = m_w2_sc.data();
+                    ex.w13 = m_w13.device_ptr();
+                    ex.w13_scale = m_w13_sc.device_ptr();
+                    ex.w2 = m_w2.device_ptr();
+                    ex.w2_scale = m_w2_sc.device_ptr();
+                } else {
+                    w13_dst = static_cast<std::byte*>(heap_.alloc(planes.w13_total_bytes, 256));
+                    w13_sc_dst =
+                        static_cast<std::byte*>(heap_.alloc(planes.w13_scale_total_bytes, 256));
+                    w2_dst = static_cast<std::byte*>(heap_.alloc(planes.w2_total_bytes, 256));
+                    w2_sc_dst =
+                        static_cast<std::byte*>(heap_.alloc(planes.w2_scale_total_bytes, 256));
+                    ex.w13 = w13_dst;
+                    ex.w13_scale = w13_sc_dst;
+                    ex.w2 = w2_dst;
+                    ex.w2_scale = w2_sc_dst;
+                }
+
+                auto queue_dst = [&](const checkpoint::TensorInfo& ti, std::byte* dst) {
+                    if (on_host) queue_host_slice(ti, dst);
+                    else queue_slice(ti, dst);
+                };
+
+                for (int e = 0; e < num_experts; ++e) {
+                    const std::string ep = pfx + std::to_string(e) + ".";
+                    const checkpoint::TensorInfo& tg = bundle_.require(ep + "gate_proj.weight");
+                    const checkpoint::TensorInfo& sg =
+                        bundle_.require(ep + "gate_proj.weight_scale_inv");
+                    const checkpoint::TensorInfo& tu = bundle_.require(ep + "up_proj.weight");
+                    const checkpoint::TensorInfo& su =
+                        bundle_.require(ep + "up_proj.weight_scale_inv");
+                    const checkpoint::TensorInfo& td = bundle_.require(ep + "down_proj.weight");
+                    const checkpoint::TensorInfo& sd =
+                        bundle_.require(ep + "down_proj.weight_scale_inv");
+
+                    SEPPIA_CHECK(tg.storage == weights::Storage::fp8_e4m3 &&
+                                     tg.bytes == planes.gate_w_bytes &&
+                                     tu.storage == weights::Storage::fp8_e4m3 &&
+                                     tu.bytes == planes.gate_w_bytes &&
+                                     td.storage == weights::Storage::fp8_e4m3 &&
+                                     td.bytes == planes.down_w_bytes,
+                                 "qwen4 load: unexpected fp8_block expert weight at " + ep);
+                    SEPPIA_CHECK(sg.storage == weights::Storage::f32 &&
+                                     sg.bytes == planes.gate_sc_bytes &&
+                                     su.storage == weights::Storage::f32 &&
+                                     su.bytes == planes.gate_sc_bytes &&
+                                     sd.storage == weights::Storage::f32 &&
+                                     sd.bytes == planes.down_sc_bytes,
+                                 "qwen4 load: unexpected fp8_block expert scale at " + ep);
+
+                    const auto eu = static_cast<std::size_t>(e);
+                    queue_dst(tg, w13_dst + (2u * eu) * planes.gate_w_bytes);
+                    queue_dst(tu, w13_dst + (2u * eu + 1u) * planes.gate_w_bytes);
+                    queue_dst(sg, w13_sc_dst + (2u * eu) * planes.gate_sc_bytes);
+                    queue_dst(su, w13_sc_dst + (2u * eu + 1u) * planes.gate_sc_bytes);
+                    queue_dst(td, w2_dst + eu * planes.down_w_bytes);
+                    queue_dst(sd, w2_sc_dst + eu * planes.down_sc_bytes);
+                }
+
+                ex.w13_format = weights::ExpertFormat::fp8_block;
+                ex.w2_format = weights::ExpertFormat::fp8_block;
+                ex.gate_up = weights::GateUpLayout::split;
+                return ex;
+            }
 
             const checkpoint::TensorInfo& w13 = bundle_.require(pfx + "gate_up_proj");
             const checkpoint::TensorInfo& w2 = bundle_.require(pfx + "down_proj");
@@ -1994,6 +2169,14 @@ HcWeights load_hc(Loader& ld, std::string_view gguf_prefix, std::string_view hf_
             hc.down_inject = ld.load_hc_down_inject_exl3_q8(
                 p + "input_mix_weight_down", p + "block_inject_weight.weight", hc_lowrank, hc_count,
                 hc_dim);
+        } else if (with_inject && !force_fmt.has_value() &&
+                   ld.target_dense() == weights::DenseFormat::bf16 &&
+                   ld.can_stack_float({{p + "input_mix_weight_down.weight", hc_lowrank},
+                                       {p + "block_inject_weight.weight", hc_count}})) {
+            hc.down_inject = ld.load_stacked_float(
+                {{p + "input_mix_weight_down.weight", hc_lowrank},
+                 {p + "block_inject_weight.weight", hc_count}},
+                hc_dim, weights::DenseFormat::bf16);
         } else {
             hc.down = ld.dense(p + "input_mix_weight_down.weight", hc_lowrank, hc_dim, force_fmt);
             if (with_inject) {
@@ -2083,6 +2266,9 @@ ResidencyPlan plan_moe_residency(const checkpoint::Bundle& bundle, bool is_gguf,
                      math::align_up(e_cnt * dn_tr, std::size_t{256}) +
                      math::align_up(dn_suh, std::size_t{256}) +
                      math::align_up(dn_svh, std::size_t{256});
+            } else if (bundle.contains(pfx + "0.gate_proj.weight") &&
+                       bundle.contains(pfx + "0.gate_proj.weight_scale_inv")) {
+                b += fp8_block_expert_planes(experts, inter, hidden).aligned_total_bytes();
             } else {
                 if (const auto* w13 = bundle.find(pfx + "gate_up_proj")) {
                     b += expert_tensor_bytes(*w13, experts, 2 * inter, hidden);
@@ -2620,6 +2806,13 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
                     (kv_rows % 128) == 0 && (hidden % 128) == 0) {
                     lw.qsa.qkv = ld.load_stacked_exl3_3(ap + "q_proj", q_rows, ap + "k_proj",
                                                         kv_rows, ap + "v_proj", kv_rows, hidden);
+                } else if (ld.can_stack_float({{ap + "q_proj.weight", q_rows},
+                                               {ap + "k_proj.weight", kv_rows},
+                                               {ap + "v_proj.weight", kv_rows}})) {
+                    lw.qsa.qkv = ld.load_stacked_float({{ap + "q_proj.weight", q_rows},
+                                                        {ap + "k_proj.weight", kv_rows},
+                                                        {ap + "v_proj.weight", kv_rows}},
+                                                       hidden);
                 } else {
                     lw.qsa.q = ld.dense(ap + "q_proj.weight", q_rows, hidden);
                     lw.qsa.k = ld.dense(ap + "k_proj.weight", kv_rows, hidden);
@@ -2673,18 +2866,21 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
                     (gdn_val_dim % 128) == 0 && (hidden % 128) == 0) {
                     lw.gdn.qkv_z = ld.load_stacked_exl3_2(lp + "in_proj_qkv", gdn_qkv_dim,
                                                           lp + "in_proj_z", gdn_val_dim, hidden);
+                } else if (ld.can_stack_float({{lp + "in_proj_qkv.weight", gdn_qkv_dim},
+                                               {lp + "in_proj_z.weight", gdn_val_dim}})) {
+                    lw.gdn.qkv_z = ld.load_stacked_float({{lp + "in_proj_qkv.weight", gdn_qkv_dim},
+                                                          {lp + "in_proj_z.weight", gdn_val_dim}},
+                                                         hidden);
                 } else {
                     lw.gdn.qkv = ld.dense(lp + "in_proj_qkv.weight", gdn_qkv_dim, hidden);
                     lw.gdn.z = ld.dense(lp + "in_proj_z.weight", gdn_val_dim, hidden);
                 }
-                if (!ld.has_lora(lp + "in_proj_b.weight") &&
-                    !ld.has_lora(lp + "in_proj_a.weight") &&
-                    ld.exl3_dense_mode() != weights::Exl3DenseMode::native &&
-                    bundle.contains(lp + "in_proj_b.weight") &&
-                    bundle.contains(lp + "in_proj_a.weight")) {
-                    lw.gdn.ba = ld.load_stacked_bf16_2(lp + "in_proj_b.weight", gdn_v_heads,
-                                                       lp + "in_proj_a.weight", gdn_v_heads,
-                                                       hidden);
+                if (ld.can_stack_float({{lp + "in_proj_b.weight", gdn_v_heads},
+                                        {lp + "in_proj_a.weight", gdn_v_heads}})) {
+                    lw.gdn.ba = ld.load_stacked_float({{lp + "in_proj_b.weight", gdn_v_heads},
+                                                       {lp + "in_proj_a.weight", gdn_v_heads}},
+                                                      hidden, weights::DenseFormat::bf16);
+                    ld.note_exl3_stacked_ba();
                 } else {
                     lw.gdn.b = ld.dense(lp + "in_proj_b.weight", gdn_v_heads, hidden,
                                         weights::DenseFormat::bf16);
@@ -2858,43 +3054,23 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                       "running with PLE disabled (pass --ple-path to load external table)");
         } else {
             os::trim_working_set();
-            const bool can_uva = w->ple_table.is_single_shard() &&
+            const bool can_uva = w->ple_table.loaded() &&
                                  kernels_q4::supports_ple_uva_storage(w->ple_table.storage()) &&
                                  (w->ple_table.params().head_dim % 32) == 0;
             const bool want_uva =
                 cfg.ple_io == PleIoPreference::auto_pick || cfg.ple_io == PleIoPreference::ram;
             bool uva_ok = false;
             if (want_uva && can_uva) {
-                const std::size_t ple_bytes = w->ple_table.single_shard_bytes();
+                const std::size_t ple_bytes = w->ple_table.total_bytes();
                 const std::size_t headroom_bytes = os::host_pin_headroom_bytes();
                 std::string pin_err;
                 if (auto pinned = cuda::try_pin(ple_bytes, headroom_bytes, &pin_err);
                     pinned.has_value()) {
                     if (void* dev_ptr = pinned->device_ptr(&pin_err); dev_ptr != nullptr) {
-                        const std::byte* src = w->ple_table.single_shard_data();
-                        std::byte* dst = pinned->data();
-                        const std::size_t n_threads = std::min<std::size_t>(
-                            8, std::max<std::size_t>(1, std::thread::hardware_concurrency()));
-                        const std::size_t chunk = (ple_bytes + n_threads - 1) / n_threads;
-                        std::vector<std::thread> workers;
-                        workers.reserve(n_threads > 1 ? n_threads - 1 : 0);
-                        for (std::size_t t = 1; t < n_threads; ++t) {
-                            const std::size_t off = t * chunk;
-                            if (off >= ple_bytes) break;
-                            const std::size_t len = std::min(chunk, ple_bytes - off);
-                            workers.emplace_back([dst, src, off, len] {
-                                std::memcpy(dst + off, src + off, len);
-                            });
-                        }
-                        if (ple_bytes > 0) {
-                            std::memcpy(dst, src, std::min(chunk, ple_bytes));
-                        }
-                        for (auto& th : workers) {
-                            if (th.joinable()) th.join();
-                        }
+                        w->ple_table.copy_all_shards_to(pinned->data());
                         w->ple_uva_pinned = std::move(*pinned);
                         w->ple_uva_dev_ptr = dev_ptr;
-                        w->ple_table.adopt_external_single_shard(w->ple_uva_pinned.data());
+                        w->ple_table.adopt_external_contiguous(w->ple_uva_pinned.data());
 
                         const PleParams& pp = w->ple_table.params();
                         kernels_q4::PleDeviceParams dp{};
@@ -2914,6 +3090,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                         dp.eos_token_id = pp.eos_token_id;
                         dp.fallback_token_id =
                             pp.image_token_id != 0 ? pp.image_token_id : pp.eos_token_id;
+                        dp.fp8_scale = w->ple_table.fp8_scale();
                         w->ple_dev_params = dp;
                         uva_ok = true;
 
@@ -3069,9 +3246,20 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
             load_hc(ld, "", lp + "mlp_hyper_connection.", hc_count, hidden, hc_lowrank, true);
 
         const std::string ap = lp + "self_attn.";
-        lw.qsa.q = ld.dense(ap + "q_proj.weight", q_heads * head_dim * 2, hidden);
-        lw.qsa.k = ld.dense(ap + "k_proj.weight", kv_heads * head_dim, hidden);
-        lw.qsa.v = ld.dense(ap + "v_proj.weight", kv_heads * head_dim, hidden);
+        const int q_rows = q_heads * head_dim * 2;
+        const int kv_rows = kv_heads * head_dim;
+        if (ld.can_stack_float({{ap + "q_proj.weight", q_rows},
+                                {ap + "k_proj.weight", kv_rows},
+                                {ap + "v_proj.weight", kv_rows}})) {
+            lw.qsa.qkv = ld.load_stacked_float({{ap + "q_proj.weight", q_rows},
+                                                {ap + "k_proj.weight", kv_rows},
+                                                {ap + "v_proj.weight", kv_rows}},
+                                               hidden);
+        } else {
+            lw.qsa.q = ld.dense(ap + "q_proj.weight", q_rows, hidden);
+            lw.qsa.k = ld.dense(ap + "k_proj.weight", kv_rows, hidden);
+            lw.qsa.v = ld.dense(ap + "v_proj.weight", kv_rows, hidden);
+        }
         lw.qsa.o = ld.dense(ap + "o_proj.weight", hidden, q_heads * head_dim);
         lw.qsa.q_norm =
             ld.norm_f32(ap + "q_norm.weight", static_cast<std::size_t>(head_dim), true);

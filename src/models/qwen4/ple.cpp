@@ -104,13 +104,14 @@ void sort_misses_by_row(std::vector<DirectMiss>& misses) noexcept {
 }
 
 template <class Fn>
-void dispatch_range(std::size_t count, Fn&& fn) {
-    if (count < 1024) {
+void dispatch_range(std::size_t count, Fn&& fn, std::size_t min_parallel = 1024,
+                    std::size_t max_threads = 4) {
+    if (count < min_parallel) {
         fn(0, count);
         return;
     }
     const std::size_t threads = std::min<std::size_t>(
-        4, std::max<std::size_t>(1, std::thread::hardware_concurrency()));
+        max_threads, std::max<std::size_t>(1, std::thread::hardware_concurrency()));
     if (threads <= 1) {
         fn(0, count);
         return;
@@ -506,11 +507,59 @@ PleHostTable& PleHostTable::operator=(PleHostTable&& other) noexcept {
     return *this;
 }
 
-void PleHostTable::adopt_external_single_shard(const std::byte* data) noexcept {
+void PleHostTable::copy_all_shards_to(std::byte* dst) {
+    SEPPIA_CHECK(dst != nullptr && !shards_.empty() && row_bytes_ > 0 && total_rows_ > 0,
+                 "ple: copy_all_shards_to requires loaded table and non-null destination");
     prefaulter_.stop();
-    if (data == nullptr || shards_.size() != 1) return;
-    const uint64_t rows = shards_[0].row_count;
-    shards_[0] = Shard{data, 0, rows, 0, 0};
+    if (shards_.size() == 1) {
+        const Shard& sh = shards_[0];
+        const std::size_t total = static_cast<std::size_t>(sh.row_count) * row_bytes_;
+        constexpr std::size_t k_window_bytes = std::size_t{256} << 20;
+        for (std::size_t off = 0; off < total; off += k_window_bytes) {
+            const std::size_t win = std::min(k_window_bytes, total - off);
+            constexpr std::size_t k_chunk_bytes = std::size_t{4} << 20;
+            const std::size_t n_chunks = (win + k_chunk_bytes - 1) / k_chunk_bytes;
+            dispatch_range(
+                n_chunks,
+                [&](std::size_t cb, std::size_t ce) {
+                    const std::size_t b = cb * k_chunk_bytes;
+                    const std::size_t len = std::min(win, ce * k_chunk_bytes) - b;
+                    std::memcpy(dst + off + b, sh.data + off + b, len);
+                },
+                2, 8);
+            if (sh.file_index < owned_files_.size()) {
+                owned_files_[sh.file_index].advise_dontneed(sh.file_offset + off, win);
+            }
+        }
+        return;
+    }
+    dispatch_range(
+        shards_.size(),
+        [&](std::size_t sb, std::size_t se) {
+            for (std::size_t i = sb; i < se; ++i) {
+                const Shard& sh = shards_[i];
+                const std::size_t bytes = static_cast<std::size_t>(sh.row_count) * row_bytes_;
+                std::memcpy(dst + static_cast<std::size_t>(sh.row_begin) * row_bytes_, sh.data,
+                            bytes);
+                if (sh.file_index < owned_files_.size()) {
+                    owned_files_[sh.file_index].advise_dontneed(sh.file_offset, bytes);
+                }
+            }
+        },
+        2, 8);
+}
+
+void PleHostTable::adopt_external_contiguous(const std::byte* data) noexcept {
+    prefaulter_.stop();
+    if (data == nullptr || shards_.empty() || total_rows_ == 0) return;
+    for (const Shard& sh : shards_) {
+        if (sh.file_index < owned_files_.size()) {
+            const std::size_t bytes = static_cast<std::size_t>(sh.row_count) * row_bytes_;
+            owned_files_[sh.file_index].advise_dontneed(sh.file_offset, bytes);
+        }
+    }
+    shards_[0] = Shard{data, 0, total_rows_, 0, 0};
+    shards_.resize(1);
     ram_cache_.reset();
     owned_files_.clear();
     direct_align_bytes_.clear();
@@ -683,6 +732,8 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
         if (const checkpoint::TensorInfo* single = bundle.find(pfx + "weight"); single != nullptr) {
             storage_ = single->storage;
             row_bytes_ = storage_row_bytes(storage_, params.head_dim);
+            SEPPIA_CHECK(row_bytes_ > 0 && (single->bytes % row_bytes_) == 0,
+                         "ple: safetensors table byte size mismatch");
             total_rows_ = single->bytes / row_bytes_;
             const std::size_t fidx = map_file(single->file_path);
             const os::MappedFile& mf = owned_files_[fidx];
@@ -690,33 +741,41 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
                          "ple: safetensors table out of bounds");
             shards_.push_back(
                 Shard{mf.data() + single->file_offset, 0, total_rows_, fidx, single->file_offset});
-            if (auto_prefault) start_prefault();
-            return true;
-        }
-        if (!bundle.contains(pfx + "shard_0.weight")) continue;
-
-        uint64_t row_cursor = 0;
-        for (int s = 0;; ++s) {
-            const checkpoint::TensorInfo* ti =
-                bundle.find(pfx + "shard_" + std::to_string(s) + ".weight");
-            if (ti == nullptr) break;
-            if (s == 0) {
-                storage_ = ti->storage;
-                row_bytes_ = storage_row_bytes(storage_, params.head_dim);
-            } else {
-                SEPPIA_CHECK(ti->storage == storage_, "ple: mixed shard storage");
+        } else if (bundle.contains(pfx + "shard_0.weight")) {
+            uint64_t row_cursor = 0;
+            for (int s = 0;; ++s) {
+                const checkpoint::TensorInfo* ti =
+                    bundle.find(pfx + "shard_" + std::to_string(s) + ".weight");
+                if (ti == nullptr) break;
+                if (s == 0) {
+                    storage_ = ti->storage;
+                    row_bytes_ = storage_row_bytes(storage_, params.head_dim);
+                } else {
+                    SEPPIA_CHECK(ti->storage == storage_, "ple: mixed shard storage");
+                }
+                SEPPIA_CHECK(row_bytes_ > 0 && (ti->bytes % row_bytes_) == 0,
+                             "ple: shard byte size mismatch");
+                const uint64_t rows = ti->bytes / row_bytes_;
+                const std::size_t fidx = map_file(ti->file_path);
+                const os::MappedFile& mf = owned_files_[fidx];
+                SEPPIA_CHECK(ti->file_offset + ti->bytes <= mf.size(), "ple: shard out of bounds");
+                shards_.push_back(
+                    Shard{mf.data() + ti->file_offset, row_cursor, rows, fidx, ti->file_offset});
+                row_cursor += rows;
             }
-            SEPPIA_CHECK(row_bytes_ > 0 && (ti->bytes % row_bytes_) == 0,
-                         "ple: shard byte size mismatch");
-            const uint64_t rows = ti->bytes / row_bytes_;
-            const std::size_t fidx = map_file(ti->file_path);
-            const os::MappedFile& mf = owned_files_[fidx];
-            SEPPIA_CHECK(ti->file_offset + ti->bytes <= mf.size(), "ple: shard out of bounds");
-            shards_.push_back(
-                Shard{mf.data() + ti->file_offset, row_cursor, rows, fidx, ti->file_offset});
-            row_cursor += rows;
+            total_rows_ = row_cursor;
+        } else {
+            continue;
         }
-        total_rows_ = row_cursor;
+
+        if (bundle.contains(pfx + "weight_scale")) {
+            const std::vector<float> sc = bundle.read_f32(pfx + "weight_scale");
+            SEPPIA_CHECK(!sc.empty() && std::isfinite(sc[0]) && sc[0] > 0.0f,
+                         "ple: invalid safetensors weight_scale");
+            fp8_scale_ = sc[0];
+        } else if (storage_ == weights::Storage::fp8_e4m3) {
+            SEPPIA_CHECK(false, "ple: FP8 safetensors PLE table missing weight_scale");
+        }
         if (!shards_.empty() && auto_prefault) start_prefault();
         return !shards_.empty();
     }

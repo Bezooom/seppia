@@ -432,6 +432,12 @@ void validate_up_args(const uint16_t* x_bf16, int m, const int32_t* idx, const E
                      "moe::up: nvfp4 requires w13_scale and w13_factor");
     } else if (fmt == ExpertFormat::mxfp8) {
         SEPPIA_CHECK(expert.w13_scale != nullptr, "moe::up: mxfp8 requires w13_scale");
+    } else if (fmt == ExpertFormat::fp8_block) {
+        SEPPIA_CHECK(expert.w13_scale != nullptr, "moe::up: fp8_block requires w13_scale");
+        SEPPIA_CHECK((shape.hidden % 128) == 0 && (shape.inter % 128) == 0,
+                     "moe::up: fp8_block requires hidden and inter divisible by 128");
+        SEPPIA_CHECK(expert.gate_up == GateUpLayout::split,
+                     "moe::up: fp8_block requires GateUpLayout::split");
     }
     SEPPIA_CHECK((shape.hidden % 32) == 0 && (shape.hidden % expert_block_qk(fmt)) == 0,
                  "moe::up: hidden dim must be divisible by 32 and expert block size");
@@ -452,21 +458,23 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& ex
     const bool loop = gy < m * k_topk;
 
 #ifdef SEPPIA_HAS_SM120A
-    if (policy.block_scaled_mma &&
-        (fmt == ExpertFormat::nvfp4 || fmt == ExpertFormat::mxfp8)) {
+    if (policy.block_scaled_mma && is_fast_expert_format(fmt)) {
         detail::up_120a(x_bf16, m, idx, expert, out_bf16, policy, split, evict_first, enable_pdl,
                         Shape{kH, kI, kExperts, k_topk, k_softcap}, stream, delta_gu);
         return;
     }
 #endif
-    dispatch_expert_format(fmt, [&](auto fmt_tag) {
-        if constexpr (std::decay_t<decltype(fmt_tag)>::value == ExpertFormat::nvfp4 ||
-                      std::decay_t<decltype(fmt_tag)>::value == ExpertFormat::mxfp8) {
-            constexpr int k_fast_fmt =
-                (std::decay_t<decltype(fmt_tag)>::value == ExpertFormat::nvfp4) ? 0 : 1;
-            launch_up_fast_impl<kH, kI, kExperts, k_fast_fmt, k_softcap>(
+    if (is_fast_expert_format(fmt)) {
+        dispatch_fast_fmt(fmt, [&](auto fmt_c) {
+            launch_up_fast_impl<kH, kI, kExperts, std::decay_t<decltype(fmt_c)>::value, k_softcap>(
                 x_bf16, m, idx, expert, out_bf16, policy, split, evict_first, enable_pdl, stream,
                 delta_gu);
+        });
+        return;
+    }
+    dispatch_expert_format(fmt, [&](auto fmt_tag) {
+        if constexpr (is_fast_expert_format(std::decay_t<decltype(fmt_tag)>::value)) {
+            SEPPIA_UNREACHABLE();
         } else if constexpr (kH == 2048 && kI == 512 && kExperts == 256 &&
                              is_kquant_fast_format(std::decay_t<decltype(fmt_tag)>::value)) {
             const auto* w = static_cast<const uint8_t*>(expert.w13);
@@ -730,6 +738,11 @@ void dequant_experts(const void* codes, const void* scales, const float* factor,
         return;
     }
 
+    if (format == ExpertFormat::fp8_block) {
+        SEPPIA_CHECK(scales != nullptr, "moe::dequant_experts: fp8_block requires scales");
+        SEPPIA_CHECK((rows % 128) == 0 && (cols % 128) == 0,
+                     "moe::dequant_experts: fp8_block requires rows and cols divisible by 128");
+    }
     SEPPIA_CHECK(cols % 32 == 0, "moe::dequant_experts: cols must be divisible by 32");
     const int64_t total_chunks = static_cast<int64_t>(n) * rows * (cols / 32);
     const unsigned grid = static_cast<unsigned>((total_chunks + k_threads - 1) / k_threads);

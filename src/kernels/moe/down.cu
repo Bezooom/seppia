@@ -886,6 +886,10 @@ void validate_down_args(const uint16_t* act_bf16, int m, const int32_t* idx, con
                      "moe::down: nvfp4 requires w2_scale and w2_factor");
     } else if (fmt == ExpertFormat::mxfp8) {
         SEPPIA_CHECK(expert.w2_scale != nullptr, "moe::down: mxfp8 requires w2_scale");
+    } else if (fmt == ExpertFormat::fp8_block) {
+        SEPPIA_CHECK(expert.w2_scale != nullptr, "moe::down: fp8_block requires w2_scale");
+        SEPPIA_CHECK((shape.hidden % 128) == 0 && (shape.inter % 128) == 0,
+                     "moe::down: fp8_block requires hidden and inter divisible by 128");
     }
     SEPPIA_CHECK((shape.inter % 32) == 0 && (shape.inter % expert_block_qk(fmt)) == 0,
                  "moe::down: inter dim must be divisible by 32 and expert w2 block size");
@@ -903,6 +907,8 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
         use_split = policy.split_down_nvfp4;
     } else if (fmt == ExpertFormat::mxfp8) {
         use_split = policy.split_down_mxfp8;
+    } else if (fmt == ExpertFormat::fp8_block) {
+        use_split = false;
     } else if (kH == 2048 && kI == 512 && kExperts == 256 && is_kquant_fast_format(fmt)) {
         use_split = false;
     } else {
@@ -923,25 +929,27 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
     const uint8_t* active_tree_mask = use_tree ? tree_mask : nullptr;
 
 #ifdef SEPPIA_HAS_SM120A
-    if (policy.block_scaled_mma &&
-        (fmt == ExpertFormat::nvfp4 || fmt == ExpertFormat::mxfp8)) {
+    if (policy.block_scaled_mma && is_fast_expert_format(fmt)) {
         detail::down_120a(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
                           conv_hist_f32, active_tree_mask, ws, policy, evict_first, enable_pdl,
                           Shape{kH, kI, kExperts, k_topk, false}, stream);
         return;
     }
 #endif
-    dispatch_expert_format(fmt, [&](auto fmt_tag) {
-        if constexpr (std::decay_t<decltype(fmt_tag)>::value == ExpertFormat::nvfp4 ||
-                      std::decay_t<decltype(fmt_tag)>::value == ExpertFormat::mxfp8) {
+    if (is_fast_expert_format(fmt)) {
+        dispatch_fast_fmt(fmt, [&](auto fmt_c) {
             dispatch_bool(use_tree, [&](auto tree_c) {
-                launch_down_fast_impl<
-                    kH, kI, kExperts,
-                    (std::decay_t<decltype(fmt_tag)>::value == ExpertFormat::nvfp4) ? 0 : 1,
-                    std::decay_t<decltype(tree_c)>::value>(
+                launch_down_fast_impl<kH, kI, kExperts, std::decay_t<decltype(fmt_c)>::value,
+                                      std::decay_t<decltype(tree_c)>::value>(
                     act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
                     active_tree_mask, ws, policy, evict_first, enable_pdl, stream);
             });
+        });
+        return;
+    }
+    dispatch_expert_format(fmt, [&](auto fmt_tag) {
+        if constexpr (is_fast_expert_format(std::decay_t<decltype(fmt_tag)>::value)) {
+            SEPPIA_UNREACHABLE();
         } else if constexpr (kH == 2048 && kI == 512 && kExperts == 256 &&
                              is_kquant_fast_format(std::decay_t<decltype(fmt_tag)>::value)) {
             dispatch_evict(evict_first, [&](auto evict_c) {

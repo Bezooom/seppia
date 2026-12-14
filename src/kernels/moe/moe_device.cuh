@@ -155,6 +155,21 @@ __device__ __forceinline__ void mma_m16n8k32_e4m3_z(float (&d)[4], const uint32_
 #endif
 }
 
+__device__ __forceinline__ void mma_m16n8k32_e4m3_acc(float (&d)[4], const uint32_t (&a)[4],
+                                                      uint32_t b0, uint32_t b1) {
+#if __CUDA_ARCH__ >= 890
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    (void)d;
+    (void)a;
+    (void)b0;
+    (void)b1;
+#endif
+}
+
 // Positive E4M3 byte (0x00..0x7E) -> exact FP32 on INT32/FP32 pipes (zero HMUL2/HADD2/subnormals).
 __device__ __forceinline__ float e4m3_pos_to_f32(uint32_t u) {
     const float norm = __uint_as_float((u << 20) + 0x3C000000u);
@@ -258,6 +273,32 @@ __device__ __forceinline__ void lut_word(uint32_t w, const Nvfp4Lut& t, uint32_t
     o[3] = prmt(lo47, hi47, 0x7362);
 }
 
+inline constexpr int k_fast_nvfp4 = 0;
+inline constexpr int k_fast_mxfp8 = 1;
+inline constexpr int k_fast_fp8_block = 2;
+
+constexpr bool is_fast_expert_format(ExpertFormat fmt) noexcept {
+    return fmt == ExpertFormat::nvfp4 || fmt == ExpertFormat::mxfp8 ||
+           fmt == ExpertFormat::fp8_block;
+}
+
+template <class Fn>
+inline void dispatch_fast_fmt(ExpertFormat fmt, Fn&& fn) {
+    switch (fmt) {
+        case ExpertFormat::nvfp4:
+            fn(std::integral_constant<int, k_fast_nvfp4>{});
+            return;
+        case ExpertFormat::mxfp8:
+            fn(std::integral_constant<int, k_fast_mxfp8>{});
+            return;
+        case ExpertFormat::fp8_block:
+            fn(std::integral_constant<int, k_fast_fp8_block>{});
+            return;
+        default:
+            SEPPIA_UNREACHABLE();
+    }
+}
+
 template <int k_fmt>
 struct FastChunk;
 
@@ -274,10 +315,30 @@ struct FastChunk<1> {
     uint8_t s;
 };
 
+template <>
+struct FastChunk<2> {
+    uint4 q0;
+    uint4 q1;
+    float s;
+};
+
 template <int k_fmt>
 struct FastLayout {
+    static_assert(k_fmt == 0 || k_fmt == 1 || k_fmt == 2);
     __host__ __device__ static constexpr int code_bytes(int k) { return k_fmt == 0 ? k / 2 : k; }
-    __host__ __device__ static constexpr int scale_bytes(int k) { return k_fmt == 0 ? k / 16 : k / 32; }
+    __host__ __device__ static constexpr int scale_bytes(int k) {
+        if constexpr (k_fmt == 0) return k / 16;
+        if constexpr (k_fmt == 1) return k / 32;
+        return (k >> 7) * 4;
+    }
+    __device__ __forceinline__ static const uint8_t* scale_row_ptr(const uint8_t* ws,
+                                                                   std::size_t global_row, int k) {
+        if constexpr (k_fmt == 2) {
+            return ws + (global_row >> 7) * static_cast<std::size_t>(scale_bytes(k));
+        } else {
+            return ws + global_row * static_cast<std::size_t>(scale_bytes(k));
+        }
+    }
 };
 
 template <int k_fmt, l2::Evict E>
@@ -288,10 +349,15 @@ __device__ __forceinline__ FastChunk<k_fmt> load_fast_chunk(const uint8_t* codes
     if constexpr (k_fmt == 0) {
         ch.q = l2::ld_stream_256b<E>(codes + 16 * c, pol);
         ch.s = l2::ld_u16_hinted<E>(scales + 2 * c, pol);
-    } else {
+    } else if constexpr (k_fmt == 1) {
         ch.q0 = l2::ld_stream_256b<E>(codes + 32 * c, pol);
         ch.q1 = l2::ld_stream_256b<E>(codes + 32 * c + 16, pol);
         ch.s = l2::ld_u8_hinted<E>(scales + c, pol);
+    } else {
+        static_assert(k_fmt == 2);
+        ch.q0 = l2::ld_stream_256b<E>(codes + 32 * c, pol);
+        ch.q1 = l2::ld_stream_256b<E>(codes + 32 * c + 16, pol);
+        ch.s = load_ro_f32(reinterpret_cast<const float*>(scales) + (c >> 2));
     }
     return ch;
 }
@@ -343,19 +409,9 @@ __device__ __forceinline__ void decode_fast_chunk(const FastChunk<0>& ch, float 
 
 __device__ __forceinline__ uint32_t mxfp8_pair_bf16x2(uint32_t u32, uint32_t sel,
                                                       __nv_bfloat162 sc2) {
-#if SEPPIA_HAS_BLACKWELL_FP8_BF16_CVT
     const uint32_t b = fp8x::e4m3x2_to_bf16x2((sel == 0x4140u) ? (u32 & 0xFFFFu) : (u32 >> 16));
     const __nv_bfloat162 v = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&b), sc2);
     return *reinterpret_cast<const uint32_t*>(&v);
-#else
-    const uint32_t t = prmt(u32, 0u, sel);
-    const uint32_t b = ((t << 4) & 0x07F007F0u) | ((t << 8) & 0x80008000u);
-    const __nv_bfloat162 up =
-        __bfloat162bfloat162(__ushort_as_bfloat16(static_cast<uint16_t>(247u << 7)));
-    const __nv_bfloat162 v =
-        __hmul2(__hmul2(*reinterpret_cast<const __nv_bfloat162*>(&b), up), sc2);
-    return *reinterpret_cast<const uint32_t*>(&v);
-#endif
 }
 
 __device__ __forceinline__ void decode_fast_chunk(const FastChunk<1>& ch, float,
@@ -434,7 +490,7 @@ __device__ __forceinline__ void mma_fast_chunks(const FastChunk<k_fmt>& r0,
         step_word(r0.q.z, r1.q.z, t0_hi, t1_hi, 8);
         step_word(r0.q.w, r1.q.w, t0_hi, t1_hi, 12);
 #endif
-    } else {
+    } else if constexpr (k_fmt == 1) {
         const uint32_t w0[8] = {r0.q0.x, r0.q0.y, r0.q0.z, r0.q0.w,
                                 r0.q1.x, r0.q1.y, r0.q1.z, r0.q1.w};
         const uint32_t w1[8] = {r1.q0.x, r1.q0.y, r1.q0.z, r1.q0.w,
@@ -449,6 +505,25 @@ __device__ __forceinline__ void mma_fast_chunks(const FastChunk<k_fmt>& r0,
             };
             mma_m16n8k16_bf16(d, am, x[2 * i], x[2 * i + 1]);
         }
+    } else {
+        static_assert(k_fmt == 2);
+        const uint32_t w0[8] = {r0.q0.x, r0.q0.y, r0.q0.z, r0.q0.w,
+                                r0.q1.x, r0.q1.y, r0.q1.z, r0.q1.w};
+        const uint32_t w1[8] = {r1.q0.x, r1.q0.y, r1.q0.z, r1.q0.w,
+                                r1.q1.x, r1.q1.y, r1.q1.z, r1.q1.w};
+        float ld[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t am[4] = {
+                fp8x::e4m3x2_to_bf16x2(w0[i] & 0xFFFFu), fp8x::e4m3x2_to_bf16x2(w1[i] & 0xFFFFu),
+                fp8x::e4m3x2_to_bf16x2(w0[i] >> 16), fp8x::e4m3x2_to_bf16x2(w1[i] >> 16),
+            };
+            mma_m16n8k16_bf16(ld, am, x[2 * i], x[2 * i + 1]);
+        }
+        d[0] = fmaf(ld[0], r0.s, d[0]);
+        d[1] = fmaf(ld[1], r0.s, d[1]);
+        d[2] = fmaf(ld[2], r1.s, d[2]);
+        d[3] = fmaf(ld[3], r1.s, d[3]);
     }
 }
 
@@ -474,9 +549,10 @@ __host__ __device__ constexpr int expert_block_qk(ExpertFormat fmt) noexcept {
     switch (fmt) {
         case ExpertFormat::nvfp4:  return 16;
         case ExpertFormat::mxfp8:  return 32;
-        case ExpertFormat::bf16:   return 1;
-        case ExpertFormat::fp8:    return 1;
-        case ExpertFormat::int8:   return 1;
+        case ExpertFormat::bf16:      return 1;
+        case ExpertFormat::fp8:       return 1;
+        case ExpertFormat::fp8_block: return 128;
+        case ExpertFormat::int8:      return 1;
         case ExpertFormat::q4_0:   return 32;
         case ExpertFormat::q5_0:   return 32;
         case ExpertFormat::q8_0:   return 32;
@@ -497,9 +573,10 @@ __host__ __device__ constexpr std::size_t expert_row_bytes(ExpertFormat fmt,
     switch (fmt) {
         case ExpertFormat::nvfp4:  return c / 2;
         case ExpertFormat::mxfp8:  return c;
-        case ExpertFormat::bf16:   return c * 2;
-        case ExpertFormat::fp8:    return c;
-        case ExpertFormat::int8:   return c;
+        case ExpertFormat::bf16:      return c * 2;
+        case ExpertFormat::fp8:       return c;
+        case ExpertFormat::fp8_block: return c;
+        case ExpertFormat::int8:      return c;
         case ExpertFormat::q4_0:   return (c / 32) * sizeof(BlockQ4_0);
         case ExpertFormat::q5_0:   return (c / 32) * sizeof(BlockQ5_0);
         case ExpertFormat::q8_0:   return (c / 32) * sizeof(BlockQ8_0);
@@ -563,8 +640,13 @@ __device__ __forceinline__ void decode_row_chunk32(const uint8_t* row_data, cons
             out_bf16x2[4 * i + 2] = q.z;
             out_bf16x2[4 * i + 3] = q.w;
         }
-    } else if constexpr (k_fmt == ExpertFormat::fp8) {
-        const float sc = scales != nullptr ? static_cast<const float*>(scales)[global_row] : 1.0f;
+    } else if constexpr (k_fmt == ExpertFormat::fp8 || k_fmt == ExpertFormat::fp8_block) {
+        const float sc =
+            (k_fmt == ExpertFormat::fp8_block)
+                ? static_cast<const float*>(scales)[(global_row >> 7) *
+                                                        static_cast<std::size_t>(k_cols >> 7) +
+                                                    static_cast<std::size_t>(chunk32 >> 2)]
+                : (scales != nullptr ? static_cast<const float*>(scales)[global_row] : 1.0f);
         const auto* src = reinterpret_cast<const uint4*>(row_data + static_cast<std::size_t>(chunk32) * 32);
         const uint4 q0 = src[0];
         const uint4 q1 = src[1];
@@ -1089,7 +1171,6 @@ moe_up_compact_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
     using D = MoeDims<kH, kI, kExperts>;
     constexpr int k_k = kH;
     constexpr int k_cb = FastLayout<k_fmt>::code_bytes(k_k);
-    constexpr int k_sb = FastLayout<k_fmt>::scale_bytes(k_k);
     __shared__ float red[D::k_up_warps][32][4];
     __shared__ float tile_out[k_tile][k_max_m + 1];
     __shared__ int uexp[k_topk * k_max_m];
@@ -1115,8 +1196,10 @@ moe_up_compact_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
         std::size_t row0 = 0, row1 = 0;
         up_row_pair<k_split, kI>(e, tile, g, row0, row1);
         const FastWeights<k_fmt> fw{
-            load_fast_chunk<k_fmt, E>(w + row0 * k_cb, ws + row0 * k_sb, c, pol),
-            load_fast_chunk<k_fmt, E>(w + row1 * k_cb, ws + row1 * k_sb, c, pol),
+            load_fast_chunk<k_fmt, E>(w + row0 * k_cb,
+                                      FastLayout<k_fmt>::scale_row_ptr(ws, row0, k_k), c, pol),
+            load_fast_chunk<k_fmt, E>(w + row1 * k_cb,
+                                      FastLayout<k_fmt>::scale_row_ptr(ws, row1, k_k), c, pol),
             k_fmt == 0 ? wfactor[e] : 1.0f};
         float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         mma_fast_weights<k_fmt>(fw, g == 0 ? x : nullptr, c, d);
@@ -1163,8 +1246,10 @@ moe_up_compact_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
         std::size_t row0 = 0, row1 = 0;
         up_row_pair<k_split, kI>(e, tile, g, row0, row1);
         const FastWeights<k_fmt> fw{
-            load_fast_chunk<k_fmt, E>(w + row0 * k_cb, ws + row0 * k_sb, c, pol),
-            load_fast_chunk<k_fmt, E>(w + row1 * k_cb, ws + row1 * k_sb, c, pol),
+            load_fast_chunk<k_fmt, E>(w + row0 * k_cb,
+                                      FastLayout<k_fmt>::scale_row_ptr(ws, row0, k_k), c, pol),
+            load_fast_chunk<k_fmt, E>(w + row1 * k_cb,
+                                      FastLayout<k_fmt>::scale_row_ptr(ws, row1, k_k), c, pol),
             k_fmt == 0 ? wfactor[e] : 1.0f};
         const bool on = g < m && (((umask[u] >> (8 * g)) & 0xFFu) != 0);
         float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -1184,7 +1269,6 @@ moe_up_compact_w9_kernel(const uint16_t* __restrict__ x, const int32_t* __restri
                          const float2* __restrict__ delta_gu = nullptr) {
     constexpr int k_k = kH;
     constexpr int k_cb = FastLayout<k_fmt>::code_bytes(k_k);
-    constexpr int k_sb = FastLayout<k_fmt>::scale_bytes(k_k);
     constexpr int k_warps = kH / 256;
     constexpr int k_half_chunks = kH / 64;
 
@@ -1224,9 +1308,9 @@ moe_up_compact_w9_kernel(const uint16_t* __restrict__ x, const int32_t* __restri
         std::size_t row0 = 0, row1 = 0;
         up_row_pair<k_split, kI>(e, tile, g, row0, row1);
         const uint8_t* w0 = w + row0 * k_cb;
-        const uint8_t* s0 = ws + row0 * k_sb;
+        const uint8_t* s0 = FastLayout<k_fmt>::scale_row_ptr(ws, row0, k_k);
         const uint8_t* w1 = w + row1 * k_cb;
-        const uint8_t* s1 = ws + row1 * k_sb;
+        const uint8_t* s1 = FastLayout<k_fmt>::scale_row_ptr(ws, row1, k_k);
 
         const bool on = g < m && (((mask >> (8 * g)) & 0xFFu) != 0);
         const uint16_t* xrow = on ? (x + static_cast<std::size_t>(g) * k_k) : nullptr;
@@ -1264,12 +1348,13 @@ __device__ __forceinline__ void load_down_weights_16(
     int e, int tile, int g, int c, uint64_t wpol, const uint8_t* w, const uint8_t* ws,
     const float* wfactor, FastWeights<k_fmt>& fw) {
     constexpr int k_cb = FastLayout<k_fmt>::code_bytes(kI);
-    constexpr int k_sb = FastLayout<k_fmt>::scale_bytes(kI);
     const std::size_t row0 =
         static_cast<std::size_t>(e) * kH + static_cast<std::size_t>(tile) * k_tile + g;
     const std::size_t row1 = row0 + 8;
-    fw.r0 = load_fast_chunk<k_fmt, E>(w + row0 * k_cb, ws + row0 * k_sb, c, wpol);
-    fw.r1 = load_fast_chunk<k_fmt, E>(w + row1 * k_cb, ws + row1 * k_sb, c, wpol);
+    fw.r0 = load_fast_chunk<k_fmt, E>(w + row0 * k_cb,
+                                      FastLayout<k_fmt>::scale_row_ptr(ws, row0, kI), c, wpol);
+    fw.r1 = load_fast_chunk<k_fmt, E>(w + row1 * k_cb,
+                                      FastLayout<k_fmt>::scale_row_ptr(ws, row1, kI), c, wpol);
     fw.factor = (k_fmt == 0) ? wfactor[e] : 1.0f;
 }
 
@@ -1395,8 +1480,10 @@ __device__ __forceinline__ void apply_down_epilogue_m1(int ch, float s0,
     conv_state[2 * kH + ch] = s0;
 }
 
-__device__ __forceinline__ float dot_mxfp8_chunk(const FastChunk<1>& ch,
-                                                 const uint32_t (&xv)[16]) {
+template <int k_fmt>
+__device__ __forceinline__ float dot_fp8_chunk(const FastChunk<k_fmt>& ch,
+                                               const uint32_t (&xv)[16]) {
+    static_assert(k_fmt == 1 || k_fmt == 2);
     const uint32_t words[8] = {ch.q0.x, ch.q0.y, ch.q0.z, ch.q0.w,
                                ch.q1.x, ch.q1.y, ch.q1.z, ch.q1.w};
     float acc = 0.0f;
@@ -1409,7 +1496,8 @@ __device__ __forceinline__ float dot_mxfp8_chunk(const FastChunk<1>& ch,
         acc = fmaf(hi.x, __uint_as_float(xv[2 * w + 1] << 16), acc);
         acc = fmaf(hi.y, __uint_as_float(xv[2 * w + 1] & 0xFFFF0000u), acc);
     }
-    return acc * e8m0_to_f32(ch.s);
+    const float sc = (k_fmt == 1) ? e8m0_to_f32(ch.s) : ch.s;
+    return acc * sc;
 }
 
 __device__ __forceinline__ void unpack_e2m1x8_f32(uint32_t w, float (&wf)[8]) {
@@ -2036,18 +2124,18 @@ moe_down_m1_stream_nvfp4_kernel(const uint16_t* __restrict__ act, const int32_t*
     finish_down_m1_ybuf<kRows, kRows, kH>(tile, ybuf, wts, conv_w, conv_state, out, conv_hist);
 }
 
-template <int kH, int kI, l2::Evict E>
+template <int kH, int kI, int k_fmt, l2::Evict E>
 __global__ void __launch_bounds__(k_topk * 32, 4)
 moe_down_m1_warp_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
                         const float* __restrict__ wts, const uint8_t* __restrict__ w,
                         const uint8_t* __restrict__ ws, const float* __restrict__ conv_w,
                         float* __restrict__ conv_state, float* __restrict__ out,
                         float* __restrict__ conv_hist) {
+    static_assert(k_fmt == 1 || k_fmt == 2);
     constexpr int k_k = kI;
     constexpr int k_r = kH;
     constexpr int k_steps = kI / 128;
-    constexpr int k_cb = FastLayout<1>::code_bytes(k_k);
-    constexpr int k_sb = FastLayout<1>::scale_bytes(k_k);
+    constexpr int k_cb = FastLayout<k_fmt>::code_bytes(k_k);
 
     __shared__ float ybuf[k_topk][9];
 
@@ -2062,23 +2150,23 @@ moe_down_m1_warp_kernel(const uint16_t* __restrict__ act, const int32_t* __restr
     const std::size_t row =
         static_cast<std::size_t>(e) * k_r + static_cast<std::size_t>(tile) * 8 + g;
     const uint8_t* wrow = w + row * k_cb;
-    const uint8_t* srow = ws + row * k_sb;
+    const uint8_t* srow = FastLayout<k_fmt>::scale_row_ptr(ws, row, k_k);
     const uint16_t* xrow = act + static_cast<std::size_t>(warp) * k_k;
 
-    FastChunk<1> nxt = load_fast_chunk<1, E>(wrow, srow, t, wpol);
+    FastChunk<k_fmt> nxt = load_fast_chunk<k_fmt, E>(wrow, srow, t, wpol);
     pdl_wait();
 
     float acc = 0.0f;
 #pragma unroll 1
     for (int step = 0; step < k_steps; ++step) {
-        const FastChunk<1> cur = nxt;
+        const FastChunk<k_fmt> cur = nxt;
         const int c = 4 * step + t;
         if (step + 1 < k_steps) {
-            nxt = load_fast_chunk<1, E>(wrow, srow, c + 4, wpol);
+            nxt = load_fast_chunk<k_fmt, E>(wrow, srow, c + 4, wpol);
         }
         uint32_t xv[16];
         load_x_chunk(xrow + 32 * c, xv);
-        acc += dot_mxfp8_chunk(cur, xv);
+        acc += dot_fp8_chunk<k_fmt>(cur, xv);
     }
 
     acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 2);
@@ -2607,9 +2695,10 @@ inline void dispatch_expert_format(ExpertFormat fmt, Fn&& fn) {
     switch (fmt) {
         case ExpertFormat::nvfp4:  fn(std::integral_constant<ExpertFormat, ExpertFormat::nvfp4>{}); return;
         case ExpertFormat::mxfp8:  fn(std::integral_constant<ExpertFormat, ExpertFormat::mxfp8>{}); return;
-        case ExpertFormat::bf16:   fn(std::integral_constant<ExpertFormat, ExpertFormat::bf16>{}); return;
-        case ExpertFormat::fp8:    fn(std::integral_constant<ExpertFormat, ExpertFormat::fp8>{}); return;
-        case ExpertFormat::int8:   fn(std::integral_constant<ExpertFormat, ExpertFormat::int8>{}); return;
+        case ExpertFormat::bf16:      fn(std::integral_constant<ExpertFormat, ExpertFormat::bf16>{}); return;
+        case ExpertFormat::fp8:       fn(std::integral_constant<ExpertFormat, ExpertFormat::fp8>{}); return;
+        case ExpertFormat::fp8_block: fn(std::integral_constant<ExpertFormat, ExpertFormat::fp8_block>{}); return;
+        case ExpertFormat::int8:      fn(std::integral_constant<ExpertFormat, ExpertFormat::int8>{}); return;
         case ExpertFormat::q4_0:   fn(std::integral_constant<ExpertFormat, ExpertFormat::q4_0>{}); return;
         case ExpertFormat::q5_0:   fn(std::integral_constant<ExpertFormat, ExpertFormat::q5_0>{}); return;
         case ExpertFormat::q8_0:   fn(std::integral_constant<ExpertFormat, ExpertFormat::q8_0>{}); return;
@@ -4361,7 +4450,8 @@ inline void launch_up_fast_impl(const uint16_t* x, int m, const int32_t* idx, co
     const int sms = policy.sms > 0 ? policy.sms : 82;
     const int gy =
         m == 1 ? k_topk
-               : std::min(m * k_topk, k_fmt == 0 ? (policy.sms >= 100 ? 48 : 24) : 16);
+               : std::min(m * k_topk,
+                          (k_fmt == 0 || k_fmt == 2) ? (policy.sms >= 100 ? 48 : 24) : 16);
     const dim3 grid(2 * kI / k_tile, gy);
     dispatch_bool(split, [&](auto split_c) {
         dispatch_evict(evict_first, [&](auto evict_c) {
@@ -4374,14 +4464,15 @@ inline void launch_up_fast_impl(const uint16_t* x, int m, const int32_t* idx, co
                                 2304, 1152, k_softcap, std::decay_t<decltype(evict_c)>::value>,
                             dim3(grid_x), dim3(128), 0, stream, enable_pdl, x, idx, w, ws, wf, out,
                             delta_gu));
-                    } else {
+                        return;
+                    } else if constexpr (k_fmt == 1) {
                         CUDA_CHECK(pdl_launch(
                             moe_up_m1_stream_mxfp8_interleaved_kernel<
                                 2304, 1152, k_softcap, std::decay_t<decltype(evict_c)>::value>,
                             dim3(grid_x), dim3(128), 0, stream, enable_pdl, x, idx, w, ws, out,
                             delta_gu));
+                        return;
                     }
-                    return;
                 }
                 if constexpr (k_fmt == 1 && !std::decay_t<decltype(split_c)>::value) {
                     if (m > 1 && m <= 6) {
@@ -4444,14 +4535,14 @@ inline void launch_down_fast_impl(const uint16_t* act, int m, const int32_t* idx
                         dim3(kH / 4), dim3(128), 0, stream, enable_pdl,
                         act, idx, wts, w, sc, wf, conv_w, conv_state, out, conv_hist));
                 });
-            } else if constexpr (kI == 1152) {
+            } else if constexpr (k_fmt == 1 && kI == 1152) {
                 CUDA_CHECK(pdl_launch(
                     moe_down_m1_stream2_mxfp8_kernel<std::decay_t<decltype(evict_c)>::value>,
                     dim3(kH / 2), dim3(128), 0, stream, enable_pdl, act, idx, wts, w, sc, conv_w,
                     conv_state, out, conv_hist));
             } else {
                 CUDA_CHECK(pdl_launch(
-                    moe_down_m1_warp_kernel<kH, kI, std::decay_t<decltype(evict_c)>::value>,
+                    moe_down_m1_warp_kernel<kH, kI, k_fmt, std::decay_t<decltype(evict_c)>::value>,
                     dim3(kH / 8), dim3(k_topk * 32), 0, stream, enable_pdl, act, idx, wts, w, sc,
                     conv_w, conv_state, out, conv_hist));
             }

@@ -549,12 +549,14 @@ const ChatDialect* ChatFormat::match_dialect(const Tokenizer& tokenizer,
 
 ChatFormat ChatFormat::from_parts(Tokenizer tokenizer, const std::string& chat_template,
                                   const ChatDialect& dialect) {
-    if (dialect.require_template && chat_template.empty()) {
+    const std::string effective =
+        chat_template.empty() ? std::string(dialect.fallback_template) : chat_template;
+    if (dialect.require_template && effective.empty()) {
         throw std::invalid_argument("tokenizer lacks a chat template");
     }
     auto data = std::make_shared<detail::FormatData>(detail::FormatData{
         std::move(tokenizer),
-        JinjaTemplate(dialect.strip_generation_tags ? strip_generation(chat_template) : chat_template),
+        JinjaTemplate(dialect.strip_generation_tags ? strip_generation(effective) : effective),
         dialect,
     });
     const Tokenizer& tok = data->tokenizer;
@@ -672,7 +674,16 @@ ChatFormat load_from_path(const std::filesystem::path& model_path, DialectArg&& 
         return ChatFormat::from_gguf(file, std::forward<DialectArg>(dialect_arg));
     }
     const auto jinja_path = model_path / "chat_template.jinja";
-    const std::string tmpl = std::filesystem::exists(jinja_path) ? os::read_text(jinja_path) : std::string{};
+    std::string tmpl = std::filesystem::exists(jinja_path) ? os::read_text(jinja_path) : std::string{};
+    if (tmpl.empty()) {
+        const auto tok_cfg = model_path / "tokenizer_config.json";
+        if (std::filesystem::is_regular_file(tok_cfg)) {
+            const auto j = nlohmann::json::parse(os::read_text(tok_cfg));
+            if (j.is_object() && j.contains("chat_template") && j["chat_template"].is_string()) {
+                tmpl = j["chat_template"].get<std::string>();
+            }
+        }
+    }
     return ChatFormat::from_parts(Tokenizer::load(model_path), tmpl, std::forward<DialectArg>(dialect_arg));
 }
 

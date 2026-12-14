@@ -726,6 +726,139 @@ void test_mtp_window() {
     SEPPIA_TEST_EQ(tiny.remaining_from(200000), 64);
 }
 
+void test_ple_fp8_sharded_and_planes() {
+    const q4::Fp8BlockExpertPlanes pl = q4::fp8_block_expert_planes(256, 512, 2048);
+    SEPPIA_TEST_EQ(pl.gate_w_bytes, std::size_t{1048576});
+    SEPPIA_TEST_EQ(pl.gate_sc_bytes, std::size_t{256});
+    SEPPIA_TEST_EQ(pl.down_w_bytes, std::size_t{1048576});
+    SEPPIA_TEST_EQ(pl.down_sc_bytes, std::size_t{256});
+    SEPPIA_TEST_EQ(pl.w13_total_bytes, std::size_t{536870912});
+    SEPPIA_TEST_EQ(pl.w13_scale_total_bytes, std::size_t{131072});
+    SEPPIA_TEST_EQ(pl.w2_total_bytes, std::size_t{268435456});
+    SEPPIA_TEST_EQ(pl.w2_scale_total_bytes, std::size_t{65536});
+    SEPPIA_TEST_EQ(pl.aligned_total_bytes(), std::size_t{805502976});
+    SEPPIA_TEST_EQ(pl.aligned_total_bytes() * std::size_t{40}, std::size_t{32220119040});
+    SEPPIA_TEST_EQ(q4::fp8_block_expert_planes(256, 100, 2048).aligned_total_bytes(),
+                   std::size_t{0});
+
+    const test::ScopedEnv force_prefault("SEPPIA_PLE_PREFAULT", "1");
+    const ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
+    const q4::PleParams pp = q4::PleParams::from_config(cfg);
+
+    auto write_st = [](const std::filesystem::path& path, const std::string& header,
+                       const std::vector<std::byte>& payload) {
+        const uint64_t hlen = static_cast<uint64_t>(header.size());
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(&hlen), sizeof(hlen));
+        out.write(header.data(), static_cast<std::streamsize>(header.size()));
+        out.write(reinterpret_cast<const char*>(payload.data()),
+                  static_cast<std::streamsize>(payload.size()));
+    };
+
+    const std::string pfx =
+        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.";
+    {
+        const seppia::test::TempDir tmp("seppia_ple_fp8_sharded");
+        constexpr int k_shards = 3;
+        constexpr int k_rows_per = 16;
+        constexpr int k_cols = 128;
+        constexpr std::size_t k_shard_bytes = static_cast<std::size_t>(k_rows_per) * k_cols;
+        const uint16_t scale_bf16 = 0x3ba8u;
+        std::vector<std::byte> expected(k_shards * k_shard_bytes);
+        for (int s = 0; s < k_shards; ++s) {
+            std::vector<std::byte> payload(k_shard_bytes + (s == 0 ? 2u : 0u));
+            for (std::size_t i = 0; i < k_shard_bytes; ++i) {
+                uint8_t v = static_cast<uint8_t>((s * 73u + i * 19u) & 0xFFu);
+                if ((v & 0x7Fu) == 0x7Fu) v ^= 1u;
+                payload[i] = static_cast<std::byte>(v);
+                expected[static_cast<std::size_t>(s) * k_shard_bytes + i] = payload[i];
+            }
+            std::string hdr = "{\"" + pfx + "shard_" + std::to_string(s) +
+                              ".weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[16,128],"
+                              "\"data_offsets\":[0," +
+                              std::to_string(k_shard_bytes) + "]}";
+            if (s == 0) {
+                std::memcpy(payload.data() + k_shard_bytes, &scale_bf16, sizeof(scale_bf16));
+                hdr += ",\"" + pfx + "weight_scale\":{\"dtype\":\"BF16\",\"shape\":[1],"
+                       "\"data_offsets\":[" +
+                       std::to_string(k_shard_bytes) + "," + std::to_string(k_shard_bytes + 2u) +
+                       "]}";
+            }
+            hdr += "}";
+            write_st(tmp.child("model-0000" + std::to_string(s + 1) + "-of-00003.safetensors"), hdr,
+                     payload);
+        }
+        {
+            std::string idx = "{\"weight_map\":{";
+            idx += "\"" + pfx + "weight_scale\":\"model-00001-of-00003.safetensors\"";
+            for (int s = 0; s < k_shards; ++s) {
+                idx += ",\"" + pfx + "shard_" + std::to_string(s) + ".weight\":\"model-0000" +
+                       std::to_string(s + 1) + "-of-00003.safetensors\"";
+            }
+            idx += "}}";
+            std::ofstream out(tmp.child("model.safetensors.index.json"), std::ios::binary);
+            out.write(idx.data(), static_cast<std::streamsize>(idx.size()));
+        }
+
+        const checkpoint::Bundle bundle(tmp.path());
+        q4::PleHostTable tbl;
+        SEPPIA_TEST_CHECK(tbl.load_from_bundle(pp, bundle, true));
+        SEPPIA_TEST_CHECK(!tbl.is_single_shard());
+        SEPPIA_TEST_CHECK(tbl.storage() == weights::Storage::fp8_e4m3);
+        SEPPIA_TEST_EQ(tbl.total_rows(), uint64_t{k_shards * k_rows_per});
+        SEPPIA_TEST_EQ(tbl.row_bytes(), std::size_t{k_cols});
+        SEPPIA_TEST_EQ(tbl.total_bytes(), expected.size());
+        SEPPIA_TEST_EQ(tbl.fp8_scale(), 0.005126953125f);
+
+        std::vector<std::byte> contiguous(tbl.total_bytes(), std::byte{0xFF});
+        tbl.copy_all_shards_to(contiguous.data());
+        SEPPIA_TEST_CHECK(std::memcmp(contiguous.data(), expected.data(), expected.size()) == 0);
+
+        tbl.adopt_external_contiguous(contiguous.data());
+        SEPPIA_TEST_CHECK(tbl.is_single_shard());
+        SEPPIA_TEST_CHECK(tbl.io_mode() == q4::PleIoMode::ram);
+        std::vector<int32_t> all_ids(k_shards * k_rows_per);
+        for (int i = 0; i < k_shards * k_rows_per; ++i) {
+            all_ids[static_cast<std::size_t>(i)] = i;
+        }
+        std::vector<std::byte> gathered(expected.size(), std::byte{0xAA});
+        tbl.gather_rows_raw(all_ids, gathered.data());
+        SEPPIA_TEST_CHECK(std::memcmp(gathered.data(), expected.data(), expected.size()) == 0);
+    }
+
+    {
+        const seppia::test::TempDir tmp("seppia_ple_fp8_missing_scale");
+        constexpr std::size_t k_bytes = 8u * 128u;
+        std::vector<std::byte> payload(k_bytes, std::byte{0x38});
+        const std::string hdr = "{\"" + pfx +
+                                "weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[8,128],"
+                                "\"data_offsets\":[0," +
+                                std::to_string(k_bytes) + "]}}";
+        write_st(tmp.child("model.safetensors"), hdr, payload);
+        const checkpoint::Bundle bundle(tmp.path());
+        q4::PleHostTable tbl;
+        SEPPIA_TEST_THROWS(tbl.load_from_bundle(pp, bundle, false), std::exception);
+    }
+
+    {
+        const seppia::test::TempDir tmp("seppia_ple_fp8_zero_scale");
+        constexpr std::size_t k_bytes = 8u * 128u;
+        std::vector<std::byte> payload(k_bytes + 2u, std::byte{0});
+        const std::string hdr = "{\"" + pfx +
+                                "weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[8,128],"
+                                "\"data_offsets\":[0," +
+                                std::to_string(k_bytes) + "]},\"" + pfx +
+                                "weight_scale\":{\"dtype\":\"BF16\",\"shape\":[1],"
+                                "\"data_offsets\":[" +
+                                std::to_string(k_bytes) + "," + std::to_string(k_bytes + 2u) +
+                                "]}}";
+        write_st(tmp.child("model.safetensors"), hdr, payload);
+        const checkpoint::Bundle bundle(tmp.path());
+        q4::PleHostTable tbl;
+        SEPPIA_TEST_THROWS(tbl.load_from_bundle(pp, bundle, false), std::exception);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -736,6 +869,7 @@ int main() {
         test_ple_host_table_gather_and_pretouch();
         test_ple_direct_io_parity();
         test_ple_direct_cache_dedup_collision_and_concurrency();
+        test_ple_fp8_sharded_and_planes();
         test_memory_math_and_profiles();
         test_mtp_window();
     });

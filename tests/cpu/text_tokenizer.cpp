@@ -320,5 +320,84 @@ int main() {
             SEPPIA_TEST_CHECK(a == b);
             SEPPIA_TEST_EQ(q4_json_tok.decode(a), std::string(s));
         }
+
+        {
+            const seppia::test::TempDir tt_dir("seppia_tiktoken_test");
+            auto b64 = [](std::string_view in) {
+                static constexpr char k_tab[] =
+                    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                std::string out;
+                for (std::size_t i = 0; i < in.size(); i += 3) {
+                    const uint32_t v0 = static_cast<unsigned char>(in[i]);
+                    const uint32_t v1 = i + 1 < in.size() ? static_cast<unsigned char>(in[i + 1]) : 0u;
+                    const uint32_t v2 = i + 2 < in.size() ? static_cast<unsigned char>(in[i + 2]) : 0u;
+                    const uint32_t w = (v0 << 16) | (v1 << 8) | v2;
+                    out.push_back(k_tab[(w >> 18) & 63u]);
+                    out.push_back(k_tab[(w >> 12) & 63u]);
+                    out.push_back(i + 1 < in.size() ? k_tab[(w >> 6) & 63u] : '=');
+                    out.push_back(i + 2 < in.size() ? k_tab[w & 63u] : '=');
+                }
+                return out;
+            };
+            std::string model_txt;
+            for (int b = 0; b < 256; ++b) {
+                const char ch = static_cast<char>(b);
+                model_txt += b64(std::string_view(&ch, 1)) + " " + std::to_string(b) + "\n";
+            }
+            const std::array<std::string_view, 7> merges_b{"He", "ll", "lo", "Hel", "Hello", " wor", " world"};
+            for (std::size_t i = 0; i < merges_b.size(); ++i) {
+                model_txt += b64(merges_b[i]) + " " + std::to_string(256 + i) + "\n";
+            }
+            {
+                std::ofstream out(tt_dir.child("tiktoken.model"), std::ios::binary);
+                out.write(model_txt.data(), static_cast<std::streamsize>(model_txt.size()));
+            }
+            const std::string cfg_txt =
+                "{\"tokenizer_class\":\"Qwen4Tokenizer\","
+                "\"eos_token\":\"<|im_end|>\","
+                "\"added_tokens_decoder\":{"
+                "\"263\":{\"content\":\"<|endoftext|>\",\"special\":true},"
+                "\"264\":{\"content\":\"<|im_start|>\",\"special\":true},"
+                "\"265\":{\"content\":\"<|im_end|>\",\"special\":true},"
+                "\"266\":{\"content\":\"<think>\",\"special\":true},"
+                "\"267\":{\"content\":\"</think>\",\"special\":true}}}";
+            {
+                std::ofstream out(tt_dir.child("tokenizer_config.json"), std::ios::binary);
+                out.write(cfg_txt.data(), static_cast<std::streamsize>(cfg_txt.size()));
+            }
+
+            const Tokenizer tt = Tokenizer::load(tt_dir.path());
+            SEPPIA_TEST_CHECK(tt.split_rule() == Tokenizer::SplitRule::qwen2);
+            SEPPIA_TEST_EQ(*tt.eos_token_id(), 265);
+            const auto enc_hw = tt.encode("Hello world", false);
+            SEPPIA_TEST_EQ(enc_hw.size(), std::size_t{2});
+            SEPPIA_TEST_EQ(enc_hw[0], 260);
+            SEPPIA_TEST_EQ(enc_hw[1], 262);
+            const std::string sp_sample = "<|im_start|>user\nHello world! caf\xc3\xa9<|im_end|>";
+            const auto enc_sp = tt.encode(sp_sample, true);
+            SEPPIA_TEST_EQ(enc_sp.front(), 264);
+            SEPPIA_TEST_EQ(enc_sp.back(), 265);
+            SEPPIA_TEST_EQ(tt.decode(enc_sp), sp_sample);
+
+            ChatDialect fb_dialect = chat_dialect();
+            fb_dialect.require_template = true;
+            fb_dialect.probe_token = "<|im_start|>";
+            fb_dialect.probe_token_alt = "<|im_end|>";
+            fb_dialect.framing = ChatFraming::inline_tags;
+            fb_dialect.turn_open = "<|im_start|>";
+            fb_dialect.turn_close = "<|im_end|>";
+            fb_dialect.think_open = "<think>";
+            fb_dialect.think_close = "</think>";
+            fb_dialect.required_stops = {"<|im_end|>"};
+            fb_dialect.optional_stops = {"<|endoftext|>"};
+            fb_dialect.fallback_template =
+                "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"
+                "<|im_start|>assistant\n<think>";
+            const ChatFormat q4_fmt = ChatFormat::load(tt_dir.path(), fb_dialect);
+            const nlohmann::ordered_json q4_msgs = {{{"role", "user"}, {"content", "Hello world"}}};
+            const RenderedPrompt rp = q4_fmt.render(q4_msgs, nullptr, ChatOptions{});
+            SEPPIA_TEST_CHECK(rp.text.find("<|im_start|>user\nHello world<|im_end|>\n") != std::string::npos);
+            SEPPIA_TEST_CHECK(rp.text.ends_with("<|im_start|>assistant\n<think>"));
+        }
     });
 }

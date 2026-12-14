@@ -670,7 +670,7 @@ bool test_hc_post_combine(const GpuContext& ctx, Rng& rng, int tokens, bool has_
 }
 
 bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Storage storage,
-                                 int head_dim, int tokens) {
+                                 int head_dim, int tokens, float fp8_scale = 1.0f) {
     namespace q4 = seppia::models::qwen4;
     constexpr int k_ngram = 3;
     constexpr int k_per_ngram = 4;
@@ -698,30 +698,41 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
 
     const std::size_t row_bytes = q4::storage_row_bytes(storage, head_dim);
     const std::size_t blk_bytes =
-        storage == weights::Storage::q8_0 ? 34u : (storage == weights::Storage::q4_1 ? 20u : 18u);
+        storage == weights::Storage::fp8_e4m3
+            ? 32u
+            : (storage == weights::Storage::q8_0 ? 34u
+                                                 : (storage == weights::Storage::q4_1 ? 20u : 18u));
     const int n_blocks = head_dim / 32;
     std::vector<uint8_t> table(static_cast<std::size_t>(pp.total_rows) * row_bytes);
-    for (uint64_t r = 0; r < pp.total_rows; ++r) {
-        for (int b = 0; b < n_blocks; ++b) {
-            uint8_t* bp = table.data() + static_cast<std::size_t>(r) * row_bytes +
-                          static_cast<std::size_t>(b) * blk_bytes;
-            const uint16_t d_f16 = static_cast<uint16_t>(0x3400u + (rng.next() & 0x07FFu));
-            bp[0] = static_cast<uint8_t>(d_f16 & 0xFFu);
-            bp[1] = static_cast<uint8_t>(d_f16 >> 8);
-            std::size_t qs_off = 2;
-            int qs_bytes = 16;
-            if (storage == weights::Storage::q4_1) {
-                const uint16_t m_f16 =
-                    static_cast<uint16_t>(((rng.next() & 1u) ? 0xB400u : 0x3400u) +
-                                          (rng.next() & 0x03FFu));
-                bp[2] = static_cast<uint8_t>(m_f16 & 0xFFu);
-                bp[3] = static_cast<uint8_t>(m_f16 >> 8);
-                qs_off = 4;
-            } else if (storage == weights::Storage::q8_0) {
-                qs_bytes = 32;
-            }
-            for (int q = 0; q < qs_bytes; ++q) {
-                bp[qs_off + static_cast<std::size_t>(q)] = static_cast<uint8_t>(rng.next() & 0xFFu);
+    if (storage == weights::Storage::fp8_e4m3) {
+        for (std::size_t i = 0; i < table.size(); ++i) {
+            const uint32_t idx = static_cast<uint32_t>(i % 254u);
+            table[i] = static_cast<uint8_t>(idx < 127u ? idx : (idx + 1u));
+        }
+    } else {
+        for (uint64_t r = 0; r < pp.total_rows; ++r) {
+            for (int b = 0; b < n_blocks; ++b) {
+                uint8_t* bp = table.data() + static_cast<std::size_t>(r) * row_bytes +
+                              static_cast<std::size_t>(b) * blk_bytes;
+                const uint16_t d_f16 = static_cast<uint16_t>(0x3400u + (rng.next() & 0x07FFu));
+                bp[0] = static_cast<uint8_t>(d_f16 & 0xFFu);
+                bp[1] = static_cast<uint8_t>(d_f16 >> 8);
+                std::size_t qs_off = 2;
+                int qs_bytes = 16;
+                if (storage == weights::Storage::q4_1) {
+                    const uint16_t m_f16 =
+                        static_cast<uint16_t>(((rng.next() & 1u) ? 0xB400u : 0x3400u) +
+                                              (rng.next() & 0x03FFu));
+                    bp[2] = static_cast<uint8_t>(m_f16 & 0xFFu);
+                    bp[3] = static_cast<uint8_t>(m_f16 >> 8);
+                    qs_off = 4;
+                } else if (storage == weights::Storage::q8_0) {
+                    qs_bytes = 32;
+                }
+                for (int q = 0; q < qs_bytes; ++q) {
+                    bp[qs_off + static_cast<std::size_t>(q)] =
+                        static_cast<uint8_t>(rng.next() & 0xFFu);
+                }
             }
         }
     }
@@ -739,6 +750,7 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
     dp.head_dim = pp.head_dim;
     dp.eos_token_id = pp.eos_token_id;
     dp.fallback_token_id = pp.image_token_id;
+    dp.fp8_scale = fp8_scale;
 
     std::vector<int32_t> prev_h{10, 21};
     std::vector<int32_t> tok_h(static_cast<std::size_t>(tokens));
@@ -749,39 +761,55 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
     std::vector<int32_t> row_ids(static_cast<std::size_t>(tokens) * k_heads);
     q4::hash_tokens(pp, tok_h, prev_h, row_ids);
 
+    const bool is_fp8 = (storage == weights::Storage::fp8_e4m3);
+    const double rel_bar = is_fp8 ? (1.0 / 128.0) : 2e-2;
+    const double abs_bar = is_fp8 ? 1e-6 : 1e-2;
+
     const std::size_t out_elems = static_cast<std::size_t>(tokens) * pp.embed_dim;
     std::vector<double> ref(out_elems);
     std::vector<float> row_f32(static_cast<std::size_t>(head_dim));
     std::vector<uint8_t> staged_raw(static_cast<std::size_t>(tokens) * k_heads * row_bytes);
+    auto dequant_row = [&](const uint8_t* src_row, double* dst_row) {
+        if (is_fp8) {
+            for (int d = 0; d < head_dim; ++d) {
+                dst_row[d] = static_cast<double>(
+                    bf16_to_f32(f32_to_bf16(fp8_e4m3_to_f32(src_row[d]) * fp8_scale)));
+            }
+        } else {
+            model::dequant_row_f32(storage, src_row, head_dim, row_f32.data());
+            for (int d = 0; d < head_dim; ++d) {
+                dst_row[d] = static_cast<double>(
+                    bf16_to_f32(f32_to_bf16(row_f32[static_cast<std::size_t>(d)])));
+            }
+        }
+    };
     for (std::size_t i = 0; i < row_ids.size(); ++i) {
         const uint8_t* src_row = table.data() + static_cast<std::size_t>(row_ids[i]) * row_bytes;
         std::memcpy(staged_raw.data() + i * row_bytes, src_row, row_bytes);
-        model::dequant_row_f32(storage, src_row, head_dim, row_f32.data());
-        for (int d = 0; d < head_dim; ++d) {
-            ref[i * static_cast<std::size_t>(head_dim) + static_cast<std::size_t>(d)] =
-                static_cast<double>(bf16_to_f32(f32_to_bf16(row_f32[static_cast<std::size_t>(d)])));
-        }
+        dequant_row(src_row, &ref[i * static_cast<std::size_t>(head_dim)]);
     }
 
     DeviceArray<uint8_t> d_table(table);
     DeviceArray<int32_t> d_tok(tok_h);
     DeviceArray<int32_t> d_prev(prev_h);
     DeviceArray<uint16_t> d_out(out_elems);
+    CUDA_CHECK(cudaMemsetAsync(d_out.get(), 0xFF, d_out.bytes(), ctx.stream.get()));
     q4k::ple_uva_gather_dequant(storage, d_table.get(), dp, d_tok.get(), d_prev.get(), nullptr,
                                 tokens, reinterpret_cast<__nv_bfloat16*>(d_out.get()),
                                 ctx.stream.get());
     ctx.sync();
 
-    bool ok = OracleCheck{"ple_uva_gather_dequant", 2e-2, 1e-2, 0.0}(bf16_download(d_out), ref);
-    if (storage == weights::Storage::q4_1) {
+    bool ok = OracleCheck{"ple_uva_gather_dequant", rel_bar, abs_bar, 0.0}(bf16_download(d_out), ref);
+    if (storage == weights::Storage::q4_1 || is_fp8) {
         DeviceArray<uint8_t> d_staged(staged_raw);
         DeviceArray<uint16_t> d_scalar_out(out_elems);
-        q4k::dequant_ple_scalar(d_staged.get(), storage, 1.0f, static_cast<int>(out_elems),
+        CUDA_CHECK(cudaMemsetAsync(d_scalar_out.get(), 0xFF, d_scalar_out.bytes(), ctx.stream.get()));
+        q4k::dequant_ple_scalar(d_staged.get(), storage, fp8_scale, static_cast<int>(out_elems),
                                 reinterpret_cast<__nv_bfloat16*>(d_scalar_out.get()),
                                 ctx.stream.get());
         ctx.sync();
-        ok &= OracleCheck{"dequant_ple_scalar_q4_1", 2e-2, 1e-2, 0.0}(bf16_download(d_scalar_out),
-                                                                      ref);
+        ok &= OracleCheck{is_fp8 ? "dequant_ple_scalar_fp8" : "dequant_ple_scalar_q4_1", rel_bar,
+                          abs_bar, 0.0}(bf16_download(d_scalar_out), ref);
     }
 
     if (head_dim == 128 && tokens == 8) {
@@ -790,19 +818,24 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
             if (void* uva_dev = uva_pin->device_ptr(&pin_err); uva_dev != nullptr) {
                 std::memcpy(uva_pin->data(), table.data(), table.size());
                 DeviceArray<uint16_t> d_uva_out(out_elems);
+                CUDA_CHECK(
+                    cudaMemsetAsync(d_uva_out.get(), 0xFF, d_uva_out.bytes(), ctx.stream.get()));
                 q4k::ple_uva_gather_dequant(storage, uva_dev, dp, d_tok.get(), d_prev.get(), nullptr,
                                             tokens, reinterpret_cast<__nv_bfloat16*>(d_uva_out.get()),
                                             ctx.stream.get());
                 ctx.sync();
-                ok &= OracleCheck{"ple_uva_pinned", 2e-2, 1e-2, 0.0}(bf16_download(d_uva_out), ref);
+                ok &= OracleCheck{"ple_uva_pinned", rel_bar, abs_bar, 0.0}(bf16_download(d_uva_out),
+                                                                           ref);
 
                 std::memcpy(uva_pin->data() + 2, table.data(), table.size());
+                CUDA_CHECK(
+                    cudaMemsetAsync(d_uva_out.get(), 0xFF, d_uva_out.bytes(), ctx.stream.get()));
                 q4k::ple_uva_gather_dequant(storage, static_cast<const uint8_t*>(uva_dev) + 2, dp,
                                             d_tok.get(), d_prev.get(), nullptr, tokens,
                                             reinterpret_cast<__nv_bfloat16*>(d_uva_out.get()),
                                             ctx.stream.get());
                 ctx.sync();
-                ok &= OracleCheck{"ple_uva_pinned_unaligned", 2e-2, 1e-2, 0.0}(
+                ok &= OracleCheck{"ple_uva_pinned_unaligned", rel_bar, abs_bar, 0.0}(
                     bf16_download(d_uva_out), ref);
             }
         }
@@ -843,22 +876,36 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
                 const uint64_t rid = (mixed % k_vocabs[static_cast<std::size_t>(h)]) +
                                      pp.head_offsets[static_cast<std::size_t>(h)];
                 const uint8_t* src_row = table.data() + static_cast<std::size_t>(rid) * row_bytes;
-                model::dequant_row_f32(storage, src_row, head_dim, row_f32.data());
                 const std::size_t out_row = static_cast<std::size_t>(t * k_heads + h);
-                for (int d = 0; d < head_dim; ++d) {
-                    tree_ref[out_row * static_cast<std::size_t>(head_dim) + static_cast<std::size_t>(d)] =
-                        static_cast<double>(bf16_to_f32(f32_to_bf16(row_f32[static_cast<std::size_t>(d)])));
-                }
+                dequant_row(src_row, &tree_ref[out_row * static_cast<std::size_t>(head_dim)]);
             }
         }
         DeviceArray<int8_t> d_parent(tree_parent);
         DeviceArray<uint16_t> d_tree_out(out_elems);
+        CUDA_CHECK(cudaMemsetAsync(d_tree_out.get(), 0xFF, d_tree_out.bytes(), ctx.stream.get()));
         q4k::ple_uva_gather_dequant(storage, d_table.get(), dp, d_tok.get(), d_prev.get(),
                                     d_parent.get(), tokens,
                                     reinterpret_cast<__nv_bfloat16*>(d_tree_out.get()),
                                     ctx.stream.get());
         ctx.sync();
-        ok &= OracleCheck{"ple_uva_tree", 2e-2, 1e-2, 0.0}(bf16_download(d_tree_out), tree_ref);
+        ok &= OracleCheck{"ple_uva_tree", rel_bar, abs_bar, 0.0}(bf16_download(d_tree_out),
+                                                                 tree_ref);
+    }
+    if (is_fp8 && head_dim == 128 && tokens == 1) {
+        for (float bad : {0.0f, -1.0f, std::numeric_limits<float>::quiet_NaN()}) {
+            q4k::PleDeviceParams bad_dp = dp;
+            bad_dp.fp8_scale = bad;
+            bool threw = false;
+            try {
+                q4k::ple_uva_gather_dequant(storage, d_table.get(), bad_dp, d_tok.get(),
+                                            d_prev.get(), nullptr, tokens,
+                                            reinterpret_cast<__nv_bfloat16*>(d_out.get()),
+                                            ctx.stream.get());
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            ok &= threw;
+        }
     }
     return ok;
 }
@@ -954,12 +1001,21 @@ int main() {
         static_assert(q4k::supports_ple_uva_storage(weights::Storage::iq4_nl));
         static_assert(q4k::supports_ple_uva_storage(weights::Storage::q4_1));
         static_assert(q4k::supports_ple_uva_storage(weights::Storage::q8_0));
+        static_assert(q4k::supports_ple_uva_storage(weights::Storage::fp8_e4m3));
         static_assert(!q4k::supports_ple_uva_storage(weights::Storage::bf16));
         for (weights::Storage st :
              {weights::Storage::iq4_nl, weights::Storage::q4_1, weights::Storage::q8_0}) {
             for (int hd : {128, 64}) {
                 for (int m : {1, 8}) {
                     ok &= test_ple_uva_gather_dequant(ctx, rng, st, hd, m);
+                }
+            }
+        }
+        for (float sc : {0.005126953125f, 3.5f}) {
+            for (int hd : {128, 64}) {
+                for (int m : {1, 8}) {
+                    ok &= test_ple_uva_gather_dequant(ctx, rng, weights::Storage::fp8_e4m3, hd, m,
+                                                      sc);
                 }
             }
         }

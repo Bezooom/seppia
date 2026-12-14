@@ -148,4 +148,44 @@ constexpr std::size_t ple_conv_state_bytes(const ModelConfig& cfg) noexcept {
     return ple_conv_state_elems(cfg) * sizeof(float);
 }
 
+struct Fp8BlockExpertPlanes {
+    std::size_t gate_w_bytes = 0;
+    std::size_t gate_sc_bytes = 0;
+    std::size_t down_w_bytes = 0;
+    std::size_t down_sc_bytes = 0;
+    std::size_t w13_total_bytes = 0;
+    std::size_t w13_scale_total_bytes = 0;
+    std::size_t w2_total_bytes = 0;
+    std::size_t w2_scale_total_bytes = 0;
+
+    constexpr std::size_t aligned_total_bytes() const noexcept {
+        auto align256 = [](std::size_t v) constexpr noexcept {
+            return (v + std::size_t{255}) & ~std::size_t{255};
+        };
+        return align256(w13_total_bytes) + align256(w13_scale_total_bytes) +
+               align256(w2_total_bytes) + align256(w2_scale_total_bytes);
+    }
+};
+
+constexpr Fp8BlockExpertPlanes fp8_block_expert_planes(int num_experts, int inter,
+                                                       int hidden) noexcept {
+    Fp8BlockExpertPlanes p{};
+    if (num_experts <= 0 || inter <= 0 || hidden <= 0 || (inter % 128) != 0 ||
+        (hidden % 128) != 0) {
+        return p;
+    }
+    const auto e = static_cast<std::size_t>(num_experts);
+    const auto i = static_cast<std::size_t>(inter);
+    const auto h = static_cast<std::size_t>(hidden);
+    p.gate_w_bytes = i * h;
+    p.gate_sc_bytes = (i / 128u) * (h / 128u) * sizeof(float);
+    p.down_w_bytes = h * i;
+    p.down_sc_bytes = (h / 128u) * (i / 128u) * sizeof(float);
+    p.w13_total_bytes = e * 2u * p.gate_w_bytes;
+    p.w13_scale_total_bytes = e * 2u * p.gate_sc_bytes;
+    p.w2_total_bytes = e * p.down_w_bytes;
+    p.w2_scale_total_bytes = e * p.down_sc_bytes;
+    return p;
+}
+
 }  // namespace seppia::models::qwen4

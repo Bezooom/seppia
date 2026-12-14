@@ -69,6 +69,7 @@ struct ChatDialect {
 
     std::string_view image_placeholder;
     int32_t fallback_image_placeholder_id = -1;
+    std::string_view fallback_template{};
 };
 
 static_assert(std::is_trivially_copyable_v<ChatDialect>);

@@ -1033,28 +1033,36 @@ dequant_ple_f32_kernel(const float* __restrict__ src, int elems, __nv_bfloat16* 
 template <weights::Storage k_fmt>
 __device__ __forceinline__ constexpr int ple_block_bytes() {
     static_assert(k_fmt == weights::Storage::iq4_nl || k_fmt == weights::Storage::q4_1 ||
-                  k_fmt == weights::Storage::q8_0);
+                  k_fmt == weights::Storage::q8_0 || k_fmt == weights::Storage::fp8_e4m3);
+    if constexpr (k_fmt == weights::Storage::fp8_e4m3) return 32;
     if constexpr (k_fmt == weights::Storage::q8_0) return 34;
     if constexpr (k_fmt == weights::Storage::q4_1) return 20;
     return 18;
 }
 
 template <weights::Storage k_fmt>
-__device__ __forceinline__ __nv_bfloat16 ple_dequant_elem(const uint8_t* bp, int off) {
-    const float d = kernels::quant_f16_to_f32(kernels::load_u16_unaligned(bp));
-    if constexpr (k_fmt == weights::Storage::q8_0) {
-        return __float2bfloat16_rn(static_cast<float>(static_cast<int8_t>(bp[2 + off])) * d);
-    } else if constexpr (k_fmt == weights::Storage::q4_1) {
-        const float m = kernels::quant_f16_to_f32(kernels::load_u16_unaligned(bp + 2));
-        const uint8_t qb = bp[4 + (off & 15)];
-        const uint8_t nib =
-            (off >= 16) ? static_cast<uint8_t>(qb >> 4) : static_cast<uint8_t>(qb & 0x0Fu);
-        return __float2bfloat16_rn(static_cast<float>(nib) * d + m);
+__device__ __forceinline__ __nv_bfloat16 ple_dequant_elem(const uint8_t* bp, int off,
+                                                          float fp8_scale = 1.0f) {
+    if constexpr (k_fmt == weights::Storage::fp8_e4m3) {
+        const float2 v = kernels::fp8x::e4m3x2_to_f32x2(static_cast<uint16_t>(bp[off]));
+        return __float2bfloat16_rn(v.x * fp8_scale);
     } else {
-        const uint8_t qb = bp[2 + (off & 15)];
-        const uint8_t nib =
-            (off >= 16) ? static_cast<uint8_t>(qb >> 4) : static_cast<uint8_t>(qb & 0x0Fu);
-        return __float2bfloat16_rn(static_cast<float>(kernels::iq4nl_value(nib)) * d);
+        (void)fp8_scale;
+        const float d = kernels::quant_f16_to_f32(kernels::load_u16_unaligned(bp));
+        if constexpr (k_fmt == weights::Storage::q8_0) {
+            return __float2bfloat16_rn(static_cast<float>(static_cast<int8_t>(bp[2 + off])) * d);
+        } else if constexpr (k_fmt == weights::Storage::q4_1) {
+            const float m = kernels::quant_f16_to_f32(kernels::load_u16_unaligned(bp + 2));
+            const uint8_t qb = bp[4 + (off & 15)];
+            const uint8_t nib =
+                (off >= 16) ? static_cast<uint8_t>(qb >> 4) : static_cast<uint8_t>(qb & 0x0Fu);
+            return __float2bfloat16_rn(static_cast<float>(nib) * d + m);
+        } else {
+            const uint8_t qb = bp[2 + (off & 15)];
+            const uint8_t nib =
+                (off >= 16) ? static_cast<uint8_t>(qb >> 4) : static_cast<uint8_t>(qb & 0x0Fu);
+            return __float2bfloat16_rn(static_cast<float>(kernels::iq4nl_value(nib)) * d);
+        }
     }
 }
 
@@ -1817,7 +1825,8 @@ ple_uva_gather_dequant_hd128_kernel(const uint8_t* __restrict__ table_dev, PleDe
     __nv_bfloat16* dst = out_bf16 + static_cast<std::size_t>(row_linear) * std::size_t{128};
 #pragma unroll
     for (int blk = 0; blk < 4; ++blk) {
-        dst[blk * 32 + lane] = ple_dequant_elem<k_fmt>(raw + blk * k_block_bytes, lane);
+        dst[blk * 32 + lane] =
+            ple_dequant_elem<k_fmt>(raw + blk * k_block_bytes, lane, params.fp8_scale);
     }
     seppia::kernels::pdl_trigger();
 }
@@ -1863,7 +1872,7 @@ ple_uva_gather_dequant_generic_kernel(const uint8_t* __restrict__ table_dev, Ple
             smem_blk[warp][i] = src_row[static_cast<std::size_t>(blk) * k_block_bytes + i];
         }
         __syncwarp();
-        dst[blk * 32 + lane] = ple_dequant_elem<k_fmt>(smem_blk[warp], lane);
+        dst[blk * 32 + lane] = ple_dequant_elem<k_fmt>(smem_blk[warp], lane, params.fp8_scale);
         __syncwarp();
     }
 }
@@ -1915,6 +1924,13 @@ void ple_uva_gather_dequant(weights::Storage storage, const void* table_dev,
             break;
         case weights::Storage::q8_0:
             launch_ple_uva_gather_dequant<weights::Storage::q8_0>(
+                table_u8, params, tokens_dev, prev_tokens_dev, tree_parent_dev, tokens, out_bf16,
+                stream);
+            break;
+        case weights::Storage::fp8_e4m3:
+            SEPPIA_CHECK(std::isfinite(params.fp8_scale) && params.fp8_scale > 0.0f,
+                         "qwen4::ple_uva_gather_dequant: invalid fp8_scale");
+            launch_ple_uva_gather_dequant<weights::Storage::fp8_e4m3>(
                 table_u8, params, tokens_dev, prev_tokens_dev, tree_parent_dev, tokens, out_bf16,
                 stream);
             break;

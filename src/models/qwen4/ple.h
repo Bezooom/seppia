@@ -75,18 +75,11 @@ class PleHostTable {
     bool is_unbuffered_direct() const noexcept {
         return io_mode_ == PleIoMode::direct && is_unbuffered_direct_;
     }
-    const std::byte* single_shard_data() const noexcept {
-        return shards_.size() == 1 ? shards_[0].data : nullptr;
-    }
-    std::size_t single_shard_bytes() const noexcept {
-        return shards_.size() == 1
-                   ? static_cast<std::size_t>(shards_[0].row_count) * row_bytes_
-                   : 0;
-    }
     std::size_t total_bytes() const noexcept {
         return static_cast<std::size_t>(total_rows_) * row_bytes_;
     }
-    void adopt_external_single_shard(const std::byte* data) noexcept;
+    void copy_all_shards_to(std::byte* dst);
+    void adopt_external_contiguous(const std::byte* data) noexcept;
     bool enable_direct_io(std::size_t cache_bytes = 0) noexcept;
     bool has_ram_cache() const noexcept;
     std::size_t ram_cache_bytes() const noexcept;

@@ -116,13 +116,14 @@ struct PleDeviceParams {
     int head_dim;
     int32_t eos_token_id;
     int32_t fallback_token_id;
+    float fp8_scale = 1.0f;
 };
 static_assert(std::is_trivially_copyable_v<PleDeviceParams>);
 static_assert(!std::is_polymorphic_v<PleDeviceParams>);
 
 constexpr bool supports_ple_uva_storage(weights::Storage storage) noexcept {
     return storage == weights::Storage::iq4_nl || storage == weights::Storage::q4_1 ||
-           storage == weights::Storage::q8_0;
+           storage == weights::Storage::q8_0 || storage == weights::Storage::fp8_e4m3;
 }
 
 void ple_uva_gather_dequant(weights::Storage storage, const void* table_dev,

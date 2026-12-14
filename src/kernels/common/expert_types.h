@@ -10,6 +10,7 @@ enum class ExpertFormat : uint8_t {
     mxfp8,
     bf16,
     fp8,
+    fp8_block,
     int8,
     q4_0,
     q5_0,
