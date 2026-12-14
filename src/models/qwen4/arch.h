@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/math.h"
 #include "seppia/kv.h"
 #include "seppia/model_config.h"
 
@@ -159,11 +160,10 @@ struct Fp8BlockExpertPlanes {
     std::size_t w2_scale_total_bytes = 0;
 
     constexpr std::size_t aligned_total_bytes() const noexcept {
-        auto align256 = [](std::size_t v) constexpr noexcept {
-            return (v + std::size_t{255}) & ~std::size_t{255};
-        };
-        return align256(w13_total_bytes) + align256(w13_scale_total_bytes) +
-               align256(w2_total_bytes) + align256(w2_scale_total_bytes);
+        return math::align_up(w13_total_bytes, std::size_t{256}) +
+               math::align_up(w13_scale_total_bytes, std::size_t{256}) +
+               math::align_up(w2_total_bytes, std::size_t{256}) +
+               math::align_up(w2_scale_total_bytes, std::size_t{256});
     }
 };
 

@@ -398,6 +398,15 @@ int main() {
             const RenderedPrompt rp = q4_fmt.render(q4_msgs, nullptr, ChatOptions{});
             SEPPIA_TEST_CHECK(rp.text.find("<|im_start|>user\nHello world<|im_end|>\n") != std::string::npos);
             SEPPIA_TEST_CHECK(rp.text.ends_with("<|im_start|>assistant\n<think>"));
+
+            const Tokenizer tt_null =
+                Tokenizer::from_tiktoken(model_txt, "{\"pretokenize_regex\":null}");
+            SEPPIA_TEST_CHECK(tt_null.split_rule() == Tokenizer::SplitRule::qwen2);
+            SEPPIA_TEST_THROWS(Tokenizer::from_tiktoken("QQ== 9999999999999\n"),
+                               std::invalid_argument);
+            SEPPIA_TEST_THROWS(Tokenizer::from_tiktoken("A 0\n"), std::invalid_argument);
+            SEPPIA_TEST_THROWS(Tokenizer::from_tiktoken(model_txt + b64("He") + " 999\n"),
+                               std::invalid_argument);
         }
     });
 }

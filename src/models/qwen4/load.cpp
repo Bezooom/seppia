@@ -30,7 +30,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -903,10 +902,7 @@ class Loader {
                     SEPPIA_CHECK(vals.size() == part_elems,
                                  "qwen4 load: stacked float numel mismatch for " +
                                      std::string(p.name));
-                    std::vector<uint16_t> bf(part_elems);
-                    for (std::size_t i = 0; i < part_elems; ++i) bf[i] = f32_to_bf16(vals[i]);
-                    host_stage_.stage_bytes(dst, bf.data(), part_elems * sizeof(uint16_t),
-                                            uploader_, stream_);
+                    host_stage_.upload_bf16_to(dst, vals, uploader_, stream_);
                 }
                 r_off += p.rows;
             }
@@ -944,6 +940,7 @@ class Loader {
                 uploader_.upload(std::span<const cuda::UploadSlice>(slices.data(), slices.size()),
                                  stream_);
             }
+            host_stage_.flush(uploader_, stream_);
         };
 
         void* q_dev = heap_.alloc(elems, 256);
@@ -1024,68 +1021,7 @@ class Loader {
             return weights::Dense{d, nullptr, nullptr, nullptr, rows, cols, 0, *fmt};
         }
 
-        const weights::DenseFormat req = force_fmt.value_or(target_dense_);
-        const bool quantize =
-            (req == weights::DenseFormat::fp8 || req == weights::DenseFormat::int8) && rows >= 32 &&
-            (cols % 16) == 0;
-        const std::size_t elems = static_cast<std::size_t>(rows) * cols;
-
-        if (!quantize) {
-            if (t.storage == weights::Storage::bf16) {
-                SEPPIA_CHECK(t.bytes == elems * sizeof(uint16_t),
-                             "qwen4 load: bf16 dense size mismatch for " + std::string(name));
-                return weights::Dense{raw_upload(t), nullptr, nullptr, nullptr, rows, cols, 0,
-                                      weights::DenseFormat::bf16};
-            }
-            const std::vector<float> vals = bundle_.read_f32(name);
-            SEPPIA_CHECK(vals.size() == elems,
-                         "qwen4 load: float dense numel mismatch for " + std::string(name));
-            return weights::Dense{upload_bf16_from_f32(vals), nullptr, nullptr, nullptr, rows,
-                                  cols, 0, weights::DenseFormat::bf16};
-        }
-
-        const std::size_t stage_bytes = elems * sizeof(uint16_t);
-        auto upload_stage = [&](void* stage_ptr) {
-            if (t.storage == weights::Storage::bf16) {
-                const cuda::UploadSlice s{t.mapped, t.file_offset, t.bytes, stage_ptr,
-                                          t.mapped ? nullptr : t.data};
-                uploader_.upload(std::span<const cuda::UploadSlice>(&s, 1), stream_);
-            } else {
-                const std::vector<float> vals = bundle_.read_f32(name);
-                SEPPIA_CHECK(vals.size() == elems,
-                             "qwen4 load: quantize numel mismatch for " + std::string(name));
-                host_stage_.upload_bf16_to(stage_ptr, vals, uploader_, stream_);
-            }
-        };
-
-        void* q_dev = heap_.alloc(elems, 256);
-        void* sc_dev = heap_.alloc(static_cast<std::size_t>(rows) * sizeof(float), 256);
-        auto run_quant = [&](const void* stage_ptr) {
-            if (req == weights::DenseFormat::int8) {
-                kernels::dense::quantize_int8_rows(stage_ptr, rows, cols, q_dev,
-                                                   static_cast<float*>(sc_dev), stream_);
-            } else {
-                kernels::dense::quantize_fp8_rows(stage_ptr, rows, cols, q_dev,
-                                                  static_cast<float*>(sc_dev), stream_);
-            }
-        };
-
-        if (stage_bytes <= k_quant_stage_retain_bytes) {
-            if (quant_stage_.bytes() < stage_bytes) {
-                if (quant_stage_) cuda::sync_setup(stream_);
-                const std::size_t alloc_bytes = std::min(
-                    k_quant_stage_retain_bytes, std::max(stage_bytes, std::size_t{32} << 20));
-                quant_stage_ = cuda::DeviceBuffer(alloc_bytes);
-            }
-            upload_stage(quant_stage_.data());
-            run_quant(quant_stage_.data());
-        } else {
-            cuda::DeviceBuffer temp_stage(stage_bytes);
-            upload_stage(temp_stage.data());
-            run_quant(temp_stage.data());
-            cuda::sync_setup(stream_);
-        }
-        return weights::Dense{q_dev, sc_dev, nullptr, nullptr, rows, cols, 0, req};
+        return load_stacked_float({{name, rows}}, cols, force_fmt);
     }
 
     void* acquire_stage(cuda::DeviceBuffer& retained, std::size_t need_bytes,
@@ -1727,37 +1663,23 @@ class Loader {
                 SEPPIA_CHECK(planes.w13_total_bytes > 0,
                              "qwen4 load: fp8_block experts require inter and hidden % 128 == 0");
 
-                std::byte* w13_dst = nullptr;
-                std::byte* w13_sc_dst = nullptr;
-                std::byte* w2_dst = nullptr;
-                std::byte* w2_sc_dst = nullptr;
-                if (on_host) {
-                    cuda::PinnedHost& m_w13 = alloc_host(planes.w13_total_bytes, pfx + "w13");
-                    cuda::PinnedHost& m_w13_sc =
-                        alloc_host(planes.w13_scale_total_bytes, pfx + "w13_scale");
-                    cuda::PinnedHost& m_w2 = alloc_host(planes.w2_total_bytes, pfx + "w2");
-                    cuda::PinnedHost& m_w2_sc =
-                        alloc_host(planes.w2_scale_total_bytes, pfx + "w2_scale");
-                    w13_dst = m_w13.data();
-                    w13_sc_dst = m_w13_sc.data();
-                    w2_dst = m_w2.data();
-                    w2_sc_dst = m_w2_sc.data();
-                    ex.w13 = m_w13.device_ptr();
-                    ex.w13_scale = m_w13_sc.device_ptr();
-                    ex.w2 = m_w2.device_ptr();
-                    ex.w2_scale = m_w2_sc.device_ptr();
-                } else {
-                    w13_dst = static_cast<std::byte*>(heap_.alloc(planes.w13_total_bytes, 256));
-                    w13_sc_dst =
-                        static_cast<std::byte*>(heap_.alloc(planes.w13_scale_total_bytes, 256));
-                    w2_dst = static_cast<std::byte*>(heap_.alloc(planes.w2_total_bytes, 256));
-                    w2_sc_dst =
-                        static_cast<std::byte*>(heap_.alloc(planes.w2_scale_total_bytes, 256));
-                    ex.w13 = w13_dst;
-                    ex.w13_scale = w13_sc_dst;
-                    ex.w2 = w2_dst;
-                    ex.w2_scale = w2_sc_dst;
-                }
+                auto alloc_plane = [&](std::size_t bytes, const std::string& tag,
+                                       const void*& dev_out) -> std::byte* {
+                    if (on_host) {
+                        cuda::PinnedHost& m = alloc_host(bytes, tag);
+                        dev_out = m.device_ptr();
+                        return m.data();
+                    }
+                    auto* d = static_cast<std::byte*>(heap_.alloc(bytes, 256));
+                    dev_out = d;
+                    return d;
+                };
+                std::byte* w13_dst = alloc_plane(planes.w13_total_bytes, pfx + "w13", ex.w13);
+                std::byte* w13_sc_dst =
+                    alloc_plane(planes.w13_scale_total_bytes, pfx + "w13_scale", ex.w13_scale);
+                std::byte* w2_dst = alloc_plane(planes.w2_total_bytes, pfx + "w2", ex.w2);
+                std::byte* w2_sc_dst =
+                    alloc_plane(planes.w2_scale_total_bytes, pfx + "w2_scale", ex.w2_scale);
 
                 auto queue_dst = [&](const checkpoint::TensorInfo& ti, std::byte* dst) {
                     if (on_host) queue_host_slice(ti, dst);

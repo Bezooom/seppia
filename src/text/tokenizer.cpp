@@ -328,7 +328,23 @@ void populate_byte_ids(std::array<std::int32_t, 256>& byte_ids, const StringIdMa
     }
 }
 
+constexpr std::int32_t k_max_tiktoken_id = 16 * 1024 * 1024;
+
+std::int32_t parse_nonneg_id(std::string_view src, const char* err) {
+    if (src.empty()) throw std::invalid_argument(err);
+    std::int64_t v = 0;
+    for (char ch : src) {
+        if (ch < '0' || ch > '9') throw std::invalid_argument(err);
+        v = v * 10 + (ch - '0');
+        if (v > k_max_tiktoken_id) throw std::invalid_argument(err);
+    }
+    return static_cast<std::int32_t>(v);
+}
+
 std::string decode_base64_bytes(std::string_view src) {
+    if (src.empty() || (src.size() & 3u) == 1u) {
+        throw std::invalid_argument("tiktoken.model: invalid base64 token");
+    }
     auto val = [](unsigned char c) -> int {
         if (c >= 'A' && c <= 'Z') return c - 'A';
         if (c >= 'a' && c <= 'z') return c - 'a' + 26;
@@ -341,14 +357,14 @@ std::string decode_base64_bytes(std::string_view src) {
     out.reserve((src.size() * 3u) / 4u);
     std::uint32_t buf = 0;
     int bits = 0;
-    bool padded = false;
+    int pad_count = 0;
     for (unsigned char ch : src) {
         if (ch == '=') {
-            padded = true;
+            if (++pad_count > 2) throw std::invalid_argument("tiktoken.model: invalid base64 token");
             continue;
         }
         const int v = val(ch);
-        if (v < 0 || padded) throw std::invalid_argument("tiktoken.model: invalid base64 token");
+        if (v < 0 || pad_count > 0) throw std::invalid_argument("tiktoken.model: invalid base64 token");
         buf = (buf << 6) | static_cast<std::uint32_t>(v);
         bits += 6;
         if (bits >= 8) {
@@ -356,6 +372,7 @@ std::string decode_base64_bytes(std::string_view src) {
             out.push_back(static_cast<char>((buf >> bits) & 0xFFu));
         }
     }
+    if (out.empty()) throw std::invalid_argument("tiktoken.model: empty base64 token");
     return out;
 }
 
@@ -425,7 +442,7 @@ Tokenizer Tokenizer::from_tiktoken(std::string_view tiktoken_model,
     tok.split_rule_ = SplitRule::qwen2;
 
     std::vector<std::pair<std::int32_t, std::string>> base_entries;
-    base_entries.reserve(256000);
+    base_entries.reserve(std::min<std::size_t>(tiktoken_model.size() / 6u + 1u, 262144u));
     std::int32_t max_id = -1;
     for (std::size_t pos = 0; pos < tiktoken_model.size();) {
         std::size_t end = tiktoken_model.find('\n', pos);
@@ -438,32 +455,36 @@ Tokenizer Tokenizer::from_tiktoken(std::string_view tiktoken_model,
         if (sp == std::string_view::npos || sp == 0 || sp + 1 >= line.size()) {
             throw std::invalid_argument("tiktoken.model: malformed line");
         }
-        std::int32_t rank = 0;
-        const std::string_view num = line.substr(sp + 1);
-        for (char ch : num) {
-            if (ch < '0' || ch > '9') throw std::invalid_argument("tiktoken.model: invalid rank");
-            rank = rank * 10 + (ch - '0');
-        }
+        const std::int32_t rank = parse_nonneg_id(line.substr(sp + 1), "tiktoken.model: invalid rank");
         base_entries.emplace_back(rank, decode_base64_bytes(line.substr(0, sp)));
         max_id = std::max(max_id, rank);
     }
     if (base_entries.empty()) throw std::invalid_argument("tiktoken.model: empty vocabulary");
 
     Json cfg;
+    std::vector<AddedToken> parsed_added;
     if (!tokenizer_config_json.empty()) {
         cfg = Json::parse(tokenizer_config_json);
         if (cfg.is_object()) {
-            const std::string regex = cfg.value("pretokenize_regex", std::string{});
-            if (regex == k_o200k_split_pattern) {
-                tok.split_rule_ = SplitRule::gpt4_o200k;
-            } else if (regex == k_qwen2_split_pattern) {
-                tok.split_rule_ = SplitRule::qwen2;
+            if (cfg.contains("pretokenize_regex") && cfg["pretokenize_regex"].is_string()) {
+                const std::string& regex = cfg["pretokenize_regex"].get_ref<const std::string&>();
+                if (regex == k_o200k_split_pattern) {
+                    tok.split_rule_ = SplitRule::gpt4_o200k;
+                } else if (regex == k_qwen2_split_pattern) {
+                    tok.split_rule_ = SplitRule::qwen2;
+                }
             }
             if (cfg.contains("added_tokens_decoder") && cfg["added_tokens_decoder"].is_object()) {
                 for (const auto& item : cfg["added_tokens_decoder"].items()) {
-                    const std::int32_t id = std::stoi(item.key());
-                    if (id < 0) throw std::invalid_argument("tokenizer_config.json: negative added token id");
-                    max_id = std::max(max_id, id);
+                    const Json& a = item.value();
+                    AddedToken t;
+                    t.id = parse_nonneg_id(item.key(), "tokenizer_config.json: invalid added token id");
+                    t.content = a.at("content").get<std::string>();
+                    t.special = a.contains("special") && a["special"].is_boolean() &&
+                                a["special"].get<bool>();
+                    if (t.content.empty()) continue;
+                    max_id = std::max(max_id, t.id);
+                    parsed_added.push_back(std::move(t));
                 }
             }
         }
@@ -486,7 +507,9 @@ Tokenizer Tokenizer::from_tiktoken(std::string_view tiktoken_model,
             tok.byte_ids_[b] = rank;
             seen_byte[b] = true;
         }
-        tok.vocab_by_bytes_.emplace(bytes, rank);
+        if (!tok.vocab_by_bytes_.emplace(bytes, rank).second) {
+            throw std::invalid_argument("tiktoken.model: duplicate token bytes");
+        }
         tok.token_bytes_[idx] = std::move(bytes);
     }
     for (int b = 0; b < 256; ++b) {
@@ -495,25 +518,16 @@ Tokenizer Tokenizer::from_tiktoken(std::string_view tiktoken_model,
         }
     }
 
-    if (cfg.is_object() && cfg.contains("added_tokens_decoder") &&
-        cfg["added_tokens_decoder"].is_object()) {
-        for (const auto& item : cfg["added_tokens_decoder"].items()) {
-            const Json& a = item.value();
-            AddedToken t;
-            t.id = std::stoi(item.key());
-            t.content = a.at("content").get<std::string>();
-            t.special = a.value("special", false);
-            if (t.content.empty()) continue;
-            const auto idx = static_cast<std::size_t>(t.id);
-            if (present[idx]) throw std::invalid_argument("tokenizer_config.json: added token overlaps vocabulary");
-            present[idx] = true;
-            tok.token_bytes_[idx] = t.content;
-            tok.special_[idx] = t.special;
-            tok.added_[idx] = true;
-            tok.added_by_content_.emplace(t.content, t.id);
-            tok.max_added_bytes_ = std::max(tok.max_added_bytes_, t.content.size());
-            tok.added_tokens_.push_back(std::move(t));
-        }
+    for (AddedToken& t : parsed_added) {
+        const auto idx = static_cast<std::size_t>(t.id);
+        if (present[idx]) throw std::invalid_argument("tokenizer_config.json: added token overlaps vocabulary");
+        present[idx] = true;
+        tok.token_bytes_[idx] = t.content;
+        tok.special_[idx] = t.special;
+        tok.added_[idx] = true;
+        tok.added_by_content_.emplace(t.content, t.id);
+        tok.max_added_bytes_ = std::max(tok.max_added_bytes_, t.content.size());
+        tok.added_tokens_.push_back(std::move(t));
     }
     tok.finalize_added_candidates();
 

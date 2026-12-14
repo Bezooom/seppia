@@ -20,9 +20,9 @@ using namespace detail;
 
 enum class WgemmMode { up, down };
 
-constexpr int k_fmt_nvfp4 = 0;
-constexpr int k_fmt_mxfp8 = 1;
-constexpr int k_fmt_fp8_block = 2;
+constexpr int k_fmt_nvfp4 = k_fast_nvfp4;
+constexpr int k_fmt_mxfp8 = k_fast_mxfp8;
+constexpr int k_fmt_fp8_block = k_fast_fp8_block;
 constexpr int k_tn = 128;
 constexpr int k_bk = 64;
 constexpr int k_nt = 256;
@@ -682,7 +682,10 @@ wgemm_fp8_kernel(const Wgemm8BitArgs<uint8_t> g) {
         k_split ? (static_cast<int64_t>(inter) * code_row_bytes)
                 : (static_cast<int64_t>(64) * code_row_bytes);
     const uint8_t* scale_tile =
-        static_cast<const uint8_t*>(g.scales) + (static_cast<int64_t>(e) * ne + n0) * scale_row_bytes;
+        (k_fmt == k_fmt_fp8_block)
+            ? nullptr
+            : (static_cast<const uint8_t*>(g.scales) +
+               (static_cast<int64_t>(e) * ne + n0) * scale_row_bytes);
     const float* blk_scale_g = nullptr;
     const float* blk_scale_u = nullptr;
     if constexpr (k_fmt == k_fmt_fp8_block) {
@@ -704,7 +707,9 @@ wgemm_fp8_kernel(const Wgemm8BitArgs<uint8_t> g) {
     const uint8_t* wsrc0 =
         code_tile + static_cast<int64_t>(tid / k_cpr) * code_row_bytes + (tid % k_cpr) * 16;
     const uint32_t wdst0 = static_cast<uint32_t>((tid / k_cpr) * C::k_wstride_bytes + (tid % k_cpr) * 16);
-    const uint8_t* ssrc = scale_tile + static_cast<int64_t>(tid) * scale_row_bytes;
+    const uint8_t* ssrc =
+        (k_fmt == k_fmt_nvfp4) ? (scale_tile + static_cast<int64_t>(tid) * scale_row_bytes)
+                               : nullptr;
 
     if constexpr (k_fmt == k_fmt_mxfp8) {
         for (int id = tid; id < sc_bytes / 4; id += k_nt) {
@@ -873,13 +878,14 @@ wgemm_fp8_kernel(const Wgemm8BitArgs<uint8_t> g) {
                 } else if constexpr (k_fmt == k_fmt_fp8_block) {
                     const uint32_t a_stage = a_smem_addr + a_rd;
                     const float sg = __ldg(blk_scale_g + ks);
-                    const float su = k_split ? __ldg(blk_scale_u + ks) : sg;
+                    const float su = (k_mode == WgemmMode::up) ? __ldg(blk_scale_u + ks) : sg;
                     auto run_half_blk = [&](int sub, const unsigned char* ws) SEPPIA_INLINE_LAMBDA {
                         uint32_t b0_0[2], b1_0[2], b0_1[2], b1_1[2];
 #pragma unroll
                         for (int nt = 0; nt < 2; ++nt) {
-                            const int row = k_split ? (nt * 64 + warp * 8 + (lane >> 2))
-                                                    : (warp * 16 + nt * 8 + (lane >> 2));
+                            const int row = (k_mode == WgemmMode::up)
+                                                ? (nt * 64 + warp * 8 + (lane >> 2))
+                                                : (warp * 16 + nt * 8 + (lane >> 2));
                             const unsigned char* wp = ws + row * C::k_wstride_bytes;
                             b0_0[nt] = *reinterpret_cast<const uint32_t*>(wp + c * 4);
                             b1_0[nt] = *reinterpret_cast<const uint32_t*>(wp + 16 + c * 4);
@@ -1071,7 +1077,10 @@ wgemm_int8_kernel(const Wgemm8BitArgs<int8_t> g) {
     const int n0 = (blk % ntiles_n) * k_tn;
     const uint8_t* code_tile = g.codes + (static_cast<int64_t>(e) * ne + n0) * code_row_bytes;
     const uint8_t* scale_tile =
-        static_cast<const uint8_t*>(g.scales) + (static_cast<int64_t>(e) * ne + n0) * scale_row_bytes;
+        (k_fmt == k_fmt_fp8_block)
+            ? nullptr
+            : (static_cast<const uint8_t*>(g.scales) +
+               (static_cast<int64_t>(e) * ne + n0) * scale_row_bytes);
 
     if constexpr (k_tm <= 32 && k_fmt == k_fmt_mxfp8) {
         for (int id = tid; id < sc_bytes / 4; id += k_nt) {
@@ -1094,7 +1103,9 @@ wgemm_int8_kernel(const Wgemm8BitArgs<int8_t> g) {
         code_tile + static_cast<int64_t>(tid / k_cpr) * code_row_bytes + (tid % k_cpr) * 16;
     const uint32_t wdst0 =
         static_cast<uint32_t>((tid / k_cpr) * C::k_wstride_bytes + (tid % k_cpr) * 16);
-    const uint8_t* ssrc = scale_tile + static_cast<int64_t>(tid) * scale_row_bytes;
+    const uint8_t* ssrc =
+        (k_fmt == k_fmt_nvfp4) ? (scale_tile + static_cast<int64_t>(tid) * scale_row_bytes)
+                               : nullptr;
 
     constexpr int k_a_iters = C::k_bk == 64 ? (k_tm / 64) : (k_tm / 32);
     constexpr int k_a_rstep = C::k_bk == 64 ? 64 : 32;

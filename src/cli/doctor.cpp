@@ -179,8 +179,20 @@ void check_model(const std::string& model) {
                                : (has_tiktoken ? "tiktoken.model" : "tokenizer.json / tiktoken.model"),
                   has_tok_json || has_tiktoken);
         const bool has_jinja = fs::is_regular_file(path / "chat_template.jinja", ec);
+        bool has_cfg_template = false;
+        if (!has_jinja && fs::is_regular_file(path / "tokenizer_config.json", ec)) {
+            try {
+                const auto j = nlohmann::json::parse(os::read_text(path / "tokenizer_config.json"));
+                has_cfg_template = j.is_object() && j.contains("chat_template") &&
+                                   j["chat_template"].is_string() &&
+                                   !j["chat_template"].get_ref<const std::string&>().empty();
+            } catch (...) {
+            }
+        }
         print_row("template",
-                  has_jinja ? "chat_template.jinja" : "builtin dialect fallback (no chat_template.jinja)",
+                  has_jinja ? "chat_template.jinja"
+                            : (has_cfg_template ? "tokenizer_config.json"
+                                                : "builtin dialect fallback (no chat_template.jinja)"),
                   true);
         const bool mtp_sidecar = fs::is_regular_file(path / "mtp.safetensors", ec);
         const bool mtp_inline = !mtp_sidecar && has_shard_mtp(path);
