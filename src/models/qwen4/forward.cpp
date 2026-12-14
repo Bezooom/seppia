@@ -693,16 +693,27 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
         return mixed;
     }
     const bool want_lo_q8 = kernels::dense::can_prepare_q8_1(hc.up, tokens);
+    const bool down_is_native =
+        down_w.format == weights::DenseFormat::bf16 ||
+        down_w.format == weights::DenseFormat::fp8 ||
+        down_w.format == weights::DenseFormat::int8;
     const bool use_fused_down =
-        want_lo_q8 && (inject_out == nullptr || hc.has_merged_down_inject()) &&
+        (want_lo_q8 || down_is_native) &&
+        (inject_out == nullptr || hc.has_merged_down_inject()) &&
         kernels::dense::can_gemv_silu_q8(down_w, tokens, hc_lowrank, tail_rows);
+    const bool up_is_native =
+        hc.up.format == weights::DenseFormat::bf16 ||
+        hc.up.format == weights::DenseFormat::fp8 ||
+        hc.up.format == weights::DenseFormat::int8;
     const bool use_fused_up =
+        (!emit_x_q8 || !up_is_native) &&
         kernels::dense::can_gemv_gated_mix(hc.up, tokens, hc_count, hidden);
     const int lo_q8_slot = (use_fused_down || use_fused_up) ? 1 : 0;
     bool lo_q8 = false;
     nn::Tensor<__nv_bfloat16> lo{nullptr, tokens, hc_lowrank};
     if (use_fused_down) {
-        lo_q8 = true;
+        lo_q8 = want_lo_q8;
+        if (!want_lo_q8) lo = c.alloc<__nv_bfloat16>(tokens, hc_lowrank);
         if (!c.is_measuring()) {
             kernels::dense::SiluQ8Spec spec{};
             spec.silu_rows = hc_lowrank;
@@ -711,7 +722,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
             spec.tail_scale = 2.0f;
             spec.q8_in_slot = 0;
             spec.q8_out_slot = lo_q8_slot;
-            kernels::dense::gemv_silu_q8(xn.data, tokens, hc_dim, down_w, spec, q8_xn, nullptr,
+            kernels::dense::gemv_silu_q8(xn.data, tokens, hc_dim, down_w, spec, q8_xn,
+                                         want_lo_q8 ? nullptr : lo.data,
                                          tail_rows > 0 ? inject_out : nullptr, cfg_.facts,
                                          cfg_.profile.precision.paths, c.stream);
         }
@@ -1569,7 +1581,11 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         const bool want_gate_q8 = kernels::dense::can_prepare_q8_1(lw.moe.shared_down, tokens) &&
                                   kernels::dense::can_gemv_swiglu_q8(lw.moe.shared_gate,
                                                                      lw.moe.shared_up, tokens);
-        if (q8_x &&
+        const bool shared_is_native =
+            lw.moe.shared_gate.format == weights::DenseFormat::bf16 ||
+            lw.moe.shared_gate.format == weights::DenseFormat::fp8 ||
+            lw.moe.shared_gate.format == weights::DenseFormat::int8;
+        if ((q8_x || shared_is_native) &&
             kernels::dense::supports_gemv_swiglu(lw.moe.shared_gate, lw.moe.shared_up, tokens)) {
             gate_q8_ready = want_gate_q8;
             gate_q8_slot = want_gate_q8 ? 1 : 0;

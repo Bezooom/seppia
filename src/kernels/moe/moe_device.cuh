@@ -1489,15 +1489,125 @@ __device__ __forceinline__ float dot_fp8_chunk(const FastChunk<k_fmt>& ch,
     float acc = 0.0f;
 #pragma unroll
     for (int w = 0; w < 8; ++w) {
+#if SEPPIA_HAS_BLACKWELL_FP8_BF16_CVT
+        const uint32_t lo = fp8x::e4m3x2_to_bf16x2(words[w] & 0xFFFFu);
+        const uint32_t hi = fp8x::e4m3x2_to_bf16x2(words[w] >> 16);
+        acc = fmaf(__uint_as_float(lo << 16), __uint_as_float(xv[2 * w + 0] << 16), acc);
+        acc = fmaf(__uint_as_float(lo & 0xFFFF0000u), __uint_as_float(xv[2 * w + 0] & 0xFFFF0000u),
+                   acc);
+        acc = fmaf(__uint_as_float(hi << 16), __uint_as_float(xv[2 * w + 1] << 16), acc);
+        acc = fmaf(__uint_as_float(hi & 0xFFFF0000u), __uint_as_float(xv[2 * w + 1] & 0xFFFF0000u),
+                   acc);
+#else
         const float2 lo = fp8x::e4m3x2_to_f32x2(static_cast<uint16_t>(words[w] & 0xFFFFu));
         const float2 hi = fp8x::e4m3x2_to_f32x2(static_cast<uint16_t>(words[w] >> 16));
         acc = fmaf(lo.x, __uint_as_float(xv[2 * w + 0] << 16), acc);
         acc = fmaf(lo.y, __uint_as_float(xv[2 * w + 0] & 0xFFFF0000u), acc);
         acc = fmaf(hi.x, __uint_as_float(xv[2 * w + 1] << 16), acc);
         acc = fmaf(hi.y, __uint_as_float(xv[2 * w + 1] & 0xFFFF0000u), acc);
+#endif
     }
     const float sc = (k_fmt == 1) ? e8m0_to_f32(ch.s) : ch.s;
     return acc * sc;
+}
+
+__device__ __forceinline__ float dot_fp8_u4_bf16(uint4 wq, uint4 x0, uint4 x1) {
+    const uint32_t wv[4] = {wq.x, wq.y, wq.z, wq.w};
+    const uint32_t xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+    float acc = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+#if SEPPIA_HAS_BLACKWELL_FP8_BF16_CVT
+        const uint32_t lo = fp8x::e4m3x2_to_bf16x2(wv[i] & 0xFFFFu);
+        const uint32_t hi = fp8x::e4m3x2_to_bf16x2(wv[i] >> 16);
+        acc = fmaf(__uint_as_float(lo << 16), __uint_as_float(xv[2 * i + 0] << 16), acc);
+        acc = fmaf(__uint_as_float(lo & 0xFFFF0000u), __uint_as_float(xv[2 * i + 0] & 0xFFFF0000u),
+                   acc);
+        acc = fmaf(__uint_as_float(hi << 16), __uint_as_float(xv[2 * i + 1] << 16), acc);
+        acc = fmaf(__uint_as_float(hi & 0xFFFF0000u), __uint_as_float(xv[2 * i + 1] & 0xFFFF0000u),
+                   acc);
+#else
+        const float2 lo = fp8x::e4m3x2_to_f32x2(static_cast<uint16_t>(wv[i] & 0xFFFFu));
+        const float2 hi = fp8x::e4m3x2_to_f32x2(static_cast<uint16_t>(wv[i] >> 16));
+        acc = fmaf(lo.x, __uint_as_float(xv[2 * i + 0] << 16), acc);
+        acc = fmaf(lo.y, __uint_as_float(xv[2 * i + 0] & 0xFFFF0000u), acc);
+        acc = fmaf(hi.x, __uint_as_float(xv[2 * i + 1] << 16), acc);
+        acc = fmaf(hi.y, __uint_as_float(xv[2 * i + 1] & 0xFFFF0000u), acc);
+#endif
+    }
+    return acc;
+}
+
+template <bool k_softcap>
+__device__ __forceinline__ void store_swiglu_slot(std::size_t oi, float ag, float au,
+                                                  const float2* __restrict__ delta_gu,
+                                                  uint16_t* __restrict__ out) {
+    if (delta_gu != nullptr) {
+        const float2 dg = delta_gu[oi];
+        ag += dg.x;
+        au += dg.y;
+    }
+    out[oi] = f32_to_bf16_bits(swiglu_act<k_softcap>(ag, au));
+}
+
+template <int kH, int kI, bool k_split, bool k_softcap, l2::Evict E>
+__global__ void __launch_bounds__(128, 8)
+moe_up_m1_fp8_block_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,
+                           const uint8_t* __restrict__ w, const uint8_t* __restrict__ ws,
+                           uint16_t* __restrict__ out,
+                           const float2* __restrict__ delta_gu = nullptr) {
+    static_assert((kH % 512) == 0 && (kI % 4) == 0);
+    constexpr int k_steps = kH / 512;
+    constexpr int k_cb = FastLayout<2>::code_bytes(kH);
+
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int task = static_cast<int>(blockIdx.x) * 4 + warp;
+    const int exp_slot = task & (k_topk - 1);
+    const int col = task >> 3;
+    const uint64_t wpol = l2::policy<E>();
+
+    pdl_wait();
+    const int e = pdl_load_dep_i32(idx + exp_slot);
+    const std::size_t g_row = k_split ? (static_cast<std::size_t>(e) * (2 * kI) + col)
+                                      : (static_cast<std::size_t>(e) * (2 * kI) + 2 * col);
+    const std::size_t u_row = k_split ? (g_row + kI) : (g_row + 1);
+    const uint8_t* wg_row = w + g_row * k_cb;
+    const uint8_t* wu_row = w + u_row * k_cb;
+    const auto* sg_row = reinterpret_cast<const float*>(FastLayout<2>::scale_row_ptr(ws, g_row, kH));
+    const auto* su_row = reinterpret_cast<const float*>(FastLayout<2>::scale_row_ptr(ws, u_row, kH));
+
+    uint4 ng = l2::ld_stream_256b<E>(wg_row + static_cast<std::size_t>(lane) * 16, wpol);
+    uint4 nu = l2::ld_stream_256b<E>(wu_row + static_cast<std::size_t>(lane) * 16, wpol);
+
+    float ag = 0.0f;
+    float au = 0.0f;
+#pragma unroll
+    for (int s = 0; s < k_steps; ++s) {
+        const uint4 cg = ng;
+        const uint4 cu = nu;
+        if (s + 1 < k_steps) {
+            const std::size_t noff = static_cast<std::size_t>(s + 1) * 512 + lane * 16;
+            ng = l2::ld_stream_256b<E>(wg_row + noff, wpol);
+            nu = l2::ld_stream_256b<E>(wu_row + noff, wpol);
+        }
+        const int xoff = s * 512 + lane * 16;
+        const uint4 x0 = pdl_ldg_dep_u4(x + xoff);
+        const uint4 x1 = pdl_ldg_dep_u4(x + xoff + 8);
+        const int sb = s * 4 + (lane >> 3);
+        const float scg = load_ro_f32(sg_row + sb);
+        const float scu = load_ro_f32(su_row + sb);
+        ag = fmaf(dot_fp8_u4_bf16(cg, x0, x1), scg, ag);
+        au = fmaf(dot_fp8_u4_bf16(cu, x0, x1), scu, au);
+    }
+
+    ag = warp_reduce_sum(ag);
+    au = warp_reduce_sum(au);
+    pdl_trigger();
+    if (lane == 0) {
+        store_swiglu_slot<k_softcap>(static_cast<std::size_t>(exp_slot) * kI + col, ag, au,
+                                     delta_gu, out);
+    }
 }
 
 __device__ __forceinline__ void unpack_e2m1x8_f32(uint32_t w, float (&wf)[8]) {
@@ -1600,18 +1710,6 @@ __device__ __forceinline__ void load_stream_u32_16(uint32_t* dst, const void* sr
             dst[(k_words - k_rem) + hl] = l2::ld_stream_u32<E>(s + (k_words - k_rem) + hl, pol);
         }
     }
-}
-
-template <bool k_softcap>
-__device__ __forceinline__ void store_swiglu_slot(std::size_t oi, float ag, float au,
-                                                  const float2* __restrict__ delta_gu,
-                                                  uint16_t* __restrict__ out) {
-    if (delta_gu != nullptr) {
-        const float2 dg = delta_gu[oi];
-        ag += dg.x;
-        au += dg.y;
-    }
-    out[oi] = f32_to_bf16_bits(swiglu_act<k_softcap>(ag, au));
 }
 
 __device__ __forceinline__ float dot_mxfp8_u4_bf16(uint4 q, uint8_t s8, const uint16_t* xptr) {
@@ -2124,55 +2222,152 @@ moe_down_m1_stream_nvfp4_kernel(const uint16_t* __restrict__ act, const int32_t*
     finish_down_m1_ybuf<kRows, kRows, kH>(tile, ybuf, wts, conv_w, conv_state, out, conv_hist);
 }
 
-template <int kH, int kI, int k_fmt, l2::Evict E>
+template <int kH, int kI, l2::Evict E, int kRows = 4>
 __global__ void __launch_bounds__(k_topk * 32, 4)
+moe_down_m1_fp8_block_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
+                             const float* __restrict__ wts, const uint8_t* __restrict__ w,
+                             const uint8_t* __restrict__ ws, const float* __restrict__ conv_w,
+                             float* __restrict__ conv_state, float* __restrict__ out,
+                             float* __restrict__ conv_hist) {
+    static_assert((kI % 512) == 0 && (kH % kRows) == 0);
+    constexpr int k_steps = kI / 512;
+    constexpr int k_cb = FastLayout<2>::code_bytes(kI);
+    __shared__ float ybuf[k_topk][kRows + 1];
+
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int tile = static_cast<int>(blockIdx.x);
+    const uint64_t wpol = l2::policy<E>();
+
+    const int e = pdl_load_dep_i32(idx + warp);
+    const std::size_t row0 =
+        static_cast<std::size_t>(e) * kH + static_cast<std::size_t>(tile) * kRows;
+    const uint16_t* xrow = act + static_cast<std::size_t>(warp) * kI;
+
+    float acc[kRows];
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) acc[r] = 0.0f;
+
+    if constexpr (k_steps == 1) {
+        uint4 q[kRows];
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+            const uint8_t* wr = w + (row0 + r) * k_cb + static_cast<std::size_t>(lane) * 16;
+            q[r] = l2::ld_stream_256b<E>(wr, wpol);
+        }
+        pdl_wait();
+        const uint4 x0 = pdl_ldg_dep_u4(xrow + lane * 16);
+        const uint4 x1 = pdl_ldg_dep_u4(xrow + lane * 16 + 8);
+        const int sb = lane >> 3;
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+            const auto* sr =
+                reinterpret_cast<const float*>(FastLayout<2>::scale_row_ptr(ws, row0 + r, kI));
+            acc[r] = dot_fp8_u4_bf16(q[r], x0, x1) * load_ro_f32(sr + sb);
+        }
+    } else {
+        uint4 nxt[kRows];
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+            const uint8_t* wr = w + (row0 + r) * k_cb + static_cast<std::size_t>(lane) * 16;
+            nxt[r] = l2::ld_stream_256b<E>(wr, wpol);
+        }
+        pdl_wait();
+#pragma unroll 1
+        for (int s = 0; s < k_steps; ++s) {
+            uint4 cur[kRows];
+#pragma unroll
+            for (int r = 0; r < kRows; ++r) cur[r] = nxt[r];
+            if (s + 1 < k_steps) {
+                const std::size_t noff = static_cast<std::size_t>(s + 1) * 512 + lane * 16;
+#pragma unroll
+                for (int r = 0; r < kRows; ++r) {
+                    nxt[r] = l2::ld_stream_256b<E>(w + (row0 + r) * k_cb + noff, wpol);
+                }
+            }
+            const int xoff = s * 512 + lane * 16;
+            const uint4 x0 = pdl_ldg_dep_u4(xrow + xoff);
+            const uint4 x1 = pdl_ldg_dep_u4(xrow + xoff + 8);
+            const int sb = s * 4 + (lane >> 3);
+#pragma unroll
+            for (int r = 0; r < kRows; ++r) {
+                const auto* sr =
+                    reinterpret_cast<const float*>(FastLayout<2>::scale_row_ptr(ws, row0 + r, kI));
+                acc[r] = fmaf(dot_fp8_u4_bf16(cur[r], x0, x1), load_ro_f32(sr + sb), acc[r]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+        const float v = warp_reduce_sum(acc[r]);
+        if (lane == 0) ybuf[warp][r] = round_bf16(v);
+    }
+    finish_down_m1_ybuf<kRows, kRows + 1, kH>(tile, ybuf, wts, conv_w, conv_state, out, conv_hist);
+}
+
+template <int kH, int kI, int k_fmt, l2::Evict E, int kRows = 8>
+__global__ void __launch_bounds__(k_topk * 32, (kRows <= 2) ? 6 : 4)
 moe_down_m1_warp_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
                         const float* __restrict__ wts, const uint8_t* __restrict__ w,
                         const uint8_t* __restrict__ ws, const float* __restrict__ conv_w,
                         float* __restrict__ conv_state, float* __restrict__ out,
                         float* __restrict__ conv_hist) {
     static_assert(k_fmt == 1 || k_fmt == 2);
+    static_assert(kRows == 2 || kRows == 4 || kRows == 8);
     constexpr int k_k = kI;
     constexpr int k_r = kH;
-    constexpr int k_steps = kI / 128;
+    constexpr int k_lpr = 32 / kRows;
+    constexpr int k_lpr_shift = (kRows == 8) ? 2 : ((kRows == 4) ? 3 : 4);
+    constexpr int k_steps = kI / (k_lpr * 32);
+    static_assert(kI % (k_lpr * 32) == 0);
     constexpr int k_cb = FastLayout<k_fmt>::code_bytes(k_k);
 
-    __shared__ float ybuf[k_topk][9];
+    __shared__ float ybuf[k_topk][kRows + 1];
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int g = lane >> 2;
-    const int t = lane & 3;
+    const int g = lane >> k_lpr_shift;
+    const int t = lane & (k_lpr - 1);
     const int tile = blockIdx.x;
     const uint64_t wpol = l2::policy<E>();
 
     const int e = pdl_load_dep_i32(idx + warp);
     const std::size_t row =
-        static_cast<std::size_t>(e) * k_r + static_cast<std::size_t>(tile) * 8 + g;
+        static_cast<std::size_t>(e) * k_r + static_cast<std::size_t>(tile) * kRows + g;
     const uint8_t* wrow = w + row * k_cb;
     const uint8_t* srow = FastLayout<k_fmt>::scale_row_ptr(ws, row, k_k);
     const uint16_t* xrow = act + static_cast<std::size_t>(warp) * k_k;
 
-    FastChunk<k_fmt> nxt = load_fast_chunk<k_fmt, E>(wrow, srow, t, wpol);
-    pdl_wait();
-
     float acc = 0.0f;
-#pragma unroll 1
-    for (int step = 0; step < k_steps; ++step) {
-        const FastChunk<k_fmt> cur = nxt;
-        const int c = 4 * step + t;
-        if (step + 1 < k_steps) {
-            nxt = load_fast_chunk<k_fmt, E>(wrow, srow, c + 4, wpol);
-        }
+    if constexpr (k_steps == 1) {
+        const FastChunk<k_fmt> cur = load_fast_chunk<k_fmt, E>(wrow, srow, t, wpol);
+        pdl_wait();
         uint32_t xv[16];
-        load_x_chunk(xrow + 32 * c, xv);
-        acc += dot_fp8_chunk<k_fmt>(cur, xv);
+        load_x_chunk(xrow + 32 * t, xv);
+        acc = dot_fp8_chunk<k_fmt>(cur, xv);
+    } else {
+        FastChunk<k_fmt> nxt = load_fast_chunk<k_fmt, E>(wrow, srow, t, wpol);
+        pdl_wait();
+#pragma unroll 1
+        for (int step = 0; step < k_steps; ++step) {
+            const FastChunk<k_fmt> cur = nxt;
+            const int c = k_lpr * step + t;
+            if (step + 1 < k_steps) {
+                nxt = load_fast_chunk<k_fmt, E>(wrow, srow, c + k_lpr, wpol);
+            }
+            uint32_t xv[16];
+            load_x_chunk(xrow + 32 * c, xv);
+            acc += dot_fp8_chunk<k_fmt>(cur, xv);
+        }
     }
 
+    if constexpr (k_lpr >= 16) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 8);
+    if constexpr (k_lpr >= 8) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 4);
     acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 2);
     acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 1);
     if (t == 0) ybuf[warp][g] = round_bf16(acc);
-    finish_down_m1_ybuf<8, 9, kH>(tile, ybuf, wts, conv_w, conv_state, out, conv_hist);
+    finish_down_m1_ybuf<kRows, kRows + 1, kH>(tile, ybuf, wts, conv_w, conv_state, out, conv_hist);
 }
 
 template <l2::Evict E>
@@ -4466,6 +4661,17 @@ inline void launch_up_fast_impl(const uint16_t* x, int m, const int32_t* idx, co
                     }
                 }
             }
+            if constexpr (k_fmt == 2 && (kH % 512) == 0 && (kI % 4) == 0) {
+                if (m == 1) {
+                    CUDA_CHECK(pdl_launch(
+                        moe_up_m1_fp8_block_kernel<kH, kI, std::decay_t<decltype(split_c)>::value,
+                                                   k_softcap,
+                                                   std::decay_t<decltype(evict_c)>::value>,
+                        dim3((k_topk * kI) / 4), dim3(128), 0, stream, enable_pdl, x, idx, w, ws,
+                        out, delta_gu));
+                    return;
+                }
+            }
             dispatch_bool(m == 1, [&](auto m1_c) {
                 CUDA_CHECK(pdl_launch(
                     moe_up_compact_kernel<kH, kI, kExperts, k_fmt,
@@ -4508,8 +4714,27 @@ inline void launch_down_fast_impl(const uint16_t* act, int m, const int32_t* idx
                     dim3(kH / 2), dim3(128), 0, stream, enable_pdl, act, idx, wts, w, sc, conv_w,
                     conv_state, out, conv_hist));
             } else {
+                if constexpr (k_fmt == 2 && (kI % 512) == 0 && (kH % 4) == 0) {
+                    CUDA_CHECK(pdl_launch(
+                        moe_down_m1_fp8_block_kernel<kH, kI, std::decay_t<decltype(evict_c)>::value,
+                                                     4>,
+                        dim3(kH / 4), dim3(k_topk * 32), 0, stream, enable_pdl, act, idx, wts, w,
+                        sc, conv_w, conv_state, out, conv_hist));
+                    return;
+                }
+                if constexpr ((kI % 256) == 0) {
+                    if (policy.sms > 0 && (kH / 8) < 2 * policy.sms) {
+                        CUDA_CHECK(pdl_launch(
+                            moe_down_m1_warp_kernel<kH, kI, k_fmt,
+                                                    std::decay_t<decltype(evict_c)>::value, 4>,
+                            dim3(kH / 4), dim3(k_topk * 32), 0, stream, enable_pdl, act, idx, wts,
+                            w, sc, conv_w, conv_state, out, conv_hist));
+                        return;
+                    }
+                }
                 CUDA_CHECK(pdl_launch(
-                    moe_down_m1_warp_kernel<kH, kI, k_fmt, std::decay_t<decltype(evict_c)>::value>,
+                    moe_down_m1_warp_kernel<kH, kI, k_fmt, std::decay_t<decltype(evict_c)>::value,
+                                            8>,
                     dim3(kH / 8), dim3(k_topk * 32), 0, stream, enable_pdl, act, idx, wts, w, sc,
                     conv_w, conv_state, out, conv_hist));
             }

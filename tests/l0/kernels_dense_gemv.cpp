@@ -1693,8 +1693,10 @@ bool test_gemv_silu_q8(const GpuContext& ctx, Rng& rng, int m, int silu_rows, in
     DeviceArray<float> tail(static_cast<std::size_t>(m) * std::max(1, tail_rows));
     DeviceArray<uint16_t> up_got(static_cast<std::size_t>(m) * w_up.rows);
 
+    const bool is_native = fmt == weights::DenseFormat::bf16 ||
+                           fmt == weights::DenseFormat::fp8 || fmt == weights::DenseFormat::int8;
     SEPPIA_TEST_CHECK(dense::can_gemv_silu_q8(w.desc(), m, silu_rows, tail_rows));
-    if (x_q8_ready) {
+    if (x_q8_ready && !is_native) {
         dense::prepare_q8_1(dx.get(), m, k, dense::q8_1_needs_sum(fmt), ctx.stream.get(), 0);
     }
     dense::SiluQ8Spec spec{};
@@ -1707,8 +1709,10 @@ bool test_gemv_silu_q8(const GpuContext& ctx, Rng& rng, int m, int silu_rows, in
     dense::gemv_silu_q8(dx.get(), m, k, w.desc(), spec, x_q8_ready, lo_bf16.get(),
                         tail_rows > 0 ? tail.get() : nullptr, ctx.facts, ctx.paths,
                         ctx.stream.get());
-    dense::gemv_bf16_prepared(lo_bf16.get(), m, silu_rows, w_up.desc(), up_got.get(), ctx.facts,
-                              ctx.paths, ctx.stream.get(), 1);
+    if (!is_native) {
+        dense::gemv_bf16_prepared(lo_bf16.get(), m, silu_rows, w_up.desc(), up_got.get(), ctx.facts,
+                                  ctx.paths, ctx.stream.get(), 1);
+    }
     ctx.sync();
 
     DeviceArray<uint16_t> raw_bf16(static_cast<std::size_t>(m) * rows);
@@ -1738,21 +1742,22 @@ bool test_gemv_silu_q8(const GpuContext& ctx, Rng& rng, int m, int silu_rows, in
         }
     }
 
-    DeviceArray<uint16_t> dref_lo(to_bf16(ref_lo));
-    DeviceArray<uint16_t> up_ref(static_cast<std::size_t>(m) * w_up.rows);
-    dense::gemv_bf16(dref_lo.get(), m, silu_rows, w_up.desc(), up_ref.get(), ctx.facts, ctx.paths,
-                     ctx.stream.get());
-    ctx.sync();
-    const auto up_ref_h = bf16_download(up_ref);
-    std::vector<double> up_ref_d(up_ref_h.begin(), up_ref_h.end());
-
     bool ok = check_dp4a_parity("gemv_silu_q8 lo", got_lo, ref_lo_d);
     if (tail_rows > 0) {
         std::vector<float> got_t(got_tail.begin(),
                                  got_tail.begin() + static_cast<std::size_t>(m) * tail_rows);
         ok &= check_dp4a_parity("gemv_silu_q8 tail", got_t, ref_tail_d);
     }
-    ok &= check_dp4a_parity("gemv_silu_q8 chained q8_slot=1", got_up, up_ref_d);
+    if (!is_native) {
+        DeviceArray<uint16_t> dref_lo(to_bf16(ref_lo));
+        DeviceArray<uint16_t> up_ref(static_cast<std::size_t>(m) * w_up.rows);
+        dense::gemv_bf16(dref_lo.get(), m, silu_rows, w_up.desc(), up_ref.get(), ctx.facts,
+                         ctx.paths, ctx.stream.get());
+        ctx.sync();
+        const auto up_ref_h = bf16_download(up_ref);
+        std::vector<double> up_ref_d(up_ref_h.begin(), up_ref_h.end());
+        ok &= check_dp4a_parity("gemv_silu_q8 chained q8_slot=1", got_up, up_ref_d);
+    }
     return ok;
 }
 
@@ -1766,8 +1771,12 @@ bool test_gemv_swiglu_bf16_prepared(const GpuContext& ctx, Rng& rng, int m, int 
     DeviceArray<uint16_t> dx(to_bf16(x));
     DeviceArray<uint16_t> out(static_cast<std::size_t>(m) * rows);
 
+    const bool is_native = fmt == weights::DenseFormat::bf16 ||
+                           fmt == weights::DenseFormat::fp8 || fmt == weights::DenseFormat::int8;
     SEPPIA_TEST_CHECK(dense::supports_gemv_swiglu(wg.desc(), wu.desc(), m));
-    dense::prepare_q8_1(dx.get(), m, k, dense::q8_1_needs_sum(fmt), ctx.stream.get());
+    if (!is_native) {
+        dense::prepare_q8_1(dx.get(), m, k, dense::q8_1_needs_sum(fmt), ctx.stream.get());
+    }
     dense::gemv_swiglu_bf16_prepared(dx.get(), m, k, wg.desc(), wu.desc(), out.get(), ctx.facts,
                                      ctx.paths, ctx.stream.get());
     ctx.sync();
@@ -2610,6 +2619,25 @@ int main() {
                              weights::DenseFormat::fp8}) {
                 ok &= test_mix_pair_gates_fused(ctx, extra_rng, m, 2, 1, fmt);
                 ok &= test_mix_pair_gates_fused(ctx, extra_rng, m, 3, 3, fmt);
+            }
+        }
+
+        Rng r2a_rng(20261214);
+        for (auto fmt : {weights::DenseFormat::bf16, weights::DenseFormat::fp8,
+                         weights::DenseFormat::int8}) {
+            for (int m : {1, 4, 8}) {
+                ok &= test_gemv_bf16(ctx, r2a_rng, m, 2048, 4096, fmt);
+                ok &= test_gemv_bf16(ctx, r2a_rng, m, 512, 2048, fmt);
+                ok &= test_gemv_bf16(ctx, r2a_rng, m, 2048, 512, fmt);
+                ok &= test_gemv_bf16(ctx, r2a_rng, m, 64, 2048, fmt);
+                ok &= test_gemv_bf16(ctx, r2a_rng, m, 260, 8192, fmt);
+            }
+            for (int m : {1, 2}) {
+                ok &= test_gemv_swiglu_bf16_prepared(ctx, r2a_rng, m, 512, 2048, fmt, false);
+                ok &= test_gemv_silu_q8(ctx, r2a_rng, m, 256, 4, 8192, fmt, false, false);
+                ok &= test_gemv_silu_q8(ctx, r2a_rng, m, 256, 0, 8192, fmt, false, false);
+                ok &= test_gemv_gated_mix(ctx, r2a_rng, m, 4, 2048, 256, fmt, true, false, false);
+                ok &= test_gemv_gated_mix(ctx, r2a_rng, m, 4, 2048, 256, fmt, false, false, false);
             }
         }
 

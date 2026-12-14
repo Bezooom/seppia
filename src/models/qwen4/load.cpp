@@ -491,7 +491,6 @@ class Loader {
     std::size_t mixed_gate_up_bytes() const noexcept { return mixed_gate_up_bytes_; }
 
     int exl3_dense_count() const noexcept { return exl3_dense_count_; }
-    weights::DenseFormat target_dense() const noexcept { return target_dense_; }
     int exl3_transcoded_count() const noexcept { return exl3_transcoded_count_; }
     int exl3_stacked_hc_di() const noexcept { return exl3_stacked_hc_di_; }
     int exl3_stacked_qkv_z() const noexcept { return exl3_stacked_qkv_z_; }
@@ -2092,13 +2091,12 @@ HcWeights load_hc(Loader& ld, std::string_view gguf_prefix, std::string_view hf_
                 p + "input_mix_weight_down", p + "block_inject_weight.weight", hc_lowrank, hc_count,
                 hc_dim);
         } else if (with_inject && !force_fmt.has_value() &&
-                   ld.target_dense() == weights::DenseFormat::bf16 &&
                    ld.can_stack_float({{p + "input_mix_weight_down.weight", hc_lowrank},
                                        {p + "block_inject_weight.weight", hc_count}})) {
             hc.down_inject = ld.load_stacked_float(
                 {{p + "input_mix_weight_down.weight", hc_lowrank},
                  {p + "block_inject_weight.weight", hc_count}},
-                hc_dim, weights::DenseFormat::bf16);
+                hc_dim, force_fmt);
         } else {
             hc.down = ld.dense(p + "input_mix_weight_down.weight", hc_lowrank, hc_dim, force_fmt);
             if (with_inject) {
