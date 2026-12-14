@@ -1693,8 +1693,7 @@ bool test_gemv_silu_q8(const GpuContext& ctx, Rng& rng, int m, int silu_rows, in
     DeviceArray<float> tail(static_cast<std::size_t>(m) * std::max(1, tail_rows));
     DeviceArray<uint16_t> up_got(static_cast<std::size_t>(m) * w_up.rows);
 
-    const bool is_native = fmt == weights::DenseFormat::bf16 ||
-                           fmt == weights::DenseFormat::fp8 || fmt == weights::DenseFormat::int8;
+    const bool is_native = dense::is_native_format(fmt);
     SEPPIA_TEST_CHECK(dense::can_gemv_silu_q8(w.desc(), m, silu_rows, tail_rows));
     if (x_q8_ready && !is_native) {
         dense::prepare_q8_1(dx.get(), m, k, dense::q8_1_needs_sum(fmt), ctx.stream.get(), 0);
@@ -1771,8 +1770,7 @@ bool test_gemv_swiglu_bf16_prepared(const GpuContext& ctx, Rng& rng, int m, int 
     DeviceArray<uint16_t> dx(to_bf16(x));
     DeviceArray<uint16_t> out(static_cast<std::size_t>(m) * rows);
 
-    const bool is_native = fmt == weights::DenseFormat::bf16 ||
-                           fmt == weights::DenseFormat::fp8 || fmt == weights::DenseFormat::int8;
+    const bool is_native = dense::is_native_format(fmt);
     SEPPIA_TEST_CHECK(dense::supports_gemv_swiglu(wg.desc(), wu.desc(), m));
     if (!is_native) {
         dense::prepare_q8_1(dx.get(), m, k, dense::q8_1_needs_sum(fmt), ctx.stream.get());
@@ -2634,8 +2632,10 @@ int main() {
             }
             for (int m : {1, 2}) {
                 ok &= test_gemv_swiglu_bf16_prepared(ctx, r2a_rng, m, 512, 2048, fmt, false);
+                ok &= test_gemv_swiglu_bf16_prepared(ctx, r2a_rng, m, 128, 4096, fmt, false);
                 ok &= test_gemv_silu_q8(ctx, r2a_rng, m, 256, 4, 8192, fmt, false, false);
                 ok &= test_gemv_silu_q8(ctx, r2a_rng, m, 256, 0, 8192, fmt, false, false);
+                ok &= test_gemv_silu_q8(ctx, r2a_rng, m, 256, 4, 512, fmt, false, false);
                 ok &= test_gemv_gated_mix(ctx, r2a_rng, m, 4, 2048, 256, fmt, true, false, false);
                 ok &= test_gemv_gated_mix(ctx, r2a_rng, m, 4, 2048, 256, fmt, false, false, false);
             }

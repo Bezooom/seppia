@@ -1489,53 +1489,17 @@ __device__ __forceinline__ float dot_fp8_chunk(const FastChunk<k_fmt>& ch,
     float acc = 0.0f;
 #pragma unroll
     for (int w = 0; w < 8; ++w) {
-#if SEPPIA_HAS_BLACKWELL_FP8_BF16_CVT
-        const uint32_t lo = fp8x::e4m3x2_to_bf16x2(words[w] & 0xFFFFu);
-        const uint32_t hi = fp8x::e4m3x2_to_bf16x2(words[w] >> 16);
-        acc = fmaf(__uint_as_float(lo << 16), __uint_as_float(xv[2 * w + 0] << 16), acc);
-        acc = fmaf(__uint_as_float(lo & 0xFFFF0000u), __uint_as_float(xv[2 * w + 0] & 0xFFFF0000u),
-                   acc);
-        acc = fmaf(__uint_as_float(hi << 16), __uint_as_float(xv[2 * w + 1] << 16), acc);
-        acc = fmaf(__uint_as_float(hi & 0xFFFF0000u), __uint_as_float(xv[2 * w + 1] & 0xFFFF0000u),
-                   acc);
-#else
-        const float2 lo = fp8x::e4m3x2_to_f32x2(static_cast<uint16_t>(words[w] & 0xFFFFu));
-        const float2 hi = fp8x::e4m3x2_to_f32x2(static_cast<uint16_t>(words[w] >> 16));
-        acc = fmaf(lo.x, __uint_as_float(xv[2 * w + 0] << 16), acc);
-        acc = fmaf(lo.y, __uint_as_float(xv[2 * w + 0] & 0xFFFF0000u), acc);
-        acc = fmaf(hi.x, __uint_as_float(xv[2 * w + 1] << 16), acc);
-        acc = fmaf(hi.y, __uint_as_float(xv[2 * w + 1] & 0xFFFF0000u), acc);
-#endif
+        acc = fp8x::dot_e4m3x4_bf16(words[w], xv[2 * w + 0], xv[2 * w + 1], acc);
     }
     const float sc = (k_fmt == 1) ? e8m0_to_f32(ch.s) : ch.s;
     return acc * sc;
 }
 
 __device__ __forceinline__ float dot_fp8_u4_bf16(uint4 wq, uint4 x0, uint4 x1) {
-    const uint32_t wv[4] = {wq.x, wq.y, wq.z, wq.w};
-    const uint32_t xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
-    float acc = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-#if SEPPIA_HAS_BLACKWELL_FP8_BF16_CVT
-        const uint32_t lo = fp8x::e4m3x2_to_bf16x2(wv[i] & 0xFFFFu);
-        const uint32_t hi = fp8x::e4m3x2_to_bf16x2(wv[i] >> 16);
-        acc = fmaf(__uint_as_float(lo << 16), __uint_as_float(xv[2 * i + 0] << 16), acc);
-        acc = fmaf(__uint_as_float(lo & 0xFFFF0000u), __uint_as_float(xv[2 * i + 0] & 0xFFFF0000u),
-                   acc);
-        acc = fmaf(__uint_as_float(hi << 16), __uint_as_float(xv[2 * i + 1] << 16), acc);
-        acc = fmaf(__uint_as_float(hi & 0xFFFF0000u), __uint_as_float(xv[2 * i + 1] & 0xFFFF0000u),
-                   acc);
-#else
-        const float2 lo = fp8x::e4m3x2_to_f32x2(static_cast<uint16_t>(wv[i] & 0xFFFFu));
-        const float2 hi = fp8x::e4m3x2_to_f32x2(static_cast<uint16_t>(wv[i] >> 16));
-        acc = fmaf(lo.x, __uint_as_float(xv[2 * i + 0] << 16), acc);
-        acc = fmaf(lo.y, __uint_as_float(xv[2 * i + 0] & 0xFFFF0000u), acc);
-        acc = fmaf(hi.x, __uint_as_float(xv[2 * i + 1] << 16), acc);
-        acc = fmaf(hi.y, __uint_as_float(xv[2 * i + 1] & 0xFFFF0000u), acc);
-#endif
-    }
-    return acc;
+    float acc = fp8x::dot_e4m3x4_bf16(wq.x, x0.x, x0.y, 0.0f);
+    acc = fp8x::dot_e4m3x4_bf16(wq.y, x0.z, x0.w, acc);
+    acc = fp8x::dot_e4m3x4_bf16(wq.z, x1.x, x1.y, acc);
+    return fp8x::dot_e4m3x4_bf16(wq.w, x1.z, x1.w, acc);
 }
 
 template <bool k_softcap>
@@ -2248,31 +2212,30 @@ moe_down_m1_fp8_block_kernel(const uint16_t* __restrict__ act, const int32_t* __
 #pragma unroll
     for (int r = 0; r < kRows; ++r) acc[r] = 0.0f;
 
-    if constexpr (k_steps == 1) {
-        uint4 q[kRows];
+    uint4 nxt[kRows];
 #pragma unroll
-        for (int r = 0; r < kRows; ++r) {
-            const uint8_t* wr = w + (row0 + r) * k_cb + static_cast<std::size_t>(lane) * 16;
-            q[r] = l2::ld_stream_256b<E>(wr, wpol);
-        }
-        pdl_wait();
-        const uint4 x0 = pdl_ldg_dep_u4(xrow + lane * 16);
-        const uint4 x1 = pdl_ldg_dep_u4(xrow + lane * 16 + 8);
-        const int sb = lane >> 3;
+    for (int r = 0; r < kRows; ++r) {
+        nxt[r] = l2::ld_stream_256b<E>(w + (row0 + r) * k_cb + static_cast<std::size_t>(lane) * 16,
+                                       wpol);
+    }
+    pdl_wait();
+
+    auto accum_step = [&](const uint4 (&cur)[kRows], int s) {
+        const int xoff = s * 512 + lane * 16;
+        const uint4 x0 = pdl_ldg_dep_u4(xrow + xoff);
+        const uint4 x1 = pdl_ldg_dep_u4(xrow + xoff + 8);
+        const int sb = s * 4 + (lane >> 3);
 #pragma unroll
         for (int r = 0; r < kRows; ++r) {
             const auto* sr =
                 reinterpret_cast<const float*>(FastLayout<2>::scale_row_ptr(ws, row0 + r, kI));
-            acc[r] = dot_fp8_u4_bf16(q[r], x0, x1) * load_ro_f32(sr + sb);
+            acc[r] = fmaf(dot_fp8_u4_bf16(cur[r], x0, x1), load_ro_f32(sr + sb), acc[r]);
         }
+    };
+
+    if constexpr (k_steps == 1) {
+        accum_step(nxt, 0);
     } else {
-        uint4 nxt[kRows];
-#pragma unroll
-        for (int r = 0; r < kRows; ++r) {
-            const uint8_t* wr = w + (row0 + r) * k_cb + static_cast<std::size_t>(lane) * 16;
-            nxt[r] = l2::ld_stream_256b<E>(wr, wpol);
-        }
-        pdl_wait();
 #pragma unroll 1
         for (int s = 0; s < k_steps; ++s) {
             uint4 cur[kRows];
@@ -2285,16 +2248,7 @@ moe_down_m1_fp8_block_kernel(const uint16_t* __restrict__ act, const int32_t* __
                     nxt[r] = l2::ld_stream_256b<E>(w + (row0 + r) * k_cb + noff, wpol);
                 }
             }
-            const int xoff = s * 512 + lane * 16;
-            const uint4 x0 = pdl_ldg_dep_u4(xrow + xoff);
-            const uint4 x1 = pdl_ldg_dep_u4(xrow + xoff + 8);
-            const int sb = s * 4 + (lane >> 3);
-#pragma unroll
-            for (int r = 0; r < kRows; ++r) {
-                const auto* sr =
-                    reinterpret_cast<const float*>(FastLayout<2>::scale_row_ptr(ws, row0 + r, kI));
-                acc[r] = fmaf(dot_fp8_u4_bf16(cur[r], x0, x1), load_ro_f32(sr + sb), acc[r]);
-            }
+            accum_step(cur, s);
         }
     }
 
@@ -2339,16 +2293,18 @@ moe_down_m1_warp_kernel(const uint16_t* __restrict__ act, const int32_t* __restr
     const uint8_t* srow = FastLayout<k_fmt>::scale_row_ptr(ws, row, k_k);
     const uint16_t* xrow = act + static_cast<std::size_t>(warp) * k_k;
 
+    FastChunk<k_fmt> nxt = load_fast_chunk<k_fmt, E>(wrow, srow, t, wpol);
+    pdl_wait();
+
     float acc = 0.0f;
-    if constexpr (k_steps == 1) {
-        const FastChunk<k_fmt> cur = load_fast_chunk<k_fmt, E>(wrow, srow, t, wpol);
-        pdl_wait();
+    auto accum_chunk = [&](const FastChunk<k_fmt>& cur, int c) {
         uint32_t xv[16];
-        load_x_chunk(xrow + 32 * t, xv);
-        acc = dot_fp8_chunk<k_fmt>(cur, xv);
+        load_x_chunk(xrow + 32 * c, xv);
+        acc += dot_fp8_chunk<k_fmt>(cur, xv);
+    };
+    if constexpr (k_steps == 1) {
+        accum_chunk(nxt, t);
     } else {
-        FastChunk<k_fmt> nxt = load_fast_chunk<k_fmt, E>(wrow, srow, t, wpol);
-        pdl_wait();
 #pragma unroll 1
         for (int step = 0; step < k_steps; ++step) {
             const FastChunk<k_fmt> cur = nxt;
@@ -2356,16 +2312,14 @@ moe_down_m1_warp_kernel(const uint16_t* __restrict__ act, const int32_t* __restr
             if (step + 1 < k_steps) {
                 nxt = load_fast_chunk<k_fmt, E>(wrow, srow, c + k_lpr, wpol);
             }
-            uint32_t xv[16];
-            load_x_chunk(xrow + 32 * c, xv);
-            acc += dot_fp8_chunk<k_fmt>(cur, xv);
+            accum_chunk(cur, c);
         }
     }
 
-    if constexpr (k_lpr >= 16) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 8);
-    if constexpr (k_lpr >= 8) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 4);
-    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 2);
-    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 1);
+#pragma unroll
+    for (int off = k_lpr / 2; off > 0; off >>= 1) {
+        acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+    }
     if (t == 0) ybuf[warp][g] = round_bf16(acc);
     finish_down_m1_ybuf<kRows, kRows + 1, kH>(tile, ybuf, wts, conv_w, conv_state, out, conv_hist);
 }

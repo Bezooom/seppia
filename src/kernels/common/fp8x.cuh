@@ -83,6 +83,27 @@ __device__ __forceinline__ uint32_t f32x4_to_e4m3x4(float a, float b, float c, f
            (static_cast<uint32_t>(f32x2_to_e4m3x2(c, d)) << 16);
 }
 
+__device__ __forceinline__ float dot_e4m3x4_bf16(uint32_t w, uint32_t xlo, uint32_t xhi,
+                                                 float acc) {
+#if SEPPIA_HAS_BLACKWELL_FP8_BF16_CVT
+    const uint32_t lo = e4m3x2_to_bf16x2(w & 0xFFFFu);
+    acc = fmaf(__uint_as_float(lo << 16), __uint_as_float(xlo << 16), acc);
+    acc = fmaf(__uint_as_float(lo & 0xFFFF0000u), __uint_as_float(xlo & 0xFFFF0000u), acc);
+    const uint32_t hi = e4m3x2_to_bf16x2(w >> 16);
+    acc = fmaf(__uint_as_float(hi << 16), __uint_as_float(xhi << 16), acc);
+    acc = fmaf(__uint_as_float(hi & 0xFFFF0000u), __uint_as_float(xhi & 0xFFFF0000u), acc);
+    return acc;
+#else
+    const float2 lo = e4m3x2_to_f32x2(static_cast<uint16_t>(w & 0xFFFFu));
+    acc = fmaf(lo.x, __uint_as_float(xlo << 16), acc);
+    acc = fmaf(lo.y, __uint_as_float(xlo & 0xFFFF0000u), acc);
+    const float2 hi = e4m3x2_to_f32x2(static_cast<uint16_t>(w >> 16));
+    acc = fmaf(hi.x, __uint_as_float(xhi << 16), acc);
+    acc = fmaf(hi.y, __uint_as_float(xhi & 0xFFFF0000u), acc);
+    return acc;
+#endif
+}
+
 __device__ __forceinline__ float e4m3_round(float x) {
     return __half2float(__half(
         __nv_cvt_fp8_to_halfraw(__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3), __NV_E4M3)));

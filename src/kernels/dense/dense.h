@@ -74,6 +74,11 @@ struct Q8Scratch {
     float* ds = nullptr;
 };
 
+constexpr bool is_native_format(weights::DenseFormat fmt) noexcept {
+    return fmt == weights::DenseFormat::bf16 || fmt == weights::DenseFormat::fp8 ||
+           fmt == weights::DenseFormat::int8;
+}
+
 constexpr bool q8_1_needs_sum(weights::DenseFormat fmt) noexcept {
     return fmt == weights::DenseFormat::q4_k || fmt == weights::DenseFormat::q5_k;
 }
