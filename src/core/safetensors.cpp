@@ -6,6 +6,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -16,23 +17,38 @@ namespace {
 
 constexpr uint64_t k_max_header_bytes = uint64_t{100} << 20;
 
+struct DtypeEntry {
+    std::string_view name;
+    std::size_t elem_bytes;
+    std::optional<weights::Storage> storage;
+};
+
+constexpr auto k_dtype_table = std::to_array<DtypeEntry>({
+    {"BOOL", 1, std::nullopt},
+    {"U8", 1, weights::Storage::u8},
+    {"I8", 1, weights::Storage::i8},
+    {"F8_E4M3", 1, weights::Storage::fp8_e4m3},
+    {"F8_E5M2", 1, weights::Storage::fp8_e5m2},
+    {"F8_E8M0", 1, weights::Storage::fp8_e8m0},
+    {"U16", 2, std::nullopt},
+    {"I16", 2, weights::Storage::i16},
+    {"F16", 2, weights::Storage::f16},
+    {"BF16", 2, weights::Storage::bf16},
+    {"U32", 4, std::nullopt},
+    {"I32", 4, weights::Storage::i32},
+    {"F32", 4, weights::Storage::f32},
+    {"U64", 8, std::nullopt},
+    {"I64", 8, weights::Storage::i64},
+    {"F64", 8, std::nullopt},
+});
+
 [[noreturn]] void fail(const std::filesystem::path& path, std::string_view what) {
     throw std::runtime_error("safetensors " + os::path_utf8(path) + ": " + std::string(what));
 }
 
-std::optional<std::size_t> dtype_elem_bytes(std::string_view dtype) noexcept {
-    if (dtype == "BOOL" || dtype == "U8" || dtype == "I8" || dtype == "F8_E4M3" ||
-        dtype == "F8_E5M2" || dtype == "F8_E8M0") {
-        return std::size_t{1};
-    }
-    if (dtype == "I16" || dtype == "U16" || dtype == "F16" || dtype == "BF16") {
-        return std::size_t{2};
-    }
-    if (dtype == "I32" || dtype == "U32" || dtype == "F32") {
-        return std::size_t{4};
-    }
-    if (dtype == "I64" || dtype == "U64" || dtype == "F64") {
-        return std::size_t{8};
+constexpr std::optional<std::size_t> dtype_elem_bytes(std::string_view dtype) noexcept {
+    for (const DtypeEntry& entry : k_dtype_table) {
+        if (entry.name == dtype) return entry.elem_bytes;
     }
     return std::nullopt;
 }
@@ -57,32 +73,17 @@ std::vector<float> decode_tensor_f32(const TensorInfo& t) {
 }  // namespace
 
 std::optional<weights::Storage> parse_dtype(std::string_view dtype_name) noexcept {
-    if (dtype_name == "F32") return weights::Storage::f32;
-    if (dtype_name == "F16") return weights::Storage::f16;
-    if (dtype_name == "BF16") return weights::Storage::bf16;
-    if (dtype_name == "F8_E4M3") return weights::Storage::fp8_e4m3;
-    if (dtype_name == "U8") return weights::Storage::u8;
-    if (dtype_name == "I8") return weights::Storage::i8;
-    if (dtype_name == "I16") return weights::Storage::i16;
-    if (dtype_name == "I32") return weights::Storage::i32;
-    if (dtype_name == "I64") return weights::Storage::i64;
+    for (const DtypeEntry& entry : k_dtype_table) {
+        if (entry.name == dtype_name) return entry.storage;
+    }
     return std::nullopt;
 }
 
 std::string_view dtype_name_of(weights::Storage storage) {
-    switch (storage) {
-        case weights::Storage::f32:      return "F32";
-        case weights::Storage::f16:      return "F16";
-        case weights::Storage::bf16:     return "BF16";
-        case weights::Storage::fp8_e4m3: return "F8_E4M3";
-        case weights::Storage::u8:       return "U8";
-        case weights::Storage::i8:       return "I8";
-        case weights::Storage::i16:      return "I16";
-        case weights::Storage::i32:      return "I32";
-        case weights::Storage::i64:      return "I64";
-        default:
-            throw std::invalid_argument("safetensors: storage type has no safetensors dtype");
+    for (const DtypeEntry& entry : k_dtype_table) {
+        if (entry.storage && *entry.storage == storage) return entry.name;
     }
+    throw std::invalid_argument("safetensors: storage type has no safetensors dtype");
 }
 
 std::size_t TensorInfo::numel() const {

@@ -127,6 +127,83 @@ int main() {
         SEPPIA_TEST_CHECK(!parse_exl3_dense("q8_hc6").has_value());
         SEPPIA_TEST_EQ(name_of(Exl3DenseMode::native), std::string_view("native"));
         SEPPIA_TEST_EQ(name_of(Exl3DenseMode::q8_0), std::string_view("q8_0"));
+
+        static_assert(storage_bytes(Storage::fp8_e5m2, 16, 4) == 64);
+        static_assert(storage_bytes(Storage::fp8_e8m0, 16, 4) == 64);
+        static_assert(is_e8m0_scale_storage(Storage::fp8_e8m0));
+        static_assert(is_e8m0_scale_storage(Storage::u8));
+        static_assert(!is_e8m0_scale_storage(Storage::fp8_e4m3));
+
+        static_assert(dense_spec(DenseFormat::q5_0).needs_q8_sum == false);
+        static_assert(dense_spec(DenseFormat::q2_k).needs_q8_sum == false);
+        static_assert(dense_spec(DenseFormat::q4_k).needs_q8_sum == true);
+        static_assert(dense_spec(DenseFormat::mxfp8).qk == 32);
+        static_assert(dense_spec(DenseFormat::mxfp8).needs_scales == true);
+        static_assert(dense_spec(DenseFormat::mxfp8_block32).group_rows == 32);
+        static_assert(dense_spec(DenseFormat::mxfp8_block32).allows_tail_cols == true);
+        static_assert(dense_spec(DenseFormat::nvfp4).qk == 16);
+        static_assert(dense_spec(DenseFormat::fp8_block).group_rows == 128);
+        static_assert(dense_spec(DenseFormat::fp8_block).allows_tail_cols == true);
+        static_assert(expert_spec(ExpertFormat::fp8_block).group_rows == 128);
+
+        for (const auto& [name, fmt] : k_dense_names) {
+            SEPPIA_TEST_CHECK(parse_dense(name) == fmt);
+            SEPPIA_TEST_EQ(name_of(fmt), name);
+        }
+        for (const auto& [name, fmt] : k_expert_names) {
+            SEPPIA_TEST_CHECK(parse_expert(name) == fmt);
+            SEPPIA_TEST_EQ(name_of(fmt), name);
+        }
+
+        const uint8_t dummy_buf[64]{};
+        const float dummy_sc = 1.0f;
+        Dense ok_mxfp8{};
+        ok_mxfp8.data = dummy_buf;
+        ok_mxfp8.scales = dummy_buf;
+        ok_mxfp8.rows = 32;
+        ok_mxfp8.cols = 64;
+        ok_mxfp8.format = DenseFormat::mxfp8;
+        validate_dense(ok_mxfp8, 64);
+
+        Dense bad_scale = ok_mxfp8;
+        bad_scale.scales = nullptr;
+        SEPPIA_TEST_THROWS(validate_dense(bad_scale), std::runtime_error);
+
+        Dense bad_gs = ok_mxfp8;
+        bad_gs.global_scale = 2.0f;
+        SEPPIA_TEST_THROWS(validate_dense(bad_gs), std::runtime_error);
+
+        Dense ok_nvfp4 = ok_mxfp8;
+        ok_nvfp4.format = DenseFormat::nvfp4;
+        ok_nvfp4.global_scale = 0.5f;
+        validate_dense(ok_nvfp4);
+        ok_nvfp4.global_scale = std::numeric_limits<float>::quiet_NaN();
+        SEPPIA_TEST_THROWS(validate_dense(ok_nvfp4), std::runtime_error);
+        ok_nvfp4.global_scale = -1.0f;
+        SEPPIA_TEST_THROWS(validate_dense(ok_nvfp4), std::runtime_error);
+
+        Dense ok_blk32 = ok_mxfp8;
+        ok_blk32.format = DenseFormat::mxfp8_block32;
+        ok_blk32.rows = 33;
+        ok_blk32.cols = 48;
+        validate_dense(ok_blk32);
+
+        Expert ok_ex{};
+        ok_ex.w13 = dummy_buf;
+        ok_ex.w13_scale = &dummy_sc;
+        ok_ex.w2 = dummy_buf;
+        ok_ex.w2_scale = &dummy_sc;
+        ok_ex.w13_format = ExpertFormat::fp8_block;
+        ok_ex.w2_format = ExpertFormat::fp8_block;
+        ok_ex.gate_up = GateUpLayout::split;
+        validate_expert(ok_ex, 256, 256, 8, 2);
+
+        Expert bad_ex = ok_ex;
+        bad_ex.gate_up = GateUpLayout::interleaved;
+        SEPPIA_TEST_THROWS(validate_expert(bad_ex, 256, 256, 8, 2), std::runtime_error);
+        bad_ex = ok_ex;
+        bad_ex.w13_scale = nullptr;
+        SEPPIA_TEST_THROWS(validate_expert(bad_ex, 256, 256, 8, 2), std::runtime_error);
     }
 
     {

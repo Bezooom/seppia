@@ -127,16 +127,25 @@ void test_tensor_views_and_slices() {
 void test_coded_tensor() {
     alignas(16) std::byte codes[64]{};
     alignas(16) std::byte scales[16]{};
+    alignas(16) std::byte zeros[16]{};
     const std::int32_t row_map[2]{0, 1};
+    const std::int32_t strip_map[2]{2, 3};
     const weights::Dense dense{
           .data = codes,
           .scales = scales,
-          .zeros = nullptr,
+          .zeros = zeros,
           .row_map = row_map,
-          .rows = 2,
-          .cols = 32,
+          .rows = 128,
+          .cols = 128,
           .group_elems = 32,
-          .format = weights::DenseFormat::int4,
+          .format = weights::DenseFormat::nvfp4,
+          .exl3_bits = 4,
+          .exl3_codebook = 1,
+          .exl3_flags = weights::k_exl3_flag_strips,
+          .layout = weights::DenseLayout::s8tc_16x32,
+          .strip_map = strip_map,
+          .map_strips = 2,
+          .global_scale = 0.25f,
     };
     const nn::CodedTensor coded = nn::CodedTensor::from(dense);
     SEPPIA_TEST_CHECK(!coded.empty());
@@ -150,6 +159,13 @@ void test_coded_tensor() {
     SEPPIA_TEST_EQ(roundtrip.cols, dense.cols);
     SEPPIA_TEST_EQ(roundtrip.group_elems, dense.group_elems);
     SEPPIA_TEST_EQ(roundtrip.format, dense.format);
+    SEPPIA_TEST_EQ(roundtrip.exl3_bits, dense.exl3_bits);
+    SEPPIA_TEST_EQ(roundtrip.exl3_codebook, dense.exl3_codebook);
+    SEPPIA_TEST_EQ(roundtrip.exl3_flags, dense.exl3_flags);
+    SEPPIA_TEST_EQ(roundtrip.layout, dense.layout);
+    SEPPIA_TEST_CHECK(roundtrip.strip_map == dense.strip_map);
+    SEPPIA_TEST_EQ(roundtrip.map_strips, dense.map_strips);
+    SEPPIA_TEST_EQ(roundtrip.global_scale, dense.global_scale);
 }
 
 void test_ctx_measure_and_scope_peak() {

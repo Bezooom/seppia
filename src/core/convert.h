@@ -11,7 +11,58 @@
 #include <string_view>
 #include <vector>
 
+#ifdef __CUDACC__
+#define SEPPIA_CONVERT_HD __host__ __device__ __forceinline__
+#else
+#define SEPPIA_CONVERT_HD inline
+#endif
+
 namespace seppia {
+
+SEPPIA_CONVERT_HD float ue8m0_to_f32(uint8_t bits) noexcept {
+    const uint32_t u = (bits == 0xFFu) ? 0x7FC00000u
+                     : (bits == 0x00u) ? 0x00400000u
+                                       : (static_cast<uint32_t>(bits) << 23);
+#ifdef __CUDA_ARCH__
+    return __uint_as_float(u);
+#else
+    return std::bit_cast<float>(u);
+#endif
+}
+
+SEPPIA_CONVERT_HD float ue8m0_to_f32_half(uint8_t bits) noexcept {
+    const uint32_t u = (bits == 0xFFu) ? 0x7FC00000u
+                     : (bits < 2u)     ? (0x00200000u << bits)
+                                       : (static_cast<uint32_t>(bits - 1u) << 23);
+#ifdef __CUDA_ARCH__
+    return __uint_as_float(u);
+#else
+    return std::bit_cast<float>(u);
+#endif
+}
+
+inline float fp8_e5m2_to_f32(uint8_t bits) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(bits & 0x80u) << 24;
+    const uint32_t exp = (bits >> 2) & 0x1Fu;
+    const uint32_t mant = bits & 0x03u;
+
+    if (exp == 0) {
+        if (mant == 0) return std::bit_cast<float>(sign);
+        uint32_t m = mant;
+        uint32_t e = 127 - 14;
+        while ((m & 0x04u) == 0) {
+            m <<= 1;
+            --e;
+        }
+        m &= 0x03u;
+        return std::bit_cast<float>(sign | (e << 23) | (m << 21));
+    }
+    if (exp == 31) {
+        const uint32_t nan_payload = mant ? (0x00400000u | (mant << 21)) : 0u;
+        return std::bit_cast<float>(sign | 0x7F800000u | nan_payload);
+    }
+    return std::bit_cast<float>(sign | ((exp + (127 - 15)) << 23) | (mant << 21));
+}
 
 inline float bf16_to_f32(uint16_t bits) noexcept {
     return std::bit_cast<float>(static_cast<uint32_t>(bits) << 16);
@@ -167,6 +218,20 @@ inline std::vector<float> decode_scalar_f32(weights::Storage storage, const std:
                 out[i] = fp8_e4m3_to_f32(static_cast<uint8_t>(data[i]));
             }
             return out;
+        case weights::Storage::fp8_e5m2:
+            if (!allow_fp8) break;
+            if (bytes != numel) throw std::runtime_error(std::string(context) + ": fp8_e5m2 byte mismatch");
+            for (std::size_t i = 0; i < numel; ++i) {
+                out[i] = fp8_e5m2_to_f32(static_cast<uint8_t>(data[i]));
+            }
+            return out;
+        case weights::Storage::fp8_e8m0:
+            if (!allow_fp8) break;
+            if (bytes != numel) throw std::runtime_error(std::string(context) + ": fp8_e8m0 byte mismatch");
+            for (std::size_t i = 0; i < numel; ++i) {
+                out[i] = ue8m0_to_f32(static_cast<uint8_t>(data[i]));
+            }
+            return out;
         default:
             break;
     }
@@ -174,3 +239,5 @@ inline std::vector<float> decode_scalar_f32(weights::Storage storage, const std:
 }
 
 }  // namespace seppia
+
+#undef SEPPIA_CONVERT_HD

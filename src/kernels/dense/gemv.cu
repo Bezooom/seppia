@@ -219,42 +219,7 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
 namespace detail {
 
 void validate_weight(const weights::Dense& w, int expected_k, bool allow_row_map) {
-    SEPPIA_CHECK(w.data != nullptr && w.rows > 0 && w.cols > 0, "dense: empty weight matrix");
-    SEPPIA_CHECK(expected_k <= 0 || w.cols == expected_k, "dense: unexpected weight cols");
-    SEPPIA_CHECK(allow_row_map || w.row_map == nullptr, "dense: row_map not supported for this op");
-    switch (w.format) {
-        case weights::DenseFormat::bf16:
-            SEPPIA_CHECK(w.scales == nullptr && (w.cols % 8 == 0), "dense bf16: bad layout");
-            break;
-        case weights::DenseFormat::fp8:
-        case weights::DenseFormat::int8:
-            SEPPIA_CHECK(w.scales != nullptr && (w.cols % 16 == 0), "dense fp8/int8: bad layout");
-            break;
-        case weights::DenseFormat::int4:
-            SEPPIA_CHECK(w.group_elems == 128 && w.scales != nullptr && (w.cols % 128 == 0),
-                         "dense int4: requires group_elems == 128 and cols % 128 == 0");
-            break;
-        case weights::DenseFormat::q4_0:
-        case weights::DenseFormat::q5_0:
-        case weights::DenseFormat::q8_0:
-        case weights::DenseFormat::iq4_nl:
-        case weights::DenseFormat::mxfp4:
-            SEPPIA_CHECK((w.cols % 32) == 0, "dense 32-block quant: cols % 32 != 0");
-            break;
-        case weights::DenseFormat::q2_k:
-        case weights::DenseFormat::q3_k:
-        case weights::DenseFormat::q4_k:
-        case weights::DenseFormat::q5_k:
-        case weights::DenseFormat::q6_k:
-        case weights::DenseFormat::iq4_xs:
-            SEPPIA_CHECK((w.cols % 256) == 0, "dense 256-block quant: cols % 256 != 0");
-            break;
-        case weights::DenseFormat::exl3:
-            SEPPIA_CHECK(w.scales != nullptr && w.zeros != nullptr && w.group_elems == 128 &&
-                             (w.rows % 128) == 0 && (w.cols % 128) == 0 && w.row_map == nullptr,
-                         "dense exl3: requires suh/svh, 128-aligned shape, and no row_map");
-            break;
-    }
+    weights::validate_dense(w, expected_k, allow_row_map);
 }
 
 void launch_native_mma_silu(const weights::Dense& w, const void* x_bf16, int m,
