@@ -2406,6 +2406,24 @@ int main() {
             }
             ok &= test_qwen4_cached_kquant(ctx, kq_rng, q5_13, q6_2, G::split);
             ok &= test_qwen4_cached_kquant(ctx, kq_rng, q6_13, q5_2, G::interleaved);
+            {
+                Rng q23_rng(20261231);
+                const ExpertMatrix q2_13 = make_expert_matrix(q23_rng, 2 * k_q4.inter, k_q4.hidden, F::q2_k, 0.03),
+                                   q2_2 = make_expert_matrix(q23_rng, k_q4.hidden, k_q4.inter, F::q2_k, 0.03),
+                                   q3_13 = make_expert_matrix(q23_rng, 2 * k_q4.inter, k_q4.hidden, F::q3_k, 0.03),
+                                   q3_2 = make_expert_matrix(q23_rng, k_q4.hidden, k_q4.inter, F::q3_k, 0.03);
+                for (int m : {1, 4}) {
+                    ok &= test_qwen4_decode_up_down(ctx, q23_rng, q2_13, q3_2, G::split, m);
+                    ok &= test_qwen4_decode_up_down(ctx, q23_rng, q3_13, q2_2, G::interleaved, m);
+                    ok &= test_qwen4_decode_up_down(ctx, q23_rng, q4_iq13, q2_2, G::split, m);
+                    ok &= test_qwen4_decode_up_down(ctx, q23_rng, q3_13, q4_q42, G::split, m);
+                }
+                for (int t : {32}) {
+                    ok &= test_arbitrary_prefill(ctx, q23_rng, k_q4, q2_13, q3_2, G::split, t);
+                    ok &= test_arbitrary_prefill(ctx, q23_rng, k_q4, q3_13, q2_2, G::interleaved, t);
+                    ok &= test_arbitrary_prefill(ctx, q23_rng, k_q4, q4_iq13, q2_2, G::split, t);
+                }
+            }
             Rng fp8_rng(20261214), nv4_rng(20261216), s8tc_rng(20261215);
             ok &= test_fp8_block_suite(ctx, fp8_rng);
             ok &= test_qwen4_nvfp4_suite(ctx, nv4_rng);
@@ -2466,6 +2484,9 @@ int main() {
             run_arb({1024, 512, 16, 2, false}, G::split, {F::bf16, F::nvfp4, F::fp8_block});
             for (G layout : {G::split, G::interleaved}) {
                 run_arb({1024, 512, 16, 2, false}, layout, {F::q4_k, F::q5_k, F::q6_k, F::iq4_nl, F::iq4_xs}, false, 0.003);
+            }
+            for (G layout : {G::split, G::interleaved}) {
+                run_arb({1024, 512, 16, 2, false}, layout, {F::q2_k, F::q3_k}, false, 0.003);
             }
         }
         SEPPIA_TEST_CHECK(ok);

@@ -49,6 +49,8 @@ void validate_weight(const weights::Dense& w, int expected_k, bool allow_row_map
         case weights::DenseFormat::mxfp4:
             SEPPIA_CHECK((w.cols % 32) == 0, "dense 32-block quant: cols % 32 != 0");
             break;
+        case weights::DenseFormat::q2_k:
+        case weights::DenseFormat::q3_k:
         case weights::DenseFormat::q4_k:
         case weights::DenseFormat::q5_k:
         case weights::DenseFormat::q6_k:

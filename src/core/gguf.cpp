@@ -173,6 +173,8 @@ std::optional<weights::Storage> storage_from_ggml_type(uint32_t ggml_type) noexc
         case 3:  return weights::Storage::q4_1;
         case 6:  return weights::Storage::q5_0;
         case 8:  return weights::Storage::q8_0;
+        case 10: return weights::Storage::q2_k;
+        case 11: return weights::Storage::q3_k;
         case 12: return weights::Storage::q4_k;
         case 13: return weights::Storage::q5_k;
         case 14: return weights::Storage::q6_k;

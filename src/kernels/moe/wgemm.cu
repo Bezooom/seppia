@@ -130,7 +130,54 @@ __device__ __forceinline__ void load_w_stage_8bit(unsigned char* w_smem, uint32_
 template <ExpertFormat k_fmt>
 __device__ __forceinline__ void decode_kquant_chunk32_lane4(const uint8_t* row_data, int chunk32,
                                                             int c, uint32_t (&b_out)[4]) {
-    if constexpr (k_fmt == ExpertFormat::q4_k || k_fmt == ExpertFormat::q5_k) {
+    if constexpr (k_fmt == ExpertFormat::q2_k) {
+        const int sb = chunk32 >> 3;
+        const int sub = chunk32 & 7;
+        const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * sizeof(BlockQ2_K);
+        const int half = sub >> 2;
+        const int shift = 2 * (sub & 3);
+        const float d = quant_f16_to_f32(load_u16_unaligned(blk + 80));
+        const float dmin = quant_f16_to_f32(load_u16_unaligned(blk + 82));
+        const uint8_t sc0 = blk[2 * sub + 0];
+        const uint8_t sc1 = blk[2 * sub + 1];
+        const float dl0 = d * static_cast<float>(sc0 & 0x0Fu);
+        const float ml0 = -dmin * static_cast<float>(sc0 >> 4);
+        const float dl1 = d * static_cast<float>(sc1 & 0x0Fu);
+        const float ml1 = -dmin * static_cast<float>(sc1 >> 4);
+        const uint8_t* q = blk + 16 + half * 32;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int l0 = p * 8 + 2 * c;
+            const int l1 = l0 + 1;
+            const float dl = (p < 2) ? dl0 : dl1;
+            const float ml = (p < 2) ? ml0 : ml1;
+            const int q0 = static_cast<int>((q[l0] >> shift) & 3u);
+            const int q1 = static_cast<int>((q[l1] >> shift) & 3u);
+            b_out[p] = pack_bf16x2(fmaf(dl, static_cast<float>(q0), ml),
+                                   fmaf(dl, static_cast<float>(q1), ml));
+        }
+    } else if constexpr (k_fmt == ExpertFormat::q3_k) {
+        const int sb = chunk32 >> 3;
+        const int sub = chunk32 & 7;
+        const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * sizeof(BlockQ3_K);
+        const int half = sub >> 2;
+        const int shift = 2 * (sub & 3);
+        const uint8_t m_bit = static_cast<uint8_t>(1u << sub);
+        const float d = quant_f16_to_f32(load_u16_unaligned(blk + 108));
+        const float ds0 = d * static_cast<float>(q3_k_scale_at(blk + 96, 2 * sub + 0));
+        const float ds1 = d * static_cast<float>(q3_k_scale_at(blk + 96, 2 * sub + 1));
+        const uint8_t* hm = blk;
+        const uint8_t* q = blk + 32 + half * 32;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int l0 = p * 8 + 2 * c;
+            const int l1 = l0 + 1;
+            const float ds = (p < 2) ? ds0 : ds1;
+            const int q0 = static_cast<int>((q[l0] >> shift) & 3u) - ((hm[l0] & m_bit) ? 0 : 4);
+            const int q1 = static_cast<int>((q[l1] >> shift) & 3u) - ((hm[l1] & m_bit) ? 0 : 4);
+            b_out[p] = pack_bf16x2(ds * static_cast<float>(q0), ds * static_cast<float>(q1));
+        }
+    } else if constexpr (k_fmt == ExpertFormat::q4_k || k_fmt == ExpertFormat::q5_k) {
         constexpr bool k_q5 = (k_fmt == ExpertFormat::q5_k);
         const int sb = chunk32 >> 3;
         const int sub = chunk32 & 7;
@@ -286,7 +333,8 @@ __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g,
                 }
             };
             if constexpr (!k_s8tc &&
-                          (k_fmt == ExpertFormat::q4_k || k_fmt == ExpertFormat::q5_k ||
+                          (k_fmt == ExpertFormat::q2_k || k_fmt == ExpertFormat::q3_k ||
+                           k_fmt == ExpertFormat::q4_k || k_fmt == ExpertFormat::q5_k ||
                            k_fmt == ExpertFormat::q6_k)) {
                 uint32_t b_lane[2][4];
 #pragma unroll

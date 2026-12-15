@@ -32,6 +32,16 @@ void dequant_blocks_32(const uint8_t* src, int cols, float* out, const char* wha
     }
 }
 
+template <class BlockT>
+void dequant_blocks_256(const uint8_t* src, int cols, float* out, const char* what) {
+    require_divisible(cols, 256, what);
+    const int nb = cols / 256;
+    for (int i = 0; i < nb; ++i) {
+        const BlockT blk = kernels::load_block_unaligned<BlockT>(src, static_cast<std::size_t>(i));
+        kernels::dequant_block(blk, out + std::size_t(i) * 256);
+    }
+}
+
 void dequant_q4_1(const uint8_t* src, int cols, float* out) {
     require_divisible(cols, 32, "dequant_q4_1");
     const int nb = cols / 32;
@@ -493,6 +503,12 @@ void dequant_row_f32(weights::Storage type, const void* src, int cols, float* ou
             return;
         case weights::Storage::q8_0:
             dequant_blocks_32<kernels::BlockQ8_0>(bytes, cols, out, "dequant_q8_0");
+            return;
+        case weights::Storage::q2_k:
+            dequant_blocks_256<kernels::BlockQ2_K>(bytes, cols, out, "dequant_q2_k");
+            return;
+        case weights::Storage::q3_k:
+            dequant_blocks_256<kernels::BlockQ3_K>(bytes, cols, out, "dequant_q3_k");
             return;
         case weights::Storage::q4_k:
             dequant_q4_k(bytes, cols, out);

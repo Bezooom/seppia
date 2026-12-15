@@ -3,6 +3,7 @@
 #include "core/gguf.h"
 #include "core/math.h"
 #include "gguf_writer.h"
+#include "kernels/common/quant_blocks.cuh"
 #include "test_support.h"
 
 #include <cstddef>
@@ -309,6 +310,119 @@ void test_split_and_external_gguf() {
                        std::runtime_error);
 }
 
+void test_q2_k_and_q3_k_parse_and_dequant() {
+    test::TempDir tmp("seppia_gguf_q2k_q3k");
+    const auto path = tmp.child("q2k_q3k.gguf");
+
+    SEPPIA_TEST_EQ(static_cast<int>(gguf::storage_from_ggml_type(10).value()),
+                   static_cast<int>(weights::Storage::q2_k));
+    SEPPIA_TEST_EQ(static_cast<int>(gguf::storage_from_ggml_type(11).value()),
+                   static_cast<int>(weights::Storage::q3_k));
+    SEPPIA_TEST_EQ(weights::storage_bytes(weights::Storage::q2_k, 256, 3).value(),
+                   std::size_t{252});
+    SEPPIA_TEST_EQ(weights::storage_bytes(weights::Storage::q3_k, 256, 3).value(),
+                   std::size_t{330});
+    SEPPIA_TEST_CHECK(!weights::storage_bytes(weights::Storage::q2_k, 128, 1).has_value());
+    SEPPIA_TEST_CHECK(!weights::storage_bytes(weights::Storage::q3_k, 128, 1).has_value());
+    SEPPIA_TEST_EQ(weights::name_of(weights::DenseFormat::q2_k), std::string_view("q2_k"));
+    SEPPIA_TEST_EQ(weights::name_of(weights::DenseFormat::q3_k), std::string_view("q3_k"));
+    SEPPIA_TEST_EQ(weights::name_of(weights::ExpertFormat::q2_k), std::string_view("q2_k"));
+    SEPPIA_TEST_EQ(weights::name_of(weights::ExpertFormat::q3_k), std::string_view("q3_k"));
+
+    kernels::BlockQ2_K b2{};
+    b2.d = f32_to_f16(0.25f);
+    b2.dmin = f32_to_f16(0.125f);
+    for (int i = 0; i < 16; ++i) {
+        b2.scales[i] = static_cast<uint8_t>(((i * 3 + 1) & 0x0F) | (((15 - i) & 0x0F) << 4));
+    }
+    for (int i = 0; i < 64; ++i) {
+        b2.qs[i] = static_cast<uint8_t>((i * 73 + 19) & 0xFF);
+    }
+    float out2[256]{};
+    kernels::dequant_block(b2, out2);
+    const float d2 = f16_to_f32(b2.d);
+    const float dm2 = f16_to_f32(b2.dmin);
+    for (int idx = 0; idx < 256; ++idx) {
+        const int half = idx >> 7;
+        const int j = (idx >> 5) & 3;
+        const int l = idx & 31;
+        const uint8_t sc = b2.scales[idx >> 4];
+        const int q = (b2.qs[half * 32 + l] >> (2 * j)) & 3;
+        const float expect = (d2 * static_cast<float>(sc & 0x0Fu)) * static_cast<float>(q) -
+                             (dm2 * static_cast<float>(sc >> 4));
+        SEPPIA_TEST_EQ(out2[idx], expect);
+    }
+
+    kernels::BlockQ3_K b3{};
+    b3.d = f32_to_f16(0.5f);
+    for (int i = 0; i < 32; ++i) b3.hmask[i] = static_cast<uint8_t>((i * 53 + 7) & 0xFF);
+    for (int i = 0; i < 64; ++i) b3.qs[i] = static_cast<uint8_t>((i * 97 + 11) & 0xFF);
+    for (int i = 0; i < 12; ++i) b3.scales[i] = static_cast<uint8_t>((i * 41 + 29) & 0xFF);
+    float out3[256]{};
+    kernels::dequant_block(b3, out3);
+
+    uint32_t aux[4]{};
+    std::memcpy(aux, b3.scales, 12);
+    const uint32_t tmp_sc = aux[2];
+    aux[2] = ((aux[0] >> 4) & 0x0F0F0F0Fu) | (((tmp_sc >> 4) & 0x03030303u) << 4);
+    aux[3] = ((aux[1] >> 4) & 0x0F0F0F0Fu) | (((tmp_sc >> 6) & 0x03030303u) << 4);
+    aux[0] = (aux[0] & 0x0F0F0F0Fu) | (((tmp_sc >> 0) & 0x03030303u) << 4);
+    aux[1] = (aux[1] & 0x0F0F0F0Fu) | (((tmp_sc >> 2) & 0x03030303u) << 4);
+    int8_t ref_sc[16]{};
+    std::memcpy(ref_sc, aux, 16);
+    const float d3 = f16_to_f32(b3.d);
+    for (int idx = 0; idx < 256; ++idx) {
+        const int half = idx >> 7;
+        const int sb = idx >> 5;
+        const int j = sb & 3;
+        const int l = idx & 31;
+        const uint8_t m_bit = static_cast<uint8_t>(1u << sb);
+        const int q =
+            static_cast<int>((b3.qs[half * 32 + l] >> (2 * j)) & 3u) - ((b3.hmask[l] & m_bit) ? 0 : 4);
+        const float expect = (d3 * static_cast<float>(ref_sc[idx >> 4] - 32)) * static_cast<float>(q);
+        SEPPIA_TEST_EQ(out3[idx], expect);
+    }
+
+    test::GgufWriter w;
+    w.raw("GGUF", 4);
+    w.pod<uint32_t>(3);
+    w.pod<uint64_t>(2);
+    w.pod<uint64_t>(0);
+
+    w.str("blk.0.ffn_down_exps.weight");
+    w.pod<uint32_t>(3);
+    w.pod<uint64_t>(256);
+    w.pod<uint64_t>(2);
+    w.pod<uint64_t>(1);
+    w.pod<uint32_t>(10);
+    w.pod<uint64_t>(0);
+
+    w.str("blk.1.ffn_gate_exps.weight");
+    w.pod<uint32_t>(3);
+    w.pod<uint64_t>(256);
+    w.pod<uint64_t>(2);
+    w.pod<uint64_t>(1);
+    w.pod<uint32_t>(11);
+    w.pod<uint64_t>(192);
+
+    w.pad_to(32);
+    const std::size_t data_start = w.buf.size();
+    w.raw(&b2, sizeof(b2));
+    w.raw(&b2, sizeof(b2));
+    w.buf.resize(data_start + 192, std::byte{0});
+    w.raw(&b3, sizeof(b3));
+    w.raw(&b3, sizeof(b3));
+    w.write_to(path);
+
+    gguf::File gf(path);
+    const gguf::TensorInfo& t2 = gf.require("blk.0.ffn_down_exps.weight");
+    SEPPIA_TEST_EQ(static_cast<int>(t2.storage), static_cast<int>(weights::Storage::q2_k));
+    SEPPIA_TEST_EQ(t2.bytes, std::size_t{2 * 84});
+    const gguf::TensorInfo& t3 = gf.require("blk.1.ffn_gate_exps.weight");
+    SEPPIA_TEST_EQ(static_cast<int>(t3.storage), static_cast<int>(weights::Storage::q3_k));
+    SEPPIA_TEST_EQ(t3.bytes, std::size_t{2 * 110});
+}
+
 }  // namespace
 
 int main() {
@@ -316,5 +430,6 @@ int main() {
         test_all_13_kv_types_and_nvfp4_and_alignment();
         test_default_alignment_and_rejections();
         test_split_and_external_gguf();
+        test_q2_k_and_q3_k_parse_and_dequant();
     });
 }

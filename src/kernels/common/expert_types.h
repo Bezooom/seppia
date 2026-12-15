@@ -15,6 +15,8 @@ enum class ExpertFormat : uint8_t {
     q4_0,
     q5_0,
     q8_0,
+    q2_k,
+    q3_k,
     q4_k,
     q5_k,
     q6_k,

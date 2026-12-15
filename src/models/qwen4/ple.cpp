@@ -369,6 +369,8 @@ std::size_t storage_row_bytes(weights::Storage storage, int cols) {
         case weights::Storage::q8_0:
         case weights::Storage::iq4_nl:
         case weights::Storage::mxfp4:
+        case weights::Storage::q2_k:
+        case weights::Storage::q3_k:
         case weights::Storage::q4_k:
         case weights::Storage::q5_k:
         case weights::Storage::q6_k:

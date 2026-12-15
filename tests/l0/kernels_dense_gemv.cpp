@@ -25,7 +25,8 @@ constexpr int k_h = seppia::models::inkling2::k_hidden;
 bool is_dp4a_gguf(weights::DenseFormat fmt, int cols) {
     using F = weights::DenseFormat;
     return (cols % 256 == 0) &&
-           (fmt == F::q8_0 || fmt == F::q4_k || fmt == F::q5_k || fmt == F::q6_k || fmt == F::iq4_xs);
+           (fmt == F::q8_0 || fmt == F::q2_k || fmt == F::q3_k || fmt == F::q4_k ||
+            fmt == F::q5_k || fmt == F::q6_k || fmt == F::iq4_xs);
 }
 
 std::vector<double> matvec_ref(const DenseMat& w, const std::vector<float>& x, int m,
@@ -927,6 +928,9 @@ bool test_gemv_bf16_prepared(const GpuContext& ctx, Rng& rng, int m, int k) {
              {64, F::bf16, "gemv_bf16_prepared bf16_fallback"}}) {
         check_mat(make_dense(rng, rows, k, fmt, 0.04), tag);
     }
+    Rng q23_rng(20261230ULL ^ static_cast<uint64_t>(m * 4096 + k));
+    check_mat(make_dense(q23_rng, 256, k, F::q2_k, 0.04), "gemv_bf16_prepared q2_k");
+    check_mat(make_dense(q23_rng, 384, k, F::q3_k, 0.04), "gemv_bf16_prepared q3_k");
     return ok;
 }
 
@@ -1617,6 +1621,13 @@ bool test_dequant_int8_rows(const GpuContext& ctx, Rng& rng) {
         const DenseMat m = make_dense(rng, 73, 256, fmt, 0.35);
         check_case(m.desc(), m.ref_vals, "row_major", 0.0);
     }
+    {
+        Rng q23_rng(20261231ULL);
+        for (F fmt : {F::q2_k, F::q3_k}) {
+            const DenseMat m = make_dense(q23_rng, 73, 256, fmt, 0.35);
+            check_case(m.desc(), m.ref_vals, "row_major", 0.0);
+        }
+    }
     for (int rows : {73, 256}) {
         for (int cols : {256, 512}) {
             for (F fmt : {F::q8_0, F::q4_k, F::q5_k, F::q6_k, F::iq4_xs}) {
@@ -1745,6 +1756,48 @@ int main() {
         ok &= test_pack_bf16_to_q8_0(ctx, rng);
         ok &= test_w8a8_gemm(ctx, rng);
         ok &= test_dequant_int8_rows(ctx, rng);
+
+        Rng q23_rng(20261230);
+        for (F fmt : {F::q2_k, F::q3_k}) {
+            ok &= test_proj(ctx, q23_rng, 1, fmt, false, true);
+            ok &= test_proj(ctx, q23_rng, 3, fmt, true, false);
+            ok &= test_gemv_any(ctx, q23_rng, 2, 256, k_h, fmt, false);
+            ok &= test_gemv_any(ctx, q23_rng, 4, 128, 512, fmt, false);
+            ok &= test_dequant_and_quantize(ctx, q23_rng, fmt);
+            for (int c : {512, 2048}) ok &= test_dequant_fp8_rows(ctx, q23_rng, fmt, 70, c);
+            for (int m : {1, 4, 8}) {
+                for (const auto& [r, c] : std::initializer_list<std::pair<int, int>>{
+                         {640, 2048}, {512, 2048}, {260, 8192}, {64, 2048}, {256, 1280}, {512, 256}}) {
+                    ok &= test_gemv_any(ctx, q23_rng, m, r, c, fmt, false);
+                }
+                for (const auto& [r, c] : std::initializer_list<std::pair<int, int>>{
+                         {260, 8192}, {512, 2048}, {640, 2048}}) {
+                    ok &= test_gemv_any(ctx, q23_rng, m, r, c, fmt, true);
+                }
+            }
+            for (int m : {1, 8}) ok &= test_gemv_swiglu_bf16_prepared(ctx, q23_rng, m, 512, 2048, fmt, false);
+            constexpr int k_m = 32, k_n = 256, k_k = 512;
+            const DenseMat w = make_dense(q23_rng, k_n, k_k, fmt, 0.04);
+            const auto x = randn_bf16(q23_rng, sz(k_m, k_k), 1.0);
+            DeviceArray<uint16_t> dx(to_bf16(x)), dy(sz(k_m, k_n));
+            DeviceArray<int8_t> d_xi8(sz(k_m, k_k)), d_wi8(sz(k_n, k_k));
+            DeviceArray<float> d_xs(sz(k_m)), d_ws(sz(k_n));
+            dense::quantize_act_int8(dx.get(), 1, k_m, k_m, k_k, d_xi8.get(), d_xs.get(), ctx.stream.get());
+            dense::dequant_int8_rows(w.desc(), d_wi8.get(), d_ws.get(), ctx.stream.get());
+            dense::w8a8_gemm({d_xi8.get(), k_k, d_wi8.get(), k_k, d_xs.get(), d_ws.get(),
+                              dy.get(), k_n, k_m, k_n, k_k, false},
+                             ctx.facts, ctx.stream.get());
+            ctx.sync();
+            const auto got = bf16_download(dy);
+            const auto ref = matvec_ref(w, x, k_m);
+            const double l2 = rel_l2(got, ref);
+            const bool pass = std::isfinite(l2) && l2 <= 0.015;
+            const auto fn = weights::name_of(fmt);
+            std::printf("%s prefill w8a8 M=32 %.*s: n=%zu rel_l2=%.5f (bar=0.015)\n",
+                        pass ? "PASS" : "FAIL", static_cast<int>(fn.size()), fn.data(),
+                        got.size(), l2);
+            ok &= pass;
+        }
 
         Rng extra_rng(20261202);
         const F native_fmts[] = {F::bf16, F::int8, F::fp8};

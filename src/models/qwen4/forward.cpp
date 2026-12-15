@@ -66,6 +66,8 @@ bool can_prefill_quant_dense(const weights::Dense& w, int m) noexcept {
         case weights::DenseFormat::iq4_nl:
         case weights::DenseFormat::mxfp4:
             return (w.cols % 32) == 0;
+        case weights::DenseFormat::q2_k:
+        case weights::DenseFormat::q3_k:
         case weights::DenseFormat::q4_k:
         case weights::DenseFormat::q5_k:
         case weights::DenseFormat::q6_k:

@@ -101,6 +101,14 @@ std::optional<weights::Dense> try_slice_dense_rows(const weights::Dense& w, int 
             row_bytes = static_cast<std::size_t>(w.cols);
             scale_row_bytes = sizeof(float);
             break;
+        case weights::DenseFormat::q2_k:
+            if (w.scales != nullptr || (w.cols % 256) != 0) return std::nullopt;
+            row_bytes = static_cast<std::size_t>(w.cols / 256) * 84u;
+            break;
+        case weights::DenseFormat::q3_k:
+            if (w.scales != nullptr || (w.cols % 256) != 0) return std::nullopt;
+            row_bytes = static_cast<std::size_t>(w.cols / 256) * 110u;
+            break;
         case weights::DenseFormat::q4_k:
             if (w.scales != nullptr || (w.cols % 256) != 0) return std::nullopt;
             row_bytes = static_cast<std::size_t>(w.cols / 256) * 144u;

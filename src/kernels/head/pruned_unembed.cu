@@ -2338,6 +2338,8 @@ void dispatch_fmt_layout(const weights::Dense& w, Fn&& fn) {
         case F::q4_0: fn(std::integral_constant<F, F::q4_0>{}, LTag{}); return;
         case F::q5_0: fn(std::integral_constant<F, F::q5_0>{}, LTag{}); return;
         case F::q8_0: fn(std::integral_constant<F, F::q8_0>{}, LTag{}); return;
+        case F::q2_k: fn(std::integral_constant<F, F::q2_k>{}, LTag{}); return;
+        case F::q3_k: fn(std::integral_constant<F, F::q3_k>{}, LTag{}); return;
         case F::q4_k: fn(std::integral_constant<F, F::q4_k>{}, LTag{}); return;
         case F::q5_k: fn(std::integral_constant<F, F::q5_k>{}, LTag{}); return;
         case F::q6_k: fn(std::integral_constant<F, F::q6_k>{}, LTag{}); return;

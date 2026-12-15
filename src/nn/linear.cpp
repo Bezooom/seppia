@@ -42,6 +42,8 @@ bool can_w8a8_linear(const weights::Dense& w) noexcept {
             return true;
         case weights::DenseFormat::mxfp4:
             return w.layout == weights::DenseLayout::row_major;
+        case weights::DenseFormat::q2_k:
+        case weights::DenseFormat::q3_k:
         case weights::DenseFormat::q4_k:
         case weights::DenseFormat::q5_k:
         case weights::DenseFormat::q6_k:

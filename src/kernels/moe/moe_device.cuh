@@ -558,6 +558,8 @@ __host__ __device__ constexpr int expert_block_qk(ExpertFormat fmt) noexcept {
         case ExpertFormat::q4_0:   return 32;
         case ExpertFormat::q5_0:   return 32;
         case ExpertFormat::q8_0:   return 32;
+        case ExpertFormat::q2_k:   return 256;
+        case ExpertFormat::q3_k:   return 256;
         case ExpertFormat::q4_k:   return 256;
         case ExpertFormat::q5_k:   return 256;
         case ExpertFormat::q6_k:   return 256;
@@ -582,6 +584,8 @@ __host__ __device__ constexpr std::size_t expert_row_bytes(ExpertFormat fmt,
         case ExpertFormat::q4_0:   return (c / 32) * sizeof(BlockQ4_0);
         case ExpertFormat::q5_0:   return (c / 32) * sizeof(BlockQ5_0);
         case ExpertFormat::q8_0:   return (c / 32) * sizeof(BlockQ8_0);
+        case ExpertFormat::q2_k:   return (c / 256) * sizeof(BlockQ2_K);
+        case ExpertFormat::q3_k:   return (c / 256) * sizeof(BlockQ3_K);
         case ExpertFormat::q4_k:   return (c / 256) * sizeof(BlockQ4_K);
         case ExpertFormat::q5_k:   return (c / 256) * sizeof(BlockQ5_K);
         case ExpertFormat::q6_k:   return (c / 256) * sizeof(BlockQ6_K);
@@ -681,6 +685,52 @@ __device__ __forceinline__ void decode_row_chunk32(const uint8_t* row_data, cons
         const int ls = static_cast<int>(((scales_l[ib >> 1] >> (4 * (ib & 1))) & 0x0Fu) |
                                         (((scales_h >> (2 * ib)) & 3u) << 4));
         decode_iq4_chunk32(blk + 8 + ib * 16, d * static_cast<float>(ls - 32), out_bf16x2);
+    } else if constexpr (k_fmt == ExpertFormat::q2_k) {
+        const int sb = chunk32 >> 3;
+        const int sub = chunk32 & 7;
+        const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * sizeof(BlockQ2_K);
+        const int half = sub >> 2;
+        const int shift = 2 * (sub & 3);
+        const float d = quant_f16_to_f32(load_u16_unaligned(blk + 80));
+        const float dmin = quant_f16_to_f32(load_u16_unaligned(blk + 82));
+        const uint8_t sc0 = blk[2 * sub + 0];
+        const uint8_t sc1 = blk[2 * sub + 1];
+        const float dl0 = d * static_cast<float>(sc0 & 0x0Fu);
+        const float ml0 = -dmin * static_cast<float>(sc0 >> 4);
+        const float dl1 = d * static_cast<float>(sc1 & 0x0Fu);
+        const float ml1 = -dmin * static_cast<float>(sc1 >> 4);
+        const uint8_t* q = blk + 16 + half * 32;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const float dl = (i < 8) ? dl0 : dl1;
+            const float ml = (i < 8) ? ml0 : ml1;
+            const uint32_t qpair = load_u16_unaligned(q + 2 * i);
+            const int q0 = static_cast<int>((qpair >> shift) & 3u);
+            const int q1 = static_cast<int>((qpair >> (shift + 8)) & 3u);
+            out_bf16x2[i] = pack_bf16x2(fmaf(dl, static_cast<float>(q0), ml),
+                                        fmaf(dl, static_cast<float>(q1), ml));
+        }
+    } else if constexpr (k_fmt == ExpertFormat::q3_k) {
+        const int sb = chunk32 >> 3;
+        const int sub = chunk32 & 7;
+        const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * sizeof(BlockQ3_K);
+        const int half = sub >> 2;
+        const int shift = 2 * (sub & 3);
+        const uint8_t m_bit = static_cast<uint8_t>(1u << sub);
+        const float d = quant_f16_to_f32(load_u16_unaligned(blk + 108));
+        const float ds0 = d * static_cast<float>(q3_k_scale_at(blk + 96, 2 * sub + 0));
+        const float ds1 = d * static_cast<float>(q3_k_scale_at(blk + 96, 2 * sub + 1));
+        const uint8_t* hm = blk;
+        const uint8_t* q = blk + 32 + half * 32;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const float ds = (i < 8) ? ds0 : ds1;
+            const int q0 =
+                static_cast<int>((q[2 * i] >> shift) & 3u) - ((hm[2 * i] & m_bit) ? 0 : 4);
+            const int q1 =
+                static_cast<int>((q[2 * i + 1] >> shift) & 3u) - ((hm[2 * i + 1] & m_bit) ? 0 : 4);
+            out_bf16x2[i] = pack_bf16x2(ds * static_cast<float>(q0), ds * static_cast<float>(q1));
+        }
     } else if constexpr (k_fmt == ExpertFormat::q4_k || k_fmt == ExpertFormat::q5_k) {
         constexpr bool k_q5 = (k_fmt == ExpertFormat::q5_k);
         const int sb = chunk32 >> 3, sub = chunk32 & 7;
@@ -3247,6 +3297,8 @@ inline void dispatch_expert_format(ExpertFormat fmt, Fn&& fn) {
         case ExpertFormat::q4_0:   fn(std::integral_constant<ExpertFormat, ExpertFormat::q4_0>{}); return;
         case ExpertFormat::q5_0:   fn(std::integral_constant<ExpertFormat, ExpertFormat::q5_0>{}); return;
         case ExpertFormat::q8_0:   fn(std::integral_constant<ExpertFormat, ExpertFormat::q8_0>{}); return;
+        case ExpertFormat::q2_k:   fn(std::integral_constant<ExpertFormat, ExpertFormat::q2_k>{}); return;
+        case ExpertFormat::q3_k:   fn(std::integral_constant<ExpertFormat, ExpertFormat::q3_k>{}); return;
         case ExpertFormat::q4_k:   fn(std::integral_constant<ExpertFormat, ExpertFormat::q4_k>{}); return;
         case ExpertFormat::q5_k:   fn(std::integral_constant<ExpertFormat, ExpertFormat::q5_k>{}); return;
         case ExpertFormat::q6_k:   fn(std::integral_constant<ExpertFormat, ExpertFormat::q6_k>{}); return;

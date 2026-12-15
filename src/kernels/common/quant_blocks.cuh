@@ -16,6 +16,8 @@ namespace seppia::kernels {
 inline constexpr int k_qk_q4_0 = 32;
 inline constexpr int k_qk_q5_0 = 32;
 inline constexpr int k_qk_q8_0 = 32;
+inline constexpr int k_qk_q2_k = 256;
+inline constexpr int k_qk_q3_k = 256;
 inline constexpr int k_qk_q4_k = 256;
 inline constexpr int k_qk_q5_k = 256;
 inline constexpr int k_qk_q6_k = 256;
@@ -41,6 +43,22 @@ struct BlockQ8_0 {
     int8_t qs[32];
 };
 static_assert(sizeof(BlockQ8_0) == 34);
+
+struct BlockQ2_K {
+    uint8_t scales[16];
+    uint8_t qs[64];
+    uint16_t d;
+    uint16_t dmin;
+};
+static_assert(sizeof(BlockQ2_K) == 84);
+
+struct BlockQ3_K {
+    uint8_t hmask[32];
+    uint8_t qs[64];
+    uint8_t scales[12];
+    uint16_t d;
+};
+static_assert(sizeof(BlockQ3_K) == 110);
 
 struct BlockQ4_K {
     uint16_t d;
@@ -184,6 +202,64 @@ SEPPIA_HD void decode_k4_scale_min(int j, const uint8_t* scales, uint8_t& sc, ui
     } else {
         sc = static_cast<uint8_t>((scales[j + 4] & 0x0Fu) | ((scales[j - 4] >> 6) << 4));
         m = static_cast<uint8_t>((scales[j + 4] >> 4) | ((scales[j] >> 6) << 4));
+    }
+}
+
+SEPPIA_HD int q3_k_scale_at(const uint8_t* scales, int is) {
+    const int us = is < 4  ? ((scales[is] & 0x0F) | (((scales[is + 8] >> 0) & 3) << 4))
+                 : is < 8  ? ((scales[is] & 0x0F) | (((scales[is + 4] >> 2) & 3) << 4))
+                 : is < 12 ? ((scales[is - 8] >> 4) | (((scales[is] >> 4) & 3) << 4))
+                           : ((scales[is - 8] >> 4) | (((scales[is - 4] >> 6) & 3) << 4));
+    return us - 32;
+}
+
+SEPPIA_HD void dequant_block(const BlockQ2_K& blk, float* out) {
+    const float d = quant_f16_to_f32(blk.d);
+    const float dmin = quant_f16_to_f32(blk.dmin);
+    int is = 0;
+    float* y = out;
+    for (int n = 0; n < 2; ++n) {
+        const uint8_t* q = blk.qs + n * 32;
+        for (int j = 0; j < 4; ++j) {
+            const int shift = 2 * j;
+            const uint8_t sc0 = blk.scales[is++];
+            const float dl0 = d * static_cast<float>(sc0 & 0x0Fu);
+            const float ml0 = dmin * static_cast<float>(sc0 >> 4);
+            for (int l = 0; l < 16; ++l) {
+                *y++ = dl0 * static_cast<float>((q[l] >> shift) & 3u) - ml0;
+            }
+            const uint8_t sc1 = blk.scales[is++];
+            const float dl1 = d * static_cast<float>(sc1 & 0x0Fu);
+            const float ml1 = dmin * static_cast<float>(sc1 >> 4);
+            for (int l = 0; l < 16; ++l) {
+                *y++ = dl1 * static_cast<float>((q[l + 16] >> shift) & 3u) - ml1;
+            }
+        }
+    }
+}
+
+SEPPIA_HD void dequant_block(const BlockQ3_K& blk, float* out) {
+    const float d_all = quant_f16_to_f32(blk.d);
+    int is = 0;
+    uint8_t m = 1u;
+    float* y = out;
+    for (int n = 0; n < 2; ++n) {
+        const uint8_t* q = blk.qs + n * 32;
+        for (int j = 0; j < 4; ++j) {
+            const int shift = 2 * j;
+            const float dl0 = d_all * static_cast<float>(q3_k_scale_at(blk.scales, is++));
+            for (int l = 0; l < 16; ++l) {
+                const int v = static_cast<int>((q[l] >> shift) & 3u) - ((blk.hmask[l] & m) ? 0 : 4);
+                *y++ = dl0 * static_cast<float>(v);
+            }
+            const float dl1 = d_all * static_cast<float>(q3_k_scale_at(blk.scales, is++));
+            for (int l = 0; l < 16; ++l) {
+                const int v =
+                    static_cast<int>((q[l + 16] >> shift) & 3u) - ((blk.hmask[l + 16] & m) ? 0 : 4);
+                *y++ = dl1 * static_cast<float>(v);
+            }
+            m = static_cast<uint8_t>(m << 1);
+        }
     }
 }
 

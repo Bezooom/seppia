@@ -23,6 +23,8 @@ inline weights::Storage gguf_storage_of(weights::DenseFormat fmt) {
         case F::q4_0: return S::q4_0;
         case F::q5_0: return S::q5_0;
         case F::q8_0: return S::q8_0;
+        case F::q2_k: return S::q2_k;
+        case F::q3_k: return S::q3_k;
         case F::q4_k: return S::q4_k;
         case F::q5_k: return S::q5_k;
         case F::q6_k: return S::q6_k;
@@ -37,6 +39,8 @@ inline weights::Storage gguf_storage_of(weights::ExpertFormat fmt) {
     using F = weights::ExpertFormat;
     using S = weights::Storage;
     switch (fmt) {
+        case F::q2_k: return S::q2_k;
+        case F::q3_k: return S::q3_k;
         case F::q4_k: return S::q4_k;
         case F::q5_k: return S::q5_k;
         case F::q6_k: return S::q6_k;
@@ -105,6 +109,24 @@ inline void fill_gguf_row(Rng& rng, weights::Storage st, uint8_t* rp, int cols, 
             kq::BlockMXFP4 blk{};
             blk.e = static_cast<uint8_t>(120 + (b % 5));
             rand_bytes(blk.qs);
+            put(b, blk);
+        }
+    } else if (st == S::q2_k) {
+        for (int b = 0; b < cols / 256; ++b) {
+            kq::BlockQ2_K blk{};
+            blk.d = is_pruned ? det_d(0.004f, 0.001f, b, 4) : rand_d(8.0);
+            blk.dmin = is_pruned ? det_d(0.002f, 0.0005f, b, 3) : rand_d(12.0, 0.2, 1.0);
+            rand_bytes(blk.scales);
+            rand_bytes(blk.qs);
+            put(b, blk);
+        }
+    } else if (st == S::q3_k) {
+        for (int b = 0; b < cols / 256; ++b) {
+            kq::BlockQ3_K blk{};
+            blk.d = is_pruned ? det_d(0.002f, 0.0005f, b, 4) : rand_d(is_moe ? 32.0 : 16.0);
+            rand_bytes(blk.hmask);
+            rand_bytes(blk.qs);
+            rand_bytes(blk.scales);
             put(b, blk);
         }
     } else if (st == S::q4_k) {
