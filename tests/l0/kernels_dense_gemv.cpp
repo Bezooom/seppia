@@ -5,6 +5,7 @@
 #include "models/inkling2/arch.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -1162,7 +1163,8 @@ void run_dense_bench(const GpuContext& ctx, bool s8tc) {
                                     {"q5_k [12288,2048]", F::q5_k, 12288, 2048},
                                     {"q6_k [248320,2048]", F::q6_k, 248320, 2048}};
 
-    for (int m : (s8tc ? std::initializer_list<int>{1, 8} : std::initializer_list<int>{8, 1})) {
+    const std::array<int, 2> ms = s8tc ? std::array<int, 2>{1, 8} : std::array<int, 2>{8, 1};
+    for (int m : ms) {
         for (const auto& r : gemv_rows) {
             std::size_t db = 0, sb = 0;
             weight_bytes(r.fmt, r.rows, r.cols, db, sb);
