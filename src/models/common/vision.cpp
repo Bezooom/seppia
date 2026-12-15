@@ -27,27 +27,6 @@ constexpr float k_fp8_max = 448.0f;
 constexpr float k_int8_max = 127.0f;
 constexpr float k_int4_levels = 15.0f;
 
-uint8_t f32_to_e4m3_host(float x) noexcept {
-    const uint32_t u = std::bit_cast<uint32_t>(x);
-    const uint8_t sign = static_cast<uint8_t>((u >> 24) & 0x80u);
-    const uint32_t abs_u = u & 0x7FFFFFFFu;
-    if (abs_u >= 0x43E00000u) return static_cast<uint8_t>(sign | 0x7Eu);
-    if (abs_u < 0x3C800000u) {
-        const float ax = std::bit_cast<float>(abs_u);
-        const int sub = static_cast<int>(std::lrintf(ax * 512.0f));
-        return static_cast<uint8_t>(sign | std::clamp(sub, 0, 8));
-    }
-    const uint32_t exp = abs_u >> 23;
-    const uint32_t mant = abs_u & 0x007FFFFFu;
-    const uint32_t rounded = mant + 0x0007FFFFu + ((mant >> 20) & 1u);
-    const uint32_t e_fp8 = exp - 120u + (rounded >> 23);
-    const uint32_t m_fp8 = (rounded >> 20) & 7u;
-    if (e_fp8 > 15u || (e_fp8 == 15u && m_fp8 >= 7u)) {
-        return static_cast<uint8_t>(sign | 0x7Eu);
-    }
-    return static_cast<uint8_t>(sign | (e_fp8 << 3) | m_fp8);
-}
-
 }
 
 std::byte* WeightStorage::alloc_host(std::size_t bytes, const char* note_reason, bool zero_init) {
@@ -212,7 +191,7 @@ void quantize_row_8bit(const float* src, std::size_t cols, gpu::VisionFormat fmt
             out_scales[g] = amax > 0.0f ? (amax / k_fp8_max) : 1.0f;
             const float inv = amax > 0.0f ? (k_fp8_max / amax) : 0.0f;
             uint8_t* d = dst + g * k_g;
-            for (std::size_t c = 0; c < k_g; ++c) d[c] = f32_to_e4m3_host(x[c] * inv);
+            for (std::size_t c = 0; c < k_g; ++c) d[c] = f32_to_fp8_e4m3(x[c] * inv);
         } else {
             out_scales[g] = amax > 0.0f ? (amax / k_int8_max) : 1.0f;
             const float inv = amax > 0.0f ? (k_int8_max / amax) : 0.0f;

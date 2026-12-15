@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -484,6 +485,10 @@ class Loader {
         mixed_stage_.reset();
         nvfp4_raw_.clear();
         nvfp4_raw_.shrink_to_fit();
+        nvfp4_pack_codes_.clear();
+        nvfp4_pack_codes_.shrink_to_fit();
+        nvfp4_pack_scales_.clear();
+        nvfp4_pack_scales_.shrink_to_fit();
         exl3_suh_buf_.clear();
         exl3_suh_buf_.shrink_to_fit();
     }
@@ -1738,6 +1743,10 @@ class Loader {
                 ex.gate_up = weights::GateUpLayout::split;
                 return ex;
             }
+            if (model::has_modelopt_nvfp4_experts(bundle_, pfx)) {
+                return load_modelopt_nvfp4_experts(pfx, num_experts, inter, hidden, on_host,
+                                                   alloc_host);
+            }
 
             const checkpoint::TensorInfo& w13 = bundle_.require(pfx + "gate_up_proj");
             const checkpoint::TensorInfo& w2 = bundle_.require(pfx + "down_proj");
@@ -1810,6 +1819,200 @@ class Loader {
     }
 
   private:
+    template <class AllocHostFn>
+    weights::Expert load_modelopt_nvfp4_experts(const std::string& pfx, int num_experts, int inter,
+                                                int hidden, bool on_host, AllocHostFn&& alloc_host) {
+        weights::Expert ex{};
+        const model::Nvfp4ExpertPlanes planes =
+            model::nvfp4_expert_planes(num_experts, inter, hidden);
+        SEPPIA_CHECK(planes.w13_total_bytes > 0,
+                     "qwen4 load: ModelOpt nvfp4 experts require inter and hidden % 16 == 0");
+
+        auto alloc_plane = [&](std::size_t bytes, const std::string& tag,
+                               const void*& dev_out) -> std::byte* {
+            if (on_host) {
+                cuda::PinnedHost& m = alloc_host(bytes, tag);
+                dev_out = m.device_ptr();
+                return m.data();
+            }
+            auto* d = static_cast<std::byte*>(heap_.alloc(bytes, 256));
+            dev_out = d;
+            return d;
+        };
+        std::byte* w13_dst = alloc_plane(planes.w13_total_bytes, pfx + "w13", ex.w13);
+        std::byte* w13_sc_dst =
+            alloc_plane(planes.w13_scale_total_bytes, pfx + "w13_scale", ex.w13_scale);
+        std::byte* w2_dst = alloc_plane(planes.w2_total_bytes, pfx + "w2", ex.w2);
+        std::byte* w2_sc_dst =
+            alloc_plane(planes.w2_scale_total_bytes, pfx + "w2_scale", ex.w2_scale);
+
+        auto queue_dst = [&](const checkpoint::TensorInfo& ti, std::byte* dst) {
+            if (on_host) queue_host_slice(ti, dst);
+            else queue_slice(ti, dst);
+        };
+
+        const auto e_cnt = static_cast<std::size_t>(num_experts);
+        std::vector<const checkpoint::TensorInfo*> tg_list(e_cnt);
+        std::vector<const checkpoint::TensorInfo*> sg_list(e_cnt);
+        std::vector<const checkpoint::TensorInfo*> tu_list(e_cnt);
+        std::vector<const checkpoint::TensorInfo*> su_list(e_cnt);
+        std::vector<const checkpoint::TensorInfo*> s2_list(e_cnt * 3u);
+
+        auto check_scalar_s2 = [&](const checkpoint::TensorInfo& ti, const std::string& ep) {
+            const std::size_t expect_b =
+                ti.storage == weights::Storage::f32 ? sizeof(float) : sizeof(uint16_t);
+            SEPPIA_CHECK(is_float_storage(ti.storage) && ti.bytes == expect_b,
+                         "qwen4 load: unexpected ModelOpt nvfp4 weight_scale_2 at " + ep);
+        };
+
+        bool all_s2_f32 = true;
+        for (int e = 0; e < num_experts; ++e) {
+            const std::string ep = pfx + std::to_string(e) + ".";
+            const checkpoint::TensorInfo& tg = bundle_.require(ep + "gate_proj.weight");
+            const checkpoint::TensorInfo& sg = bundle_.require(ep + "gate_proj.weight_scale");
+            const checkpoint::TensorInfo& sg2 = bundle_.require(ep + "gate_proj.weight_scale_2");
+            const checkpoint::TensorInfo& tu = bundle_.require(ep + "up_proj.weight");
+            const checkpoint::TensorInfo& su = bundle_.require(ep + "up_proj.weight_scale");
+            const checkpoint::TensorInfo& su2 = bundle_.require(ep + "up_proj.weight_scale_2");
+            const checkpoint::TensorInfo& td = bundle_.require(ep + "down_proj.weight");
+            const checkpoint::TensorInfo& sd = bundle_.require(ep + "down_proj.weight_scale");
+            const checkpoint::TensorInfo& sd2 = bundle_.require(ep + "down_proj.weight_scale_2");
+
+            SEPPIA_CHECK(tg.storage == weights::Storage::u8 && tg.bytes == planes.gate_w_bytes &&
+                             tu.storage == weights::Storage::u8 &&
+                             tu.bytes == planes.gate_w_bytes &&
+                             td.storage == weights::Storage::u8 && td.bytes == planes.down_w_bytes,
+                         "qwen4 load: unexpected ModelOpt nvfp4 expert weight at " + ep);
+            SEPPIA_CHECK(sg.storage == weights::Storage::fp8_e4m3 &&
+                             sg.bytes == planes.gate_sc_bytes &&
+                             su.storage == weights::Storage::fp8_e4m3 &&
+                             su.bytes == planes.gate_sc_bytes &&
+                             sd.storage == weights::Storage::fp8_e4m3 &&
+                             sd.bytes == planes.down_sc_bytes,
+                         "qwen4 load: unexpected ModelOpt nvfp4 expert scale at " + ep);
+            check_scalar_s2(sg2, ep);
+            check_scalar_s2(su2, ep);
+            check_scalar_s2(sd2, ep);
+            if (sg2.storage != weights::Storage::f32 || su2.storage != weights::Storage::f32 ||
+                sd2.storage != weights::Storage::f32) {
+                all_s2_f32 = false;
+            }
+
+            const auto eu = static_cast<std::size_t>(e);
+            tg_list[eu] = &tg;
+            sg_list[eu] = &sg;
+            tu_list[eu] = &tu;
+            su_list[eu] = &su;
+            s2_list[eu] = &sg2;
+            s2_list[e_cnt + eu] = &su2;
+            s2_list[2u * e_cnt + eu] = &sd2;
+
+            queue_dst(td, w2_dst + eu * planes.down_w_bytes);
+            queue_dst(sd, w2_sc_dst + eu * planes.down_sc_bytes);
+        }
+
+        std::vector<float> s2_vals(e_cnt * 3u, 0.0f);
+        if (all_s2_f32) {
+            std::vector<cuda::HostReadSlice> s2_reads;
+            s2_reads.reserve(s2_list.size());
+            for (std::size_t i = 0; i < s2_list.size(); ++i) {
+                const checkpoint::TensorInfo& ti = *s2_list[i];
+                s2_reads.push_back(cuda::HostReadSlice{
+                    ti.mapped, ti.file_offset, sizeof(float), &s2_vals[i],
+                    ti.mapped ? nullptr : ti.data});
+            }
+            uploader_.read_host_batch(s2_reads);
+        } else {
+            for (std::size_t i = 0; i < s2_list.size(); ++i) {
+                const std::vector<float> v = bundle_.read_f32(s2_list[i]->name);
+                SEPPIA_CHECK(v.size() == 1u, "qwen4 load: non-scalar ModelOpt weight_scale_2");
+                s2_vals[i] = v[0];
+            }
+        }
+        for (float v : s2_vals) {
+            SEPPIA_CHECK(std::isfinite(v) && v >= 0.0f,
+                         "qwen4 load: invalid ModelOpt nvfp4 weight_scale_2 at " + pfx);
+        }
+
+        const std::span<const float> gate_s2(s2_vals.data(), e_cnt);
+        const std::span<const float> up_s2(s2_vals.data() + e_cnt, e_cnt);
+        const std::span<const float> down_s2(s2_vals.data() + 2u * e_cnt, e_cnt);
+        std::vector<float> w13_factors(e_cnt, 0.0f);
+
+        const std::size_t per_exp_bytes = 2u * (planes.gate_w_bytes + planes.gate_sc_bytes);
+        const int chunk_experts = std::max(
+            1, std::min(num_experts,
+                        static_cast<int>(k_nvfp4_chunk_bytes /
+                                         std::max<std::size_t>(per_exp_bytes, 1u))));
+        std::vector<cuda::HostReadSlice> gu_reads;
+        gu_reads.reserve(static_cast<std::size_t>(chunk_experts) * 4u);
+
+        for (int e0 = 0; e0 < num_experts; e0 += chunk_experts) {
+            const int cnt = std::min(chunk_experts, num_experts - e0);
+            const auto cnt_u = static_cast<std::size_t>(cnt);
+            const std::size_t gw_chunk = cnt_u * planes.gate_w_bytes;
+            const std::size_t gs_chunk = cnt_u * planes.gate_sc_bytes;
+            nvfp4_raw_.resize(2u * (gw_chunk + gs_chunk));
+            std::byte* g_raw = nvfp4_raw_.data();
+            std::byte* gs_raw = g_raw + gw_chunk;
+            std::byte* u_raw = gs_raw + gs_chunk;
+            std::byte* us_raw = u_raw + gw_chunk;
+
+            gu_reads.clear();
+            auto push_read = [&](const checkpoint::TensorInfo& ti, std::byte* dst) {
+                gu_reads.push_back(cuda::HostReadSlice{
+                    ti.mapped, ti.file_offset, ti.bytes, dst, ti.mapped ? nullptr : ti.data});
+            };
+            for (int k = 0; k < cnt; ++k) {
+                const auto ei = static_cast<std::size_t>(e0 + k);
+                const auto ku = static_cast<std::size_t>(k);
+                push_read(*tg_list[ei], g_raw + ku * planes.gate_w_bytes);
+                push_read(*sg_list[ei], gs_raw + ku * planes.gate_sc_bytes);
+                push_read(*tu_list[ei], u_raw + ku * planes.gate_w_bytes);
+                push_read(*su_list[ei], us_raw + ku * planes.gate_sc_bytes);
+            }
+            uploader_.read_host_batch(gu_reads);
+
+            const std::size_t e0_u = static_cast<std::size_t>(e0);
+            const std::size_t out_w_off = e0_u * 2u * planes.gate_w_bytes;
+            const std::size_t out_s_off = e0_u * 2u * planes.gate_sc_bytes;
+            uint8_t* pack_codes = nullptr;
+            uint8_t* pack_scales = nullptr;
+            if (on_host) {
+                pack_codes = reinterpret_cast<uint8_t*>(w13_dst + out_w_off);
+                pack_scales = reinterpret_cast<uint8_t*>(w13_sc_dst + out_s_off);
+            } else {
+                nvfp4_pack_codes_.resize(2u * gw_chunk);
+                nvfp4_pack_scales_.resize(2u * gs_chunk);
+                pack_codes = nvfp4_pack_codes_.data();
+                pack_scales = nvfp4_pack_scales_.data();
+            }
+
+            model::pack_modelopt_nvfp4_gate_up_batch(
+                reinterpret_cast<const uint8_t*>(g_raw), reinterpret_cast<const uint8_t*>(gs_raw),
+                gate_s2.subspan(e0_u, cnt_u), reinterpret_cast<const uint8_t*>(u_raw),
+                reinterpret_cast<const uint8_t*>(us_raw), up_s2.subspan(e0_u, cnt_u), cnt, inter,
+                hidden, pack_codes, pack_scales, std::span<float>(w13_factors.data() + e0_u, cnt_u));
+
+            if (!on_host) {
+                const std::array<cuda::UploadSlice, 2> up_slices{{
+                    {nullptr, 0, 2u * gw_chunk, w13_dst + out_w_off,
+                     reinterpret_cast<const std::byte*>(pack_codes)},
+                    {nullptr, 0, 2u * gs_chunk, w13_sc_dst + out_s_off,
+                     reinterpret_cast<const std::byte*>(pack_scales)},
+                }};
+                uploader_.upload(up_slices, stream_);
+            }
+        }
+
+        ex.w13_factor = upload_f32(w13_factors);
+        ex.w2_factor = upload_f32(down_s2);
+        ex.w13_format = weights::ExpertFormat::nvfp4;
+        ex.w2_format = weights::ExpertFormat::nvfp4;
+        ex.gate_up = weights::GateUpLayout::interleaved;
+        return ex;
+    }
+
     void load_mixed_half_float(const checkpoint::TensorInfo& t, std::size_t half_idx,
                                int num_experts, int inter, int hidden, std::byte* dst,
                                bool on_host) {
@@ -1990,6 +2193,7 @@ class Loader {
     std::string hf_prefix_;
     static constexpr std::size_t k_q8_batch_bytes = std::size_t{32} << 20;
     static constexpr std::size_t k_exl3_batch_bytes = std::size_t{64} << 20;
+    static constexpr std::size_t k_nvfp4_chunk_bytes = std::size_t{32} << 20;
     static constexpr std::size_t k_quant_stage_retain_bytes = std::size_t{64} << 20;
     static constexpr std::size_t k_lora_fold_scratch_bytes = std::size_t{32} << 20;
 
@@ -2053,6 +2257,8 @@ class Loader {
     cuda::DeviceBuffer lora_fold_scratch_;
     cuda::DeviceBuffer mixed_stage_;
     std::vector<std::byte> nvfp4_raw_;
+    std::vector<uint8_t> nvfp4_pack_codes_;
+    std::vector<uint8_t> nvfp4_pack_scales_;
     std::vector<std::byte> exl3_suh_buf_;
     bool exl3_mcg_verified_ = false;
     int mixed_gate_up_layers_ = 0;
@@ -2201,6 +2407,8 @@ ResidencyPlan plan_moe_residency(const checkpoint::Bundle& bundle, bool is_gguf,
             } else if (bundle.contains(pfx + "0.gate_proj.weight") &&
                        bundle.contains(pfx + "0.gate_proj.weight_scale_inv")) {
                 b += fp8_block_expert_planes(experts, inter, hidden).aligned_total_bytes();
+            } else if (model::has_modelopt_nvfp4_experts(bundle, pfx)) {
+                b += model::nvfp4_expert_planes(experts, inter, hidden).aligned_total_bytes();
             } else {
                 if (const auto* w13 = bundle.find(pfx + "gate_up_proj")) {
                     b += expert_tensor_bytes(*w13, experts, 2 * inter, hidden);

@@ -4,6 +4,7 @@
 #include "kernels/common/quant_blocks.cuh"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <exception>
 #include <stdexcept>
@@ -349,6 +350,109 @@ void reorder_nvfp4_down_experts(const void* ggml_data, int experts, int hidden, 
             reorder_nvfp4_matrix(src + static_cast<std::size_t>(e) * src_exp_bytes, hidden, inter,
                                  out_codes + static_cast<std::size_t>(e) * code_exp_bytes,
                                  out_scales + static_cast<std::size_t>(e) * scale_exp_bytes);
+        }
+    });
+}
+
+bool has_modelopt_nvfp4_experts(const checkpoint::Bundle& bundle, std::string_view experts_prefix) {
+    const std::string p(experts_prefix);
+    const checkpoint::TensorInfo* gw = bundle.find(p + "0.gate_proj.weight");
+    const checkpoint::TensorInfo* gs = bundle.find(p + "0.gate_proj.weight_scale");
+    const checkpoint::TensorInfo* gs2 = bundle.find(p + "0.gate_proj.weight_scale_2");
+    return gw != nullptr && gs != nullptr && gs2 != nullptr &&
+           gw->storage == weights::Storage::u8 &&
+           gs->storage == weights::Storage::fp8_e4m3 &&
+           weights::is_float_storage(gs2->storage);
+}
+
+float pack_modelopt_nvfp4_gate_up_expert(const uint8_t* gate_codes, const uint8_t* gate_scales,
+                                         float gate_scale_2, const uint8_t* up_codes,
+                                         const uint8_t* up_scales, float up_scale_2, int inter,
+                                         int hidden, uint8_t* out_codes, uint8_t* out_scales) {
+    if (!gate_codes || !gate_scales || !up_codes || !up_scales || !out_codes || !out_scales) {
+        throw std::invalid_argument("pack_modelopt_nvfp4_gate_up_expert: null pointer");
+    }
+    if (inter <= 0) {
+        throw std::invalid_argument("pack_modelopt_nvfp4_gate_up_expert: inter must be positive");
+    }
+    require_divisible(hidden, k_nvfp4_subblock_elems, "pack_modelopt_nvfp4_gate_up_expert");
+    if (!std::isfinite(gate_scale_2) || gate_scale_2 < 0.0f || !std::isfinite(up_scale_2) ||
+        up_scale_2 < 0.0f) {
+        throw std::invalid_argument(
+            "pack_modelopt_nvfp4_gate_up_expert: weight_scale_2 must be finite and non-negative");
+    }
+
+    const float merged_scale_2 = std::max(gate_scale_2, up_scale_2);
+    const bool rescale_gate = merged_scale_2 > 0.0f && gate_scale_2 != merged_scale_2;
+    const bool rescale_up = merged_scale_2 > 0.0f && up_scale_2 != merged_scale_2;
+    const float gate_ratio = rescale_gate ? (gate_scale_2 / merged_scale_2) : 1.0f;
+    const float up_ratio = rescale_up ? (up_scale_2 / merged_scale_2) : 1.0f;
+
+    const std::size_t code_row_bytes = static_cast<std::size_t>(hidden / 2);
+    const std::size_t scale_row_bytes =
+        static_cast<std::size_t>(hidden / k_nvfp4_subblock_elems);
+
+    auto write_scales = [scale_row_bytes](const uint8_t* src, uint8_t* dst, bool rescale,
+                                          float ratio) {
+        if (!rescale) {
+            std::memcpy(dst, src, scale_row_bytes);
+            return;
+        }
+        for (std::size_t j = 0; j < scale_row_bytes; ++j) {
+            dst[j] = seppia::f32_to_fp8_e4m3(seppia::fp8_e4m3_to_f32(src[j]) * ratio);
+        }
+    };
+
+    for (int r = 0; r < inter; ++r) {
+        const auto ru = static_cast<std::size_t>(r);
+        const std::size_t dst_gate = 2u * ru;
+        const std::size_t dst_up = dst_gate + 1u;
+
+        std::memcpy(out_codes + dst_gate * code_row_bytes, gate_codes + ru * code_row_bytes,
+                    code_row_bytes);
+        std::memcpy(out_codes + dst_up * code_row_bytes, up_codes + ru * code_row_bytes,
+                    code_row_bytes);
+        write_scales(gate_scales + ru * scale_row_bytes, out_scales + dst_gate * scale_row_bytes,
+                     rescale_gate, gate_ratio);
+        write_scales(up_scales + ru * scale_row_bytes, out_scales + dst_up * scale_row_bytes,
+                     rescale_up, up_ratio);
+    }
+    return merged_scale_2;
+}
+
+void pack_modelopt_nvfp4_gate_up_batch(const uint8_t* gate_codes, const uint8_t* gate_scales,
+                                       std::span<const float> gate_scale_2,
+                                       const uint8_t* up_codes, const uint8_t* up_scales,
+                                       std::span<const float> up_scale_2, int count, int inter,
+                                       int hidden, uint8_t* out_codes, uint8_t* out_scales,
+                                       std::span<float> out_factors) {
+    if (count <= 0) {
+        throw std::invalid_argument("pack_modelopt_nvfp4_gate_up_batch: count must be positive");
+    }
+    const auto n = static_cast<std::size_t>(count);
+    if (gate_scale_2.size() != n || up_scale_2.size() != n || out_factors.size() != n) {
+        throw std::invalid_argument("pack_modelopt_nvfp4_gate_up_batch: scale span size mismatch");
+    }
+    if (!gate_codes || !gate_scales || !up_codes || !up_scales || !out_codes || !out_scales) {
+        throw std::invalid_argument("pack_modelopt_nvfp4_gate_up_batch: null pointer");
+    }
+    if (inter <= 0) {
+        throw std::invalid_argument("pack_modelopt_nvfp4_gate_up_batch: inter must be positive");
+    }
+    require_divisible(hidden, k_nvfp4_subblock_elems, "pack_modelopt_nvfp4_gate_up_batch");
+
+    const std::size_t exp_code_bytes = static_cast<std::size_t>(inter) * (hidden / 2);
+    const std::size_t exp_scale_bytes =
+        static_cast<std::size_t>(inter) * (hidden / k_nvfp4_subblock_elems);
+
+    parallel_experts(count, [&](int e_begin, int e_end) {
+        for (int e = e_begin; e < e_end; ++e) {
+            const auto eu = static_cast<std::size_t>(e);
+            out_factors[eu] = pack_modelopt_nvfp4_gate_up_expert(
+                gate_codes + eu * exp_code_bytes, gate_scales + eu * exp_scale_bytes,
+                gate_scale_2[eu], up_codes + eu * exp_code_bytes, up_scales + eu * exp_scale_bytes,
+                up_scale_2[eu], inter, hidden, out_codes + eu * 2u * exp_code_bytes,
+                out_scales + eu * 2u * exp_scale_bytes);
         }
     });
 }

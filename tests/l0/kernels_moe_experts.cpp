@@ -1655,6 +1655,354 @@ bool test_fp8_block_suite(const GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
+bool test_qwen4_nvfp4_suite(const GpuContext& ctx, Rng& rng) {
+    constexpr moe::Shape k_q4 = nn::moe_shape(ModelConfig::qwen4_35b_a3b());
+    bool ok = true;
+
+    const ExpertMatrix w13 =
+        make_expert_matrix(rng, 2 * k_q4.inter, k_q4.hidden, weights::ExpertFormat::nvfp4, 0.03);
+    const ExpertMatrix w2 =
+        make_expert_matrix(rng, k_q4.hidden, k_q4.inter, weights::ExpertFormat::nvfp4, 0.03);
+    ok &= test_dequant(ctx, w13);
+    ok &= test_dequant(ctx, w2);
+
+    const weights::Expert ex_inter = make_expert_desc(w13, w2, weights::GateUpLayout::interleaved);
+    const weights::Expert ex_split = make_expert_desc(w13, w2, weights::GateUpLayout::split);
+
+    for (int sms : {82, 128, 170}) {
+        for (int m : {1, 2, 4, 8}) {
+            gpu::Facts facts = ctx.facts;
+            facts.sms = sms;
+            const moe::LaunchPolicy pol = nn::moe_policy(facts, ctx.paths);
+            const std::vector<float> x =
+                randn_bf16(rng, static_cast<std::size_t>(m) * k_q4.hidden, 0.5);
+            const std::vector<int32_t> idx = make_routing(rng, m, k_q4.top_k, k_e_alloc);
+            DeviceArray<uint16_t> dx(to_bf16(x)),
+                dact(static_cast<std::size_t>(m) * k_q4.top_k * k_q4.inter);
+            DeviceArray<int32_t> didx(idx);
+            CUDA_CHECK(cudaMemsetAsync(dact.get(), 0xFF, dact.bytes(), ctx.stream.get()));
+            moe::up(dx.get(), m, didx.get(), ex_inter, dact.get(), pol, ctx.stream.get(), k_q4);
+            ctx.sync();
+
+            const auto got_act = bf16_download(dact);
+            const std::vector<double> ref_act =
+                moe_up_ref(x, idx, w13, false, m, k_q4, false, m == 1);
+            const std::vector<double> ref_act_exact =
+                (m == 1) ? ref_act : moe_up_ref(x, idx, w13, false, m, k_q4, false, true);
+            const double l2_up = rel_l2(got_act, ref_act_exact);
+            char what[96];
+            std::snprintf(what, sizeof(what), "qwen4_nvfp4 up M=%d sms=%d", m, sms);
+            ok &= OracleCheck{what, 1.0 / 64.0, 2e-3 + 2e-3 * rms(ref_act), 0.02}(got_act, ref_act);
+            ok &= (std::isfinite(l2_up) && l2_up <= 0.005);
+
+            const std::vector<float> act2 =
+                randn_bf16(rng, static_cast<std::size_t>(m) * k_q4.top_k * k_q4.inter, 0.5);
+            std::vector<float> wts(static_cast<std::size_t>(m) * k_q4.top_k);
+            for (float& v : wts) v = static_cast<float>(rng.uniform(0.2, 2.0));
+            DeviceArray<uint16_t> dact2(to_bf16(act2));
+            DeviceArray<float> dwts(wts), dout(static_cast<std::size_t>(m) * k_q4.hidden);
+            const auto wb = moe::workspace_bytes(pol, m, 0, k_q4);
+            DeviceArray<uint8_t> dscr(std::max<std::size_t>(wb.scratch_bytes, 256));
+            DeviceArray<uint32_t> dcnt(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 64));
+            CUDA_CHECK(cudaMemsetAsync(dout.get(), 0xFF, dout.bytes(), ctx.stream.get()));
+            CUDA_CHECK(cudaMemsetAsync(dscr.get(), 0xFF, dscr.bytes(), ctx.stream.get()));
+            CUDA_CHECK(cudaMemsetAsync(dcnt.get(), 0, dcnt.bytes(), ctx.stream.get()));
+            moe::Workspace mws{dscr.get(), dscr.bytes(), dcnt.get(), dcnt.bytes()};
+            moe::down(dact2.get(), m, didx.get(), dwts.get(), ex_inter, nullptr, nullptr,
+                      dout.get(), nullptr, mws, pol, ctx.stream.get(), k_q4);
+            ctx.sync();
+
+            const auto got_out = dout.download();
+            const std::vector<double> ref_out = moe_down_ref(act2, idx, wts, w2, m, k_q4, m == 1);
+            const std::vector<double> ref_out_exact =
+                (m == 1) ? ref_out : moe_down_ref(act2, idx, wts, w2, m, k_q4, true);
+            const double l2_dn = rel_l2(got_out, ref_out_exact);
+            std::snprintf(what, sizeof(what), "qwen4_nvfp4 down M=%d sms=%d", m, sms);
+            ok &= OracleCheck{what, 1.0 / 64.0, 1e-4 + 2e-3 * rms(ref_out), 0.02}(got_out, ref_out);
+            ok &= (std::isfinite(l2_dn) && l2_dn <= 0.005);
+
+            if (sms == 170 && m == 4) {
+                DeviceArray<uint16_t> dact_sp(dact.count());
+                CUDA_CHECK(cudaMemsetAsync(dact_sp.get(), 0xFF, dact_sp.bytes(), ctx.stream.get()));
+                moe::up(dx.get(), m, didx.get(), ex_split, dact_sp.get(), pol, ctx.stream.get(),
+                        k_q4);
+                ctx.sync();
+                const auto got_sp = bf16_download(dact_sp);
+                const std::vector<double> ref_sp =
+                    moe_up_ref(x, idx, w13, true, m, k_q4, false, false);
+                const std::vector<double> ref_sp_exact =
+                    moe_up_ref(x, idx, w13, true, m, k_q4, false, true);
+                const double l2_sp = rel_l2(got_sp, ref_sp_exact);
+                ok &= OracleCheck{"qwen4_nvfp4 up/split M=4 sms=170", 1.0 / 64.0,
+                                  2e-3 + 2e-3 * rms(ref_sp), 0.02}(got_sp, ref_sp);
+                ok &= (std::isfinite(l2_sp) && l2_sp <= 0.005);
+
+                const std::vector<uint8_t> tmask(static_cast<std::size_t>(m), 0x01u);
+                DeviceArray<uint8_t> dtmask(tmask);
+                DeviceArray<float> dout_tree(static_cast<std::size_t>(m) * k_q4.hidden);
+                CUDA_CHECK(
+                    cudaMemsetAsync(dout_tree.get(), 0xFF, dout_tree.bytes(), ctx.stream.get()));
+                moe::down_tree(dact2.get(), m, didx.get(), dwts.get(), ex_inter, nullptr, nullptr,
+                               dout_tree.get(), nullptr, dtmask.get(), mws, pol, ctx.stream.get(),
+                               k_q4);
+                ctx.sync();
+                const auto got_tree = dout_tree.download();
+                ok &= (std::memcmp(got_tree.data(), got_out.data(),
+                                   got_out.size() * sizeof(float)) == 0);
+
+                DeviceArray<uint16_t> dact_g(dact.count());
+                DeviceArray<float> dout_g(dout.count());
+                CUDA_CHECK(cudaMemsetAsync(dact_g.get(), 0xFF, dact_g.bytes(), ctx.stream.get()));
+                CUDA_CHECK(cudaMemsetAsync(dout_g.get(), 0xFF, dout_g.bytes(), ctx.stream.get()));
+                cudaGraph_t gr = nullptr;
+                cudaGraphExec_t ge = nullptr;
+                CUDA_CHECK(cudaStreamBeginCapture(ctx.stream.get(),
+                                                  cudaStreamCaptureModeThreadLocal));
+                moe::up(dx.get(), m, didx.get(), ex_inter, dact_g.get(), pol, ctx.stream.get(),
+                        k_q4);
+                moe::down(dact2.get(), m, didx.get(), dwts.get(), ex_inter, nullptr, nullptr,
+                          dout_g.get(), nullptr, mws, pol, ctx.stream.get(), k_q4);
+                CUDA_CHECK(cudaStreamEndCapture(ctx.stream.get(), &gr));
+                CUDA_CHECK(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0));
+                CUDA_CHECK(cudaGraphLaunch(ge, ctx.stream.get()));
+                ctx.sync();
+                CUDA_CHECK(cudaGraphExecDestroy(ge));
+                CUDA_CHECK(cudaGraphDestroy(gr));
+                ok &= (dact_g.download() == dact.download() && dout_g.download() == got_out);
+            }
+        }
+    }
+
+    const moe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+    if (ctx.facts.has_fp8) {
+        SEPPIA_TEST_CHECK(moe::wgemm_fp8_supported(weights::ExpertFormat::nvfp4,
+                                                   weights::GateUpLayout::interleaved, true, pol,
+                                                   k_q4));
+        SEPPIA_TEST_CHECK(moe::wgemm_fp8_supported(weights::ExpertFormat::nvfp4,
+                                                   weights::GateUpLayout::interleaved, false, pol,
+                                                   k_q4));
+    }
+
+    auto run_prefill_mode = [&](int tokens, int mode) {
+        std::vector<float> logits(static_cast<std::size_t>(tokens) * k_q4.experts);
+        for (float& v : logits) v = static_cast<float>(rng.normal() * 2.0);
+        for (int t = 0; t < tokens; ++t) {
+            for (int e = k_e_alloc; e < k_q4.experts; ++e) {
+                logits[static_cast<std::size_t>(t) * k_q4.experts + e] = -1e30f;
+            }
+        }
+        const std::vector<float> x =
+            randn_bf16(rng, static_cast<std::size_t>(tokens) * k_q4.hidden, 0.5);
+        DeviceArray<float> d_logits(logits), d_wts(static_cast<std::size_t>(tokens) * k_q4.top_k);
+        DeviceArray<int32_t> d_idx(static_cast<std::size_t>(tokens) * k_q4.top_k),
+            d_counts(k_q4.experts);
+        DeviceArray<uint16_t> d_x(to_bf16(x)),
+            d_act(static_cast<std::size_t>(tokens) * k_q4.top_k * k_q4.inter),
+            d_down(static_cast<std::size_t>(tokens) * k_q4.top_k * k_q4.hidden);
+        CUDA_CHECK(cudaMemsetAsync(d_act.get(), 0xFF, d_act.bytes(), ctx.stream.get()));
+        CUDA_CHECK(cudaMemsetAsync(d_down.get(), 0xFF, d_down.bytes(), ctx.stream.get()));
+
+        const auto wb = moe::workspace_bytes(pol, 8, tokens, k_q4);
+        DeviceArray<uint8_t> dscr(wb.scratch_bytes);
+        DeviceArray<uint32_t> dcnt(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 64));
+        moe::Workspace mws{dscr.get(), dscr.bytes(), dcnt.get(), dcnt.bytes()};
+        const moe::RouteWork work = moe::bind_route_work(mws, tokens, k_q4);
+
+        moe::topk(d_logits.get(), nullptr, tokens, d_idx.get(), d_wts.get(), d_counts.get(),
+                  ctx.stream.get(), k_q4, true);
+        moe::route(d_idx.get(), tokens, work, ctx.stream.get());
+
+        const char* tag = "bf16";
+        if (mode == 0) {
+            moe::wgemm_gate_up(ex_inter, d_x.get(), tokens, work, d_act.get(), pol,
+                               ctx.stream.get());
+            moe::wgemm_down(ex_inter, d_act.get(), tokens, work, d_down.get(), pol,
+                            ctx.stream.get());
+        } else if (mode == 1) {
+            tag = "fp8";
+            DeviceArray<uint8_t> d_xq(static_cast<std::size_t>(tokens) * k_q4.hidden),
+                d_aq(static_cast<std::size_t>(tokens) * k_q4.top_k * k_q4.inter);
+            DeviceArray<float> d_xs(static_cast<std::size_t>(tokens)),
+                d_as(static_cast<std::size_t>(tokens) * k_q4.top_k);
+            moe::quantize_fp8(d_x.get(), tokens, k_q4.hidden, d_xq.get(), d_xs.get(),
+                              ctx.stream.get());
+            moe::wgemm_gate_up_fp8(ex_inter, d_xq.get(), d_xs.get(), tokens, work, d_act.get(), pol,
+                                   ctx.stream.get());
+            moe::quantize_fp8(d_act.get(), tokens * k_q4.top_k, k_q4.inter, d_aq.get(), d_as.get(),
+                              ctx.stream.get());
+            moe::wgemm_down_fp8(ex_inter, d_aq.get(), d_as.get(), tokens, work, d_down.get(), pol,
+                                ctx.stream.get());
+        } else {
+            tag = "int8";
+            DeviceArray<int8_t> d_xq(static_cast<std::size_t>(tokens) * k_q4.hidden),
+                d_aq(static_cast<std::size_t>(tokens) * k_q4.top_k * k_q4.inter);
+            DeviceArray<float> d_xs(static_cast<std::size_t>(tokens)),
+                d_as(static_cast<std::size_t>(tokens) * k_q4.top_k);
+            moe::quantize_int8(d_x.get(), tokens, k_q4.hidden, d_xq.get(), d_xs.get(),
+                               ctx.stream.get());
+            moe::wgemm_gate_up_int8(ex_inter, d_xq.get(), d_xs.get(), tokens, work, d_act.get(),
+                                    pol, ctx.stream.get());
+            moe::quantize_int8(d_act.get(), tokens * k_q4.top_k, k_q4.inter, d_aq.get(), d_as.get(),
+                               ctx.stream.get());
+            moe::wgemm_down_int8(ex_inter, d_aq.get(), d_as.get(), tokens, work, d_down.get(), pol,
+                                 ctx.stream.get());
+        }
+        ctx.sync();
+
+        const auto idx = d_idx.download();
+        const auto act_g = bf16_download(d_act);
+        const auto dn_g = bf16_download(d_down);
+        std::vector<int32_t> pdst(static_cast<std::size_t>(tokens) * k_q4.top_k);
+        CUDA_CHECK(cudaMemcpy(pdst.data(), work.pair_dst, pdst.size() * sizeof(int32_t),
+                              cudaMemcpyDeviceToHost));
+        std::vector<int> pos_of(pdst.size());
+        for (int pp = 0; pp < tokens * k_q4.top_k; ++pp) pos_of[pdst[pp]] = pp;
+
+        std::vector<double> ref_a, ref_d;
+        std::vector<float> got_a, got_d;
+        const int step = std::max(1, tokens / 16);
+        for (int t = 0; t < tokens; t += step) {
+            for (int k = 0; k < k_q4.top_k; ++k) {
+                const int dst = t * k_q4.top_k + k;
+                const int pp = pos_of[dst];
+                const int e = idx[dst];
+                for (int i = 0; i < k_q4.inter; i += 17) {
+                    const float* gr =
+                        &w13.decoded_exact[(static_cast<std::size_t>(e) * 2 * k_q4.inter + 2 * i) *
+                                           k_q4.hidden];
+                    const float* ur =
+                        &w13.decoded_exact[(static_cast<std::size_t>(e) * 2 * k_q4.inter + 2 * i +
+                                            1) *
+                                           k_q4.hidden];
+                    double g = 0.0, u = 0.0;
+                    for (int h = 0; h < k_q4.hidden; ++h) {
+                        const double xv = x[static_cast<std::size_t>(t) * k_q4.hidden + h];
+                        g += static_cast<double>(gr[h]) * xv;
+                        u += static_cast<double>(ur[h]) * xv;
+                    }
+                    const double gv = rbf(g);
+                    const double uv = rbf(u);
+                    ref_a.push_back((gv / (1.0 + std::exp(-gv))) * uv);
+                    got_a.push_back(act_g[static_cast<std::size_t>(pp) * k_q4.inter + i]);
+                }
+                for (int n = 0; n < k_q4.hidden; n += 29) {
+                    const float* dr =
+                        &w2.decoded_exact[(static_cast<std::size_t>(e) * k_q4.hidden + n) *
+                                          k_q4.inter];
+                    double y = 0.0;
+                    for (int c = 0; c < k_q4.inter; ++c) {
+                        y += static_cast<double>(dr[c]) *
+                             act_g[static_cast<std::size_t>(pp) * k_q4.inter + c];
+                    }
+                    ref_d.push_back(y);
+                    got_d.push_back(dn_g[static_cast<std::size_t>(dst) * k_q4.hidden + n]);
+                }
+            }
+        }
+        const double l2_a = rel_l2(got_a, ref_a);
+        const double l2_d = rel_l2(got_d, ref_d);
+        const double bar = (mode == 0) ? 0.008 : ((mode == 1) ? 0.04 : 0.02);
+        const bool pass =
+            std::isfinite(l2_a) && std::isfinite(l2_d) && l2_a <= bar && l2_d <= bar;
+        std::printf("%s qwen4_nvfp4 wgemm_%s T=%d: up=%.5f dn=%.5f (bar=%.3f)\n",
+                    pass ? "PASS" : "FAIL", tag, tokens, l2_a, l2_d, bar);
+        ok &= pass;
+    };
+
+    for (int tokens : {64, 200, 600}) {
+        run_prefill_mode(tokens, 0);
+        if (moe::wgemm_fp8_supported(weights::ExpertFormat::nvfp4,
+                                     weights::GateUpLayout::interleaved, true, pol, k_q4) &&
+            moe::wgemm_fp8_supported(weights::ExpertFormat::nvfp4,
+                                     weights::GateUpLayout::interleaved, false, pol, k_q4)) {
+            run_prefill_mode(tokens, 1);
+        }
+        if (moe::wgemm_int8_supported(weights::ExpertFormat::nvfp4,
+                                      weights::GateUpLayout::interleaved, true, pol, k_q4) &&
+            moe::wgemm_int8_supported(weights::ExpertFormat::nvfp4,
+                                      weights::GateUpLayout::interleaved, false, pol, k_q4)) {
+            run_prefill_mode(tokens, 2);
+        }
+    }
+
+    {
+        constexpr int k_slots = k_q4.top_k;
+        static_assert(k_slots < k_e_alloc);
+        const std::size_t w13_stride = w13.codes->bytes() / k_e_alloc;
+        const std::size_t w13_sc_stride = w13.scales->bytes() / k_e_alloc;
+        const std::size_t w2_stride = w2.codes->bytes() / k_e_alloc;
+        const std::size_t w2_sc_stride = w2.scales->bytes() / k_e_alloc;
+        DeviceArray<uint8_t> c_w13(w13_stride * k_slots), c_w13_sc(w13_sc_stride * k_slots),
+            c_w2(w2_stride * k_slots), c_w2_sc(w2_sc_stride * k_slots);
+        DeviceArray<float> c_w13_fac(k_slots), c_w2_fac(k_slots);
+        DeviceArray<uint8_t> d_table(moe::cache::bytes(k_e_alloc, k_slots));
+
+        moe::cache::Table tab = moe::cache::bind(d_table.get(), k_e_alloc, k_slots);
+        tab.planes[0] = {reinterpret_cast<const std::byte*>(w13.codes->get()),
+                         reinterpret_cast<std::byte*>(c_w13.get()), w13_stride};
+        tab.planes[1] = {reinterpret_cast<const std::byte*>(w13.scales->get()),
+                         reinterpret_cast<std::byte*>(c_w13_sc.get()), w13_sc_stride};
+        tab.planes[2] = {reinterpret_cast<const std::byte*>(w13.factor->get()),
+                         reinterpret_cast<std::byte*>(c_w13_fac.get()), sizeof(float)};
+        tab.planes[3] = {reinterpret_cast<const std::byte*>(w2.codes->get()),
+                         reinterpret_cast<std::byte*>(c_w2.get()), w2_stride};
+        tab.planes[4] = {reinterpret_cast<const std::byte*>(w2.scales->get()),
+                         reinterpret_cast<std::byte*>(c_w2_sc.get()), w2_sc_stride};
+        tab.planes[5] = {reinterpret_cast<const std::byte*>(w2.factor->get()),
+                         reinterpret_cast<std::byte*>(c_w2_fac.get()), sizeof(float)};
+        tab.plane_count = 6;
+        moe::cache::seed(tab, ctx.stream.get());
+
+        weights::Expert cached_ex = ex_inter;
+        cached_ex.w13 = c_w13.get();
+        cached_ex.w13_scale = c_w13_sc.get();
+        cached_ex.w13_factor = c_w13_fac.get();
+        cached_ex.w2 = c_w2.get();
+        cached_ex.w2_scale = c_w2_sc.get();
+        cached_ex.w2_factor = c_w2_fac.get();
+
+        const std::vector<float> x = randn_bf16(rng, k_q4.hidden, 0.5);
+        std::vector<float> wts(k_q4.top_k);
+        for (float& v : wts) v = static_cast<float>(rng.uniform(0.2, 2.0));
+        DeviceArray<uint16_t> dx(to_bf16(x)),
+            dact_r(static_cast<std::size_t>(k_q4.top_k) * k_q4.inter),
+            dact_c(static_cast<std::size_t>(k_q4.top_k) * k_q4.inter);
+        DeviceArray<float> dwts(wts), dout_r(k_q4.hidden), dout_c(k_q4.hidden);
+        const auto wb = moe::workspace_bytes(pol, 1, 0, k_q4);
+        DeviceArray<uint8_t> dscr(std::max<std::size_t>(wb.scratch_bytes, 256));
+        DeviceArray<uint32_t> dcnt(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 64));
+        CUDA_CHECK(cudaMemsetAsync(dcnt.get(), 0, dcnt.bytes(), ctx.stream.get()));
+        moe::Workspace mws{dscr.get(), dscr.bytes(), dcnt.get(), dcnt.bytes()};
+
+        bool cache_ok = true;
+        for (int round = 0; round < 3; ++round) {
+            std::vector<int32_t> idx(k_q4.top_k);
+            for (int k = 0; k < k_q4.top_k; ++k) idx[k] = (round * 3 + k) % k_e_alloc;
+            DeviceArray<int32_t> didx(idx), dslot(k_q4.top_k);
+            CUDA_CHECK(cudaMemsetAsync(dout_r.get(), 0xFF, dout_r.bytes(), ctx.stream.get()));
+            CUDA_CHECK(cudaMemsetAsync(dout_c.get(), 0xFF, dout_c.bytes(), ctx.stream.get()));
+            moe::up(dx.get(), 1, didx.get(), ex_inter, dact_r.get(), pol, ctx.stream.get(), k_q4);
+            moe::down(dact_r.get(), 1, didx.get(), dwts.get(), ex_inter, nullptr, nullptr,
+                      dout_r.get(), nullptr, mws, pol, ctx.stream.get(), k_q4);
+
+            moe::cache::remap(tab, didx.get(), k_q4.top_k, dslot.get(), ctx.stream.get());
+            moe::cache::fill(tab, ctx.facts.sms, ctx.stream.get());
+            moe::up(dx.get(), 1, dslot.get(), cached_ex, dact_c.get(), pol, ctx.stream.get(), k_q4);
+            moe::down(dact_c.get(), 1, dslot.get(), dwts.get(), cached_ex, nullptr, nullptr,
+                      dout_c.get(), nullptr, mws, pol, ctx.stream.get(), k_q4);
+            ctx.sync();
+            const auto gr = dout_r.download();
+            const auto gc = dout_c.download();
+            cache_ok &= (std::memcmp(gr.data(), gc.data(), gr.size() * sizeof(float)) == 0);
+        }
+        std::printf("%s qwen4_nvfp4 6-plane moe::cache parity (forced evictions)\n",
+                    cache_ok ? "PASS" : "FAIL");
+        ok &= cache_ok;
+    }
+
+    return ok;
+}
+
 std::vector<int32_t> make_routed_idx(int m, int topk, int experts, int target_unique, int base_offset) {
     std::vector<int32_t> pool;
     pool.reserve(static_cast<std::size_t>(target_unique));
@@ -2895,6 +3243,8 @@ int main() {
                                            weights::GateUpLayout::interleaved);
             Rng fp8_rng(20261214);
             ok &= test_fp8_block_suite(ctx, fp8_rng);
+            Rng nv4_rng(20261216);
+            ok &= test_qwen4_nvfp4_suite(ctx, nv4_rng);
             Rng s8tc_rng(20261215);
             ok &= test_moe_s8tc_suite(ctx, s8tc_rng);
         }

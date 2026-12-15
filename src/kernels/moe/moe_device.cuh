@@ -1912,10 +1912,11 @@ moe_up_m1_stream_nvfp4_interleaved_kernel(const uint16_t* __restrict__ x,
                                           const float* __restrict__ wfactor,
                                           uint16_t* __restrict__ out,
                                           const float2* __restrict__ delta_gu = nullptr) {
-    static_assert(kH == 2304 && kI == 1152 && k_topk == 8);
+    static_assert((kH % 256) == 0 && kH >= 512 && kI > 0 && k_topk == 8);
     constexpr int k_cb = FastLayout<0>::code_bytes(kH);
     constexpr int k_sb = FastLayout<0>::scale_bytes(kH);
     constexpr int k_chunks = kH / 32;
+    constexpr int k_steps = (2 * k_chunks) / 16;
     constexpr int k_sc_u4 = (2 * k_sb) / 16;
     constexpr int k_total_tasks = k_topk * kI;
 
@@ -1945,8 +1946,17 @@ moe_up_m1_stream_nvfp4_interleaved_kernel(const uint16_t* __restrict__ x,
         const uint8_t* wbase = w + row * k_cb;
         {
             const uint8_t* sbase = ws + row * k_sb;
-            sc_sh[hw][hl] = l2::ld_stream_256b<E>(sbase + 16 * hl, wpol);
-            if (hl < 2) sc_sh[hw][16 + hl] = l2::ld_stream<E>(sbase + 16 * (16 + hl), wpol);
+#pragma unroll
+            for (int b = 0; b + 16 <= k_sc_u4; b += 16) {
+                sc_sh[hw][b + hl] = l2::ld_stream_256b<E>(sbase + 16 * (b + hl), wpol);
+            }
+            constexpr int k_sc_rem = k_sc_u4 % 16;
+            if constexpr (k_sc_rem > 0) {
+                if (hl < k_sc_rem) {
+                    sc_sh[hw][(k_sc_u4 - k_sc_rem) + hl] =
+                        l2::ld_stream<E>(sbase + 16 * ((k_sc_u4 - k_sc_rem) + hl), wpol);
+                }
+            }
         }
 
         float ag = 0.0f;
@@ -1956,37 +1966,38 @@ moe_up_m1_stream_nvfp4_interleaved_kernel(const uint16_t* __restrict__ x,
         uint4 q1 = l2::ld_stream_256b<E>(wbase + 16 * (16 + hl), wpol);
         __syncwarp(hmask);
 #pragma unroll 1
-        for (int s = 0; s < 9; ++s) {
+        for (int s = 0; s < k_steps; ++s) {
             const uint4 q = q0;
             q0 = q1;
-            if (s + 2 < 9) {
+            if (s + 2 < k_steps) {
                 q1 = l2::ld_stream_256b<E>(wbase + 16 * (16 * (s + 2) + hl), wpol);
             }
             const int ic = 16 * s + hl;
-            const bool is_up = (s > 4) || (s == 4 && hl >= 8);
+            const bool is_up = (k_chunks % 16 == 0) ? (s >= (k_chunks / 16)) : (ic >= k_chunks);
             const int c_idx = is_up ? (ic - k_chunks) : ic;
             const float d = dot_nvfp4_chunk_const(q, sc16[ic], x + 32 * c_idx);
             if (!is_up) ag += d;
             else au += d;
         }
 #else
-        uint4 ring[3];
+        constexpr int k_batch = (k_steps % 3 == 0) ? 3 : ((k_steps % 2 == 0) ? 2 : 1);
+        uint4 ring[k_batch];
 #pragma unroll
-        for (int s = 0; s < 3; ++s) {
+        for (int s = 0; s < k_batch; ++s) {
             ring[s] = l2::ld_stream_256b<E>(wbase + 16 * (16 * s + hl), wpol);
         }
         __syncwarp(hmask);
 #pragma unroll 1
-        for (int base = 0; base < 9; base += 3) {
+        for (int base = 0; base < k_steps; base += k_batch) {
 #pragma unroll
-            for (int b = 0; b < 3; ++b) {
+            for (int b = 0; b < k_batch; ++b) {
                 const int s = base + b;
                 const uint4 q = ring[b];
-                if (s + 3 < 9) {
-                    ring[b] = l2::ld_stream_256b<E>(wbase + 16 * (16 * (s + 3) + hl), wpol);
+                if (s + k_batch < k_steps) {
+                    ring[b] = l2::ld_stream_256b<E>(wbase + 16 * (16 * (s + k_batch) + hl), wpol);
                 }
                 const int ic = 16 * s + hl;
-                const bool is_up = (s > 4) || (s == 4 && hl >= 8);
+                const bool is_up = (k_chunks % 16 == 0) ? (s >= (k_chunks / 16)) : (ic >= k_chunks);
                 const int c_idx = is_up ? (ic - k_chunks) : ic;
                 const float d = dot_nvfp4_chunk_const(q, sc16[ic], x + 32 * c_idx);
                 if (!is_up) ag += d;
@@ -2302,7 +2313,20 @@ moe_down_m1_stream_nvfp4_kernel(const uint16_t* __restrict__ act, const int32_t*
         return v;
     };
 
-    if constexpr (k_chunks == 16) {
+    if constexpr (k_chunks == 16 && k_lanes == 16) {
+        uint4 q_nxt = l2::ld_stream_256b<E>(wbase + 16 * hl, wpol);
+        __syncwarp();
+        pdl_wait();
+#pragma unroll 1
+        for (int r = 0; r < kRows; ++r) {
+            const uint4 q = q_nxt;
+            if (r + 1 < kRows) {
+                q_nxt = l2::ld_stream_256b<E>(wbase + 16 * (16 * (r + 1) + hl), wpol);
+            }
+            const float a = reduce_exp(dot_nvfp4_chunk_const(q, sc16[16 * r + hl], xrow + 32 * hl));
+            if (hl == 0) ybuf[exp_slot][r] = round_bf16(a * factor);
+        }
+    } else if constexpr (k_chunks == 16) {
         __syncwarp();
         pdl_wait();
 #pragma unroll 1
@@ -4833,48 +4857,46 @@ inline void launch_up_fast_impl(const uint16_t* x, int m, const int32_t* idx, co
     const dim3 grid(2 * kI / k_tile, gy);
     dispatch_bool(split, [&](auto split_c) {
         dispatch_evict(evict_first, [&](auto evict_c) {
-            if constexpr (kH == 2304 && kI == 1152 && kExperts == 128) {
+            if constexpr (k_fmt == 0 && (kH % 256) == 0 && kH >= 512 && (kH / 256) <= 32) {
                 if (m == 1 && !std::decay_t<decltype(split_c)>::value) {
                     const int grid_x = pick_persistent_grid(k_topk * kI, k_topk, sms, 4);
-                    if constexpr (k_fmt == 0) {
-                        CUDA_CHECK(pdl_launch(
-                            moe_up_m1_stream_nvfp4_interleaved_kernel<
-                                2304, 1152, k_softcap, std::decay_t<decltype(evict_c)>::value>,
-                            dim3(grid_x), dim3(128), 0, stream, enable_pdl, x, idx, w, ws, wf, out,
-                            delta_gu));
-                        return;
-                    } else if constexpr (k_fmt == 1) {
-                        CUDA_CHECK(pdl_launch(
-                            moe_up_m1_stream_mxfp8_interleaved_kernel<
-                                2304, 1152, k_softcap, std::decay_t<decltype(evict_c)>::value>,
-                            dim3(grid_x), dim3(128), 0, stream, enable_pdl, x, idx, w, ws, out,
-                            delta_gu));
-                        return;
-                    }
+                    CUDA_CHECK(pdl_launch(
+                        moe_up_m1_stream_nvfp4_interleaved_kernel<
+                            kH, kI, k_softcap, std::decay_t<decltype(evict_c)>::value>,
+                        dim3(grid_x), dim3(128), 0, stream, enable_pdl, x, idx, w, ws, wf, out,
+                        delta_gu));
+                    return;
                 }
-                if constexpr (k_fmt == 1 && !std::decay_t<decltype(split_c)>::value) {
-                    if (m > 1 && m <= 6) {
-                        const int grid_x = sms * 8;
-                        CUDA_CHECK(pdl_launch(
-                            moe_up_multi_stream_mxfp8_interleaved_kernel<
-                                2304, 1152, 128, k_softcap,
-                                std::decay_t<decltype(evict_c)>::value>,
-                            dim3(grid_x), dim3(128), 0, stream, enable_pdl, x, idx, w, ws, m, out,
-                            delta_gu));
-                        return;
-                    }
+                if (m > 1) {
+                    CUDA_CHECK(pdl_launch(
+                        moe_up_compact_w9_kernel<kH, kI, kExperts, 0,
+                                                 std::decay_t<decltype(split_c)>::value, k_softcap,
+                                                 std::decay_t<decltype(evict_c)>::value>,
+                        grid, dim3((kH / 256) * 32), 0, stream, enable_pdl, x, idx, w, ws, wf, m,
+                        out, delta_gu));
+                    return;
                 }
-                if constexpr (k_fmt == 0) {
-                    if (m > 1) {
-                        CUDA_CHECK(pdl_launch(
-                            moe_up_compact_w9_kernel<2304, 1152, 128, 0,
-                                                     std::decay_t<decltype(split_c)>::value,
-                                                     k_softcap,
-                                                     std::decay_t<decltype(evict_c)>::value>,
-                            grid, dim3(D::k_split_warps * 32), 0, stream, enable_pdl, x, idx, w, ws,
-                            wf, m, out, delta_gu));
-                        return;
-                    }
+            }
+            if constexpr (kH == 2304 && kI == 1152 && kExperts == 128 && k_fmt == 1 &&
+                          !std::decay_t<decltype(split_c)>::value) {
+                if (m == 1) {
+                    const int grid_x = pick_persistent_grid(k_topk * kI, k_topk, sms, 4);
+                    CUDA_CHECK(pdl_launch(
+                        moe_up_m1_stream_mxfp8_interleaved_kernel<
+                            2304, 1152, k_softcap, std::decay_t<decltype(evict_c)>::value>,
+                        dim3(grid_x), dim3(128), 0, stream, enable_pdl, x, idx, w, ws, out,
+                        delta_gu));
+                    return;
+                }
+                if (m > 1 && m <= 6) {
+                    const int grid_x = sms * 8;
+                    CUDA_CHECK(pdl_launch(
+                        moe_up_multi_stream_mxfp8_interleaved_kernel<
+                            2304, 1152, 128, k_softcap,
+                            std::decay_t<decltype(evict_c)>::value>,
+                        dim3(grid_x), dim3(128), 0, stream, enable_pdl, x, idx, w, ws, m, out,
+                        delta_gu));
+                    return;
                 }
             }
             if constexpr (k_fmt == 2 && (kH % 512) == 0 && (kI % 4) == 0) {

@@ -105,6 +105,36 @@ inline float fp8_e4m3_to_f32(uint8_t bits) noexcept {
     return std::bit_cast<float>(sign | ((exp + (127 - 7)) << 23) | (mant << 20));
 }
 
+inline uint8_t f32_to_fp8_e4m3(float value) noexcept {
+    const uint32_t u = std::bit_cast<uint32_t>(value);
+    const uint8_t sign = static_cast<uint8_t>((u >> 24) & 0x80u);
+    const uint32_t abs_u = u & 0x7FFFFFFFu;
+
+    if (abs_u > 0x7F800000u) return static_cast<uint8_t>(sign | 0x7Fu);
+    if (abs_u >= 0x43E00000u) return static_cast<uint8_t>(sign | 0x7Eu);
+
+    if (abs_u < 0x3C800000u) {
+        if (abs_u < 0x3A800000u) return sign;
+        const uint32_t exp = abs_u >> 23;
+        const uint32_t mant = (abs_u & 0x007FFFFFu) | 0x00800000u;
+        const uint32_t shift = 141u - exp;
+        const uint32_t half = uint32_t{1} << (shift - 1u);
+        const uint32_t lsb = (mant >> shift) & 1u;
+        const uint32_t rounded = (mant + (half - 1u) + lsb) >> shift;
+        return static_cast<uint8_t>(sign | rounded);
+    }
+
+    const uint32_t exp = abs_u >> 23;
+    const uint32_t mant = abs_u & 0x007FFFFFu;
+    const uint32_t rounded = mant + 0x0007FFFFu + ((mant >> 20) & 1u);
+    const uint32_t e_fp8 = exp - 120u + (rounded >> 23);
+    const uint32_t m_fp8 = (rounded >> 20) & 7u;
+    if (e_fp8 > 15u || (e_fp8 == 15u && m_fp8 >= 7u)) {
+        return static_cast<uint8_t>(sign | 0x7Eu);
+    }
+    return static_cast<uint8_t>(sign | (e_fp8 << 3) | m_fp8);
+}
+
 inline std::vector<float> decode_scalar_f32(weights::Storage storage, const std::byte* data,
                                             std::size_t bytes, std::size_t numel,
                                             std::string_view context, bool allow_fp8 = true) {
