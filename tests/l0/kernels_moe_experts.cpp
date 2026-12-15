@@ -1465,6 +1465,10 @@ void run_moe_bench(const GpuContext& ctx) {
     using G = weights::GateUpLayout;
     bench_pair("Q4 S8TC u38", k_q4, F::iq4_xs, F::q4_k, G::split, 38, true);
     bench_pair("Q4 S8TC", k_q4, F::iq4_xs, F::q4_k, G::split, 54, true);
+    bench_pair("Q2_K S8TC u38", k_q4, F::q2_k, F::q2_k, G::split, 38, true);
+    bench_pair("Q2_K RowMajor u38", k_q4, F::q2_k, F::q2_k, G::split, 38, false);
+    bench_pair("Q3_K S8TC u38", k_q4, F::q3_k, F::q3_k, G::split, 38, true);
+    bench_pair("Q3_K RowMajor u38", k_q4, F::q3_k, F::q3_k, G::split, 38, false);
     bench_pair("Qwen4 NVFP4 u38", k_q4, F::nvfp4, F::nvfp4, G::interleaved, 38);
     bench_pair("Qwen4 FP8_BLK u38", k_q4, F::fp8_block, F::fp8_block, G::split, 38);
     bench_pair("Qwen4 IQ4_XS/Q4_K u38", k_q4, F::iq4_xs, F::q4_k, G::split, 38);
@@ -1865,9 +1869,15 @@ bool test_moe_s8tc_suite(const GpuContext& ctx, Rng& rng) {
         run_one(false, ar, dr, hr); run_one(true, ag, dg, hg);
         const double ue = rel_l2(ag, to_f64_vec(ar)), de = rel_l2(dg, to_f64_vec(dr)),
                      he = with_conv ? rel_l2(hg, to_f64_vec(hr)) : 0.0;
-        const bool pass = ue < 0.035 && de < 0.035 && he < 0.035;
-        std::printf("%s s8tc decode H=%d I=%d m=%d conv=%d tree=%d no_sp=%d: up=%.4f dn=%.4f\n",
-                    pass ? "PASS" : "FAIL", sh.hidden, sh.inter, m, int(with_conv), int(with_tree), int(no_sp), ue, de);
+        const bool is_lowbit_k =
+            (w13.fmt == weights::ExpertFormat::q2_k || w2.fmt == weights::ExpertFormat::q2_k);
+        const double bar = is_lowbit_k ? 0.06 : 0.035;
+        const bool pass = ue < bar && de < bar && he < bar;
+        const auto fn13 = weights::name_of(w13.fmt), fn2 = weights::name_of(w2.fmt);
+        std::printf("%s s8tc decode %.*s/%.*s H=%d I=%d m=%d conv=%d tree=%d no_sp=%d: up=%.4f dn=%.4f\n",
+                    pass ? "PASS" : "FAIL", static_cast<int>(fn13.size()), fn13.data(),
+                    static_cast<int>(fn2.size()), fn2.data(), sh.hidden, sh.inter, m,
+                    int(with_conv), int(with_tree), int(no_sp), ue, de);
         ok &= pass;
     };
 
@@ -1991,21 +2001,79 @@ bool test_moe_s8tc_suite(const GpuContext& ctx, Rng& rng) {
     const ExpertMatrix q4_w13_iq = make_expert_matrix(rng, 2 * k_q4.inter, k_q4.hidden, F::iq4_xs, 0.03),
                        q4_w2_iq = make_expert_matrix(rng, k_q4.hidden, k_q4.inter, F::iq4_xs, 0.03),
                        q4_w13_q4k = make_expert_matrix(rng, 2 * k_q4.inter, k_q4.hidden, F::q4_k, 0.03),
-                       q4_w2_q4k = make_expert_matrix(rng, k_q4.hidden, k_q4.inter, F::q4_k, 0.03);
+                       q4_w2_q4k = make_expert_matrix(rng, k_q4.hidden, k_q4.inter, F::q4_k, 0.03),
+                       q4_w13_q2k = make_expert_matrix(rng, 2 * k_q4.inter, k_q4.hidden, F::q2_k, 0.03),
+                       q4_w2_q2k = make_expert_matrix(rng, k_q4.hidden, k_q4.inter, F::q2_k, 0.03),
+                       q4_w13_q3k = make_expert_matrix(rng, 2 * k_q4.inter, k_q4.hidden, F::q3_k, 0.03),
+                       q4_w2_q3k = make_expert_matrix(rng, k_q4.hidden, k_q4.inter, F::q3_k, 0.03);
     const auto q4_w13_iq_p = repack_exact(q4_w13_iq), q4_w2_iq_p = repack_exact(q4_w2_iq),
-               q4_w13_q4k_p = repack_exact(q4_w13_q4k), q4_w2_q4k_p = repack_exact(q4_w2_q4k);
+               q4_w13_q4k_p = repack_exact(q4_w13_q4k), q4_w2_q4k_p = repack_exact(q4_w2_q4k),
+               q4_w13_q2k_p = repack_exact(q4_w13_q2k), q4_w2_q2k_p = repack_exact(q4_w2_q2k),
+               q4_w13_q3k_p = repack_exact(q4_w13_q3k), q4_w2_q3k_p = repack_exact(q4_w2_q3k);
     verify_dequant(q4_w13_iq, q4_w13_iq_p);
     verify_dequant(q4_w2_q4k, q4_w2_q4k_p);
+    verify_dequant(q4_w13_q2k, q4_w13_q2k_p);
+    verify_dequant(q4_w2_q2k, q4_w2_q2k_p);
+    verify_dequant(q4_w13_q3k, q4_w13_q3k_p);
+    verify_dequant(q4_w2_q3k, q4_w2_q3k_p);
 
     for (int m : {1, 2, 4, 8}) {
         compare_decode(k_q4, q4_w13_iq, q4_w13_iq_p, q4_w2_iq, &q4_w2_iq_p, G::split, m, false, false, false);
         compare_decode(k_q4, q4_w13_q4k, q4_w13_q4k_p, q4_w2_q4k, &q4_w2_q4k_p, G::split, m, false, false, false);
+        compare_decode(k_q4, q4_w13_q2k, q4_w13_q2k_p, q4_w2_q2k, &q4_w2_q2k_p, G::split, m, false, false, false);
+        compare_decode(k_q4, q4_w13_q3k, q4_w13_q3k_p, q4_w2_q3k, &q4_w2_q3k_p, G::split, m, false, false, false);
     }
     compare_decode(k_q4, q4_w13_iq, q4_w13_iq_p, q4_w2_q4k, &q4_w2_q4k_p, G::interleaved, 1, false, false, true);
     compare_decode(k_q4, q4_w13_q4k, q4_w13_q4k_p, q4_w2_iq, &q4_w2_iq_p, G::interleaved, 4, true, true, false);
-    for (int t : {9, 64, 200}) {
+    compare_decode(k_q4, q4_w13_q2k, q4_w13_q2k_p, q4_w2_q3k, &q4_w2_q3k_p, G::interleaved, 4, false, false, false);
+    for (int t : {9, 32, 64, 200}) {
         compare_prefill(k_q4, q4_w13_iq, q4_w13_iq_p, q4_w2_iq, q4_w2_iq_p, G::split, t, false);
         compare_prefill(k_q4, q4_w13_q4k, q4_w13_q4k_p, q4_w2_q4k, q4_w2_q4k_p, G::interleaved, t, false);
+        compare_prefill(k_q4, q4_w13_q2k, q4_w13_q2k_p, q4_w2_q2k, q4_w2_q2k_p, G::split, t, true);
+        compare_prefill(k_q4, q4_w13_q3k, q4_w13_q3k_p, q4_w2_q3k, q4_w2_q3k_p, G::split, t, true);
+    }
+    {
+        // Opposing 16-elem Q2_K min test: m0=15, m1=0, x[0..15]=+1, x[16..31]=-1 (sum32==0, exact!=-0).
+        const moe::Shape msh{256, 256, 2, 1, false};
+        std::vector<uint8_t> raw_w2(sz(2, msh.hidden) * 84u, 0u);
+        for (int e = 0; e < 2; ++e) {
+            for (int r = 0; r < msh.hidden; ++r) {
+                uint8_t* blk = raw_w2.data() + sz(e * msh.hidden + r) * 84u;
+                for (int s = 0; s < 16; ++s) blk[s] = (s & 1) ? 0x00u : 0xF0u;
+                blk[80] = 0x00u; blk[81] = 0x3Cu;  // d = 1.0
+                blk[82] = 0x00u; blk[83] = 0x3Cu;  // dmin = 1.0
+            }
+        }
+        DeviceArray<uint8_t> d_w2(raw_w2);
+        moe::repack_s8tc_inplace(d_w2.get(), 2, msh.hidden, msh.inter, F::q2_k, stream);
+        std::vector<float> act_f(sz(2, msh.inter));
+        for (int mi = 0; mi < 2; ++mi) {
+            for (int c = 0; c < msh.inter; ++c) act_f[sz(mi, msh.inter) + sz(c)] = ((c & 31) < 16) ? 1.0f : -1.0f;
+        }
+        DeviceArray<uint16_t> d_act(to_bf16(act_f));
+        DeviceArray<int32_t> d_idx(std::vector<int32_t>{0, 1});
+        DeviceArray<float> d_wts(std::vector<float>{1.0f, 1.0f});
+        weights::Expert ex{};
+        ex.w2 = d_w2.get();
+        ex.w2_format = F::q2_k;
+        ex.w2_layout = weights::ExpertLayout::s8tc_16x256;
+        for (int m_test : {1, 2}) {
+            MoeWs ws(pol, m_test, 0, msh);
+            ws.counters.zero(stream);
+            auto ws_v = ws.view(true);
+            DeviceArray<float> d_out(sz(m_test, msh.hidden));
+            moe::down(d_act.get(), m_test, d_idx.get(), d_wts.get(), ex, nullptr, nullptr, d_out.get(),
+                      nullptr, ws_v, pol, stream, msh);
+            ctx.sync();
+            const auto got = d_out.download();
+            // 8 sub-blocks of 32: each has 16 elems * (-15) * (+1) + 16 elems * 0 * (-1) = -240 -> total -1920.
+            double max_e = 0.0;
+            for (float v : got) max_e = std::max(max_e, std::fabs(static_cast<double>(v) - (-1920.0)));
+            const bool pass = max_e <= 16.0;
+            std::printf("%s s8tc q2_k opposing-16-min m=%d: got[0]=%.1f want=-1920.0 max_err=%.2f\n",
+                        pass ? "PASS" : "FAIL", m_test, got[0], max_e);
+            ok &= pass;
+        }
     }
     compare_prefill(k_q4, q4_w13_iq, q4_w13_iq_p, q4_w2_q4k, q4_w2_q4k_p, G::split, 19, true);
     compare_prefill(k_q4, q4_w13_q4k, q4_w13_q4k_p, q4_w2_iq, q4_w2_iq_p, G::interleaved, 19, true);
@@ -2013,6 +2081,9 @@ bool test_moe_s8tc_suite(const GpuContext& ctx, Rng& rng) {
     verify_fused(k_q4, q4_w13_iq, q4_w13_iq_p, q4_w2_q4k, q4_w2_q4k_p, G::split, 8, false, false, false, true);
     verify_fused(k_q4, q4_w13_q4k, q4_w13_q4k_p, q4_w2_iq, q4_w2_iq_p, G::interleaved, 4, true, true, true, false);
     verify_fused(k_q4, q4_w13_iq, q4_w13_iq_p, q4_w2_iq, q4_w2_iq_p, G::split, 2, false, false, true, false);
+    verify_fused(k_q4, q4_w13_q2k, q4_w13_q2k_p, q4_w2_q2k, q4_w2_q2k_p, G::split, 8, false, false, false, true);
+    verify_fused(k_q4, q4_w13_q3k, q4_w13_q3k_p, q4_w2_q3k, q4_w2_q3k_p, G::split, 8, false, false, false, true);
+    verify_fused(k_q4, q4_w13_q2k, q4_w13_q2k_p, q4_w2_q3k, q4_w2_q3k_p, G::interleaved, 4, true, true, true, false);
 
     {
         const moe::Shape ink_sh{k_h, k_i, k_e_total, k_topk, true};

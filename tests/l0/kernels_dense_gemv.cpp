@@ -1146,7 +1146,8 @@ void run_dense_bench(const GpuContext& ctx, bool s8tc) {
     auto weight_bytes = [&](F fmt, int rows, int cols, std::size_t& db, std::size_t& sb) {
         if (s8tc) { db = dense::s8tc_matrix_bytes(fmt, rows, cols); sb = 0; return; }
         const std::size_t n = sz(rows, cols);
-        db = fmt == F::q5_k ? (n / 256 * 176) : (fmt == F::q6_k ? (n / 256 * 210) : n);
+        db = fmt == F::q3_k ? (n / 256 * 110)
+                            : (fmt == F::q5_k ? (n / 256 * 176) : (fmt == F::q6_k ? (n / 256 * 210) : n));
         sb = fmt == F::q8_0 ? (sz(rows, cols / 32) * 2) : 0;
     };
     auto report = [&](const char* tag, int m, std::size_t bytes, double us) {
@@ -1160,11 +1161,15 @@ void run_dense_bench(const GpuContext& ctx, bool s8tc) {
                                     {"s8tc gemv q8_0 [2048,4096]", F::q8_0, 2048, 4096},
                                     {"s8tc gemv q8_0 [2304,3072]", F::q8_0, 2304, 3072},
                                     {"s8tc gemv q8_0 [12288,2048]", F::q8_0, 12288, 2048},
-                                    {"s8tc gemv q5_k [12288,2048]", F::q5_k, 12288, 2048}}
+                                    {"s8tc gemv q5_k [12288,2048]", F::q5_k, 12288, 2048},
+                                    {"s8tc gemv q3_k [2048,2048]", F::q3_k, 2048, 2048},
+                                    {"s8tc gemv q3_k [12288,2048]", F::q3_k, 12288, 2048}}
              : std::vector<GemvRow>{{"q8_0 [2048,4096]", F::q8_0, 2048, 4096},
                                     {"q8_0 [2048,512]", F::q8_0, 2048, 512},
                                     {"q8_0 [9216,2048]", F::q8_0, 9216, 2048},
                                     {"q5_k [12288,2048]", F::q5_k, 12288, 2048},
+                                    {"q3_k [2048,2048]", F::q3_k, 2048, 2048},
+                                    {"q3_k [12288,2048]", F::q3_k, 12288, 2048},
                                     {"q6_k [248320,2048]", F::q6_k, 248320, 2048}};
 
     const std::array<int, 2> ms = s8tc ? std::array<int, 2>{1, 8} : std::array<int, 2>{8, 1};
@@ -1266,7 +1271,7 @@ bool test_s8tc_16x32(const GpuContext& ctx, Rng& rng) {
     };
     bool ok = true;
 
-    for (F fmt : {F::q4_0, F::q5_0, F::q8_0, F::q4_k, F::q5_k, F::q6_k, F::iq4_nl, F::iq4_xs}) {
+    for (F fmt : {F::q4_0, F::q5_0, F::q8_0, F::q3_k, F::q4_k, F::q5_k, F::q6_k, F::iq4_nl, F::iq4_xs}) {
         const int rows = (fmt == F::q8_0) ? 260 : 512, cols = 512;
         const DenseMat raw = make_dense(rng, rows, cols, fmt, 0.04);
         DeviceArray<uint8_t> tiles;
@@ -1294,6 +1299,22 @@ bool test_s8tc_16x32(const GpuContext& ctx, Rng& rng) {
             ctx.sync();
             std::snprintf(tag, sizeof(tag), "s8tc gemv/small M=%d %.*s", m, static_cast<int>(fn.size()), fn.data());
             ok &= check_dp4a_parity(tag, bf16_download(y_s8), matvec_ref(raw, x, m));
+        }
+    }
+
+    {
+        const DenseMat raw_q3 = make_dense(rng, 2048, 2048, F::q3_k, 0.03);
+        DeviceArray<uint8_t> tiles;
+        const weights::Dense w_s8 = repack_s8tc(ctx, raw_q3, tiles);
+        for (int m : {1, 4, 8}) {
+            const std::vector<float> x = randn_bf16(rng, sz(m, 2048), 0.5);
+            DeviceArray<uint16_t> dx(to_bf16(x)), y_s8(sz(m, 2048));
+            dense::prepare_q8_1(dx.get(), m, 2048, false, s, 0);
+            dense::gemv_bf16_prepared(dx.get(), m, 2048, w_s8, y_s8.get(), ctx.facts, ctx.paths, s, 0);
+            ctx.sync();
+            char tag[96];
+            std::snprintf(tag, sizeof(tag), "s8tc prod q3_k [2048,2048] M=%d", m);
+            ok &= check_dp4a_parity(tag, bf16_download(y_s8), matvec_ref(raw_q3, x, m));
         }
     }
 

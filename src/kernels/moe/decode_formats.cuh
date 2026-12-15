@@ -597,12 +597,25 @@ __device__ __forceinline__ float decode_iq4xs_subblock(uint32_t hy, uint32_t sh,
     return d_sup * static_cast<float>(ls - 32);
 }
 
+__device__ __forceinline__ void decode_q3k_subblock_scales(uint32_t s0, uint32_t s1, uint32_t s2,
+                                                           float d_all, int sub, float& dl0,
+                                                           float& dl1) {
+    const uint32_t lo_src = (sub < 2 || (sub >= 4 && sub < 6)) ? s0 : s1;
+    const uint32_t lo_w = ((sub >= 4) ? (lo_src >> 4) : lo_src) & 0x0F0F0F0Fu;
+    const int hi_sh = (sub >> 1) * 2;
+    const uint32_t packed = lo_w | (((s2 >> hi_sh) & 0x03030303u) << 4);
+    const int bsh = (sub & 1) * 16;
+    dl0 = d_all * static_cast<float>(static_cast<int>((packed >> bsh) & 0xFFu) - 32);
+    dl1 = d_all * static_cast<float>(static_cast<int>((packed >> (bsh + 8)) & 0xFFu) - 32);
+}
+
 template <ExpertFormat k_fmt>
 __device__ __forceinline__ void decode_s8tc_row_chunk32(const uint8_t* codes, int expert_idx,
                                                         int local_row, int rows_per_expert,
                                                         int k_cols, int chunk32,
                                                         uint32_t (&out_bf16x2)[16]) {
-    static_assert(k_fmt == ExpertFormat::iq4_xs || k_fmt == ExpertFormat::q4_k);
+    static_assert(k_fmt == ExpertFormat::iq4_xs || k_fmt == ExpertFormat::q4_k ||
+                  k_fmt == ExpertFormat::q2_k || k_fmt == ExpertFormat::q3_k);
     const int n_rt = rows_per_expert >> 4;
     const int n_sb = k_cols >> 8;
     const int rt = local_row >> 4;
@@ -618,39 +631,109 @@ __device__ __forceinline__ void decode_s8tc_row_chunk32(const uint8_t* codes, in
         static_cast<std::size_t>(sb);
 
     const auto* tile = reinterpret_cast<const MoeS8tcTile<k_fmt>*>(codes) + tile_idx;
-    float d_sub = 0.0f;
-    float mn_sub = 0.0f;
-    if constexpr (k_fmt == ExpertFormat::iq4_xs) {
-        const S8tcU32x2 hdr = tile->hdr[r_in_tile];
-        const float d = quant_f16_to_f32(static_cast<uint16_t>(hdr.x & 0xFFFFu));
-        d_sub = decode_iq4xs_subblock(hdr.y, hdr.x >> 16, d, sub);
-    } else {
-        const S8tcU32x4 hdr = tile->hdr[r_in_tile];
-        const uint4 h4 = make_uint4(hdr.x, hdr.y, hdr.z, hdr.w);
-        const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(&h4.x));
-        decode_q4k_subblock(h4, sub, dm, d_sub, mn_sub);
-    }
-    auto unpack4 = [&](uint32_t w, uint32_t* dst) {
-        auto val = [&](int sh) -> float {
-            if constexpr (k_fmt == ExpertFormat::iq4_xs) {
-                return d_sub * static_cast<float>(static_cast<int8_t>(w >> sh));
-            } else {
-                return fmaf(d_sub, static_cast<float>((w >> sh) & 0xFFu), -mn_sub);
-            }
-        };
-        dst[0] = pack_bf16x2(val(0), val(8));
-        dst[1] = pack_bf16x2(val(16), val(24));
-    };
+    if constexpr (k_fmt == ExpertFormat::q2_k) {
+        const S8tcU32x4 sc = tile->sc[r_in_tile];
+        const uint32_t dm_raw = tile->dm[r_in_tile];
+        const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(&dm_raw));
+        const uint32_t w = (sub < 2) ? sc.x : (sub < 4) ? sc.y : (sub < 6) ? sc.z : sc.w;
+        const int bsh = (sub & 1) * 16;
+        const uint32_t b_lo = (w >> bsh) & 0xFFu;
+        const uint32_t b_hi = (w >> (bsh + 8)) & 0xFFu;
+        const float dl0 = dm.x * static_cast<float>(b_lo & 0x0Fu);
+        const float ml0 = -dm.y * static_cast<float>(b_lo >> 4);
+        const float dl1 = dm.x * static_cast<float>(b_hi & 0x0Fu);
+        const float ml1 = -dm.y * static_cast<float>(b_hi >> 4);
+        const int half = sub >> 2;
+        const int shift = 2 * (sub & 3);
 #pragma unroll
-    for (int gth = 0; gth < 4; ++gth) {
-        const S8tcU32x2 lp = moe_s8tc_ql_sub(tile->ql, sub, gid * 4 + gth);
-        const uint32_t q4 = hi_row ? lp.y : lp.x;
-        const uint32_t lo =
-            (k_fmt == ExpertFormat::iq4_xs) ? iq4_lo_to_s8x4(q4) : (q4 & 0x0F0F0F0Fu);
-        const uint32_t hi =
-            (k_fmt == ExpertFormat::iq4_xs) ? iq4_hi_to_s8x4(q4) : ((q4 >> 4) & 0x0F0F0F0Fu);
-        unpack4(lo, out_bf16x2 + 2 * gth);
-        unpack4(hi, out_bf16x2 + 8 + 2 * gth);
+        for (int gth = 0; gth < 4; ++gth) {
+            const S8tcU32x4 qp = tile->qs[half][gid * 4 + gth];
+            const uint32_t qlo = ((hi_row ? qp.y : qp.x) >> shift) & 0x03030303u;
+            const uint32_t qhi = ((hi_row ? qp.w : qp.z) >> shift) & 0x03030303u;
+            out_bf16x2[2 * gth + 0] = pack_bf16x2(
+                fmaf(dl0, static_cast<float>(qlo & 0xFFu), ml0),
+                fmaf(dl0, static_cast<float>((qlo >> 8) & 0xFFu), ml0));
+            out_bf16x2[2 * gth + 1] = pack_bf16x2(
+                fmaf(dl0, static_cast<float>((qlo >> 16) & 0xFFu), ml0),
+                fmaf(dl0, static_cast<float>((qlo >> 24) & 0xFFu), ml0));
+            out_bf16x2[8 + 2 * gth + 0] = pack_bf16x2(
+                fmaf(dl1, static_cast<float>(qhi & 0xFFu), ml1),
+                fmaf(dl1, static_cast<float>((qhi >> 8) & 0xFFu), ml1));
+            out_bf16x2[8 + 2 * gth + 1] = pack_bf16x2(
+                fmaf(dl1, static_cast<float>((qhi >> 16) & 0xFFu), ml1),
+                fmaf(dl1, static_cast<float>((qhi >> 24) & 0xFFu), ml1));
+        }
+        return;
+    } else if constexpr (k_fmt == ExpertFormat::q3_k) {
+        const float d_all = quant_f16_to_f32(tile->d[r_in_tile]);
+        float dl0 = 0.0f;
+        float dl1 = 0.0f;
+        decode_q3k_subblock_scales(tile->sc[r_in_tile][0], tile->sc[r_in_tile][1],
+                                   tile->sc[r_in_tile][2], d_all, sub, dl0, dl1);
+        const int half = sub >> 2;
+        const int shift = 2 * (sub & 3);
+        auto dec4 = [&](uint32_t qw, uint32_t hw) -> uint32_t {
+            const uint32_t lo = (qw >> shift) & 0x03030303u;
+            const uint32_t hi =
+                ((sub <= 2) ? (hw << (2 - sub)) : (hw >> (sub - 2))) & 0x04040404u;
+            return ((lo | hi) + 0x7C7C7C7Cu) ^ 0x80808080u;
+        };
+#pragma unroll
+        for (int gth = 0; gth < 4; ++gth) {
+            const int l = gid * 4 + gth;
+            const S8tcU32x4 qp = tile->qs[half][l];
+            const S8tcU32x4 hp = tile->hm[l];
+            const uint32_t qlo = dec4(hi_row ? qp.y : qp.x, hi_row ? hp.y : hp.x);
+            const uint32_t qhi = dec4(hi_row ? qp.w : qp.z, hi_row ? hp.w : hp.z);
+            out_bf16x2[2 * gth + 0] = pack_bf16x2(
+                dl0 * static_cast<float>(static_cast<int8_t>(qlo & 0xFFu)),
+                dl0 * static_cast<float>(static_cast<int8_t>((qlo >> 8) & 0xFFu)));
+            out_bf16x2[2 * gth + 1] = pack_bf16x2(
+                dl0 * static_cast<float>(static_cast<int8_t>((qlo >> 16) & 0xFFu)),
+                dl0 * static_cast<float>(static_cast<int8_t>((qlo >> 24) & 0xFFu)));
+            out_bf16x2[8 + 2 * gth + 0] = pack_bf16x2(
+                dl1 * static_cast<float>(static_cast<int8_t>(qhi & 0xFFu)),
+                dl1 * static_cast<float>(static_cast<int8_t>((qhi >> 8) & 0xFFu)));
+            out_bf16x2[8 + 2 * gth + 1] = pack_bf16x2(
+                dl1 * static_cast<float>(static_cast<int8_t>((qhi >> 16) & 0xFFu)),
+                dl1 * static_cast<float>(static_cast<int8_t>((qhi >> 24) & 0xFFu)));
+        }
+        return;
+    } else {
+        float d_sub = 0.0f;
+        float mn_sub = 0.0f;
+        if constexpr (k_fmt == ExpertFormat::iq4_xs) {
+            const S8tcU32x2 hdr = tile->hdr[r_in_tile];
+            const float d = quant_f16_to_f32(static_cast<uint16_t>(hdr.x & 0xFFFFu));
+            d_sub = decode_iq4xs_subblock(hdr.y, hdr.x >> 16, d, sub);
+        } else {
+            const S8tcU32x4 hdr = tile->hdr[r_in_tile];
+            const uint4 h4 = make_uint4(hdr.x, hdr.y, hdr.z, hdr.w);
+            const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(&h4.x));
+            decode_q4k_subblock(h4, sub, dm, d_sub, mn_sub);
+        }
+        auto unpack4 = [&](uint32_t w, uint32_t* dst) {
+            auto val = [&](int sh) -> float {
+                if constexpr (k_fmt == ExpertFormat::iq4_xs) {
+                    return d_sub * static_cast<float>(static_cast<int8_t>(w >> sh));
+                } else {
+                    return fmaf(d_sub, static_cast<float>((w >> sh) & 0xFFu), -mn_sub);
+                }
+            };
+            dst[0] = pack_bf16x2(val(0), val(8));
+            dst[1] = pack_bf16x2(val(16), val(24));
+        };
+#pragma unroll
+        for (int gth = 0; gth < 4; ++gth) {
+            const S8tcU32x2 lp = moe_s8tc_ql_sub(tile->ql, sub, gid * 4 + gth);
+            const uint32_t q4 = hi_row ? lp.y : lp.x;
+            const uint32_t lo =
+                (k_fmt == ExpertFormat::iq4_xs) ? iq4_lo_to_s8x4(q4) : (q4 & 0x0F0F0F0Fu);
+            const uint32_t hi =
+                (k_fmt == ExpertFormat::iq4_xs) ? iq4_hi_to_s8x4(q4) : ((q4 >> 4) & 0x0F0F0F0Fu);
+            unpack4(lo, out_bf16x2 + 2 * gth);
+            unpack4(hi, out_bf16x2 + 8 + 2 * gth);
+        }
     }
 }
 

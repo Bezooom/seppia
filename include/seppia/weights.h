@@ -201,7 +201,7 @@ constexpr FormatSpec dense_spec(DenseFormat fmt) noexcept {
         case DenseFormat::q5_0:          return {32,  1,   22,  false, false, false, 352};
         case DenseFormat::q8_0:          return {32,  1,   34,  false, false, false, 544};
         case DenseFormat::q2_k:          return {256, 1,   84,  false, false, false, 0};
-        case DenseFormat::q3_k:          return {256, 1,   110, false, false, false, 0};
+        case DenseFormat::q3_k:          return {256, 1,   110, false, false, false, 256};
         case DenseFormat::q4_k:          return {256, 1,   144, false, true,  false, 320};
         case DenseFormat::q5_k:          return {256, 1,   176, false, true,  false, 384};
         case DenseFormat::q6_k:          return {256, 1,   210, false, false, false, 448};
@@ -228,8 +228,8 @@ constexpr FormatSpec expert_spec(ExpertFormat fmt) noexcept {
         case ExpertFormat::q4_0:      return {32,  1,   18,  false, false, false, 0};
         case ExpertFormat::q5_0:      return {32,  1,   22,  false, false, false, 0};
         case ExpertFormat::q8_0:      return {32,  1,   34,  false, false, false, 0};
-        case ExpertFormat::q2_k:      return {256, 1,   84,  false, false, false, 0};
-        case ExpertFormat::q3_k:      return {256, 1,   110, false, false, false, 0};
+        case ExpertFormat::q2_k:      return {256, 1,   84,  false, false, false, 1344};
+        case ExpertFormat::q3_k:      return {256, 1,   110, false, false, false, 1760};
         case ExpertFormat::q4_k:      return {256, 1,   144, false, true,  false, 2304};
         case ExpertFormat::q5_k:      return {256, 1,   176, false, true,  false, 0};
         case ExpertFormat::q6_k:      return {256, 1,   210, false, false, false, 0};

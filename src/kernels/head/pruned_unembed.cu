@@ -232,6 +232,18 @@ __device__ __forceinline__ void decode_s8tc_4(const void* __restrict__ tile_ptr,
         const auto* q_words = reinterpret_cast<const uint32_t*>(&t->q[lane]);
         word = __ldg(q_words + hi16 * 2 + is_hi_row);
         dw = __half2float(__ldg(&t->d[r_in_tile]));
+    } else if constexpr (Fmt == weights::DenseFormat::q3_k) {
+        const auto* t = static_cast<const dense::detail::S8tcTileQ3_K*>(tile_ptr);
+        const uint32_t ql = __ldg(&t->ql[lane]);
+        const uint32_t qh16 = static_cast<uint32_t>(__ldg(&t->qh[lane]));
+        const uint32_t q32 = __byte_perm(qh16, qh16 >> 4, 0x5140u);
+        const int idx = (is_hi_row ? 2 : 0) + (hi16 ? 1 : 0);
+        const uint32_t lo2 = (ql >> (idx * 2)) & 0x03030303u;
+        const uint32_t hi1 =
+            ((idx <= 2) ? (q32 << (2 - idx)) : (q32 >> 1)) & 0x04040404u;
+        word = ((lo2 | hi1) + 0x7C7C7C7Cu) ^ 0x80808080u;
+        const float2 f = __half22float2(__ldg(&t->sc[r_in_tile]));
+        dw = hi16 ? f.y : f.x;
     } else if constexpr (Fmt == weights::DenseFormat::q4_k) {
         const auto* t = static_cast<const dense::detail::S8tcTileQ4_K*>(tile_ptr);
         const uint32_t ql = is_hi_row ? __ldg(&t->ql[lane].y) : __ldg(&t->ql[lane].x);
@@ -2321,6 +2333,7 @@ void dispatch_fmt_layout(const weights::Dense& w, Fn&& fn) {
             case F::q4_0: fn(std::integral_constant<F, F::q4_0>{}, LTag{}); return;
             case F::q5_0: fn(std::integral_constant<F, F::q5_0>{}, LTag{}); return;
             case F::q8_0: fn(std::integral_constant<F, F::q8_0>{}, LTag{}); return;
+            case F::q3_k: fn(std::integral_constant<F, F::q3_k>{}, LTag{}); return;
             case F::q4_k: fn(std::integral_constant<F, F::q4_k>{}, LTag{}); return;
             case F::q5_k: fn(std::integral_constant<F, F::q5_k>{}, LTag{}); return;
             case F::q6_k: fn(std::integral_constant<F, F::q6_k>{}, LTag{}); return;

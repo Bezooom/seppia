@@ -452,10 +452,11 @@ void test_pruned_unembed_eligibility() {
     }
     SEPPIA_TEST_CHECK(!kernels::head::pruned::supports_format(F::exl3, L::row_major));
 
-    for (F fmt : {F::q4_0, F::q5_0, F::q8_0, F::q4_k, F::q5_k, F::q6_k, F::iq4_nl, F::iq4_xs}) {
+    for (F fmt : {F::q4_0, F::q5_0, F::q8_0, F::q3_k, F::q4_k, F::q5_k, F::q6_k, F::iq4_nl, F::iq4_xs}) {
         SEPPIA_TEST_CHECK(kernels::head::pruned::supports_format(fmt, L::s8tc_16x32));
     }
-    for (F fmt : {F::bf16, F::fp8, F::int8, F::int4, F::mxfp4, F::exl3}) {
+    for (F fmt : {F::bf16, F::fp8, F::int8, F::int4, F::q2_k, F::mxfp4, F::exl3, F::mxfp8,
+                  F::mxfp8_block32, F::nvfp4, F::fp8_block}) {
         SEPPIA_TEST_CHECK(!kernels::head::pruned::supports_format(fmt, L::s8tc_16x32));
     }
 

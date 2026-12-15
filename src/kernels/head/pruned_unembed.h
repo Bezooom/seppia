@@ -51,6 +51,7 @@ constexpr bool supports_format(
             case F::q4_0:
             case F::q5_0:
             case F::q8_0:
+            case F::q3_k:
             case F::q4_k:
             case F::q5_k:
             case F::q6_k:
@@ -62,7 +63,6 @@ constexpr bool supports_format(
             case F::int8:
             case F::int4:
             case F::q2_k:
-            case F::q3_k:
             case F::mxfp4:
             case F::exl3:
             case F::mxfp8:
