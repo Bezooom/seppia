@@ -4,7 +4,7 @@
 #include "kernels/dense/dense.h"
 #include "kernels/dense/s8tc_tiles.cuh"
 #include "kernels/dense/small_gemm.h"
-#include "kernels/dense/weight_tile.cuh"
+#include "kernels/dense/weight_tile_dp4a.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>

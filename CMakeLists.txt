@@ -336,10 +336,19 @@ if(SEPPIA_ENABLE_CUDA)
 
   seppia_static_library(seppia_kernels_dense
     src/kernels/dense/dequant.cu
+    src/kernels/dense/embed.cu
     src/kernels/dense/exl3_dense.cu
     src/kernels/dense/gates.cu
     src/kernels/dense/gemv.cu
+    src/kernels/dense/gemv_dp4a.cu
+    src/kernels/dense/gemv_gated_mix.cu
+    src/kernels/dense/gemv_native.cu
+    src/kernels/dense/gemv_q8_quant.cu
+    src/kernels/dense/gemv_silu.cu
+    src/kernels/dense/gemv_swiglu.cu
+    src/kernels/dense/gemv_topk.cu
     src/kernels/dense/mix.cu
+    src/kernels/dense/mix_fused_l2.cu
     src/kernels/dense/router.cu
     src/kernels/dense/rows.cu
     src/kernels/dense/s8tc.cu
