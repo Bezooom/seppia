@@ -383,7 +383,8 @@ bool test_dequant(const GpuContext& ctx, const ExpertMatrix& w) {
 
 bool test_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w13,
                          const ExpertMatrix& w2, weights::GateUpLayout layout, int m,
-                         gpu::MoeDownPath down_path, int sms_override = 0) {
+                         gpu::MoeDownPath down_path, int sms_override = 0,
+                         std::optional<gpu::MoeMmaPath> mma_override = std::nullopt) {
     const weights::Expert ex = make_expert_desc(w13, w2, layout);
     const std::vector<float> x = randn_bf16(rng, static_cast<std::size_t>(m) * k_h, 1.0);
     const std::vector<int32_t> idx = make_routing(rng, m);
@@ -392,14 +393,18 @@ bool test_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w1
 
     gpu::Facts facts = ctx.facts;
     if (sms_override > 0) facts.sms = sms_override;
-    moe::up(dx.get(), m, didx.get(), ex, dact.get(), nn::moe_policy(facts, ctx.paths), ctx.stream.get());
+    gpu::Paths up_paths = ctx.paths;
+    if (mma_override.has_value()) up_paths.moe_mma = *mma_override;
+    const moe::LaunchPolicy up_policy = nn::moe_policy(facts, up_paths);
+    moe::up(dx.get(), m, didx.get(), ex, dact.get(), up_policy, ctx.stream.get());
     ctx.sync();
 
     const bool split = (layout == weights::GateUpLayout::split);
     const auto got_act = bf16_download(dact);
     std::vector<double> ref_act(static_cast<std::size_t>(m) * k_topk * k_i), rnd_act(ref_act.size());
     const auto& w13_ref =
-        (m == 1 && !split && w13.fmt == weights::ExpertFormat::nvfp4 && !w13.decoded_exact.empty())
+        (w13.fmt == weights::ExpertFormat::nvfp4 && !w13.decoded_exact.empty() &&
+         ((m == 1 && !split) || up_policy.block_scaled_mma))
             ? w13.decoded_exact
             : w13.decoded;
     for (int mi = 0; mi < m; ++mi) {
@@ -463,16 +468,17 @@ bool test_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w1
     DeviceArray<float> dwts(wts), dcw(cw), dst(st0), dout(static_cast<std::size_t>(m) * k_h),
         dhist(static_cast<std::size_t>(m) * k_h);
 
-    gpu::Paths p = ctx.paths;
+    gpu::Paths p = up_paths;
     p.moe_down_nvfp4 = down_path;
     p.moe_down_mxfp8 = down_path;
-    const moe::WorkspaceBytes wb = moe::workspace_bytes(nn::moe_policy(facts, p), 8, 256);
+    const moe::LaunchPolicy down_policy = nn::moe_policy(facts, p);
+    const moe::WorkspaceBytes wb = moe::workspace_bytes(down_policy, 8, 256);
     DeviceArray<uint8_t> scratch(wb.scratch_bytes);
     DeviceArray<uint32_t> counters(wb.counter_bytes / sizeof(uint32_t));
     moe::Workspace ws{scratch.get(), scratch.bytes(), counters.get(), counters.bytes()};
 
     moe::down(dact2.get(), m, didx.get(), dwts.get(), ex, dcw.get(), dst.get(), dout.get(),
-              dhist.get(), ws, nn::moe_policy(facts, p), ctx.stream.get());
+              dhist.get(), ws, down_policy, ctx.stream.get());
     ctx.sync();
 
     const auto got_hist = dhist.download();
@@ -480,7 +486,8 @@ bool test_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w1
     const auto got_st = dst.download();
 
     const auto& w2_ref =
-        (m == 1 && w2.fmt == weights::ExpertFormat::nvfp4 && !w2.decoded_exact.empty())
+        (w2.fmt == weights::ExpertFormat::nvfp4 && !w2.decoded_exact.empty() &&
+         (m == 1 || down_policy.block_scaled_mma))
             ? w2.decoded_exact
             : w2.decoded;
     std::vector<double> ref_hist(got_hist.size()), rnd_hist(got_hist.size());
@@ -3854,6 +3861,17 @@ int main() {
                 ok &= test_decode_up_down(ctx, rng_spec, w13_mx, w2_mx,
                                           weights::GateUpLayout::interleaved, m,
                                           gpu::MoeDownPath::fused_persistent);
+            }
+            if (ctx.facts.has_block_scaled_mma) {
+                Rng rng_odr(20261215);
+                ok &= test_decode_up_down(ctx, rng_odr, w13_nv, w2_nv,
+                                          weights::GateUpLayout::interleaved, 3,
+                                          gpu::MoeDownPath::split_k, 0,
+                                          gpu::MoeMmaPath::block_scaled_120a);
+                ok &= test_decode_up_down(ctx, rng_odr, w13_nv, w2_nv,
+                                          weights::GateUpLayout::interleaved, 3,
+                                          gpu::MoeDownPath::split_k, 0,
+                                          gpu::MoeMmaPath::bf16_dequant);
             }
         }
         {

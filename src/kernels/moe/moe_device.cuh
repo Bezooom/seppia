@@ -20,7 +20,12 @@
 #include <cstdint>
 #include <type_traits>
 
+#ifndef SEPPIA_MOE_KERNEL_NS
+#define SEPPIA_MOE_KERNEL_NS portable
+#endif
+
 namespace seppia::kernels::moe::detail {
+namespace SEPPIA_MOE_KERNEL_NS {
 
 inline constexpr int k_h = 2304;
 inline constexpr int k_i = 1152;
@@ -5051,6 +5056,9 @@ inline void launch_down_fast_impl(const uint16_t* act, int m, const int32_t* idx
             wts, w, sc, wf, m, conv_w, conv_state, out, conv_hist, tree_mask));
     });
 }
+
+}  // namespace SEPPIA_MOE_KERNEL_NS
+using namespace SEPPIA_MOE_KERNEL_NS;
 
 void launch_quantize_q8_mma_u4(const uint16_t* act, int nslots, int inter, uint32_t* q8_qs,
                                float2* q8_ds, bool enable_pdl, cudaStream_t stream);
