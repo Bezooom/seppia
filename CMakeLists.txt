@@ -352,6 +352,10 @@ if(SEPPIA_ENABLE_CUDA)
     src/kernels/dense/router.cu
     src/kernels/dense/rows.cu
     src/kernels/dense/s8tc.cu
+    src/kernels/dense/s8tc_fused.cu
+    src/kernels/dense/s8tc_repack.cu
+    src/kernels/dense/s8tc_topk_stage1.cu
+    src/kernels/dense/s8tc_topk_wide.cu
     src/kernels/dense/small_gemm.cu
     src/kernels/dense/w8a8_gemm.cu
   )
