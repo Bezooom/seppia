@@ -398,6 +398,10 @@ float pack_modelopt_nvfp4_gate_up_expert(const uint8_t* gate_codes, const uint8_
             std::memcpy(dst, src, scale_row_bytes);
             return;
         }
+        if (ratio == 0.0f) {
+            std::memset(dst, 0, scale_row_bytes);
+            return;
+        }
         for (std::size_t j = 0; j < scale_row_bytes; ++j) {
             dst[j] = seppia::f32_to_fp8_e4m3(seppia::fp8_e4m3_to_f32(src[j]) * ratio);
         }

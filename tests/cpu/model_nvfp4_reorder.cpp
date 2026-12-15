@@ -372,6 +372,10 @@ void test_f32_to_fp8_e4m3_exhaustive() {
     SEPPIA_TEST_EQ(seppia::f32_to_fp8_e4m3(std::ldexp(1.0f, -10)), uint8_t{0x00u});
     SEPPIA_TEST_EQ(seppia::f32_to_fp8_e4m3(std::ldexp(1.0f, -10) * 1.01f), uint8_t{0x01u});
     SEPPIA_TEST_EQ(seppia::f32_to_fp8_e4m3(std::ldexp(3.0f, -10)), uint8_t{0x02u});
+    SEPPIA_TEST_EQ(seppia::f32_to_fp8_e4m3(std::ldexp(15.0f, -10)), uint8_t{0x08u});
+    SEPPIA_TEST_EQ(seppia::f32_to_fp8_e4m3(1.0625f), uint8_t{0x38u});
+    SEPPIA_TEST_EQ(seppia::f32_to_fp8_e4m3(1.1875f), uint8_t{0x3Au});
+    SEPPIA_TEST_EQ(seppia::f32_to_fp8_e4m3(447.9f), uint8_t{0x7Eu});
     SEPPIA_TEST_EQ(seppia::f32_to_fp8_e4m3(500.0f), uint8_t{0x7Eu});
     SEPPIA_TEST_EQ(seppia::f32_to_fp8_e4m3(-500.0f), uint8_t{0xFEu});
     SEPPIA_TEST_EQ(seppia::f32_to_fp8_e4m3(std::numeric_limits<float>::infinity()), uint8_t{0x7Eu});
@@ -471,6 +475,10 @@ void test_modelopt_nvfp4_pack_roundtrip() {
         if (e == 0) {
             g_s2[static_cast<std::size_t>(e)] = 0.0f;
             u_s2[static_cast<std::size_t>(e)] = 0.0f;
+        } else if (e == 1) {
+            g_s2[static_cast<std::size_t>(e)] = 0.0f;
+            u_s2[static_cast<std::size_t>(e)] = base;
+            g_scales[exp_s] = 0x7Fu;
         } else if ((e % 3) == 1) {
             g_s2[static_cast<std::size_t>(e)] = base;
             u_s2[static_cast<std::size_t>(e)] = base;
@@ -502,20 +510,27 @@ void test_modelopt_nvfp4_pack_roundtrip() {
             const std::size_t dst_g = eu * (2u * k_inter) + 2u * ru;
             const std::size_t dst_u = dst_g + 1u;
 
-            dequant_nvfp4_native_row_f32(&g_codes[eu * exp_w + ru * (k_hidden / 2)],
-                                         &g_scales[eu * exp_s + ru * (k_hidden / 16)], k_hidden,
-                                         ref.data(), g_s2[eu]);
-            dequant_nvfp4_native_row_f32(&out_codes[dst_g * (k_hidden / 2)],
-                                         &out_scales[dst_g * (k_hidden / 16)], k_hidden, got.data(),
-                                         out_factors[eu]);
-            for (int c = 0; c < k_hidden; ++c) {
-                if (same_s2 || g_s2[eu] >= u_s2[eu]) {
-                    check_bits_eq(got[static_cast<std::size_t>(c)], ref[static_cast<std::size_t>(c)],
-                                  __LINE__);
-                } else {
-                    const float tol = std::fabs(ref[static_cast<std::size_t>(c)]) * 0.08f + 1e-6f;
-                    SEPPIA_TEST_NEAR(got[static_cast<std::size_t>(c)],
-                                     ref[static_cast<std::size_t>(c)], tol);
+            if (g_s2[eu] == 0.0f && u_s2[eu] > 0.0f) {
+                for (std::size_t b = 0; b < static_cast<std::size_t>(k_hidden / 16); ++b) {
+                    SEPPIA_TEST_EQ(out_scales[dst_g * (k_hidden / 16) + b], uint8_t{0u});
+                }
+            } else {
+                dequant_nvfp4_native_row_f32(&g_codes[eu * exp_w + ru * (k_hidden / 2)],
+                                             &g_scales[eu * exp_s + ru * (k_hidden / 16)], k_hidden,
+                                             ref.data(), g_s2[eu]);
+                dequant_nvfp4_native_row_f32(&out_codes[dst_g * (k_hidden / 2)],
+                                             &out_scales[dst_g * (k_hidden / 16)], k_hidden,
+                                             got.data(), out_factors[eu]);
+                for (int c = 0; c < k_hidden; ++c) {
+                    if (same_s2 || g_s2[eu] >= u_s2[eu]) {
+                        check_bits_eq(got[static_cast<std::size_t>(c)],
+                                      ref[static_cast<std::size_t>(c)], __LINE__);
+                    } else {
+                        const float tol =
+                            std::fabs(ref[static_cast<std::size_t>(c)]) * 0.08f + 1e-6f;
+                        SEPPIA_TEST_NEAR(got[static_cast<std::size_t>(c)],
+                                         ref[static_cast<std::size_t>(c)], tol);
+                    }
                 }
             }
 
@@ -559,6 +574,13 @@ void test_error_paths() {
                                                           std::numeric_limits<float>::quiet_NaN(),
                                                           1, 16, buf, buf);,
                        std::invalid_argument);
+    SEPPIA_TEST_THROWS(pack_modelopt_nvfp4_gate_up_expert(buf, buf,
+                                                          std::numeric_limits<float>::infinity(),
+                                                          buf, buf, 1.0f, 1, 16, buf, buf);,
+                       std::invalid_argument);
+    SEPPIA_TEST_THROWS(pack_modelopt_nvfp4_gate_up_expert(buf, buf, 1.0f, buf, buf, 1.0f, 0, 16,
+                                                          buf, buf);,
+                       std::invalid_argument);
     SEPPIA_TEST_THROWS(pack_modelopt_nvfp4_gate_up_expert(buf, buf, 1.0f, buf, buf, 1.0f, 1, 12,
                                                           buf, buf);,
                        std::invalid_argument);
@@ -567,6 +589,21 @@ void test_error_paths() {
     SEPPIA_TEST_THROWS(resolve_nvfp4_factors(bad_scales, 3, dst_factors);, std::invalid_argument);
     SEPPIA_TEST_THROWS(pack_modelopt_nvfp4_gate_up_batch(buf, buf, bad_scales, buf, buf, bad_scales,
                                                          3, 1, 16, buf, buf, dst_factors);,
+                       std::invalid_argument);
+    SEPPIA_TEST_THROWS(pack_modelopt_nvfp4_gate_up_batch(buf, buf, {}, buf, buf, {}, 0, 1, 16, buf,
+                                                         buf, {});,
+                       std::invalid_argument);
+    std::vector<uint8_t> par_w(20 * 8, 0);
+    std::vector<uint8_t> par_s(20 * 1, 0);
+    std::vector<uint8_t> par_ow(20 * 16, 0);
+    std::vector<uint8_t> par_os(20 * 2, 0);
+    std::vector<float> par_g2(20, 1.0f);
+    std::vector<float> par_u2(20, 1.0f);
+    std::vector<float> par_out(20, 0.0f);
+    par_u2[17] = -0.5f;
+    SEPPIA_TEST_THROWS(pack_modelopt_nvfp4_gate_up_batch(par_w.data(), par_s.data(), par_g2,
+                                                         par_w.data(), par_s.data(), par_u2, 20, 1,
+                                                         16, par_ow.data(), par_os.data(), par_out);,
                        std::invalid_argument);
 }
 

@@ -1520,11 +1520,6 @@ class Loader {
                 std::vector<cuda::HostReadSlice> suh_reads;
                 suh_reads.reserve(e_cnt * 2u);
 
-                auto queue_dst = [&](const checkpoint::TensorInfo& ti, std::byte* dst) {
-                    if (on_host) queue_host_slice(ti, dst);
-                    else queue_slice(ti, dst);
-                };
-
                 SEPPIA_CHECK(cb == weights::Exl3Codebook::mcg && w13_bits == 4 && w2_bits == 4 &&
                                  (inter % 128) == 0 && (hidden % 128) == 0 &&
                                  (2u * gu_tr_b <= k_exl3_batch_bytes) &&
@@ -1577,10 +1572,10 @@ class Loader {
                     tg_list.push_back(&tg);
                     tu_list.push_back(&tu);
                     td_list.push_back(&td);
-                    queue_dst(sg_out, w13_svh_dst + (2u * ei + 0u) * gu_svh_b);
-                    queue_dst(su_out, w13_svh_dst + (2u * ei + 1u) * gu_svh_b);
-                    queue_dst(sd_in, w2_suh_dst + ei * dn_suh_b);
-                    queue_dst(sd_out, w2_svh_dst + ei * dn_svh_b);
+                    queue_expert_dst(sg_out, w13_svh_dst + (2u * ei + 0u) * gu_svh_b, on_host);
+                    queue_expert_dst(su_out, w13_svh_dst + (2u * ei + 1u) * gu_svh_b, on_host);
+                    queue_expert_dst(sd_in, w2_suh_dst + ei * dn_suh_b, on_host);
+                    queue_expert_dst(sd_out, w2_svh_dst + ei * dn_svh_b, on_host);
 
                     std::byte* g_host = exl3_suh_buf_.data() + (2u * ei + 0u) * gu_suh_b;
                     std::byte* u_host = exl3_suh_buf_.data() + (2u * ei + 1u) * gu_suh_b;
@@ -1679,28 +1674,18 @@ class Loader {
                 SEPPIA_CHECK(planes.w13_total_bytes > 0,
                              "qwen4 load: fp8_block experts require inter and hidden % 128 == 0");
 
-                auto alloc_plane = [&](std::size_t bytes, const std::string& tag,
-                                       const void*& dev_out) -> std::byte* {
-                    if (on_host) {
-                        cuda::PinnedHost& m = alloc_host(bytes, tag);
-                        dev_out = m.device_ptr();
-                        return m.data();
-                    }
-                    auto* d = static_cast<std::byte*>(heap_.alloc(bytes, 256));
-                    dev_out = d;
-                    return d;
-                };
-                std::byte* w13_dst = alloc_plane(planes.w13_total_bytes, pfx + "w13", ex.w13);
+                std::byte* w13_dst =
+                    alloc_expert_plane(planes.w13_total_bytes, pfx + "w13", on_host, alloc_host,
+                                       ex.w13);
                 std::byte* w13_sc_dst =
-                    alloc_plane(planes.w13_scale_total_bytes, pfx + "w13_scale", ex.w13_scale);
-                std::byte* w2_dst = alloc_plane(planes.w2_total_bytes, pfx + "w2", ex.w2);
+                    alloc_expert_plane(planes.w13_scale_total_bytes, pfx + "w13_scale", on_host,
+                                       alloc_host, ex.w13_scale);
+                std::byte* w2_dst =
+                    alloc_expert_plane(planes.w2_total_bytes, pfx + "w2", on_host, alloc_host,
+                                       ex.w2);
                 std::byte* w2_sc_dst =
-                    alloc_plane(planes.w2_scale_total_bytes, pfx + "w2_scale", ex.w2_scale);
-
-                auto queue_dst = [&](const checkpoint::TensorInfo& ti, std::byte* dst) {
-                    if (on_host) queue_host_slice(ti, dst);
-                    else queue_slice(ti, dst);
-                };
+                    alloc_expert_plane(planes.w2_scale_total_bytes, pfx + "w2_scale", on_host,
+                                       alloc_host, ex.w2_scale);
 
                 for (int e = 0; e < num_experts; ++e) {
                     const std::string ep = pfx + std::to_string(e) + ".";
@@ -1730,12 +1715,13 @@ class Loader {
                                  "qwen4 load: unexpected fp8_block expert scale at " + ep);
 
                     const auto eu = static_cast<std::size_t>(e);
-                    queue_dst(tg, w13_dst + (2u * eu) * planes.gate_w_bytes);
-                    queue_dst(tu, w13_dst + (2u * eu + 1u) * planes.gate_w_bytes);
-                    queue_dst(sg, w13_sc_dst + (2u * eu) * planes.gate_sc_bytes);
-                    queue_dst(su, w13_sc_dst + (2u * eu + 1u) * planes.gate_sc_bytes);
-                    queue_dst(td, w2_dst + eu * planes.down_w_bytes);
-                    queue_dst(sd, w2_sc_dst + eu * planes.down_sc_bytes);
+                    queue_expert_dst(tg, w13_dst + (2u * eu) * planes.gate_w_bytes, on_host);
+                    queue_expert_dst(tu, w13_dst + (2u * eu + 1u) * planes.gate_w_bytes, on_host);
+                    queue_expert_dst(sg, w13_sc_dst + (2u * eu) * planes.gate_sc_bytes, on_host);
+                    queue_expert_dst(su, w13_sc_dst + (2u * eu + 1u) * planes.gate_sc_bytes,
+                                     on_host);
+                    queue_expert_dst(td, w2_dst + eu * planes.down_w_bytes, on_host);
+                    queue_expert_dst(sd, w2_sc_dst + eu * planes.down_sc_bytes, on_host);
                 }
 
                 ex.w13_format = weights::ExpertFormat::fp8_block;
@@ -1820,6 +1806,24 @@ class Loader {
 
   private:
     template <class AllocHostFn>
+    std::byte* alloc_expert_plane(std::size_t bytes, std::string_view tag, bool on_host,
+                                  AllocHostFn&& alloc_host, const void*& dev_out) {
+        if (on_host) {
+            cuda::PinnedHost& m = alloc_host(bytes, tag);
+            dev_out = m.device_ptr();
+            return m.data();
+        }
+        auto* d = static_cast<std::byte*>(heap_.alloc(bytes, 256));
+        dev_out = d;
+        return d;
+    }
+
+    void queue_expert_dst(const checkpoint::TensorInfo& ti, std::byte* dst, bool on_host) {
+        if (on_host) queue_host_slice(ti, dst);
+        else queue_slice(ti, dst);
+    }
+
+    template <class AllocHostFn>
     weights::Expert load_modelopt_nvfp4_experts(const std::string& pfx, int num_experts, int inter,
                                                 int hidden, bool on_host, AllocHostFn&& alloc_host) {
         weights::Expert ex{};
@@ -1828,28 +1832,16 @@ class Loader {
         SEPPIA_CHECK(planes.w13_total_bytes > 0,
                      "qwen4 load: ModelOpt nvfp4 experts require inter and hidden % 16 == 0");
 
-        auto alloc_plane = [&](std::size_t bytes, const std::string& tag,
-                               const void*& dev_out) -> std::byte* {
-            if (on_host) {
-                cuda::PinnedHost& m = alloc_host(bytes, tag);
-                dev_out = m.device_ptr();
-                return m.data();
-            }
-            auto* d = static_cast<std::byte*>(heap_.alloc(bytes, 256));
-            dev_out = d;
-            return d;
-        };
-        std::byte* w13_dst = alloc_plane(planes.w13_total_bytes, pfx + "w13", ex.w13);
+        std::byte* w13_dst =
+            alloc_expert_plane(planes.w13_total_bytes, pfx + "w13", on_host, alloc_host, ex.w13);
         std::byte* w13_sc_dst =
-            alloc_plane(planes.w13_scale_total_bytes, pfx + "w13_scale", ex.w13_scale);
-        std::byte* w2_dst = alloc_plane(planes.w2_total_bytes, pfx + "w2", ex.w2);
+            alloc_expert_plane(planes.w13_scale_total_bytes, pfx + "w13_scale", on_host,
+                               alloc_host, ex.w13_scale);
+        std::byte* w2_dst =
+            alloc_expert_plane(planes.w2_total_bytes, pfx + "w2", on_host, alloc_host, ex.w2);
         std::byte* w2_sc_dst =
-            alloc_plane(planes.w2_scale_total_bytes, pfx + "w2_scale", ex.w2_scale);
-
-        auto queue_dst = [&](const checkpoint::TensorInfo& ti, std::byte* dst) {
-            if (on_host) queue_host_slice(ti, dst);
-            else queue_slice(ti, dst);
-        };
+            alloc_expert_plane(planes.w2_scale_total_bytes, pfx + "w2_scale", on_host, alloc_host,
+                               ex.w2_scale);
 
         const auto e_cnt = static_cast<std::size_t>(num_experts);
         std::vector<const checkpoint::TensorInfo*> tg_list(e_cnt);
@@ -1907,8 +1899,8 @@ class Loader {
             s2_list[e_cnt + eu] = &su2;
             s2_list[2u * e_cnt + eu] = &sd2;
 
-            queue_dst(td, w2_dst + eu * planes.down_w_bytes);
-            queue_dst(sd, w2_sc_dst + eu * planes.down_sc_bytes);
+            queue_expert_dst(td, w2_dst + eu * planes.down_w_bytes, on_host);
+            queue_expert_dst(sd, w2_sc_dst + eu * planes.down_sc_bytes, on_host);
         }
 
         std::vector<float> s2_vals(e_cnt * 3u, 0.0f);
