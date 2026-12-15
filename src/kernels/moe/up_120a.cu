@@ -5,7 +5,7 @@
 #endif
 
 #define SEPPIA_MOE_KERNEL_NS sm120a
-#include "kernels/moe/moe_device.cuh"
+#include "kernels/moe/up_fast.cuh"
 
 #include <cstdint>
 #include <type_traits>

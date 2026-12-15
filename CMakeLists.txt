@@ -355,15 +355,22 @@ if(SEPPIA_ENABLE_CUDA)
     src/kernels/moe/cache.cu
     src/kernels/moe/down.cu
     src/kernels/moe/down_120a.cu
-    src/kernels/moe/exl3_moe.cu
+    src/kernels/moe/down_kquant.cu
+    src/kernels/moe/exl3_decode.cu
+    src/kernels/moe/exl3_prefill.cu
     src/kernels/moe/lora.cu
     src/kernels/moe/repack.cu
     src/kernels/moe/route.cu
-    src/kernels/moe/s8tc.cu
+    src/kernels/moe/s8tc_down.cu
+    src/kernels/moe/s8tc_up.cu
     src/kernels/moe/up.cu
     src/kernels/moe/up_120a.cu
+    src/kernels/moe/up_kquant.cu
     src/kernels/moe/wgemm.cu
     src/kernels/moe/wgemm_120a.cu
+    src/kernels/moe/wgemm_fp8.cu
+    src/kernels/moe/wgemm_int8.cu
+    src/kernels/moe/wgemm_q8.cu
   )
   seppia_link(seppia_kernels_moe PUBLIC seppia_kernels_common seppia_core_cuda)
 

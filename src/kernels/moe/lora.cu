@@ -2,7 +2,7 @@
 #include "core/cuda_check.h"
 #include "core/math.h"
 #include "kernels/common/convert.cuh"
-#include "kernels/moe/moe_device.cuh"
+#include "kernels/moe/common.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
