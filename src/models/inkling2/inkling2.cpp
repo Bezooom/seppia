@@ -51,7 +51,8 @@ Inkling2Runtime::Inkling2Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     stream_ = cuda::OwnedStream::create();
     capture_stream_ = cuda::OwnedStream::create();
 
-    weights_ = load_weights(cfg_.model_path, cfg_.policy, stream_.get(), cfg_.loras);
+    weights_ = load_weights(cfg_.model_path, cfg_.policy, stream_.get(), cfg_.loras,
+                            cfg_.extra_weights, cfg_.verify_pack);
     resolved_policy_ = weights_->resolved_policy;
     model_hash_ = weights_->model_hash;
 
@@ -99,8 +100,10 @@ Inkling2Runtime::Inkling2Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     ps.decode_graph.hit(cfg_.use_cuda_graphs, "disabled by config", false);
     const bool l2_on = paths.l2_hints == gpu::L2HintMode::evict_first;
     ps.l2_hints.hit(l2_on, l2_on ? std::string{} : gpu::l2_hints_off_reason(cfg_.facts), false);
-    ps.prefill_gemm_pin.hit(paths.prefill_gemm == gpu::PrefillGemmPath::pinned_algo,
-                            "heuristic cuBLASLt", false);
+    if (cfg_.facts.cc() < 120) {
+        ps.prefill_gemm_pin.hit(paths.prefill_gemm == gpu::PrefillGemmPath::pinned_algo,
+                                "heuristic cuBLASLt", false);
+    }
     ps.sliding_l2_split.hit(false, "whole chunk", false);
     const bool has_s8tc_moe = std::any_of(
         weights_->layers.begin(), weights_->layers.end(), [](const Layer& lw) noexcept {

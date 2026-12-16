@@ -1,6 +1,8 @@
 #include "core/log.h"
 #include "core/os.h"
+#include "core/pack_v3.h"
 #include "core/perf.h"
+#include "pack_v3_writer.h"
 #include "engine/fake.h"
 #include "engine/scheduler.h"
 #include "inkling2_chat_fixture.h"
@@ -1053,7 +1055,7 @@ void test_thinking_guard_concurrent_stress() {
         std::lock_guard<std::mutex> lk(perf::state().notes_mu);
         const auto it = perf::state().notes.find("thinking_loop_cut");
         SEPPIA_TEST_CHECK(it != perf::state().notes.end());
-        SEPPIA_TEST_EQ(it->second.first, static_cast<std::size_t>(k_threads * 4));
+        SEPPIA_TEST_EQ(it->second.count, static_cast<std::size_t>(k_threads * 4));
     }
     perf::state().reset();
 }
@@ -1107,6 +1109,57 @@ void test_ple_prefetch_worker_concurrent_stress() {
     }
     join_all(threads);
     SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
+}
+
+void test_r5_perf_engine_notes_and_pack_stress() {
+    test::TempDir tmp("seppia_r5_mt_pack");
+    std::vector<std::byte> sec0(65536, std::byte{0x11});
+    std::vector<std::byte> sec1(65536, std::byte{0x22});
+    std::vector<std::byte> sec2(65536, std::byte{0x33});
+    const auto p1 = tmp.child("mt-01.seppia");
+    test::write_pack_v3_fixture(p1, {{"s0", sec0, 0}, {"s1", sec1, 1}, {"s2", sec2, 2}});
+    const pack::PackFile pf(p1);
+
+    perf::state().reset();
+    constexpr int k_threads = 16;
+    StartGate gate(k_threads);
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+        workers.emplace_back([&, t] {
+            gate.arrive_and_wait();
+            try {
+                for (int i = 0; i < 8; ++i) {
+                    perf::state().note_engine("loader_buffered_io", "direct_io_unavailable");
+                    perf::state().note("req_note", "transient");
+                    if ((t + i) % 4 == 0) perf::state().reset_request();
+                    const std::string w = perf::state().format_warnings();
+                    (void)w;
+                    (void)os::fd_limit_info();
+                    const std::string sec_name = "s" + std::to_string((t + i) % 3);
+                    if (!pf.verify_section(sec_name)) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    pf.part_file(static_cast<uint8_t>((t + i) % 3)).advise_dontneed();
+                }
+            } catch (...) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    join_all(workers);
+    SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
+
+    perf::state().reset();
+    perf::state().note_engine("loader_buffered_io", "direct_io_unavailable");
+    perf::state().note("ephemeral_tag", "gone_after_req");
+    perf::state().reset_request();
+    const std::string after_req = perf::state().format_warnings();
+    SEPPIA_TEST_CHECK(after_req.find("loader_buffered_io") != std::string::npos);
+    SEPPIA_TEST_CHECK(after_req.find("ephemeral_tag") == std::string::npos);
+    perf::state().reset();
+    SEPPIA_TEST_CHECK(perf::state().format_warnings().empty());
 }
 
 void test_request_scope_16_thread_and_overflow() {
@@ -1312,6 +1365,7 @@ int main() {
         test_resolve_seed_stress();
         test_disk_tier_concurrent_stress();
         test_ple_prefetch_worker_concurrent_stress();
+        test_r5_perf_engine_notes_and_pack_stress();
         test_request_scope_16_thread_and_overflow();
         test_os_direct_io_and_stream_parser_concurrent_stress();
     });

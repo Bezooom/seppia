@@ -2706,15 +2706,37 @@ void build_caches(Weights& w, const ResidencyPlan& residency, int experts, Strea
 struct CheckpointLoad {
     std::unique_ptr<Weights> weights;
     bool has_exl3 = false;
+    std::vector<std::array<uint8_t, 32>> pack_ids;
 };
+
+uint64_t hash_extra_files(uint64_t h, std::span<const std::filesystem::path> extras,
+                          std::span<const std::array<uint8_t, 32>> pack_ids) {
+    for (const auto& pid : pack_ids) {
+        h = math::fnv1a64(pid.data(), pid.size(), h);
+    }
+    for (const std::filesystem::path& p : extras) {
+        if (p.empty()) continue;
+        std::error_code ec;
+        h = math::fnv1a64(os::path_utf8(p), h);
+        const uint64_t sz = std::filesystem::file_size(p, ec);
+        const auto mtime = std::filesystem::last_write_time(p, ec);
+        h = math::hash_combine(h, sz);
+        h = math::hash_combine(h, static_cast<uint64_t>(mtime.time_since_epoch().count()));
+    }
+    return h;
+}
 
 CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConfig& model,
                                        Stream stream) {
-    std::vector<std::filesystem::path> extra;
+    std::vector<std::filesystem::path> extra = cfg.extra_weights;
     if (cfg.ple_path.has_value() && !cfg.ple_path->empty()) {
         extra.push_back(*cfg.ple_path);
     }
     checkpoint::Bundle bundle(cfg.model_path, extra);
+    if (cfg.verify_pack && !bundle.verify_all_packs()) {
+        throw std::runtime_error("qwen4 load: Pack v3 SHA-256 verification failed");
+    }
+    std::vector<std::array<uint8_t, 32>> pack_ids = bundle.pack_ids();
     cuda::Uploader uploader;
 
     auto w = std::make_unique<Weights>();
@@ -3254,7 +3276,7 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
         }
     }
 
-    return CheckpointLoad{std::move(w), has_exl3};
+    return CheckpointLoad{std::move(w), has_exl3, std::move(pack_ids)};
 }
 
 }  // namespace
@@ -3371,6 +3393,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     h = math::fnv1a64(&model, sizeof(model), h);
     const std::string path_s = os::path_utf8(cfg.model_path);
     h = math::fnv1a64(path_s, h);
+    h = hash_extra_files(h, cfg.extra_weights, loaded.pack_ids);
     h = lora::hash_files(h, cfg.loras);
     if (loaded.has_exl3) {
         h = math::hash_combine(h, static_cast<uint64_t>(cfg.profile.precision.exl3_dense));
@@ -3385,7 +3408,11 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
 std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const ModelConfig& model,
                                              Stream stream) {
     log::progress("load", "done=0 total=0 label=mtp drafter");
-    checkpoint::Bundle bundle(cfg.model_path);
+    checkpoint::Bundle bundle(cfg.model_path, cfg.extra_weights);
+    if (cfg.verify_pack && !bundle.verify_all_packs()) {
+        throw std::runtime_error("qwen4 mtp load: Pack v3 SHA-256 verification failed");
+    }
+    const std::vector<std::array<uint8_t, 32>> mtp_pack_ids = bundle.pack_ids();
     cuda::Uploader uploader;
 
     auto w = std::make_unique<MtpWeights>();
@@ -3504,6 +3531,7 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
     h = math::fnv1a64(&model, sizeof(model), h);
     const std::string path_s = os::path_utf8(cfg.model_path);
     h = math::fnv1a64(path_s, h);
+    h = hash_extra_files(h, cfg.extra_weights, mtp_pack_ids);
     h = math::fnv1a64(&mtp_idx, sizeof(mtp_idx), h);
     w->hash = h;
 

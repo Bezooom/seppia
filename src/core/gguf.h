@@ -95,14 +95,19 @@ struct TensorInfo {
 class File {
   public:
     explicit File(const std::filesystem::path& path);
+    static File open_slice(const os::MappedFile* backing, uint64_t base_offset,
+                           uint64_t slice_bytes);
     File(const File&) = delete;
     File& operator=(const File&) = delete;
     File(File&&) noexcept = default;
     File& operator=(File&&) noexcept = default;
 
-    const std::filesystem::path& path() const noexcept { return mapped_.path(); }
-    const os::MappedFile* mapped_file() const noexcept { return &mapped_; }
-    std::size_t file_size() const noexcept { return mapped_.size(); }
+    const os::MappedFile* mapped_file() const noexcept {
+        return external_mapped_ != nullptr ? external_mapped_ : &owned_mapped_;
+    }
+    const std::filesystem::path& path() const noexcept { return mapped_file()->path(); }
+    std::size_t file_size() const noexcept { return static_cast<std::size_t>(slice_bytes_); }
+    uint64_t slice_base_offset() const noexcept { return base_offset_; }
     uint32_t version() const noexcept { return version_; }
     std::size_t alignment() const noexcept { return alignment_; }
     uint64_t data_offset() const noexcept { return data_offset_; }
@@ -129,7 +134,14 @@ class File {
     std::vector<float> read_f32(std::string_view name) const;
 
   private:
-    os::MappedFile mapped_;
+    File(os::MappedFile owned, const os::MappedFile* external,
+         uint64_t base_offset, uint64_t slice_bytes);
+    void parse_header_and_tensors();
+
+    os::MappedFile owned_mapped_;
+    const os::MappedFile* external_mapped_ = nullptr;
+    uint64_t base_offset_ = 0;
+    uint64_t slice_bytes_ = 0;
     uint32_t version_ = 0;
     std::size_t alignment_ = k_default_alignment_bytes;
     uint64_t data_offset_ = 0;

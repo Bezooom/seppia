@@ -8,76 +8,123 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 namespace seppia::cuda {
 namespace {
 
-template <class SliceT>
-const std::byte* slice_ptr(const SliceT& s) noexcept {
-    if (s.host_src != nullptr) return s.host_src;
-    return (s.file != nullptr && s.file_offset_bytes <= s.file->size())
-               ? (s.file->data() + s.file_offset_bytes)
-               : nullptr;
-}
+constexpr std::size_t k_conv_staging_headroom_bytes = std::size_t{64} << 20;
 
-bool can_direct_into(const void* dst, std::size_t off, std::size_t bytes,
-                     std::size_t align) noexcept {
-    const std::size_t mask = align - 1;
-    return ((reinterpret_cast<std::uintptr_t>(dst) | off | bytes) & mask) == 0;
-}
+struct AlignedStagingGuard {
+    std::byte* ptr = nullptr;
+    AlignedStagingGuard(std::size_t bytes, std::size_t align)
+        : ptr(static_cast<std::byte*>(os::alloc_aligned(bytes, align))) {}
+    ~AlignedStagingGuard() noexcept { os::free_aligned(ptr); }
+    AlignedStagingGuard(const AlignedStagingGuard&) = delete;
+    AlignedStagingGuard& operator=(const AlignedStagingGuard&) = delete;
+};
 
-template <class SliceT>
-std::vector<std::size_t> sort_indices(std::span<const SliceT> slices) {
-    std::vector<std::size_t> order;
-    order.reserve(slices.size());
-    for (std::size_t i = 0; i < slices.size(); ++i) {
-        if (slices[i].size_bytes > 0) order.push_back(i);
-    }
-    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-        const auto& sa = slices[a];
-        const auto& sb = slices[b];
-        if (sa.file != sb.file) {
-            return reinterpret_cast<std::uintptr_t>(sa.file) <
-                   reinterpret_cast<std::uintptr_t>(sb.file);
+struct ExecSlotSync {
+    std::vector<DeviceStream> devices;
+    std::unordered_map<int, std::size_t> dev_to_idx;
+    std::vector<std::array<Event, Uploader::k_bounce_count>> events;
+    std::array<std::vector<bool>, Uploader::k_bounce_count> in_flight;
+    int slot = 0;
+
+    explicit ExecSlotSync(std::span<const DeviceStream> ds) : devices(ds.begin(), ds.end()) {
+        dev_to_idx.reserve(devices.size());
+        events.resize(devices.size());
+        for (int s = 0; s < Uploader::k_bounce_count; ++s) {
+            in_flight[static_cast<std::size_t>(s)].assign(devices.size(), false);
         }
-        return sa.file_offset_bytes < sb.file_offset_bytes;
-    });
-    return order;
-}
-
-template <class SliceT>
-std::size_t coalesce_span(std::span<const SliceT> slices, const std::vector<std::size_t>& order,
-                          std::size_t start_idx, std::size_t max_span_bytes,
-                          std::size_t& span_start, std::size_t& span_end) noexcept {
-    const auto& first = slices[order[start_idx]];
-    span_start = static_cast<std::size_t>(first.file_offset_bytes);
-    span_end = span_start + first.size_bytes;
-    std::size_t j = start_idx + 1;
-    while (j < order.size()) {
-        const auto& next = slices[order[j]];
-        if (next.file != first.file) break;
-        const std::size_t next_off = static_cast<std::size_t>(next.file_offset_bytes);
-        if (next_off > span_end + Uploader::k_coalesce_gap_bytes) break;
-        const std::size_t cand_end = std::max(span_end, next_off + next.size_bytes);
-        if (cand_end - span_start > max_span_bytes) break;
-        span_end = cand_end;
-        ++j;
+        for (std::size_t i = 0; i < devices.size(); ++i) {
+            if (!dev_to_idx.emplace(devices[i].device_id, i).second) {
+                throw std::invalid_argument("cuda::Uploader::execute: duplicate device_id");
+            }
+            DeviceGuard guard(devices[i].device_id);
+            for (int s = 0; s < Uploader::k_bounce_count; ++s) {
+                events[i][static_cast<std::size_t>(s)] = Event::create(cudaEventDisableTiming);
+            }
+        }
     }
-    return j;
-}
+
+    ~ExecSlotSync() noexcept {
+        for (int s = 0; s < Uploader::k_bounce_count; ++s) {
+            const auto su = static_cast<std::size_t>(s);
+            for (std::size_t d = 0; d < devices.size(); ++d) {
+                if (in_flight[su][d] && events[d][su]) {
+                    drain_teardown(events[d][su]);
+                    in_flight[su][d] = false;
+                }
+            }
+        }
+    }
+
+    ExecSlotSync(const ExecSlotSync&) = delete;
+    ExecSlotSync& operator=(const ExecSlotSync&) = delete;
+
+    std::size_t index_of(int dev_id) const {
+        const auto it = dev_to_idx.find(dev_id);
+        if (it == dev_to_idx.end()) {
+            throw std::invalid_argument("cuda::Uploader::execute: missing device_id in device_streams");
+        }
+        return it->second;
+    }
+
+    void wait_slot(int s) {
+        const auto su = static_cast<std::size_t>(s);
+        for (std::size_t d = 0; d < devices.size(); ++d) {
+            if (in_flight[su][d]) {
+                sync_stage(events[d][su]);
+                in_flight[su][d] = false;
+            }
+        }
+    }
+
+    void record_slot(int s, const std::vector<bool>& touched) {
+        const auto su = static_cast<std::size_t>(s);
+        bool any = false;
+        for (std::size_t d = 0; d < devices.size(); ++d) {
+            if (!touched[d]) continue;
+            any = true;
+            try {
+                DeviceGuard guard(devices[d].device_id);
+                events[d][su].record(devices[d].stream);
+                in_flight[su][d] = true;
+            } catch (...) {
+                drain_teardown(devices[d].stream);
+                in_flight[su][d] = false;
+                throw;
+            }
+        }
+        if (any) slot ^= 1;
+    }
+
+    void drain_all_streams() {
+        for (const DeviceStream& ds : devices) {
+            DeviceGuard guard(ds.device_id);
+            sync_setup(ds.stream);
+        }
+        for (int s = 0; s < Uploader::k_bounce_count; ++s) {
+            std::fill(in_flight[static_cast<std::size_t>(s)].begin(),
+                      in_flight[static_cast<std::size_t>(s)].end(), false);
+        }
+    }
+};
 
 }  // namespace
 
 Uploader::Uploader(std::size_t bounce_bytes, int reader_threads)
-    : bounce_bytes_(math::align_up(bounce_bytes, k_direct_align_bytes)),
-      threads_(reader_threads) {
-    if (bounce_bytes == 0 || reader_threads <= 0) {
-        throw std::invalid_argument(
-            "cuda::Uploader: bounce_bytes and reader_threads must be positive");
-    }
+    : bounce_bytes_(std::max(bounce_bytes, k_min_chunk_bytes)),
+      threads_(std::clamp(reader_threads, 1, 32)) {
+    const unsigned hw = std::thread::hardware_concurrency();
+    if (hw > 0) threads_ = std::min(threads_, static_cast<int>(hw));
+    if (threads_ <= 1) return;
+    workers_.reserve(static_cast<std::size_t>(threads_ - 1));
     try {
         for (int t = 1; t < threads_; ++t) {
             workers_.emplace_back([this, t] { worker_loop(t); });
@@ -86,7 +133,7 @@ Uploader::Uploader(std::size_t bounce_bytes, int reader_threads)
         stop_workers();
         threads_ = 1;
         stop_ = false;
-        perf::state().note("uploader_unpinned", "worker_thread_failed");
+        perf::state().note_engine("uploader_unpinned", "worker_thread_failed");
     }
 }
 
@@ -105,7 +152,7 @@ bool Uploader::ensure_gpu() {
     gpu_init_attempted_ = true;
     const std::size_t alloc_bytes = bounce_bytes_ + 2 * k_direct_align_bytes;
     auto fail = [&](const char* reason, bool clear) {
-        perf::state().note("uploader_unpinned", reason);
+        perf::state().note_engine("uploader_unpinned", reason);
         if (clear) clear_gpu_buffers();
         return false;
     };
@@ -121,7 +168,6 @@ bool Uploader::ensure_gpu() {
             if (!buf_[static_cast<std::size_t>(i)].is_pinned()) {
                 return fail("pinned_alloc_failed", true);
             }
-            done_[static_cast<std::size_t>(i)] = Event::create(cudaEventDisableTiming);
         }
     } catch (const std::exception&) {
         return fail("pinned_alloc_failed", true);
@@ -132,44 +178,11 @@ bool Uploader::ensure_gpu() {
 
 std::byte* Uploader::ensure_host_bounce() {
     if (host_bounce_ == nullptr) {
-        host_bounce_alloc_bytes_ = k_host_bounce_bytes + 2 * k_direct_align_bytes;
+        host_bounce_alloc_bytes_ =
+            std::max(bounce_bytes_, k_host_bounce_bytes) + 2 * k_direct_align_bytes;
         host_bounce_ = static_cast<std::byte*>(os::alloc_host(host_bounce_alloc_bytes_));
     }
     return host_bounce_;
-}
-
-std::byte* Uploader::acquire_slot() {
-    const auto su = static_cast<std::size_t>(slot_);
-    if (in_flight_[su]) {
-        done_[su].sync();
-        in_flight_[su] = false;
-    }
-    return buf_[su].data();
-}
-
-void Uploader::record_or_sync_slot(Stream stream) noexcept {
-    const auto su = static_cast<std::size_t>(slot_);
-    try {
-        done_[su].record(stream);
-        in_flight_[su] = true;
-        slot_ ^= 1;
-    } catch (...) {
-        drain_teardown(stream);
-        in_flight_[su] = false;
-    }
-}
-
-void Uploader::submit_slot(Stream stream) {
-    const auto su = static_cast<std::size_t>(slot_);
-    try {
-        done_[su].record(stream);
-    } catch (...) {
-        drain_teardown(stream);
-        in_flight_[su] = false;
-        throw;
-    }
-    in_flight_[su] = true;
-    slot_ ^= 1;
 }
 
 void Uploader::run_copy(std::byte* dst, const std::byte* src, std::size_t bytes) {
@@ -190,59 +203,369 @@ Uploader::FilePlan Uploader::plan_read(const os::MappedFile* file, std::size_t f
                                        std::size_t bytes) noexcept {
     if (!file || bytes == 0) return {};
     if (file->prefers_cached_read() && file->prefers_cached_read_cold()) {
-        return {JobKind::read_cached, 0};
+        return {JobKind::read_cached, 0, false};
     }
     if (file->is_cached(file_off, bytes)) {
-        return {file->prefers_cached_read() ? JobKind::read_cached : JobKind::copy_warm, 0};
+        return {file->prefers_cached_read() ? JobKind::read_cached : JobKind::copy_warm, 0, false};
     }
     if (file->prefers_cached_read_cold()) {
-        return {JobKind::read_cached, 0};
+        return {JobKind::read_cached, 0, false};
     }
     const std::size_t align = file->direct_align_bytes();
     if (align > 0 && align <= k_direct_align_bytes && math::is_pow2(align)) {
-        return {JobKind::read_direct, align};
+        return {JobKind::read_direct, align, true};
     }
-    return {file->prefers_cached_read() ? JobKind::read_cached : JobKind::copy_warm, 0};
+    return {file->prefers_cached_read() ? JobKind::read_cached : JobKind::copy_warm, 0, true};
 }
 
-std::size_t Uploader::fill_from_file(std::byte* dst, const os::MappedFile* file,
-                                     std::size_t span_start, std::size_t span_bytes,
-                                     FilePlan plan) {
+Uploader::FillResult Uploader::fill_from_file(std::byte* dst, const os::MappedFile* file,
+                                              std::size_t span_start, std::size_t span_bytes,
+                                              FilePlan plan, bool release_pages) {
+    FillResult res{};
     if (plan.kind == JobKind::read_direct) {
         const std::size_t aligned_off = span_start & ~(plan.align - 1);
         const std::size_t read_len =
             math::align_up((span_start - aligned_off) + span_bytes, plan.align);
         run_direct(dst, file, aligned_off, read_len, plan.align);
-        return aligned_off;
+        res.base_off = aligned_off;
+        if (file->direct_align_bytes() == 0) {
+            res.fell_back_buffered = true;
+            perf::state().note_engine("loader_buffered_io", "direct_io_unavailable");
+            if (release_pages) file->advise_dontneed(span_start, span_bytes);
+        } else {
+            res.used_direct = true;
+        }
+        return res;
     }
     if (plan.kind == JobKind::read_cached) {
         run_cached(dst, file, span_start, span_bytes);
-        return span_start;
+    } else {
+        run_copy(dst, file->data() + span_start, span_bytes);
     }
-    run_copy(dst, file->data() + span_start, span_bytes);
-    return span_start;
+    res.base_off = span_start;
+    if (plan.is_cold) {
+        res.fell_back_buffered = true;
+        perf::state().note_engine("loader_buffered_io", "direct_io_unavailable");
+        if (release_pages) file->advise_dontneed(span_start, span_bytes);
+    }
+    return res;
 }
 
-void Uploader::read_host_chunk(std::byte* dst, const os::MappedFile* file, std::size_t file_off,
-                               std::size_t bytes, FilePlan plan) {
-    if (plan.kind == JobKind::copy_warm) {
-        run_copy(dst, file->data() + file_off, bytes);
-    } else if (plan.kind == JobKind::read_cached) {
-        run_cached(dst, file, file_off, bytes);
-    } else if (can_direct_into(dst, file_off, bytes, plan.align)) {
-        run_direct(dst, file, file_off, bytes, plan.align);
-    } else {
-        std::byte* bounce = ensure_host_bounce();
-        const std::size_t base_off = fill_from_file(bounce, file, file_off, bytes, plan);
-        run_copy(dst, bounce + (file_off - base_off), bytes);
+LoadPlanResult Uploader::execute(const load::CompiledLoadPlan& compiled,
+                                 std::span<const DeviceStream> device_streams,
+                                 bool release_pages, bool release_staging_after) {
+    perf::Range range("uploader::execute");
+    const auto t0 = std::chrono::steady_clock::now();
+
+    LoadPlanResult out{};
+    out.plan = compiled.stats;
+
+    bool has_device_work = false;
+    for (const load::LoadItem& it : compiled.primary_items) {
+        if (it.dst_kind == load::DstKind::device) has_device_work = true;
     }
+    for (const load::LoadItem& it : compiled.host_src_items) {
+        if (it.dst_kind == load::DstKind::device) has_device_work = true;
+    }
+    for (const load::ReuseCopy& rc : compiled.reuse_copies) {
+        if (rc.kind != load::CopyKind::host_to_host) has_device_work = true;
+    }
+
+    if (!has_device_work) {
+        if (!device_streams.empty()) {
+            std::unordered_map<int, std::size_t> seen;
+            for (const DeviceStream& ds : device_streams) {
+                if (!seen.emplace(ds.device_id, 1).second) {
+                    throw std::invalid_argument("cuda::Uploader::execute: duplicate device_id");
+                }
+            }
+        }
+        const load::HostExecResult hr = load::execute_host(compiled, threads_, release_pages);
+        out.upload.bytes = static_cast<std::size_t>(hr.bytes);
+        out.upload.elapsed_s =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        out.used_direct_io = hr.used_direct_io;
+        out.fell_back_to_buffered = hr.fell_back_to_buffered;
+        if (release_staging_after) release_gpu();
+        return out;
+    }
+
+    ExecSlotSync sync(device_streams);
+    for (const load::LoadItem& it : compiled.primary_items) {
+        if (it.dst_kind == load::DstKind::device) (void)sync.index_of(it.device_id);
+    }
+    for (const load::LoadItem& it : compiled.host_src_items) {
+        if (it.dst_kind == load::DstKind::device) (void)sync.index_of(it.device_id);
+    }
+    for (const load::ReuseCopy& rc : compiled.reuse_copies) {
+        if (rc.kind == load::CopyKind::host_to_device) {
+            (void)sync.index_of(rc.dst_device_id);
+        } else if (rc.kind == load::CopyKind::device_to_device) {
+            (void)sync.index_of(rc.src_device_id);
+            (void)sync.index_of(rc.dst_device_id);
+        }
+    }
+
+    const bool pinned_ok = ensure_gpu();
+    const std::size_t cap_bytes = pinned_ok ? bounce_bytes_ : std::max(bounce_bytes_, k_host_bounce_bytes);
+
+    auto acquire_buf = [&]() -> std::byte* {
+        if (pinned_ok) {
+            sync.wait_slot(sync.slot);
+            return buf_[static_cast<std::size_t>(sync.slot)].data();
+        }
+        return ensure_host_bounce();
+    };
+
+    auto commit_slot = [&](const std::vector<bool>& touched) {
+        if (pinned_ok) {
+            sync.record_slot(sync.slot, touched);
+            return;
+        }
+        for (std::size_t d = 0; d < sync.devices.size(); ++d) {
+            if (!touched[d]) continue;
+            DeviceGuard guard(sync.devices[d].device_id);
+            sync_setup(sync.devices[d].stream);
+        }
+    };
+
+    auto h2d_async = [&](int dev_id, void* dst_dev, const void* src_host, std::size_t bytes,
+                         std::vector<bool>& touched) {
+        const std::size_t didx = sync.index_of(dev_id);
+        DeviceGuard guard(sync.devices[didx].device_id);
+        CUDA_CHECK(cudaMemcpyAsync(dst_dev, src_host, bytes, cudaMemcpyHostToDevice,
+                                   sync.devices[didx].stream));
+        touched[didx] = true;
+    };
+
+    auto stage_device_conv_and_copy = [&](int dev_id, void* dst_dev, const void* src_host,
+                                          std::size_t bytes, const load::ConvertFn& conv_fn) {
+        if (bytes <= cap_bytes) {
+            std::byte* slot_buf = acquire_buf();
+            conv_fn(slot_buf, src_host, bytes);
+            std::vector<bool> touched(sync.devices.size(), false);
+            h2d_async(dev_id, dst_dev, slot_buf, bytes, touched);
+            commit_slot(touched);
+            return;
+        }
+        if (!os::has_ram_headroom(bytes, k_conv_staging_headroom_bytes)) {
+            throw std::runtime_error(
+                "cuda::Uploader::execute: insufficient host RAM for oversized conversion staging");
+        }
+        AlignedStagingGuard tmp(bytes, k_direct_align_bytes);
+        conv_fn(tmp.ptr, src_host, bytes);
+        auto* dst_b = static_cast<std::byte*>(dst_dev);
+        for (std::size_t off = 0; off < bytes;) {
+            const std::size_t chunk = std::min(cap_bytes, bytes - off);
+            std::byte* slot_buf = acquire_buf();
+            run_copy(slot_buf, tmp.ptr + off, chunk);
+            std::vector<bool> touched(sync.devices.size(), false);
+            h2d_async(dev_id, dst_b + off, slot_buf, chunk, touched);
+            commit_slot(touched);
+            off += chunk;
+        }
+    };
+
+    for (const load::LoadItem& item : compiled.host_src_items) {
+        if (item.bytes == 0) continue;
+        if (item.dst_kind == load::DstKind::host) {
+            if (item.conv_fn) {
+                item.conv_fn(item.dst, item.host_src, item.bytes);
+            } else {
+                run_copy(static_cast<std::byte*>(item.dst), item.host_src, item.bytes);
+            }
+        } else if (item.conv_fn) {
+            stage_device_conv_and_copy(item.device_id, item.dst, item.host_src, item.bytes,
+                                       item.conv_fn);
+        } else {
+            auto* dst_b = static_cast<std::byte*>(item.dst);
+            for (std::size_t off = 0; off < item.bytes;) {
+                const std::size_t chunk = std::min(cap_bytes, item.bytes - off);
+                std::byte* slot_buf = acquire_buf();
+                run_copy(slot_buf, item.host_src + off, chunk);
+                std::vector<bool> touched(sync.devices.size(), false);
+                h2d_async(item.device_id, dst_b + off, slot_buf, chunk, touched);
+                commit_slot(touched);
+                off += chunk;
+            }
+        }
+        out.upload.bytes += item.bytes;
+    }
+
+    for (const load::CoalescedSpan& sp : compiled.spans) {
+        const os::MappedFile* file = sp.file;
+        const std::size_t span_start = static_cast<std::size_t>(sp.start_offset);
+        const std::size_t span_bytes = static_cast<std::size_t>(sp.end_offset - sp.start_offset);
+
+        const bool fits_slot = sp.direct.aligned_bytes <= cap_bytes;
+        if (!fits_slot) {
+            for (const std::size_t idx : sp.item_indices) {
+                const load::LoadItem& item = compiled.primary_items[idx];
+                if (!item.conv_fn) {
+                    auto* dst_b = static_cast<std::byte*>(item.dst);
+                    for (std::size_t off = 0; off < item.bytes;) {
+                        const std::size_t chunk = std::min(cap_bytes, item.bytes - off);
+                        const std::size_t foff = static_cast<std::size_t>(item.file_offset) + off;
+                        const FilePlan fp = plan_read(file, foff, chunk);
+                        std::byte* slot_buf = acquire_buf();
+                        const FillResult fr =
+                            fill_from_file(slot_buf, file, foff, chunk, fp, release_pages);
+                        if (fr.used_direct) out.used_direct_io = true;
+                        if (fr.fell_back_buffered) out.fell_back_to_buffered = true;
+                        const std::byte* src_ptr = slot_buf + (foff - fr.base_off);
+                        if (item.dst_kind == load::DstKind::host) {
+                            run_copy(dst_b + off, src_ptr, chunk);
+                        } else {
+                            std::vector<bool> touched(sync.devices.size(), false);
+                            h2d_async(item.device_id, dst_b + off, src_ptr, chunk, touched);
+                            commit_slot(touched);
+                        }
+                        off += chunk;
+                    }
+                    out.upload.bytes += item.bytes;
+                } else {
+                    const load::DirectWindow dw = load::align_direct_window(
+                        item.file_offset, item.bytes, file->size(), k_direct_align_bytes);
+                    const std::size_t need = static_cast<std::size_t>(dw.aligned_bytes);
+                    if (!os::has_ram_headroom(need, k_conv_staging_headroom_bytes)) {
+                        throw std::runtime_error(
+                            "cuda::Uploader::execute: insufficient host RAM for oversized item");
+                    }
+                    AlignedStagingGuard raw_buf(need, k_direct_align_bytes);
+                    const FilePlan fp =
+                        plan_read(file, static_cast<std::size_t>(item.file_offset), item.bytes);
+                    const FillResult fr =
+                        fill_from_file(raw_buf.ptr, file, static_cast<std::size_t>(item.file_offset),
+                                       item.bytes, fp, release_pages);
+                    if (fr.used_direct) out.used_direct_io = true;
+                    if (fr.fell_back_buffered) out.fell_back_to_buffered = true;
+                    const std::byte* src_ptr =
+                        raw_buf.ptr + (static_cast<std::size_t>(item.file_offset) - fr.base_off);
+                    if (item.dst_kind == load::DstKind::host) {
+                        item.conv_fn(item.dst, src_ptr, item.bytes);
+                    } else {
+                        stage_device_conv_and_copy(item.device_id, item.dst, src_ptr, item.bytes,
+                                                   item.conv_fn);
+                    }
+                    out.upload.bytes += item.bytes;
+                }
+            }
+            continue;
+        }
+
+        const FilePlan fp = plan_read(file, span_start, span_bytes);
+        std::byte* slot_buf = acquire_buf();
+        const FillResult fr =
+            fill_from_file(slot_buf, file, span_start, span_bytes, fp, release_pages);
+        if (fr.used_direct) out.used_direct_io = true;
+        if (fr.fell_back_buffered) out.fell_back_to_buffered = true;
+
+        std::vector<bool> touched(sync.devices.size(), false);
+        std::vector<std::size_t> deferred_dev_convs;
+        for (const std::size_t idx : sp.item_indices) {
+            const load::LoadItem& item = compiled.primary_items[idx];
+            const std::byte* src_ptr =
+                slot_buf + (static_cast<std::size_t>(item.file_offset) - fr.base_off);
+            if (item.dst_kind == load::DstKind::host) {
+                if (item.conv_fn) {
+                    item.conv_fn(item.dst, src_ptr, item.bytes);
+                } else {
+                    run_copy(static_cast<std::byte*>(item.dst), src_ptr, item.bytes);
+                }
+                out.upload.bytes += item.bytes;
+            } else if (!item.conv_fn) {
+                h2d_async(item.device_id, item.dst, src_ptr, item.bytes, touched);
+                out.upload.bytes += item.bytes;
+            } else {
+                deferred_dev_convs.push_back(idx);
+            }
+        }
+
+        if (!deferred_dev_convs.empty()) {
+            std::vector<std::vector<std::byte>> saved_raw;
+            saved_raw.reserve(deferred_dev_convs.size());
+            for (const std::size_t idx : deferred_dev_convs) {
+                const load::LoadItem& item = compiled.primary_items[idx];
+                const std::byte* src_ptr =
+                    slot_buf + (static_cast<std::size_t>(item.file_offset) - fr.base_off);
+                std::vector<std::byte> copy(item.bytes);
+                std::memcpy(copy.data(), src_ptr, item.bytes);
+                saved_raw.push_back(std::move(copy));
+            }
+            commit_slot(touched);
+            for (std::size_t k = 0; k < deferred_dev_convs.size(); ++k) {
+                const load::LoadItem& item = compiled.primary_items[deferred_dev_convs[k]];
+                stage_device_conv_and_copy(item.device_id, item.dst, saved_raw[k].data(),
+                                           item.bytes, item.conv_fn);
+                out.upload.bytes += item.bytes;
+            }
+        } else {
+            commit_slot(touched);
+        }
+    }
+
+    sync.drain_all_streams();
+
+    for (const load::HookFn& hook : compiled.after_reads_hooks) {
+        if (hook) hook();
+    }
+
+    for (const load::ReuseCopy& rc : compiled.reuse_copies) {
+        if (rc.bytes == 0) continue;
+        if (rc.kind == load::CopyKind::host_to_host) {
+            if (rc.conv_fn) {
+                rc.conv_fn(rc.dst, rc.src, rc.bytes);
+            } else {
+                run_copy(static_cast<std::byte*>(rc.dst), static_cast<const std::byte*>(rc.src),
+                         rc.bytes);
+            }
+        } else if (rc.kind == load::CopyKind::host_to_device) {
+            if (rc.conv_fn) {
+                stage_device_conv_and_copy(rc.dst_device_id, rc.dst, rc.src, rc.bytes, rc.conv_fn);
+            } else {
+                const std::size_t didx = sync.index_of(rc.dst_device_id);
+                DeviceGuard guard(sync.devices[didx].device_id);
+                CUDA_CHECK(cudaMemcpyAsync(rc.dst, rc.src, rc.bytes, cudaMemcpyHostToDevice,
+                                           sync.devices[didx].stream));
+            }
+        } else {
+            const std::size_t dst_idx = sync.index_of(rc.dst_device_id);
+            DeviceGuard guard(sync.devices[dst_idx].device_id);
+            if (rc.src_device_id == rc.dst_device_id) {
+                CUDA_CHECK(cudaMemcpyAsync(rc.dst, rc.src, rc.bytes, cudaMemcpyDeviceToDevice,
+                                           sync.devices[dst_idx].stream));
+            } else {
+                CUDA_CHECK(cudaMemcpyPeerAsync(rc.dst, rc.dst_device_id, rc.src, rc.src_device_id,
+                                               rc.bytes, sync.devices[dst_idx].stream));
+            }
+        }
+        out.upload.bytes += rc.bytes;
+    }
+
+    sync.drain_all_streams();
+
+    if (release_staging_after) release_gpu();
+
+    out.upload.elapsed_s =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return out;
+}
+
+LoadPlanResult Uploader::execute(const load::LoadPlan& plan, Stream stream, int device_id,
+                                 bool release_pages, bool release_staging_after) {
+    const load::CompiledLoadPlan compiled =
+        plan.compile(k_coalesce_gap_bytes, bounce_bytes_, k_direct_align_bytes);
+    const DeviceStream ds{device_id, stream};
+    return execute(compiled, std::span<const DeviceStream>(&ds, 1), release_pages,
+                   release_staging_after);
 }
 
 UploadStats Uploader::upload(std::span<const UploadSlice> slices, Stream stream) {
     perf::Range range("uploader::upload");
-    const auto t0 = std::chrono::steady_clock::now();
-    UploadStats stats{};
+    int dev_id = 0;
+    CUDA_CHECK(cudaGetDevice(&dev_id));
 
+    load::LoadPlan plan;
     for (const UploadSlice& s : slices) {
         if (s.size_bytes == 0) continue;
         if (s.dst_dev == nullptr) {
@@ -251,115 +574,11 @@ UploadStats Uploader::upload(std::span<const UploadSlice> slices, Stream stream)
         if (s.file == nullptr && s.host_src == nullptr) {
             throw std::invalid_argument("cuda::Uploader::upload: slice needs file or host_src");
         }
-        stats.bytes += s.size_bytes;
+        plan.add_device(s.file, s.file_offset_bytes, s.size_bytes, s.dst_dev, dev_id, {},
+                        s.host_src);
     }
-
-    const std::vector<std::size_t> order = sort_indices(slices);
-    if (order.empty()) return stats;
-
-    if (!ensure_gpu()) {
-        bool has_host_src = false;
-        for (std::size_t idx : order) {
-            const UploadSlice& c = slices[idx];
-            if (c.file == nullptr) has_host_src = true;
-            CUDA_CHECK(cudaMemcpyAsync(c.dst_dev, slice_ptr(c), c.size_bytes, cudaMemcpyHostToDevice,
-                                       stream));
-        }
-        if (has_host_src) sync_setup(stream);
-        stats.elapsed_s =
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        return stats;
-    }
-
-    for (std::size_t i = 0; i < order.size();) {
-        const UploadSlice& first = slices[order[i]];
-        if (first.file == nullptr) {
-            if (first.size_bytes > bounce_bytes_) {
-                auto* dst = static_cast<std::byte*>(first.dst_dev);
-                const std::byte* src = first.host_src;
-                for (std::size_t off = 0; off < first.size_bytes;) {
-                    const std::size_t chunk = std::min(bounce_bytes_, first.size_bytes - off);
-                    std::byte* slot_buf = acquire_slot();
-                    run_copy(slot_buf, src + off, chunk);
-                    CUDA_CHECK(cudaMemcpyAsync(dst + off, slot_buf, chunk, cudaMemcpyHostToDevice,
-                                               stream));
-                    submit_slot(stream);
-                    off += chunk;
-                }
-                ++i;
-                continue;
-            }
-            std::byte* slot_buf = acquire_slot();
-            std::size_t used = 0;
-            bool queued = false;
-            try {
-                while (i < order.size()) {
-                    const UploadSlice& item = slices[order[i]];
-                    if (item.file != nullptr) break;
-                    const std::size_t aligned_used = math::align_up(used, 16u);
-                    if (aligned_used + item.size_bytes > bounce_bytes_) break;
-                    run_copy(slot_buf + aligned_used, item.host_src, item.size_bytes);
-                    CUDA_CHECK(cudaMemcpyAsync(item.dst_dev, slot_buf + aligned_used,
-                                               item.size_bytes, cudaMemcpyHostToDevice, stream));
-                    used = aligned_used + item.size_bytes;
-                    queued = true;
-                    ++i;
-                }
-            } catch (...) {
-                if (queued) record_or_sync_slot(stream);
-                throw;
-            }
-            if (queued) submit_slot(stream);
-            continue;
-        }
-
-        if (first.size_bytes > bounce_bytes_) {
-            auto* dst = static_cast<std::byte*>(first.dst_dev);
-            const os::MappedFile* file = first.file;
-            for (std::size_t off = 0; off < first.size_bytes;) {
-                const std::size_t chunk = std::min(bounce_bytes_, first.size_bytes - off);
-                const std::size_t file_off =
-                    static_cast<std::size_t>(first.file_offset_bytes) + off;
-                const FilePlan plan = plan_read(file, file_off, chunk);
-                std::byte* slot_buf = acquire_slot();
-                const std::size_t base_off = fill_from_file(slot_buf, file, file_off, chunk, plan);
-                CUDA_CHECK(cudaMemcpyAsync(dst + off, slot_buf + (file_off - base_off), chunk,
-                                           cudaMemcpyHostToDevice, stream));
-                submit_slot(stream);
-                off += chunk;
-            }
-            ++i;
-            continue;
-        }
-
-        std::size_t span_start = 0;
-        std::size_t span_end = 0;
-        const std::size_t j =
-            coalesce_span(slices, order, i, bounce_bytes_, span_start, span_end);
-        const std::size_t span_bytes = span_end - span_start;
-        const os::MappedFile* file = first.file;
-        const FilePlan plan = plan_read(file, span_start, span_bytes);
-        std::byte* slot_buf = acquire_slot();
-        const std::size_t base_off = fill_from_file(slot_buf, file, span_start, span_bytes, plan);
-        bool queued = false;
-        try {
-            for (std::size_t k = i; k < j; ++k) {
-                const UploadSlice& item = slices[order[k]];
-                const std::size_t item_off = static_cast<std::size_t>(item.file_offset_bytes);
-                CUDA_CHECK(cudaMemcpyAsync(item.dst_dev, slot_buf + (item_off - base_off),
-                                           item.size_bytes, cudaMemcpyHostToDevice, stream));
-                queued = true;
-            }
-        } catch (...) {
-            if (queued) record_or_sync_slot(stream);
-            throw;
-        }
-        submit_slot(stream);
-        i = j;
-    }
-
-    stats.elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    return stats;
+    if (plan.empty()) return UploadStats{};
+    return execute(plan, stream, dev_id, false, false).upload;
 }
 
 void Uploader::read_host(void* dst_host, const os::MappedFile* file, uint64_t file_offset_bytes,
@@ -370,73 +589,21 @@ void Uploader::read_host(void* dst_host, const os::MappedFile* file, uint64_t fi
 }
 
 void Uploader::read_host_batch(std::span<const HostReadSlice> copies) {
-    const std::vector<std::size_t> order = sort_indices(copies);
-    if (order.empty()) return;
-    for (std::size_t i = 0; i < order.size();) {
-        const HostReadSlice& first = copies[order[i]];
-        if (first.file == nullptr) {
-            run_copy(static_cast<std::byte*>(first.dst_host), first.host_src, first.size_bytes);
-            ++i;
-            continue;
-        }
-        if (first.size_bytes > k_host_bounce_bytes) {
-            auto* dst = static_cast<std::byte*>(first.dst_host);
-            const os::MappedFile* file = first.file;
-            for (std::size_t off = 0; off < first.size_bytes;) {
-                const std::size_t chunk = std::min(k_host_bounce_bytes, first.size_bytes - off);
-                const std::size_t file_off =
-                    static_cast<std::size_t>(first.file_offset_bytes) + off;
-                read_host_chunk(dst + off, file, file_off, chunk,
-                                plan_read(file, file_off, chunk));
-                off += chunk;
-            }
-            ++i;
-            continue;
-        }
-
-        std::size_t span_start = 0;
-        std::size_t span_end = 0;
-        const std::size_t j =
-            coalesce_span(copies, order, i, k_host_bounce_bytes, span_start, span_end);
-        const std::size_t span_bytes = span_end - span_start;
-        const os::MappedFile* file = first.file;
-        const FilePlan plan = plan_read(file, span_start, span_bytes);
-        if (j == i + 1) {
-            read_host_chunk(static_cast<std::byte*>(first.dst_host), file,
-                            static_cast<std::size_t>(first.file_offset_bytes), first.size_bytes,
-                            plan);
-        } else if (plan.kind == JobKind::copy_warm) {
-            for (std::size_t k = i; k < j; ++k) {
-                const HostReadSlice& item = copies[order[k]];
-                run_copy(static_cast<std::byte*>(item.dst_host), slice_ptr(item), item.size_bytes);
-            }
-        } else {
-            std::byte* bounce = ensure_host_bounce();
-            const std::size_t base_off = fill_from_file(bounce, file, span_start, span_bytes, plan);
-            for (std::size_t k = i; k < j; ++k) {
-                const HostReadSlice& item = copies[order[k]];
-                const std::size_t item_off = static_cast<std::size_t>(item.file_offset_bytes);
-                run_copy(static_cast<std::byte*>(item.dst_host), bounce + (item_off - base_off),
-                         item.size_bytes);
-            }
-        }
-        i = j;
+    load::LoadPlan plan;
+    for (const HostReadSlice& c : copies) {
+        if (c.size_bytes == 0) continue;
+        plan.add_host(c.file, c.file_offset_bytes, c.size_bytes, c.dst_host, {}, c.host_src);
     }
+    if (plan.empty()) return;
+    const load::CompiledLoadPlan compiled =
+        plan.compile(k_coalesce_gap_bytes, k_host_bounce_bytes, k_direct_align_bytes);
+    (void)load::execute_host(compiled, threads_, false);
 }
 
-void Uploader::drain() noexcept {
-    for (std::size_t i = 0; i < static_cast<std::size_t>(k_bounce_count); ++i) {
-        if (in_flight_[i] && done_[i]) {
-            done_[i].sync_noexcept();
-            in_flight_[i] = false;
-        }
-    }
-}
+void Uploader::drain() noexcept {}
 
 void Uploader::clear_gpu_buffers() noexcept {
-    drain();
     for (std::size_t i = 0; i < static_cast<std::size_t>(k_bounce_count); ++i) {
-        done_[i].reset();
         buf_[i].reset();
     }
     ready_ = false;

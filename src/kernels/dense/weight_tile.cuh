@@ -654,6 +654,105 @@ struct WeightTile<weights::DenseFormat::mxfp4>
     }
 };
 
+template <bool k_block32>
+struct Mxfp8WeightTile : BlockTileBase<Mxfp8WeightTile<k_block32>, 8> {
+    struct BlockState {
+        uint2 raw;
+        float scale;
+    };
+
+    __device__ __forceinline__ static BlockState load_block(const weights::Dense& w, int phys_row,
+                                                            int block_idx) {
+        const std::size_t col = static_cast<std::size_t>(block_idx) * 8u;
+        const auto* base = static_cast<const uint8_t*>(w.data);
+        const uint2 raw = __ldg(reinterpret_cast<const uint2*>(
+            base + static_cast<std::size_t>(phys_row) * static_cast<std::size_t>(w.cols) + col));
+        const std::size_t sc_cols = static_cast<std::size_t>((w.cols + 31) >> 5);
+        const std::size_t sc_row =
+            k_block32 ? static_cast<std::size_t>(phys_row >> 5) : static_cast<std::size_t>(phys_row);
+        const uint8_t sc_byte =
+            __ldg(static_cast<const uint8_t*>(w.scales) + sc_row * sc_cols + (col >> 5));
+        return BlockState{raw, seppia::ue8m0_to_f32(sc_byte)};
+    }
+
+    __device__ __forceinline__ static void decode8_f32(const BlockState& st, int,
+                                                       float (&out)[8]) {
+        fp8x::unpack_e4m3x4(st.raw.x, out + 0);
+        fp8x::unpack_e4m3x4(st.raw.y, out + 4);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) out[i] *= st.scale;
+    }
+};
+
+template <>
+struct WeightTile<weights::DenseFormat::mxfp8> : Mxfp8WeightTile<false> {};
+
+template <>
+struct WeightTile<weights::DenseFormat::mxfp8_block32> : Mxfp8WeightTile<true> {};
+
+template <>
+struct WeightTile<weights::DenseFormat::fp8_block>
+    : BlockTileBase<WeightTile<weights::DenseFormat::fp8_block>, 8> {
+    struct BlockState {
+        uint2 raw;
+        float scale;
+    };
+
+    __device__ __forceinline__ static BlockState load_block(const weights::Dense& w, int phys_row,
+                                                            int block_idx) {
+        const std::size_t col = static_cast<std::size_t>(block_idx) * 8u;
+        const auto* base = static_cast<const uint8_t*>(w.data);
+        const uint2 raw = __ldg(reinterpret_cast<const uint2*>(
+            base + static_cast<std::size_t>(phys_row) * static_cast<std::size_t>(w.cols) + col));
+        const std::size_t sc_cols = static_cast<std::size_t>((w.cols + 127) >> 7);
+        const float sc = __ldg(static_cast<const float*>(w.scales) +
+                               static_cast<std::size_t>(phys_row >> 7) * sc_cols + (col >> 7));
+        return BlockState{raw, sc};
+    }
+
+    __device__ __forceinline__ static void decode8_f32(const BlockState& st, int,
+                                                       float (&out)[8]) {
+        fp8x::unpack_e4m3x4(st.raw.x, out + 0);
+        fp8x::unpack_e4m3x4(st.raw.y, out + 4);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) out[i] *= st.scale;
+    }
+};
+
+template <>
+struct WeightTile<weights::DenseFormat::nvfp4>
+    : BlockTileBase<WeightTile<weights::DenseFormat::nvfp4>, 16> {
+    struct BlockState {
+        uint2 raw;
+        float scale;
+    };
+
+    __device__ __forceinline__ static BlockState load_block(const weights::Dense& w, int phys_row,
+                                                            int block_idx) {
+        const auto* base = static_cast<const uint8_t*>(w.data);
+        const std::size_t off =
+            static_cast<std::size_t>(phys_row) * static_cast<std::size_t>(w.cols >> 1) +
+            static_cast<std::size_t>(block_idx) * 8u;
+        const uint2 raw = __ldg(reinterpret_cast<const uint2*>(base + off));
+        const uint8_t sc_byte = __ldg(
+            static_cast<const uint8_t*>(w.scales) +
+            static_cast<std::size_t>(phys_row) * static_cast<std::size_t>(w.cols >> 4) +
+            static_cast<std::size_t>(block_idx));
+        return BlockState{raw, fp8x::e4m3_pos_to_f32(sc_byte & 0x7Fu) * w.global_scale * 0.5f};
+    }
+
+    __device__ __forceinline__ static void decode8_f32(const BlockState& st, int sub_k,
+                                                       float (&out)[8]) {
+        const uint32_t word = (sub_k == 0) ? st.raw.x : st.raw.y;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint8_t byte = static_cast<uint8_t>((word >> (8 * i)) & 0xFFu);
+            out[2 * i + 0] = static_cast<float>(mxfp4_value(byte & 0x0Fu)) * st.scale;
+            out[2 * i + 1] = static_cast<float>(mxfp4_value(byte >> 4)) * st.scale;
+        }
+    }
+};
+
 template <class Fn>
 void dispatch_quant_format(weights::DenseFormat fmt, const char* err, Fn&& fn) {
     using F = weights::DenseFormat;

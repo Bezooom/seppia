@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/convert.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -151,8 +153,7 @@ SEPPIA_HD float quant_f16_to_f32(uint16_t bits) {
 }
 
 SEPPIA_HD float quant_e8m0_to_f32_half(uint8_t bits) {
-    const uint32_t f32 = (bits < 2u) ? (0x00200000u << bits) : (static_cast<uint32_t>(bits - 1u) << 23);
-    return bits_to_f32(f32);
+    return seppia::ue8m0_to_f32_half(bits);
 }
 
 SEPPIA_HD int8_t iq4nl_value(uint8_t idx) {

@@ -1,8 +1,9 @@
 #pragma once
 
+#include "core/load_plan.h"
 #include "core/memory.h"
-#include "core/stream.h"
 #include "core/os.h"
+#include "core/stream.h"
 #include "seppia/types.h"
 
 #include <array>
@@ -38,6 +39,18 @@ struct UploadStats {
     double elapsed_s = 0.0;
 };
 
+struct DeviceStream {
+    int device_id = 0;
+    Stream stream{};
+};
+
+struct LoadPlanResult {
+    UploadStats upload{};
+    load::LoadPlanStats plan{};
+    bool used_direct_io = false;
+    bool fell_back_to_buffered = false;
+};
+
 class Uploader {
   public:
     static constexpr int k_bounce_count = 2;
@@ -57,6 +70,13 @@ class Uploader {
     Uploader(const Uploader&) = delete;
     Uploader& operator=(const Uploader&) = delete;
 
+    LoadPlanResult execute(const load::CompiledLoadPlan& compiled,
+                           std::span<const DeviceStream> device_streams,
+                           bool release_pages = true,
+                           bool release_staging_after = false);
+    LoadPlanResult execute(const load::LoadPlan& plan, Stream stream, int device_id = 0,
+                           bool release_pages = true, bool release_staging_after = false);
+
     UploadStats upload(std::span<const UploadSlice> slices, Stream stream);
     void read_host(void* dst_host, const os::MappedFile* file, uint64_t file_offset_bytes,
                    std::size_t size_bytes, const std::byte* host_src = nullptr);
@@ -70,6 +90,7 @@ class Uploader {
     struct FilePlan {
         JobKind kind = JobKind::copy_warm;
         std::size_t align = 0;
+        bool is_cold = false;
     };
 
     struct Job {
@@ -82,17 +103,18 @@ class Uploader {
         std::size_t align = 64;
     };
 
+    struct FillResult {
+        std::size_t base_off = 0;
+        bool used_direct = false;
+        bool fell_back_buffered = false;
+    };
+
     static FilePlan plan_read(const os::MappedFile* file, std::size_t file_off,
                               std::size_t bytes) noexcept;
     bool ensure_gpu();
     std::byte* ensure_host_bounce();
-    std::byte* acquire_slot();
-    void submit_slot(Stream stream);
-    void record_or_sync_slot(Stream stream) noexcept;
-    std::size_t fill_from_file(std::byte* dst, const os::MappedFile* file, std::size_t span_start,
-                               std::size_t span_bytes, FilePlan plan);
-    void read_host_chunk(std::byte* dst, const os::MappedFile* file, std::size_t file_off,
-                         std::size_t bytes, FilePlan plan);
+    FillResult fill_from_file(std::byte* dst, const os::MappedFile* file, std::size_t span_start,
+                              std::size_t span_bytes, FilePlan plan, bool release_pages);
     void run_copy(std::byte* dst, const std::byte* src, std::size_t bytes);
     void run_direct(std::byte* dst, const os::MappedFile* file, std::size_t file_off,
                     std::size_t bytes, std::size_t align);
@@ -107,9 +129,6 @@ class Uploader {
     std::size_t bounce_bytes_ = k_bounce_bytes;
     int threads_ = k_reader_threads;
     std::array<PinnedHost, k_bounce_count> buf_{};
-    std::array<Event, k_bounce_count> done_{};
-    std::array<bool, k_bounce_count> in_flight_{false, false};
-    int slot_ = 0;
     bool gpu_init_attempted_ = false;
     bool ready_ = false;
 

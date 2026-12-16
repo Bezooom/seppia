@@ -51,7 +51,9 @@ bool split_mxfp8_down(const Facts& f, const ModelConfig& model) noexcept {
 Paths default_paths(const Facts& facts, const ModelConfig& model) noexcept {
     Paths paths{};
     paths.attn = facts.has_clusters ? AttnPath::cluster_reduce : AttnPath::atomic_reduce;
-    paths.dense_m1 = DenseM1Path::cuda_core;
+    paths.dense_m1 = DenseM1Path::auto_pick;
+    paths.dense_mma = facts.has_block_scaled_mma ? DenseMmaPath::block_scaled_120a
+                                                 : DenseMmaPath::bf16_dequant;
     paths.moe_down_nvfp4 = (facts.has_clusters || facts.cc() >= 90)
                                ? MoeDownPath::fused_persistent
                                : MoeDownPath::split_k;
@@ -178,6 +180,9 @@ const char* unsupported_path_reason(const Paths& paths, const Facts& facts) noex
     if (paths.gates_router == GatesRouterPath::coop_grid && !facts.has_coop_launch) {
         return "gpu::pick: coop_grid gates_router requires cooperative launch";
     }
+    if (paths.dense_mma == DenseMmaPath::block_scaled_120a && !facts.has_block_scaled_mma) {
+        return "gpu::pick: dense_mma=block_scaled_120a requires sm_120a";
+    }
     if (paths.moe_mma == MoeMmaPath::block_scaled_120a && !facts.has_block_scaled_mma) {
         return "gpu::pick: block_scaled_120a requires sm_120a";
     }
@@ -276,6 +281,7 @@ Profile pick(const Facts& facts, Preset preset, const Overrides& overrides, cons
     const PathOverrides& po = overrides.paths;
     if (po.attn) p.precision.paths.attn = *po.attn;
     if (po.dense_m1) p.precision.paths.dense_m1 = *po.dense_m1;
+    if (po.dense_mma) p.precision.paths.dense_mma = *po.dense_mma;
     if (po.moe_down_nvfp4) p.precision.paths.moe_down_nvfp4 = *po.moe_down_nvfp4;
     if (po.moe_down_mxfp8) p.precision.paths.moe_down_mxfp8 = *po.moe_down_mxfp8;
     if (po.moe_mma) p.precision.paths.moe_mma = *po.moe_mma;

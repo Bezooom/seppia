@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/cuda_check.h"
 #include "kernels/common/arch.cuh"
+#include "kernels/common/nvfp4_quant.cuh"
 #include "kernels/moe/common.cuh"
 #include "kernels/moe/decode_formats.cuh"
 
@@ -67,22 +68,7 @@ __device__ __forceinline__ void mma_m16n8k64_nvfp4(float (&d)[4], const uint32_t
           "r"(sfa), "n"(kBidA), "n"(kTidA), "r"(sfb), "n"(kBidB), "n"(kTidB));
 }
 
-// cvt.rn.satfinite.e2m1x2.f32 packs 2nd source into low nibble and 1st source into high nibble.
-__device__ __forceinline__ uint32_t f32x8_to_e2m1x8(float f0, float f1, float f2, float f3,
-                                                    float f4, float f5, float f6, float f7) {
-    uint32_t out;
-    asm("{\n"
-        ".reg .b8 b0, b1, b2, b3;\n"
-        "cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\n"
-        "cvt.rn.satfinite.e2m1x2.f32 b1, %4, %3;\n"
-        "cvt.rn.satfinite.e2m1x2.f32 b2, %6, %5;\n"
-        "cvt.rn.satfinite.e2m1x2.f32 b3, %8, %7;\n"
-        "mov.b32 %0, {b0, b1, b2, b3};\n"
-        "}"
-        : "=r"(out)
-        : "f"(f0), "f"(f1), "f"(f2), "f"(f3), "f"(f4), "f"(f5), "f"(f6), "f"(f7));
-    return out;
-}
+using nvfp4::f32x8_to_e2m1x8;
 #endif
 
 template <WgemmMode k_mode>

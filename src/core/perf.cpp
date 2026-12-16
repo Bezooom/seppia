@@ -283,7 +283,7 @@ void State::reset_request() {
     decode_graph.reset_request();
     spec_graph.reset_request();
     std::lock_guard<std::mutex> lk(notes_mu);
-    notes.clear();
+    std::erase_if(notes, [](const auto& kv) { return !kv.second.persist; });
 }
 
 void State::note(const char* tag, const char* reason) {
@@ -296,13 +296,30 @@ void State::note(const char* tag, const char* reason) {
     auto it = notes.find(key);
     if (it == notes.end() && notes.size() >= k_max_perf_note_tags) {
         auto& other = notes["other"];
-        ++other.first;
-        if (other.second.empty()) other.second = "fallback tag cap reached";
+        ++other.count;
+        if (other.reason.empty()) other.reason = "fallback tag cap reached";
         return;
     }
     auto& entry = notes[key];
-    ++entry.first;
-    if (entry.second.empty() && reason && *reason) entry.second = reason;
+    ++entry.count;
+    if (entry.reason.empty() && reason && *reason) entry.reason = reason;
+}
+
+void State::note_engine(const char* tag, const char* reason) {
+    std::lock_guard<std::mutex> lk(notes_mu);
+    const std::string key = (tag && *tag) ? std::string(tag) : std::string("unknown");
+    auto it = notes.find(key);
+    if (it == notes.end() && notes.size() >= k_max_perf_note_tags) {
+        auto& other = notes["other"];
+        ++other.count;
+        if (other.reason.empty()) other.reason = "fallback tag cap reached";
+        other.persist = true;
+        return;
+    }
+    auto& entry = notes[key];
+    ++entry.count;
+    if (entry.reason.empty() && reason && *reason) entry.reason = reason;
+    entry.persist = true;
 }
 
 std::vector<std::pair<std::string, uint64_t>> State::snapshot_notes() const {
@@ -310,7 +327,7 @@ std::vector<std::pair<std::string, uint64_t>> State::snapshot_notes() const {
     {
         std::lock_guard<std::mutex> lk(notes_mu);
         out.reserve(notes.size());
-        for (const auto& [tag, info] : notes) out.emplace_back(tag, static_cast<uint64_t>(info.first));
+        for (const auto& [tag, info] : notes) out.emplace_back(tag, static_cast<uint64_t>(info.count));
     }
     std::sort(out.begin(), out.end(),
               [](const auto& a, const auto& b) { return a.first < b.first; });
@@ -370,10 +387,18 @@ std::string State::format_warnings() const {
     }
     {
         std::lock_guard<std::mutex> lk(notes_mu);
-        for (const auto& [tag, info] : notes) {
-            add_warn(std::format("{}(x{}: {})", tag, info.first,
-                                 info.second.empty() ? std::string_view("fallback")
-                                                     : std::string_view(info.second)));
+        std::vector<const std::pair<const std::string, NoteEntry>*> entries;
+        entries.reserve(notes.size());
+        for (const auto& kv : notes) {
+            entries.push_back(&kv);
+        }
+        std::sort(entries.begin(), entries.end(),
+                  [](const auto* a, const auto* b) { return a->first < b->first; });
+        for (const auto* kv : entries) {
+            const NoteEntry& info = kv->second;
+            add_warn(std::format("{}(x{}: {})", kv->first, info.count,
+                                 info.reason.empty() ? std::string_view("fallback")
+                                                     : std::string_view(info.reason)));
         }
     }
     return warns;
@@ -477,12 +502,12 @@ void emit(const RequestScope& scope, const Summary& s) {
                     ? std::string("other")
                     : e.tag;
             auto& dst = g.notes[key];
-            dst.first += e.count;
-            if (dst.second.empty() && !e.reason.empty()) dst.second = e.reason;
+            dst.count += e.count;
+            if (dst.reason.empty() && !e.reason.empty()) dst.reason = e.reason;
         }
         if (scope.dropped_notes > 0) {
             auto& dst = g.notes["other"];
-            dst.first += static_cast<std::size_t>(scope.dropped_notes);
+            dst.count += static_cast<std::size_t>(scope.dropped_notes);
         }
     }
     emit_formatted(s, format_summary(scope, s), format_warnings(scope));

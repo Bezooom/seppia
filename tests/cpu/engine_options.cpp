@@ -1154,6 +1154,33 @@ void test_ple_io_and_cache_cli_and_env() {
     SEPPIA_TEST_THROWS((void)parse_engine_args({"seppia", "model", "--ple-cache", "invalid"}), std::invalid_argument);
 }
 
+void test_extra_weights_and_verify_pack_cli() {
+    test::TempDir tmp("seppia_extra_opts");
+    const auto e1 = tmp.child("extra1.gguf");
+    const auto e2 = tmp.child("extra2.safetensors");
+    test::write_text_file(e1, "stub1");
+    test::write_text_file(e2, "stub2");
+
+    const Options def = parse_engine_args({"seppia", "model"});
+    SEPPIA_TEST_CHECK(def.extra_weights.empty());
+    SEPPIA_TEST_CHECK(!def.verify_pack);
+
+    const std::string s1 = os::path_utf8(e1);
+    const std::string s2 = os::path_utf8(e2);
+    const Options parsed = parse_engine_args(
+        {"seppia", "model", "--extra-weights", s1.c_str(), "--extra-weights", s2.c_str(),
+         "--verify-pack"});
+    SEPPIA_TEST_EQ(parsed.extra_weights.size(), std::size_t{2});
+    SEPPIA_TEST_EQ(parsed.extra_weights[0], e1);
+    SEPPIA_TEST_EQ(parsed.extra_weights[1], e2);
+    SEPPIA_TEST_CHECK(parsed.verify_pack);
+
+    const std::string missing = os::path_utf8(tmp.child("does_not_exist.gguf"));
+    SEPPIA_TEST_THROWS(
+        (void)parse_engine_args({"seppia", "model", "--extra-weights", missing.c_str()}),
+        std::invalid_argument);
+}
+
 void test_serve_cli_flags_and_listen_parse() {
     const auto [h1, p1] = cli::parse_listen_addr("127.0.0.1:8003");
     SEPPIA_TEST_EQ(h1, std::string("127.0.0.1"));
@@ -1240,6 +1267,7 @@ int main() {
         test_cli_flag_fixes_and_subcommands();
         test_control_vector_cli_and_env();
         test_ple_io_and_cache_cli_and_env();
+        test_extra_weights_and_verify_pack_cli();
         test_serve_cli_flags_and_listen_parse();
     });
 }

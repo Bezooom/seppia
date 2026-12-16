@@ -1,5 +1,7 @@
 #include "core/arena.h"
+#include "core/convert.h"
 #include "core/memory.h"
+#include "core/perf.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
@@ -851,6 +853,117 @@ void test_large_int8_linear(Rng& rng, const GpuContext& gpu) {
     }
 }
 
+void test_linear_and_mlp_mx_paths(Rng& rng, const GpuContext& gpu) {
+    constexpr int k_in = 256;
+    constexpr int k_hid = 128;
+    constexpr int k_out = 128;
+    constexpr uint8_t k_e4m3_vals[8] = {0x38u, 0x3Cu, 0x40u, 0x44u, 0xB8u, 0xBCu, 0xC0u, 0xC4u};
+    auto make_mxfp8_dev = [&](int rows, int cols, DeviceArray<uint8_t>& d_q,
+                              DeviceArray<uint8_t>& d_sc, std::vector<__nv_bfloat16>& w_bf16_ref) {
+        std::vector<uint8_t> q_h(std::size_t(rows) * cols);
+        std::vector<uint8_t> sc_h(std::size_t(rows) * (cols / 32));
+        w_bf16_ref.resize(std::size_t(rows) * cols);
+        for (uint8_t& c : q_h) c = k_e4m3_vals[rng.next() & 7u];
+        for (uint8_t& s : sc_h) s = static_cast<uint8_t>(123 + (rng.next() & 3u));
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < cols; ++c) {
+                const float v = fp8_e4m3_to_f32(q_h[std::size_t(r) * cols + c]) *
+                                seppia::ue8m0_to_f32(sc_h[std::size_t(r) * (cols / 32) + (c >> 5)]);
+                w_bf16_ref[std::size_t(r) * cols + c] = __float2bfloat16_rn(v);
+            }
+        }
+        d_q = DeviceArray<uint8_t>(q_h);
+        d_sc = DeviceArray<uint8_t>(sc_h);
+    };
+
+    DeviceArray<uint8_t> d_wg_q, d_wg_s, d_wu_q, d_wu_s, d_wd_q, d_wd_s;
+    std::vector<__nv_bfloat16> wg_ref, wu_ref, wd_ref;
+    make_mxfp8_dev(k_hid, k_in, d_wg_q, d_wg_s, wg_ref);
+    make_mxfp8_dev(k_hid, k_in, d_wu_q, d_wu_s, wu_ref);
+    make_mxfp8_dev(k_out, k_hid, d_wd_q, d_wd_s, wd_ref);
+
+    auto make_lin = [&](const uint8_t* q, const uint8_t* sc, int r, int c, const gpu::Paths* p) {
+        nn::Linear l{};
+        l.w = {.data = q, .scales = sc, .rows = r, .cols = c, .format = weights::DenseFormat::mxfp8};
+        l.facts = &gpu.facts;
+        l.paths = p;
+        l.blas_workspace_bytes = std::size_t{4} << 20;
+        return l;
+    };
+
+    gpu::Paths mx_paths = gpu.paths;
+    mx_paths.dense_m1 = gpu::DenseM1Path::auto_pick;
+    const nn::Linear lin_mx = make_lin(d_wg_q.get(), d_wg_s.get(), k_hid, k_in, &mx_paths);
+    const nn::Mlp mlp_mx{
+        .fc1 = lin_mx,
+        .up = make_lin(d_wu_q.get(), d_wu_s.get(), k_hid, k_in, &mx_paths),
+        .fc2 = make_lin(d_wd_q.get(), d_wd_s.get(), k_out, k_hid, &mx_paths),
+        .act = nn::Activation::swiglu,
+    };
+
+    for (int m : {1, 4, 8, 32}) {
+        const auto x = rand_bf16(rng, std::size_t(m) * k_in, 0.35);
+        DeviceArray<__nv_bfloat16> d_x(x), d_y(std::size_t(m) * k_hid),
+            d_mlp(std::size_t(m) * k_out);
+        perf::state().reset_request();
+        nn::Ctx mc = nn::Ctx::measure();
+        lin_mx.forward(mc, {nullptr, m, k_in}, {nullptr, m, k_hid});
+        mlp_mx.forward(mc, {nullptr, m, k_in}, {nullptr, m, k_out});
+        SEPPIA_TEST_CHECK(perf::state().format_warnings().empty());
+
+        cuda::Arena scratch(std::max<std::size_t>(mc.total_bytes(), 256));
+        nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get());
+        lin_mx.forward(c, {d_x.get(), m, k_in}, {d_y.get(), m, k_hid});
+        mlp_mx.forward(c, {d_x.get(), m, k_in}, {d_mlp.get(), m, k_out});
+        gpu.sync();
+        SEPPIA_TEST_CHECK(rel_l2(d_y.download(), cpu_gemm_ref(x, wg_ref, m, k_hid, k_in)) < 1e-2);
+        const auto g_ref = cpu_gemm_ref(x, wg_ref, m, k_hid, k_in);
+        const auto u_ref = cpu_gemm_ref(x, wu_ref, m, k_hid, k_in);
+        std::vector<__nv_bfloat16> act_ref(std::size_t(m) * k_hid);
+        for (std::size_t i = 0; i < act_ref.size(); ++i) {
+            act_ref[i] = __float2bfloat16_rn(static_cast<float>(silu_f64(g_ref[i]) * u_ref[i]));
+        }
+        SEPPIA_TEST_CHECK(
+            rel_l2(d_mlp.download(), cpu_gemm_ref(act_ref, wd_ref, m, k_out, k_hid)) < 2e-2);
+    }
+
+    gpu::Paths fb_paths = gpu.paths;
+    fb_paths.dense_m1 = gpu::DenseM1Path::cuda_core;
+    const nn::Linear lin_fb = make_lin(d_wg_q.get(), d_wg_s.get(), k_hid, k_in, &fb_paths);
+    const auto x1 = rand_bf16(rng, k_in, 0.35);
+    DeviceArray<__nv_bfloat16> d_x1(x1), d_y1(k_hid);
+    perf::state().reset_request();
+    nn::Ctx mc_fb = nn::Ctx::measure();
+    lin_fb.forward(mc_fb, {nullptr, 1, k_in}, {nullptr, 1, k_hid});
+    SEPPIA_TEST_CHECK(perf::state().format_warnings().empty());
+    cuda::Arena scratch_fb(mc_fb.total_bytes());
+    nn::Ctx c_fb = nn::Ctx::over(scratch_fb.at(0), scratch_fb.capacity_bytes(), gpu.stream.get());
+    lin_fb.forward(c_fb, {d_x1.get(), 1, k_in}, {d_y1.get(), 1, k_hid});
+    gpu.sync();
+    SEPPIA_TEST_CHECK(perf::state().format_warnings().find("dense_dequant_fallback") != std::string::npos);
+    SEPPIA_TEST_CHECK(rel_l2(d_y1.download(), cpu_gemm_ref(x1, wg_ref, 1, k_hid, k_in)) < 1e-2);
+
+    gpu::Facts sm120_facts = gpu.facts;
+    sm120_facts.has_block_scaled_mma = true;
+    gpu::Paths non_mx_paths = gpu.paths;
+    non_mx_paths.dense_mma = gpu::DenseMmaPath::bf16_dequant;
+    DeviceArray<uint8_t> d_w8(std::vector<uint8_t>(std::size_t(k_hid) * k_in, uint8_t{1}));
+    DeviceArray<float> d_s8(std::vector<float>(k_hid, 1.0f));
+    DeviceArray<__nv_bfloat16> d_x16(rand_bf16(rng, std::size_t(16) * k_in, 0.25)), d_y16(std::size_t(16) * k_hid);
+    for (weights::DenseFormat fmt : {weights::DenseFormat::int8, weights::DenseFormat::fp8}) {
+        nn::Linear l8{{.data = d_w8.get(), .scales = d_s8.get(), .rows = k_hid, .cols = k_in, .format = fmt},
+                      nullptr, &sm120_facts, &non_mx_paths, 4096, std::size_t{4} << 20};
+        perf::state().reset_request();
+        nn::Ctx mc8 = nn::Ctx::measure();
+        l8.forward(mc8, {nullptr, 16, k_in}, {nullptr, 16, k_hid});
+        cuda::Arena sc8(mc8.total_bytes());
+        nn::Ctx c8 = nn::Ctx::over(sc8.at(0), sc8.capacity_bytes(), gpu.stream.get());
+        l8.forward(c8, {d_x16.get(), 16, k_in}, {d_y16.get(), 16, k_hid});
+        gpu.sync();
+        SEPPIA_TEST_CHECK(perf::state().format_warnings().find("dense_dequant_fallback") == std::string::npos);
+    }
+}
+
 }
 
 int main() {
@@ -864,6 +977,7 @@ int main() {
         test_dense_quant_and_scale_prefill_shapes(rng, gpu);
         test_bf16_gemm_odd_m_shapes(rng, gpu);
         test_large_int8_linear(rng, gpu);
+        test_linear_and_mlp_mx_paths(rng, gpu);
         test_mlp(rng, gpu);
         test_embedding(rng, gpu);
         test_ctx_and_graph_cache(rng, gpu);

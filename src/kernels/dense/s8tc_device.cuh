@@ -117,6 +117,14 @@ struct RawTile<weights::DenseFormat::q8_0> {
 };
 
 template <>
+struct RawTile<weights::DenseFormat::q3_k> {
+    uint32_t ql;
+    uint16_t qh;
+    __half2 sc0;
+    __half2 sc1;
+};
+
+template <>
 struct RawTile<weights::DenseFormat::q4_k> {
     uint2 ql;
     __half2 dm0;
@@ -173,6 +181,12 @@ __device__ __forceinline__ RawTile<Fmt> fetch_raw_tile(const void* __restrict__ 
         rt.q = ld_s8tc_u4<Evict>(&t->q[lane], wpol);
         rt.d0 = __ldg(&t->d[gid]);
         rt.d1 = __ldg(&t->d[gid + 8]);
+    } else if constexpr (Fmt == weights::DenseFormat::q3_k) {
+        const auto* t = static_cast<const S8tcTileQ3_K*>(tile_ptr);
+        rt.ql = ld_s8tc_u32<Evict>(&t->ql[lane], wpol);
+        rt.qh = ld_s8tc_u16<Evict>(&t->qh[lane], wpol);
+        rt.sc0 = __ldg(&t->sc[gid]);
+        rt.sc1 = __ldg(&t->sc[gid + 8]);
     } else if constexpr (Fmt == weights::DenseFormat::q4_k) {
         const auto* t = static_cast<const S8tcTileQ4_K*>(tile_ptr);
         rt.ql = ld_s8tc_u2<Evict>(&t->ql[lane], wpol);
@@ -284,6 +298,23 @@ __device__ __forceinline__ void mma_raw_tile_step(const RawTile<Fmt>& rt,
         a3 = rt.q.w;
         dw0 = __half2float(rt.d0);
         dw1 = __half2float(rt.d1);
+    } else if constexpr (Fmt == weights::DenseFormat::q3_k) {
+        const uint32_t qh16 = static_cast<uint32_t>(rt.qh);
+        const uint32_t q32 = __byte_perm(qh16, qh16 >> 4, 0x5140u);
+        a0 = ((((rt.ql >> 0) & 0x03030303u) | ((q32 << 2) & 0x04040404u)) + 0x7C7C7C7Cu) ^
+             0x80808080u;
+        a2 = ((((rt.ql >> 2) & 0x03030303u) | ((q32 << 1) & 0x04040404u)) + 0x7C7C7C7Cu) ^
+             0x80808080u;
+        a1 = ((((rt.ql >> 4) & 0x03030303u) | ((q32 >> 0) & 0x04040404u)) + 0x7C7C7C7Cu) ^
+             0x80808080u;
+        a3 = ((((rt.ql >> 6) & 0x03030303u) | ((q32 >> 1) & 0x04040404u)) + 0x7C7C7C7Cu) ^
+             0x80808080u;
+        const float2 f0 = __half22float2(rt.sc0);
+        const float2 f1 = __half22float2(rt.sc1);
+        dw0 = f0.x;
+        dm0 = f0.y;
+        dw1 = f1.x;
+        dm1 = f1.y;
     } else if constexpr (Fmt == weights::DenseFormat::q4_k) {
         a0 = (rt.ql.x >> 0) & 0x0F0F0F0Fu;
         a2 = (rt.ql.x >> 4) & 0x0F0F0F0Fu;
@@ -391,7 +422,7 @@ __device__ __forceinline__ void mma_raw_tile_step(const RawTile<Fmt>& rt,
             }
         }
 
-        if constexpr (Fmt == weights::DenseFormat::q6_k) {
+        if constexpr (Fmt == weights::DenseFormat::q6_k || Fmt == weights::DenseFormat::q3_k) {
             int32_t s[4] = {0, 0, 0, 0};
             const uint32_t a_lo[4] = {a0, a1, 0u, 0u};
             mma_m16n8k32_s8(s, a_lo, b0, 0u);
@@ -565,6 +596,7 @@ inline void dispatch_s8tc_fmt(weights::DenseFormat fmt, const char* msg, Fn&& fn
         case F::q4_0: fn(std::integral_constant<F, F::q4_0>{}); break;
         case F::q5_0: fn(std::integral_constant<F, F::q5_0>{}); break;
         case F::q8_0: fn(std::integral_constant<F, F::q8_0>{}); break;
+        case F::q3_k: fn(std::integral_constant<F, F::q3_k>{}); break;
         case F::q4_k: fn(std::integral_constant<F, F::q4_k>{}); break;
         case F::q5_k: fn(std::integral_constant<F, F::q5_k>{}); break;
         case F::q6_k: fn(std::integral_constant<F, F::q6_k>{}); break;
