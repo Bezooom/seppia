@@ -186,6 +186,7 @@ seppia_static_library(seppia_core_host
   src/core/os/mem.cpp
   src/core/os/proc.cpp
   src/core/os/term.cpp
+  src/core/pack_v3.cpp
   src/core/perf.cpp
   src/core/safetensors.cpp
 )
@@ -619,6 +620,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu core_parse_math tests/cpu/core_parse_math.cpp seppia_core_host)
   seppia_add_test(cpu core_safetensors tests/cpu/core_safetensors.cpp seppia_core_host)
   seppia_add_test(cpu core_gguf tests/cpu/core_gguf.cpp seppia_core_host)
+  seppia_add_test(cpu core_pack_v3 tests/cpu/core_pack_v3.cpp seppia_core_host)
   seppia_add_test(cpu core_layout_pack tests/cpu/core_layout_pack.cpp seppia_core_host)
   seppia_add_test(cpu core_os_memory tests/cpu/core_os_memory.cpp seppia_core_host)
   seppia_add_test(cpu weights_policy tests/cpu/weights_policy.cpp seppia_weights)

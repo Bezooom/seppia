@@ -204,24 +204,54 @@ std::size_t TensorInfo::numel() const {
     return n;
 }
 
-File::File(const std::filesystem::path& path) : mapped_(path) {
-    if (mapped_.size() < 24) fail(path, "file shorter than GGUF v3 header");
+File::File(const std::filesystem::path& path)
+    : File(os::MappedFile(path), nullptr, 0, 0) {}
 
-    Cursor cur{mapped_.data(), mapped_.size(), 0, &path};
+File File::open_slice(const os::MappedFile* backing, uint64_t base_offset, uint64_t slice_bytes) {
+    if (backing == nullptr || backing->data() == nullptr) {
+        throw std::invalid_argument("gguf::File::open_slice: null backing MappedFile");
+    }
+    const uint64_t backing_size = static_cast<uint64_t>(backing->size());
+    if (base_offset > backing_size || slice_bytes > backing_size - base_offset) {
+        throw std::out_of_range("gguf::File::open_slice: slice range exceeds backing file");
+    }
+    if (slice_bytes < 24) {
+        fail(backing->path(), "slice shorter than GGUF v3 header");
+    }
+    return File(os::MappedFile{}, backing, base_offset, slice_bytes);
+}
+
+File::File(os::MappedFile owned, const os::MappedFile* external,
+           uint64_t base_offset, uint64_t slice_bytes)
+    : owned_mapped_(std::move(owned)),
+      external_mapped_(external),
+      base_offset_(base_offset),
+      slice_bytes_(external != nullptr ? slice_bytes
+                                       : static_cast<uint64_t>(owned_mapped_.size())) {
+    parse_header_and_tensors();
+}
+
+void File::parse_header_and_tensors() {
+    const os::MappedFile* backing = mapped_file();
+    const std::filesystem::path& file_path = backing->path();
+    if (slice_bytes_ < 24) fail(file_path, "file shorter than GGUF v3 header");
+
+    Cursor cur{backing->data() + base_offset_, static_cast<std::size_t>(slice_bytes_), 0,
+               &file_path};
     char magic[4];
     std::memcpy(magic, cur.base, 4);
     cur.pos = 4;
-    if (std::memcmp(magic, "GGUF", 4) != 0) fail(path, "invalid magic (expected GGUF)");
+    if (std::memcmp(magic, "GGUF", 4) != 0) fail(file_path, "invalid magic (expected GGUF)");
 
     version_ = cur.read_pod<uint32_t>();
     if (version_ != k_version_v3) {
-        fail(path, "unsupported GGUF version " + std::to_string(version_) + " (expected 3)");
+        fail(file_path, "unsupported GGUF version " + std::to_string(version_) + " (expected 3)");
     }
 
     const uint64_t tensor_count = cur.read_pod<uint64_t>();
     const uint64_t kv_count = cur.read_pod<uint64_t>();
-    if (kv_count > cur.remaining() / 12) fail(path, "kv_count exceeds file size");
-    if (tensor_count > cur.remaining() / 16) fail(path, "tensor_count exceeds file size");
+    if (kv_count > cur.remaining() / 12) fail(file_path, "kv_count exceeds file size");
+    if (tensor_count > cur.remaining() / 16) fail(file_path, "tensor_count exceeds file size");
 
     kv_.reserve(static_cast<std::size_t>(kv_count));
     for (uint64_t i = 0; i < kv_count; ++i) {
@@ -232,7 +262,7 @@ File::File(const std::filesystem::path& path) : mapped_(path) {
 
     if (const auto align_opt = kv_u64("general.alignment")) {
         if (*align_opt == 0 || !math::is_pow2(static_cast<std::size_t>(*align_opt))) {
-            fail(path, "general.alignment must be a positive power of two");
+            fail(file_path, "general.alignment must be a positive power of two");
         }
         alignment_ = static_cast<std::size_t>(*align_opt);
     }
@@ -243,21 +273,21 @@ File::File(const std::filesystem::path& path) : mapped_(path) {
         info.name = cur.read_string();
         const uint32_t ndim = cur.read_pod<uint32_t>();
         if (ndim == 0 || ndim > 4) {
-            fail(path, "tensor " + info.name + " has unsupported ndim " + std::to_string(ndim));
+            fail(file_path, "tensor " + info.name + " has unsupported ndim " + std::to_string(ndim));
         }
         info.ne.reserve(ndim);
         for (uint32_t d = 0; d < ndim; ++d) {
             const uint64_t dim = cur.read_pod<uint64_t>();
             if (dim == 0 || dim > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-                fail(path, "tensor " + info.name + " has invalid dimension");
+                fail(file_path, "tensor " + info.name + " has invalid dimension");
             }
             info.ne.push_back(static_cast<int64_t>(dim));
         }
         info.ggml_type = cur.read_pod<uint32_t>();
         const auto storage = storage_from_ggml_type(info.ggml_type);
         if (!storage) {
-            fail(path, "tensor " + info.name + " has unsupported ggml_type " +
-                           std::to_string(info.ggml_type));
+            fail(file_path, "tensor " + info.name + " has unsupported ggml_type " +
+                                std::to_string(info.ggml_type));
         }
         info.storage = *storage;
         info.rel_offset = cur.read_pod<uint64_t>();
@@ -265,11 +295,11 @@ File::File(const std::filesystem::path& path) : mapped_(path) {
     }
 
     data_offset_ = math::align_up(static_cast<uint64_t>(cur.pos), static_cast<uint64_t>(alignment_));
-    if (data_offset_ > mapped_.size()) {
-        fail(path, "aligned tensor data offset exceeds file size");
+    if (data_offset_ > slice_bytes_) {
+        fail(file_path, "aligned tensor data offset exceeds file size");
     }
 
-    const uint64_t data_size = mapped_.size() - data_offset_;
+    const uint64_t data_size = slice_bytes_ - data_offset_;
     index_.reserve(tensors_.size());
     for (std::size_t i = 0; i < tensors_.size(); ++i) {
         TensorInfo& t = tensors_[i];
@@ -277,24 +307,24 @@ File::File(const std::filesystem::path& path) : mapped_(path) {
         for (std::size_t d = 1; d < t.ne.size(); ++d) {
             const auto dim = static_cast<std::size_t>(t.ne[d]);
             if (rows > std::numeric_limits<std::size_t>::max() / dim) {
-                fail(path, "tensor " + t.name + " row count overflow");
+                fail(file_path, "tensor " + t.name + " row count overflow");
             }
             rows *= dim;
         }
         const auto bytes = weights::storage_bytes(t.storage, static_cast<std::size_t>(t.ne[0]), rows);
         if (!bytes) {
-            fail(path, "tensor " + t.name + " row width " + std::to_string(t.ne[0]) +
-                           " incompatible with ggml_type " + std::to_string(t.ggml_type));
+            fail(file_path, "tensor " + t.name + " row width " + std::to_string(t.ne[0]) +
+                                " incompatible with ggml_type " + std::to_string(t.ggml_type));
         }
         if (t.rel_offset > data_size || *bytes > data_size - t.rel_offset) {
-            fail(path, "tensor " + t.name + " byte range exceeds file size");
+            fail(file_path, "tensor " + t.name + " byte range exceeds file size");
         }
         t.bytes = *bytes;
-        t.file_offset = data_offset_ + t.rel_offset;
-        t.data = mapped_.data() + t.file_offset;
+        t.file_offset = base_offset_ + data_offset_ + t.rel_offset;
+        t.data = backing->data() + t.file_offset;
 
         if (!index_.emplace(t.name, i).second) {
-            fail(path, "duplicate tensor name " + t.name);
+            fail(file_path, "duplicate tensor name " + t.name);
         }
     }
 }
@@ -385,15 +415,15 @@ const TensorInfo* File::find(std::string_view name) const noexcept {
 
 const TensorInfo& File::require(std::string_view name) const {
     const TensorInfo* t = find(name);
-    if (!t) fail(mapped_.path(), "missing tensor " + std::string(name));
+    if (!t) fail(path(), "missing tensor " + std::string(name));
     return *t;
 }
 
 void File::read_bytes(std::string_view name, void* dst, std::size_t dst_bytes) const {
     const TensorInfo& t = require(name);
     if (dst_bytes != t.bytes) {
-        fail(mapped_.path(), "tensor " + std::string(name) + " size mismatch (got " +
-                                 std::to_string(dst_bytes) + ", need " + std::to_string(t.bytes) + ")");
+        fail(path(), "tensor " + std::string(name) + " size mismatch (got " +
+                         std::to_string(dst_bytes) + ", need " + std::to_string(t.bytes) + ")");
     }
     if (t.bytes > 0) std::memcpy(dst, t.data, t.bytes);
 }
@@ -408,7 +438,7 @@ std::vector<std::byte> File::read_bytes(std::string_view name) const {
 std::vector<float> File::read_f32(std::string_view name) const {
     const TensorInfo& t = require(name);
     return decode_scalar_f32(t.storage, t.data, t.bytes, t.numel(),
-                             "gguf " + os::path_utf8(mapped_.path()) + ": tensor " + t.name, false);
+                             "gguf " + os::path_utf8(path()) + ": tensor " + t.name, false);
 }
 
 }  // namespace seppia::gguf

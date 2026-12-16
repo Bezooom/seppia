@@ -95,6 +95,7 @@ def step_lint() -> None:
         "scripts/test_style_scan.py",
         "scripts/test_check_spills.py",
         "scripts/test_check_cuda_sanitizers.py",
+        "scripts/test_resplit_pack.py",
     ]
     if sys.platform.startswith("linux"):
         self_tests.append("scripts/test_profile_mem.py")

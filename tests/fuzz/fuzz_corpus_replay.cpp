@@ -1,4 +1,5 @@
 #include "core/gguf.h"
+#include "core/pack_v3.h"
 #include "core/safetensors.h"
 #include "engine/fake.h"
 #include "serve/http.h"
@@ -89,6 +90,18 @@ void fuzz_safetensors_corpus(const fs::path& dir) {
         SEPPIA_TEST_CHECK(threw);
     }
     std::printf("PASS fuzz_corpus safetensors: %zu seeds replayed cleanly\n", seeds.size());
+}
+
+void fuzz_pack_v3_corpus(const fs::path& dir) {
+    const auto seeds = list_seeds(dir);
+    for (const fs::path& seed : seeds) {
+        const bool threw = threw_exception([&] {
+            const pack::PackFile pf(seed);
+            (void)pf.verify_all();
+        });
+        SEPPIA_TEST_CHECK(threw);
+    }
+    std::printf("PASS fuzz_corpus pack_v3: %zu seeds replayed cleanly\n", seeds.size());
 }
 
 void fuzz_json_corpus(const fs::path& dir) {
@@ -220,6 +233,7 @@ int main() {
         const fs::path root = corpus_root();
         fuzz_gguf_corpus(root / "gguf");
         fuzz_safetensors_corpus(root / "safetensors");
+        fuzz_pack_v3_corpus(root / "pack_v3");
         fuzz_json_corpus(root / "json");
         fuzz_chat_corpus(root / "chat");
         fuzz_grammar_corpus(root / "grammar");
