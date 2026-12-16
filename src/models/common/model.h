@@ -223,6 +223,15 @@ class ModelRuntime {
     virtual const float* decode_logits(int32_t token, int position) = 0;
 
     virtual PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr) = 0;
+    virtual std::vector<PrefillResult> prefill_batch(std::span<const PrefillRequest> reqs,
+                                                     draft::Drafter* drafter = nullptr) {
+        std::vector<PrefillResult> out;
+        out.reserve(reqs.size());
+        for (const PrefillRequest& req : reqs) {
+            out.push_back(prefill(req, drafter));
+        }
+        return out;
+    }
     virtual bool supports_logprobs() const noexcept { return false; }
     virtual bool supports_paged_solo_spec() const noexcept { return false; }
 

@@ -147,6 +147,15 @@ class Loop {
         int highest_saved_split = 0;
     };
 
+    struct SplitPlan {
+        int chunk = 0;
+        int next_pos = 0;
+        int split_to_save = 0;
+        int next_split_idx = 0;
+        bool split_is_intermediate = true;
+        bool is_final = false;
+    };
+
     struct ControlCmd {
         enum class Kind : uint8_t { clear_caches, force_park };
         Kind kind = Kind::clear_caches;
@@ -204,7 +213,11 @@ class Loop {
     void handle_control_cmds();
     void try_admit_waiting();
     bool admit_one(std::shared_ptr<Request> req);
+    SplitPlan plan_prefill_split(const ActiveReq& active_req, int max_chunk_tokens) const noexcept;
+    void finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
+                             const models::PrefillResult& result, bool allow_solo_spec);
     void step_prefill(ActiveReq& ar);
+    void step_prefill_batch(std::size_t leader_idx, int decode_count);
     bool step_solo_spec(ActiveReq& active_req);
     void step_batched_decode();
     static draft::ProposeSlot make_propose_slot(const ActiveReq& active_req,

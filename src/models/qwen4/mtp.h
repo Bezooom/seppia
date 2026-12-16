@@ -234,6 +234,8 @@ class MtpDrafter final : public draft::Drafter {
     cuda::Arena scratch_arena_;
 
     cuda::PinnedHost io_pinned_;
+    cuda::Event tok_stage_done_;
+    bool tok_stage_in_flight_ = false;
     int32_t* host_tok_stage_ = nullptr;
     MtpStepStage* host_step_stage_ = nullptr;
     int32_t* host_override_stage_ = nullptr;

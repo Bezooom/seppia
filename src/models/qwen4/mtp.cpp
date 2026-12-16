@@ -175,13 +175,20 @@ MtpDrafter::MtpDrafter(Qwen4Runtime& rt, const draft::Settings& settings, int ma
     fp = math::hash_combine(fp, static_cast<uint64_t>(max_steps_));
     fingerprint_hash_ = fp;
 
+    tok_stage_done_ = cuda::Event::create();
     allocate_fixed_buffers();
     if (max_ctx_tokens >= 16 && rt_.state_->max_ctx > 0) {
         ensure_allocated(max_ctx_tokens);
     }
 }
 
-MtpDrafter::~MtpDrafter() noexcept { draft_graphs_.clear(); }
+MtpDrafter::~MtpDrafter() noexcept {
+    if (tok_stage_in_flight_) {
+        cuda::drain_teardown(tok_stage_done_);
+        tok_stage_in_flight_ = false;
+    }
+    draft_graphs_.clear();
+}
 
 int MtpDrafter::hc_dim() const noexcept {
     const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
@@ -364,7 +371,7 @@ void MtpDrafter::stage_step_inputs(int32_t anchor_token, std::span<const int32_t
     SEPPIA_CHECK(n_kv >= 0 && n_kv <= k_max_decode_m, "qwen4::mtp: kv_tokens exceeds staging cap");
     SEPPIA_CHECK(steps >= 0 && steps <= k_max_mtp_steps, "qwen4::mtp: steps exceeds staging cap");
 
-    const int64_t rope_delta = rt_.state_->rope_pos_delta;
+    const int64_t rope_delta = (active_slot_ == 0) ? rt_.state_->rope_pos_delta : 0;
     for (int i = 0; i < n_kv; ++i) {
         host_step_stage_->kv_toks[i] = draft::sanitize_token_id(kv_tokens[static_cast<std::size_t>(i)], image_token_id());
     }
@@ -815,12 +822,16 @@ void MtpDrafter::run_kv_pairs(std::span<const int32_t> tokens, const __nv_bfloat
     SEPPIA_CHECK(cell0 >= 0 && cell0 + total <= max_ctx_tokens_, "qwen4::mtp: KV pairs exceed max_ctx");
     const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
     const int hc_dim = hc_count * rt_.model_.hidden;
-    const int rope_delta = static_cast<int>(rt_.state_->rope_pos_delta);
+    const int rope_delta = (active_slot_ == 0) ? static_cast<int>(rt_.state_->rope_pos_delta) : 0;
     auto s = static_cast<cudaStream_t>(stream);
 
     int done = 0;
     while (done < total) {
         const int n = std::min(k_mtp_kv_chunk, total - done);
+        if (tok_stage_in_flight_) {
+            cuda::sync_stage(tok_stage_done_);
+            tok_stage_in_flight_ = false;
+        }
         for (int i = 0; i < n; ++i) {
             host_tok_stage_[i] =
                 draft::sanitize_token_id(tokens[static_cast<std::size_t>(done + i)], image_token_id());
@@ -830,6 +841,8 @@ void MtpDrafter::run_kv_pairs(std::span<const int32_t> tokens, const __nv_bfloat
             CUDA_CHECK(cudaMemcpyAsync(dev_tok_in_, host_tok_stage_,
                                        static_cast<std::size_t>(n) * sizeof(int32_t),
                                        cudaMemcpyHostToDevice, s));
+            tok_stage_done_.record(s);
+            tok_stage_in_flight_ = true;
             tok_dev = dev_tok_in_;
         }
         const std::span<const int32_t> stage_span(host_tok_stage_, static_cast<std::size_t>(n));

@@ -32,7 +32,6 @@ constexpr std::size_t k_max_ple_ring_bytes = std::size_t{32} << 20;
 constexpr std::size_t k_kv_grow_headroom_bytes = std::size_t{256} << 20;
 constexpr std::size_t k_prefill_vram_headroom_bytes = std::size_t{512} << 20;
 constexpr int k_min_vram_clamped_chunk = 2048;
-constexpr int k_max_prefill_chunk_tokens = 16384;
 constexpr double k_mib_bytes = 1048576.0;
 
 struct KvLayoutBytes {
@@ -254,6 +253,8 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     state_->prefill_draft_event = cuda::Event::create();
     state_->ev_batch_verify_done = cuda::Event::create();
     state_->ev_batch_commit_done = cuda::Event::create();
+    state_->prefill_tok_done[0] = cuda::Event::create();
+    state_->prefill_tok_done[1] = cuda::Event::create();
     state_->num_full = num_full_layers(model_);
     state_->num_gdn = num_gdn_layers(model_);
     const int idx_ratio =
@@ -311,6 +312,14 @@ Qwen4Runtime::~Qwen4Runtime() noexcept {
         cuda::clear_l2_access_window(state_->aux_stream.get());
     }
     if (state_) state_->l2_persist_partition.reset();
+    if (state_) {
+        for (std::size_t i = 0; i < state_->prefill_tok_done.size(); ++i) {
+            if (state_->prefill_tok_in_flight[i]) {
+                cuda::drain_teardown(state_->prefill_tok_done[i]);
+                state_->prefill_tok_in_flight[i] = false;
+            }
+        }
+    }
     if (state_ && state_->ple_copy_stream) {
         cuda::drain_teardown(state_->ple_copy_stream.get());
     }
@@ -849,6 +858,22 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
             gdn_ct_bytes > 0 ? reinterpret_cast<int32_t*>(state_->fixed_io_arena.at(o_gct))
                              : nullptr;
         state_->gdn_norm_counter_bytes = gdn_ct_bytes;
+        if (state_->head_counters && state_->head_counter_bytes > 0) {
+            CUDA_CHECK(cudaMemsetAsync(state_->head_counters, 0, state_->head_counter_bytes,
+                                       stream_.get()));
+        }
+        if (state_->moe_counters && state_->moe_counter_bytes > 0) {
+            CUDA_CHECK(cudaMemsetAsync(state_->moe_counters, 0, state_->moe_counter_bytes,
+                                       stream_.get()));
+        }
+        if (state_->router_counters && state_->router_counter_bytes > 0) {
+            CUDA_CHECK(cudaMemsetAsync(state_->router_counters, 0, state_->router_counter_bytes,
+                                       stream_.get()));
+        }
+        if (state_->gdn_norm_counters && state_->gdn_norm_counter_bytes > 0) {
+            CUDA_CHECK(cudaMemsetAsync(state_->gdn_norm_counters, 0,
+                                       state_->gdn_norm_counter_bytes, stream_.get()));
+        }
     }
 
     {
@@ -1002,12 +1027,15 @@ std::size_t Qwen4Runtime::measure_prefill_scratch_bytes(int m_chunk) const {
         (void)run_hc_mix(mp, weights_->hc_head, hc_state, {}, nullptr, false, false, nullptr, 0, -1,
                          dummy_q8);
     }
-    {
-        auto last_hc = mp.alloc<__nv_bfloat16>(1, hc_dim);
+    const int head_rows = std::min(std::max(1, state_->max_slots), k_lm_head_strip_rows);
+    for (int rows : {1, head_rows}) {
+        auto head_sc = mp.scope();
+        auto last_hc = mp.alloc<__nv_bfloat16>(rows, hc_dim);
         bool dummy_q8 = false;
         auto final_h = run_hc_mix(mp, weights_->hc_head, last_hc, {}, nullptr, false, false,
                                   nullptr, 0, -1, dummy_q8);
-        make_lm_head().forward(mp, final_h, {nullptr, 1, model_.vocab_size});
+        if (rows > 1) (void)mp.alloc<float>(rows, model_.vocab_size);
+        make_lm_head().forward(mp, final_h, {nullptr, rows, model_.vocab_size});
     }
     return mp.total_bytes();
 }

@@ -167,6 +167,11 @@ BatchSpec Qwen4Runtime::batch_spec() const noexcept {
     s.max_spec_verify_rows =
         state_->batch_pool_initialized ? state_->fitted_spec_verify_rows : k_max_spec_verify_rows;
     s.spec_verify_row_bytes = measure_spec_verify_row_bytes();
+    if (state_ != nullptr && state_->batch_pool_initialized && state_->max_slots >= 2 &&
+        state_->dev_block_tables != nullptr && state_->dev_batch_logits != nullptr &&
+        state_->host_prefill_tokens_pinned[0] != nullptr) {
+        s.packed_prefill_cap_tokens = std::min(prefill_chunk_cap(), state_->prefill_tok_ring_cap);
+    }
     s.has_offloaded_experts = (weights_ != nullptr && weights_->moe_host_layers > 0);
     return s;
 }
@@ -330,6 +335,21 @@ void Qwen4Runtime::allocate_batch_state(const PoolConfig& cfg) {
     }
 
     {
+        int ring_cap = std::clamp(cfg_.profile.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
+        if (state_->max_ctx > 0) ring_cap = std::min(ring_cap, state_->max_ctx);
+        if (state_->has_ple && state_->ple_max_stage_tokens > 0) {
+            ring_cap = std::min(ring_cap, state_->ple_max_stage_tokens);
+        }
+        state_->prefill_tok_ring_cap = ring_cap;
+
+        for (std::size_t i = 0; i < state_->prefill_tok_done.size(); ++i) {
+            if (state_->prefill_tok_in_flight[i]) {
+                cuda::sync_stage(state_->prefill_tok_done[i]);
+                state_->prefill_tok_in_flight[i] = false;
+            }
+        }
+        state_->prefill_tok_ring_slot = 0;
+
         Bump hb = Bump::measure();
         const std::size_t ho_toks =
             model::bump_offset(hb, static_cast<std::size_t>(max_rows) * sizeof(int32_t), k_align);
@@ -351,8 +371,20 @@ void Qwen4Runtime::allocate_batch_state(const PoolConfig& cfg) {
         const std::size_t ho_prev_acc = model::bump_offset(hb, prev_gdn_b, k_align);
         const std::size_t ho_flush_slots = model::bump_offset(hb, flush_slots_b, k_align);
         const std::size_t ho_flush_acc = model::bump_offset(hb, prev_gdn_b, k_align);
+        const std::size_t prefill_tok_bytes = static_cast<std::size_t>(ring_cap) * sizeof(int32_t);
+        const std::size_t prefill_ple_bytes = static_cast<std::size_t>(slots) *
+                                              static_cast<std::size_t>(k_max_ple_ngram) *
+                                              sizeof(int32_t);
+        const std::size_t ho_prefill_tok0 = model::bump_offset(hb, prefill_tok_bytes, k_align);
+        const std::size_t ho_prefill_tok1 = model::bump_offset(hb, prefill_tok_bytes, k_align);
+        const std::size_t ho_prefill_ple0 = model::bump_offset(hb, prefill_ple_bytes, k_align);
+        const std::size_t ho_prefill_ple1 = model::bump_offset(hb, prefill_ple_bytes, k_align);
         const std::size_t hbytes = hb.used_bytes(k_align);
         auto pinned = cuda::try_pin(hbytes);
+        if (!pinned) {
+            perf::state().note("unpinned_host",
+                               "qwen4: batch_io_pinned fell back to pageable host RAM");
+        }
         state_->batch_io_pinned =
             pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(hbytes);
         auto* hbase = static_cast<std::byte*>(state_->batch_io_pinned.data());
@@ -365,6 +397,12 @@ void Qwen4Runtime::allocate_batch_state(const PoolConfig& cfg) {
         state_->host_flush_gdn_slots_pinned =
             reinterpret_cast<kernels::SlotInput*>(hbase + ho_flush_slots);
         state_->host_flush_gdn_accepted_pinned = reinterpret_cast<int32_t*>(hbase + ho_flush_acc);
+        state_->host_prefill_tokens_pinned[0] = reinterpret_cast<int32_t*>(hbase + ho_prefill_tok0);
+        state_->host_prefill_tokens_pinned[1] = reinterpret_cast<int32_t*>(hbase + ho_prefill_tok1);
+        state_->host_prefill_ple_prev_pinned[0] =
+            reinterpret_cast<int32_t*>(hbase + ho_prefill_ple0);
+        state_->host_prefill_ple_prev_pinned[1] =
+            reinterpret_cast<int32_t*>(hbase + ho_prefill_ple1);
     }
 
     const int k_heads = model_.gdn_k_heads > 0 ? model_.gdn_k_heads : k_gdn_k_heads;

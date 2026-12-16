@@ -54,7 +54,19 @@ namespace seppia::models::qwen4 {
 inline constexpr int k_kv_grow_init_tokens = 16384;
 inline constexpr int k_kv_grow_step_tokens = 8192;
 inline constexpr int k_max_checkpoint_slots = 32;
+inline constexpr int k_max_prefill_chunk_tokens = 16384;
+inline constexpr int k_lm_head_strip_rows = 8;
 inline constexpr std::array<int, 4> k_wide_buckets = {16, 32, 64, 128};
+
+struct PrefillSlotSlice {
+    int32_t slot_id = 0;
+    int offset = 0;
+    int tokens = 0;
+    int start_pos = 0;
+    const int32_t* block_table = nullptr;
+};
+static_assert(std::is_trivially_copyable_v<PrefillSlotSlice>);
+static_assert(!std::is_polymorphic_v<PrefillSlotSlice>);
 
 constexpr int wide_bucket_index(int n) noexcept {
     for (std::size_t i = 0; i < k_wide_buckets.size(); ++i) {
@@ -440,6 +452,12 @@ struct State {
     int32_t* host_prev_gdn_accepted_pinned = nullptr;
     kernels::SlotInput* host_flush_gdn_slots_pinned = nullptr;
     int32_t* host_flush_gdn_accepted_pinned = nullptr;
+    int prefill_tok_ring_cap = 0;
+    std::array<int32_t*, 2> host_prefill_tokens_pinned = {nullptr, nullptr};
+    std::array<int32_t*, 2> host_prefill_ple_prev_pinned = {nullptr, nullptr};
+    std::array<cuda::Event, 2> prefill_tok_done;
+    std::array<bool, 2> prefill_tok_in_flight = {false, false};
+    int prefill_tok_ring_slot = 0;
     int32_t* dev_block_tables = nullptr;
     int32_t* dev_slot_ple_prev = nullptr;
     int32_t* dev_batch_tokens = nullptr;
@@ -627,6 +645,8 @@ class Qwen4Runtime final : public ModelRuntime {
     const float* decode_logits(int32_t token, int position) override;
 
     PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr) override;
+    std::vector<PrefillResult> prefill_batch(std::span<const PrefillRequest> reqs,
+                                             draft::Drafter* drafter = nullptr) override;
     bool supports_logprobs() const noexcept override { return true; }
     bool supports_paged_solo_spec() const noexcept override { return true; }
 
@@ -723,8 +743,18 @@ class Qwen4Runtime final : public ModelRuntime {
     void stage_ple_sync_slot(int slot, std::span<const int32_t> tokens,
                              std::span<const int32_t> prev_tokens);
     void stage_ple_from_slot(int slot, int slot_id, std::span<const int32_t> tokens);
+    void submit_ple_prefetch_rows(int slot, std::vector<int32_t> row_ids);
     void submit_ple_prefetch(int slot, std::span<const int32_t> tokens,
                              std::span<const int32_t> prev_tokens);
+    void upload_prefill_tokens(std::span<const PrefillRequest> reqs, int32_t* dev_tokens_dst,
+                               bool upload_ple_prev, cudaStream_t stream);
+    void upload_prefill_tokens_single(std::span<const int32_t> tokens, int32_t* dev_tokens_dst,
+                                      cudaStream_t stream);
+    void emit_prefill_batch_logits(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> hc_state,
+                                   nn::Tensor<const __nv_bfloat16> final_h_all,
+                                   std::span<const PrefillRequest> reqs,
+                                   std::span<const PrefillSlotSlice> slices,
+                                   std::span<PrefillResult> results) const;
     void shift_slot_ple_prev(int slot_id, std::span<const int32_t> tokens) noexcept;
     void upload_ple_prev_from_slot(int slot_id);
     void stage_embed_if_host(std::span<const int32_t> tokens);
@@ -747,19 +777,18 @@ class Qwen4Runtime final : public ModelRuntime {
 
     void run_ple_layer(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<__nv_bfloat16> hc_state,
                        int tokens, const DeferredStash* deferred,
-                       const int32_t* ple_tokens_dev = nullptr, int slot_id = 0) const;
-    nn::Tensor<__nv_bfloat16> run_gdn_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_idx,
-                                            nn::Tensor<const __nv_bfloat16> x, bool x_q8_ready,
-                                            bool is_prefill, const DeferredStash* deferred,
-                                            int slot_id = 0) const;
-    nn::Tensor<__nv_bfloat16> run_qsa_layer(nn::Ctx& c, const LayerWeights& lw, int full_idx,
-                                            nn::Tensor<const __nv_bfloat16> x, bool x_q8_ready,
-                                            int pos0, const int64_t* pos_dev,
-                                            const int32_t* mrope_thw, bool is_prefill,
-                                            bool sparse_qsa,
-                                            const DeferredStash* deferred = nullptr,
-                                            int slot_id = 0,
-                                            const int32_t* block_table = nullptr) const;
+                       const int32_t* ple_tokens_dev = nullptr, int slot_id = 0,
+                       std::span<const PrefillSlotSlice> prefill_slices = {}) const;
+    nn::Tensor<__nv_bfloat16> run_gdn_layer(
+        nn::Ctx& c, const LayerWeights& lw, int gdn_idx, nn::Tensor<const __nv_bfloat16> x,
+        bool x_q8_ready, bool is_prefill, const DeferredStash* deferred, int slot_id = 0,
+        std::span<const PrefillSlotSlice> prefill_slices = {}) const;
+    nn::Tensor<__nv_bfloat16> run_qsa_layer(
+        nn::Ctx& c, const LayerWeights& lw, int full_idx, nn::Tensor<const __nv_bfloat16> x,
+        bool x_q8_ready, int pos0, const int64_t* pos_dev, const int32_t* mrope_thw,
+        bool is_prefill, bool sparse_qsa, const DeferredStash* deferred = nullptr, int slot_id = 0,
+        const int32_t* block_table = nullptr,
+        std::span<const PrefillSlotSlice> prefill_slices = {}) const;
     void run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                              bool x_q8_ready, nn::Tensor<__nv_bfloat16> hc_state,
                              const float* inject_w, const float* next_norm_w,
@@ -772,7 +801,8 @@ class Qwen4Runtime final : public ModelRuntime {
                    const int64_t* pos_dev, const int32_t* mrope_thw, bool is_prefill,
                    bool sparse_qsa, const DeferredStash* deferred, uint16_t* taps_out,
                    const int32_t* ple_tokens_dev = nullptr, int slot_id = 0,
-                   const int32_t* block_table = nullptr) const;
+                   const int32_t* block_table = nullptr,
+                   std::span<const PrefillSlotSlice> prefill_slices = {}) const;
 
     struct WideDeferredStash {
         void* seal_win_bak = nullptr;

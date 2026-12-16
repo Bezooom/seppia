@@ -93,9 +93,13 @@ struct BatchSpec {
     int max_suffix_spec_slots = 0;
     int max_spec_verify_rows = 0;
     std::size_t spec_verify_row_bytes = 0;
+    int packed_prefill_cap_tokens = 0;
     bool has_offloaded_experts = false;
 
     constexpr bool supports_batching() const noexcept { return max_slots > 1; }
+    constexpr bool supports_packed_prefill() const noexcept {
+        return packed_prefill_cap_tokens > 0;
+    }
     constexpr bool supports_spec_verify() const noexcept {
         return max_spec_verify_rows > 0 && (max_neural_spec_slots > 0 || max_suffix_spec_slots > 0);
     }
