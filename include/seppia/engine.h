@@ -209,7 +209,13 @@ struct Options {
     bool use_pruned_unembed = true;
     bool kv_grow = true;
     std::size_t vram_budget_bytes = 0;
+    std::optional<std::size_t> vram_reserve_bytes;
     std::optional<std::size_t> moe_host_bytes;
+    std::vector<int> peer_gpu_ids;
+    std::vector<std::pair<int, std::size_t>> plan_reclaim_bytes;
+    std::optional<int> kv_pool_tokens;
+    int kv_pool_floor_tokens = 0;
+    int max_batch_slots = 1;
     gpu::Preset preset = gpu::Preset::auto_pick;
     gpu::Overrides overrides{};
     weights::LayerOverrides weight_overrides{};

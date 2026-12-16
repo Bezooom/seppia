@@ -87,7 +87,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
         p.prefill_chunk_tokens = 2048;
         p.drafter = draft::Kind::none;
         p.is_embed_host = false;
-        p.has_vision = true;
+        p.vision_mode = VisionMode::resident;
         return p;
     }
 
@@ -105,7 +105,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
             p.prefill_chunk_tokens = 2048;
             p.drafter = draft::Kind::dspark;
             p.is_embed_host = true;
-            p.has_vision = false;
+            p.vision_mode = VisionMode::off;
             break;
 
         case Preset::rtx_4090:
@@ -119,7 +119,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
             p.prefill_chunk_tokens = 2048;
             p.drafter = draft::Kind::dspark;
             p.is_embed_host = true;
-            p.has_vision = false;
+            p.vision_mode = VisionMode::off;
             break;
 
         case Preset::rtx_5090:
@@ -136,7 +136,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
             p.prefill_chunk_tokens = 4096;
             p.drafter = draft::Kind::dspark;
             p.is_embed_host = false;
-            p.has_vision = true;
+            p.vision_mode = VisionMode::resident;
             break;
 
         case Preset::auto_pick:
@@ -150,7 +150,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
                                              : 2048;
                 p.drafter = draft::Kind::dspark;
                 p.is_embed_host = false;
-                p.has_vision = true;
+                p.vision_mode = VisionMode::resident;
             } else {
                 p.precision.dense = weights::DenseFormat::int8;
                 p.precision.kv = kv::Format::k8v4;
@@ -158,7 +158,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
                 p.prefill_chunk_tokens = 2048;
                 p.drafter = draft::Kind::dspark;
                 p.is_embed_host = true;
-                p.has_vision = false;
+                p.vision_mode = VisionMode::off;
             }
             break;
 
@@ -271,7 +271,7 @@ Profile pick(const Facts& facts, Preset preset, const Overrides& overrides, cons
     }
     if (overrides.drafter) p.drafter = *overrides.drafter;
     if (overrides.is_embed_host) p.is_embed_host = *overrides.is_embed_host;
-    if (overrides.has_vision) p.has_vision = *overrides.has_vision;
+    if (overrides.vision_mode) p.vision_mode = *overrides.vision_mode;
 
     const PathOverrides& po = overrides.paths;
     if (po.attn) p.precision.paths.attn = *po.attn;
@@ -343,28 +343,6 @@ std::string describe(const Precision& p) {
         out.append(" [sm120a]");
     }
     return out;
-}
-
-int fit_ctx(std::size_t free_vram_bytes, std::size_t margin_bytes, kv::Format kv,
-            int cap_tokens, const ModelConfig& model) noexcept {
-    const std::size_t fixed = kv::fixed_bytes(kv, model);
-    if (cap_tokens <= 0 || free_vram_bytes <= margin_bytes + fixed) return 0;
-    const std::size_t avail_bytes = free_vram_bytes - margin_bytes - fixed;
-    const kv::Spec s = kv::spec(kv, model.head_dim);
-    const std::size_t block_bytes = static_cast<std::size_t>(model.effective_full_visits()) *
-                                    static_cast<std::size_t>(model.kv_heads) *
-                                    (s.k_block_bytes + s.v_block_bytes + s.aux_block_bytes);
-    if (block_bytes == 0 || s.block_tokens <= 0) return 0;
-
-    const std::size_t max_blocks = avail_bytes / block_bytes;
-    if (kv::blocks(kv, cap_tokens) <= max_blocks) return cap_tokens;
-
-    const auto bt = static_cast<std::size_t>(s.block_tokens);
-    const std::size_t cap_u = static_cast<std::size_t>(cap_tokens);
-    const std::size_t max_tokens =
-        max_blocks > cap_u / bt ? cap_u : max_blocks * bt;
-    return static_cast<int>(std::min<std::size_t>(
-        max_tokens, static_cast<std::size_t>(std::numeric_limits<int>::max())));
 }
 
 }  // namespace seppia::gpu
