@@ -21,6 +21,7 @@ enum class LinearPath : uint8_t {
     mx_mma,
     gemv,
     native_fp8,
+    native_wide,
     w8a8,
     bf16_dequant,
 };
@@ -95,6 +96,9 @@ LinearPath pick_linear_path(const weights::Dense& w, int step, const gpu::Facts&
     if (kernels::dense::supports_mx_mma(w, step, facts, paths)) return LinearPath::mx_mma;
     if (kernels::dense::supports_gemv(w, step)) return LinearPath::gemv;
     if (can_native_fp8(w, step, facts)) return LinearPath::native_fp8;
+    if (facts.cc_major >= 8 && kernels::dense::supports_native_wide_gemv(w, step)) {
+        return LinearPath::native_wide;
+    }
     if (facts.cc_major >= 8 && step >= 128 && can_w8a8_linear(w)) return LinearPath::w8a8;
     return LinearPath::bf16_dequant;
 }
@@ -156,6 +160,7 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
     const bool use_mx_mma = (path == LinearPath::mx_mma);
     const bool use_gemv = (path == LinearPath::gemv);
     const bool use_native_fp8 = (path == LinearPath::native_fp8);
+    const bool use_native_wide = (path == LinearPath::native_wide);
     const bool use_w8a8 = (path == LinearPath::w8a8);
     const bool use_bf16 = (path == LinearPath::bf16_dequant);
     const bool w_native_i8 = use_w8a8 && (lin.w.format == weights::DenseFormat::int8);
@@ -301,6 +306,10 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
             gemm_done = true;
         } else if (use_mx_mma) {
             kernels::dense::mx_mma_bf16(in.data, n, lin.w, gemm_dst.data, facts, paths, c.stream);
+            gemm_done = true;
+        } else if (use_native_wide) {
+            kernels::dense::gemv_bf16_wide(in.data, n, in_cols, lin.w, gemm_dst.data, facts, paths,
+                                           c.stream);
             gemm_done = true;
         } else if (use_w8a8) {
             auto i8_sc = c.scope();

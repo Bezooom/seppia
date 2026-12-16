@@ -11,6 +11,7 @@
 #include "core/perf.h"
 #include "kernels/moe/nvfp4_decode.h"
 #include "models/common/registry.h"
+#include "models/common/spec_policy.h"
 #include "models/qwen4/kernels.h"
 #include "nn/moe.h"
 #include "seppia/vram.h"
@@ -1270,7 +1271,9 @@ std::size_t Qwen4Runtime::finalize_reserve_bytes() const noexcept {
         const int chunk = std::clamp(cfg_.profile.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
         const int min_chunk = std::min(chunk, k_min_vram_clamped_chunk);
         try {
-            total += measure_decode_scratch_bytes(k_max_spec_verify_rows / 2);
+            const int reserve_batch_rows =
+                std::min(k_max_spec_verify_rows, draft::k_batch_max_verify_rows);
+            total += measure_decode_scratch_bytes(reserve_batch_rows);
             total += measure_prefill_scratch_bytes(min_chunk);
         } catch (...) {
             const std::size_t hidden = static_cast<std::size_t>(std::max(1, model_.hidden));

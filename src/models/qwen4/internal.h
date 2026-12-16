@@ -849,8 +849,8 @@ class Qwen4Runtime final : public ModelRuntime {
     model::GraphCache<GraphKey, std::monostate, 64> graphs_;
     model::GraphCache<WideGraphKey, WideGraphPayload, 32> wide_graphs_;
     model::GraphCache<WideCommitGraphKey, std::monostate, 16> wide_commit_graphs_;
-    model::GraphCache<BatchGraphKey, std::monostate, 128> batch_graphs_;
-    model::GraphCache<BatchCommitGraphKey, std::monostate, 16> batch_commit_graphs_;
+    model::GraphCache<BatchGraphKey, std::monostate, 256> batch_graphs_;
+    model::GraphCache<BatchCommitGraphKey, std::monostate, 32> batch_commit_graphs_;
     model::GraphCache<SoloMegaGraphKey, std::monostate, 64> solo_mega_graphs_;
     model::GraphCache<SoloCommitGraphKey, std::monostate, 16> solo_commit_graphs_;
     std::vector<int> verify_widths_;

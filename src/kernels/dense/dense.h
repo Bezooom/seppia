@@ -56,11 +56,16 @@ void head(const void* x_bf16, int m, const weights::Dense& w, float* out, const 
 
 bool supports_gemv(const weights::Dense& w, int rows) noexcept;
 
+bool supports_native_wide_gemv(const weights::Dense& w, int rows) noexcept;
+
 void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,
           const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
 
 void gemv_bf16(const void* x_bf16, int m, int k, const weights::Dense& w, void* out_bf16,
                const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+
+void gemv_bf16_wide(const void* x_bf16, int m, int cols, const weights::Dense& w, void* out_bf16,
+                    const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
 
 bool supports_small_gemm_q8(const weights::Dense& w, int m) noexcept;
 

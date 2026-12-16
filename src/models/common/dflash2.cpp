@@ -1355,6 +1355,24 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     if (kernels::supports_compact_q4_head(shared_weights.unembed)) {
         draft_ws = std::max(draft_ws, measure_shapes(false, 0, true));
     }
+    if (shared_weights.unembed.format != weights::DenseFormat::exl3) {
+        const ShortlistTierPlan plan = plan_shortlist_tiers(valid_vocab_, cfg_.selector_top_k);
+        if (plan.count > 1) {
+            static constexpr int32_t k_sentinel_row = 0;
+            weights::Dense mapped_unembed = shared_weights.unembed;
+            mapped_unembed.row_map = &k_sentinel_row;
+            for (int t = 0; t < plan.count - 1; ++t) {
+                const int tv = plan.vocabs[static_cast<std::size_t>(t)];
+                for (const auto& [slot_count, block_tokens] : k_measure_shapes) {
+                    if (slot_count > 0 && block_tokens < 2) continue;
+                    draft_ws = std::max(
+                        draft_ws,
+                        measure_draft_scratch_bytes(cfg_, weight_format_, mapped_unembed, tv, false,
+                                                    0, slot_count, block_tokens, false));
+                }
+            }
+        }
+    }
     if (shared_weights.unembed.format == weights::DenseFormat::exl3) {
         for (int tier_strips : {k_exl3_shortlist_tier0_strips, k_exl3_shortlist_tier1_strips,
                                 k_exl3_shortlist_tier2_strips}) {

@@ -341,7 +341,7 @@ class LiveEngine final : public Engine {
             const int max_verify_rows =
                 models::floor_verify_bucket_rows(plan_res.pool.max_spec_verify_rows);
             if (drafter_ != nullptr && plan_res.fitted_neural_slots > 0 && max_verify_rows > 1) {
-                for (int count : {4, 3, 2, 1}) {
+                for (int count : {4, 3, 2, 1, 8}) {
                     if (count > plan_res.fitted_neural_slots) continue;
                     const int eff_cap = draft::effective_verify_row_cap(
                         count, max_verify_rows, bspec.has_offloaded_experts);
@@ -351,7 +351,7 @@ class LiveEngine final : public Engine {
                 }
             }
             std::vector<int> warm_slot_buckets;
-            for (int bucket : {4, 2, 1}) {
+            for (int bucket : {4, 2, 1, 8}) {
                 if (bucket <= plan_res.pool.max_slots) warm_slot_buckets.push_back(bucket);
             }
             const int warm_verify_cap = draft::effective_verify_row_cap(

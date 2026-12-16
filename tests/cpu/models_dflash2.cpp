@@ -266,48 +266,41 @@ void test_dflash2_discovery_and_suffix_policy() {
 }
 
 void test_shortlist_tier_plan_and_compact_q4_policy() {
-    static_assert(k_shortlist_tier0 == 32768);
+    static_assert(k_shortlist_tier0 == 65536);
     static_assert(k_max_shortlist_tiers == 4);
 
     const ShortlistTierPlan p_qwen = plan_shortlist_tiers(248320, 16);
     SEPPIA_TEST_EQ(p_qwen.count, 4);
-    SEPPIA_TEST_EQ(p_qwen.vocabs[0], 32768);
-    SEPPIA_TEST_EQ(p_qwen.vocabs[1], 65536);
-    SEPPIA_TEST_EQ(p_qwen.vocabs[2], 155648);
+    SEPPIA_TEST_EQ(p_qwen.vocabs[0], 65536);
+    SEPPIA_TEST_EQ(p_qwen.vocabs[1], 131072);
+    SEPPIA_TEST_EQ(p_qwen.vocabs[2], 188416);
     SEPPIA_TEST_EQ(p_qwen.vocabs[3], 248320);
 
     const ShortlistTierPlan p_ink = plan_shortlist_tiers(200064, 16);
     SEPPIA_TEST_EQ(p_ink.count, 4);
-    SEPPIA_TEST_EQ(p_ink.vocabs[0], 32768);
-    SEPPIA_TEST_EQ(p_ink.vocabs[1], 65536);
-    SEPPIA_TEST_EQ(p_ink.vocabs[2], 131072);
+    SEPPIA_TEST_EQ(p_ink.vocabs[0], 65536);
+    SEPPIA_TEST_EQ(p_ink.vocabs[1], 131072);
+    SEPPIA_TEST_EQ(p_ink.vocabs[2], 163840);
     SEPPIA_TEST_EQ(p_ink.vocabs[3], 200064);
 
     const ShortlistTierPlan p_mid = plan_shortlist_tiers(129280, 16);
-    SEPPIA_TEST_EQ(p_mid.count, 4);
-    SEPPIA_TEST_EQ(p_mid.vocabs[0], 32768);
-    SEPPIA_TEST_EQ(p_mid.vocabs[1], 65536);
-    SEPPIA_TEST_EQ(p_mid.vocabs[2], 94208);
-    SEPPIA_TEST_EQ(p_mid.vocabs[3], 129280);
+    SEPPIA_TEST_EQ(p_mid.count, 3);
+    SEPPIA_TEST_EQ(p_mid.vocabs[0], 65536);
+    SEPPIA_TEST_EQ(p_mid.vocabs[1], 94208);
+    SEPPIA_TEST_EQ(p_mid.vocabs[2], 129280);
 
     const ShortlistTierPlan p_80k = plan_shortlist_tiers(80000, 16);
-    SEPPIA_TEST_EQ(p_80k.count, 3);
-    SEPPIA_TEST_EQ(p_80k.vocabs[0], 32768);
-    SEPPIA_TEST_EQ(p_80k.vocabs[1], 65536);
-    SEPPIA_TEST_EQ(p_80k.vocabs[2], 80000);
+    SEPPIA_TEST_EQ(p_80k.count, 2);
+    SEPPIA_TEST_EQ(p_80k.vocabs[0], 65536);
+    SEPPIA_TEST_EQ(p_80k.vocabs[1], 80000);
 
-    const ShortlistTierPlan p_48k = plan_shortlist_tiers(48000, 16);
-    SEPPIA_TEST_EQ(p_48k.count, 2);
-    SEPPIA_TEST_EQ(p_48k.vocabs[0], 32768);
-    SEPPIA_TEST_EQ(p_48k.vocabs[1], 48000);
-
-    const ShortlistTierPlan p_boundary = plan_shortlist_tiers(36864, 16);
+    const ShortlistTierPlan p_boundary = plan_shortlist_tiers(69632, 16);
     SEPPIA_TEST_EQ(p_boundary.count, 1);
-    SEPPIA_TEST_EQ(p_boundary.vocabs[0], 36864);
+    SEPPIA_TEST_EQ(p_boundary.vocabs[0], 69632);
 
-    const ShortlistTierPlan p_small = plan_shortlist_tiers(32000, 16);
+    const ShortlistTierPlan p_small = plan_shortlist_tiers(64000, 16);
     SEPPIA_TEST_EQ(p_small.count, 1);
-    SEPPIA_TEST_EQ(p_small.vocabs[0], 32000);
+    SEPPIA_TEST_EQ(p_small.vocabs[0], 64000);
 
     for (int v : {32000, 40960, 68000, 129280, 200064, 248320, 524288}) {
         const ShortlistTierPlan p = plan_shortlist_tiers(v, 16);

@@ -23,20 +23,239 @@ __device__ __forceinline__ uint32_t splitk_arrive_last_u32(uint32_t* split_done,
     return is_last;
 }
 
-__device__ __forceinline__ float sum_tile_partials_cg(const float* base, int count) {
+__device__ __forceinline__ float sum_tile_partials_cg(const float* base, int count,
+                                                      std::size_t stride = 128u) {
     float s0 = 0.0f;
     float s1 = 0.0f;
     float s2 = 0.0f;
     float s3 = 0.0f;
     int k = 0;
     for (; k + 3 < count; k += 4) {
-        s0 += __ldcg(base + static_cast<std::size_t>(k + 0) * 128u);
-        s1 += __ldcg(base + static_cast<std::size_t>(k + 1) * 128u);
-        s2 += __ldcg(base + static_cast<std::size_t>(k + 2) * 128u);
-        s3 += __ldcg(base + static_cast<std::size_t>(k + 3) * 128u);
+        s0 += __ldcg(base + static_cast<std::size_t>(k + 0) * stride);
+        s1 += __ldcg(base + static_cast<std::size_t>(k + 1) * stride);
+        s2 += __ldcg(base + static_cast<std::size_t>(k + 2) * stride);
+        s3 += __ldcg(base + static_cast<std::size_t>(k + 3) * stride);
     }
-    for (; k < count; ++k) s0 += __ldcg(base + static_cast<std::size_t>(k) * 128u);
+    for (; k < count; ++k) s0 += __ldcg(base + static_cast<std::size_t>(k) * stride);
     return (s0 + s1) + (s2 + s3);
+}
+
+template <weights::DenseFormat Fmt, l2::Evict Evict, int MBlocks, int Warps = 4>
+__global__ void __launch_bounds__(Warps * 32, (Warps == 2) ? 8 : 4)
+gemv_native_mma_wide_kernel(const uint8_t* __restrict__ w0, const float* __restrict__ s0,
+                            int rows, int cols, const __nv_bfloat16* __restrict__ x, int active_m,
+                            float* __restrict__ split_partial, uint32_t* __restrict__ split_done,
+                            uint16_t* __restrict__ out_bf16, uint32_t zero_opaque) {
+    static_assert(Fmt == weights::DenseFormat::int8 || Fmt == weights::DenseFormat::fp8);
+    static_assert(MBlocks >= 2 && MBlocks <= 4);
+    static_assert(Warps == 2 || Warps == 4);
+    constexpr int k_warps = Warps;
+    constexpr int k_threads = k_warps * 32;
+    constexpr int k_epi_steps = 128 / k_threads;
+    constexpr int k_cpl = 16;
+    constexpr int k_span = 4 * k_cpl;
+    constexpr int k_unit = k_warps * k_span;
+    __shared__ float cs[k_warps][8][17];
+    __shared__ uint32_t s_last;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int bx = static_cast<int>(blockIdx.x);
+    const int r0 = bx * 16;
+    const int sk = static_cast<int>(blockIdx.y);
+    const int split_k = static_cast<int>(gridDim.y);
+
+    const int total_units = cols / k_unit;
+    const int u_beg = (total_units * sk) / split_k;
+    const int u_end = (total_units * (sk + 1)) / split_k;
+
+    const int ra = r0 + g;
+    const int rb = r0 + g + 8;
+    const bool la = (ra < rows);
+    const bool lb = (rb < rows);
+
+    const std::size_t row_bytes = static_cast<std::size_t>(cols);
+    const std::size_t warp_c0 = static_cast<std::size_t>(warp * k_span + t * k_cpl);
+    const uint8_t* wa_base = w0 + static_cast<std::size_t>(la ? ra : 0) * row_bytes + warp_c0;
+    const uint8_t* wb_base = w0 + static_cast<std::size_t>(lb ? rb : 0) * row_bytes + warp_c0;
+    const uint64_t wpol = l2::policy<Evict>();
+
+    const __nv_bfloat16* xp_base[MBlocks];
+    bool lx[MBlocks];
+#pragma unroll
+    for (int mb = 0; mb < MBlocks; ++mb) {
+        const int gm = mb * 8 + g;
+        lx[mb] = (gm < active_m);
+        xp_base[mb] = x + static_cast<std::size_t>(lx[mb] ? gm : 0) * cols + warp_c0;
+    }
+
+    float c[MBlocks][4];
+#pragma unroll
+    for (int mb = 0; mb < MBlocks; ++mb) {
+        c[mb][0] = 0.0f;
+        c[mb][1] = 0.0f;
+        c[mb][2] = 0.0f;
+        c[mb][3] = 0.0f;
+    }
+
+    auto lo = [](uint32_t w) {
+        return Fmt == weights::DenseFormat::int8 ? i8_sm_lo_to_bf16x2(w) : e4m3_lo_to_bf16x2(w);
+    };
+    auto hi = [](uint32_t w) {
+        return Fmt == weights::DenseFormat::int8 ? i8_sm_hi_to_bf16x2(w) : e4m3_hi_to_bf16x2(w);
+    };
+
+    bool waited = false;
+#pragma unroll 1
+    for (int u = u_beg; u < u_end; ++u) {
+        const std::size_t off = static_cast<std::size_t>(u) * k_unit;
+        const uint4 a0 = ld_stream_256b_pred<Evict>(wa_base + off, la, wpol);
+        const uint4 b0 = ld_stream_256b_pred<Evict>(wb_base + off, lb, wpol);
+        if (!waited) {
+            pdl_fence_and_launch(zero_opaque);
+            waited = true;
+        }
+        const uint32_t af0[4] = {lo(a0.x), lo(b0.x), hi(a0.x), hi(b0.x)};
+        const uint32_t af1[4] = {lo(a0.y), lo(b0.y), hi(a0.y), hi(b0.y)};
+#pragma unroll
+        for (int mb = 0; mb < MBlocks; ++mb) {
+            const uint4 x0 = lx[mb] ? load_x_u4(xp_base[mb] + off) : make_uint4(0u, 0u, 0u, 0u);
+            mma_m16n8k16_bf16(c[mb], af0, x0.x, x0.y);
+            mma_m16n8k16_bf16(c[mb], af1, x0.z, x0.w);
+        }
+        const uint32_t af2[4] = {lo(a0.z), lo(b0.z), hi(a0.z), hi(b0.z)};
+        const uint32_t af3[4] = {lo(a0.w), lo(b0.w), hi(a0.w), hi(b0.w)};
+#pragma unroll
+        for (int mb = 0; mb < MBlocks; ++mb) {
+            const uint4 x1 = lx[mb] ? load_x_u4(xp_base[mb] + off + 8) : make_uint4(0u, 0u, 0u, 0u);
+            mma_m16n8k16_bf16(c[mb], af2, x1.x, x1.y);
+            mma_m16n8k16_bf16(c[mb], af3, x1.z, x1.w);
+        }
+    }
+    if (!waited) pdl_fence_and_launch(zero_opaque);
+
+    if (split_k == 1) {
+#pragma unroll
+        for (int mb = 0; mb < MBlocks; ++mb) {
+            if (mb > 0) __syncthreads();
+            mma_store_tile_smem(cs[warp], c[mb], g, t);
+            __syncthreads();
+            const int m_base = mb * 8;
+#pragma unroll
+            for (int e = 0; e < k_epi_steps; ++e) {
+                const int slot = tid + e * k_threads;
+                const int pm = slot >> 4;
+                const int pr = slot & 15;
+                const int gm = m_base + pm;
+                const int row = r0 + pr;
+                if (gm < active_m && row < rows) {
+                    float s = cs[0][pm][pr] + cs[1][pm][pr];
+                    if constexpr (k_warps == 4) s += cs[2][pm][pr] + cs[3][pm][pr];
+                    const float scale = native_row_scale<Fmt>(s0, static_cast<std::size_t>(row));
+                    out_bf16[static_cast<std::size_t>(gm) * rows + row] =
+                        f32_to_bf16_bits(s * scale);
+                }
+            }
+        }
+        return;
+    }
+
+    constexpr std::size_t k_sk_stride = static_cast<std::size_t>(MBlocks) * 128u;
+    const std::size_t tile_base =
+        static_cast<std::size_t>(bx) * static_cast<std::size_t>(split_k) * k_sk_stride;
+#pragma unroll
+    for (int mb = 0; mb < MBlocks; ++mb) {
+        if (mb > 0) __syncthreads();
+        mma_store_tile_smem(cs[warp], c[mb], g, t);
+        __syncthreads();
+        const int m_base = mb * 8;
+        float* const p_dst =
+            split_partial + tile_base + static_cast<std::size_t>(sk) * k_sk_stride +
+            static_cast<std::size_t>(mb) * 128u;
+#pragma unroll
+        for (int e = 0; e < k_epi_steps; ++e) {
+            const int slot = tid + e * k_threads;
+            const int pm = slot >> 4;
+            const int pr = slot & 15;
+            const int gm = m_base + pm;
+            const int row = r0 + pr;
+            if (gm < active_m && row < rows) {
+                float s = cs[0][pm][pr] + cs[1][pm][pr];
+                if constexpr (k_warps == 4) s += cs[2][pm][pr] + cs[3][pm][pr];
+                __stcg(p_dst + slot, s);
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0) s_last = splitk_arrive_last_u32(split_done, bx, split_k);
+    __syncthreads();
+    if (s_last == 0u) return;
+
+#pragma unroll
+    for (int mb = 0; mb < MBlocks; ++mb) {
+        const int m_base = mb * 8;
+        const float* const p_base =
+            split_partial + tile_base + static_cast<std::size_t>(mb) * 128u;
+#pragma unroll
+        for (int e = 0; e < k_epi_steps; ++e) {
+            const int slot = tid + e * k_threads;
+            const int pm = slot >> 4;
+            const int pr = slot & 15;
+            const int gm = m_base + pm;
+            const int row = r0 + pr;
+            if (gm < active_m && row < rows) {
+                const float tot = sum_tile_partials_cg(p_base + slot, split_k, k_sk_stride);
+                const float scale = native_row_scale<Fmt>(s0, static_cast<std::size_t>(row));
+                out_bf16[static_cast<std::size_t>(gm) * rows + row] =
+                    f32_to_bf16_bits(tot * scale);
+            }
+        }
+    }
+}
+
+int pick_native_wide_split_k(int rows, int cols, int m_blocks, int sms, int warps) noexcept {
+    const int k_unit = warps * 64;
+    if (k_unit <= 0 || (cols % k_unit) != 0) return 1;
+    const int total_units = cols / k_unit;
+    const int row_tiles = (rows + 15) / 16;
+    if (total_units <= 1 || row_tiles <= 0 || row_tiles > k_q8_done_max_tiles) return 1;
+    const std::size_t per_sk =
+        static_cast<std::size_t>(row_tiles) * static_cast<std::size_t>(m_blocks) * 128u;
+    if (per_sk == 0 || per_sk > k_q8_partial_floats) return 1;
+    const int cap_sk = static_cast<int>(std::min<std::size_t>(16, k_q8_partial_floats / per_sk));
+    const int max_sk = std::min(total_units, cap_sk);
+    const int target = (sms > 0) ? sms : 128;
+    int split_k = 1;
+    while (split_k * 2 <= max_sk && row_tiles * split_k < target) split_k *= 2;
+    return split_k;
+}
+
+template <int MBlocks, int Warps>
+void launch_native_mma_wide_impl(const weights::Dense& w, const void* x_bf16, int m, int split_k,
+                                 uint16_t* out_bf16, bool use_pdl, bool use_l2, Stream stream) {
+    const Q8ScratchDev scratch =
+        (split_k > 1) ? q8_scratch_for_current_device(stream) : Q8ScratchDev{};
+    const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16), static_cast<unsigned>(split_k), 1u);
+    const auto* xp = static_cast<const __nv_bfloat16*>(x_bf16);
+    l2::dispatch_evict(use_l2, [&](auto ec) {
+        constexpr l2::Evict k_ev = std::decay_t<decltype(ec)>::value;
+        if (w.format == weights::DenseFormat::int8) {
+            launch_dense(
+                gemv_native_mma_wide_kernel<weights::DenseFormat::int8, k_ev, MBlocks, Warps>,
+                grid, Warps * 32, 0, 1, false, use_pdl, stream,
+                static_cast<const uint8_t*>(w.data), static_cast<const float*>(w.scales), w.rows,
+                w.cols, xp, m, scratch.split_partial, scratch.split_done, out_bf16, 0u);
+        } else {
+            launch_dense(
+                gemv_native_mma_wide_kernel<weights::DenseFormat::fp8, k_ev, MBlocks, Warps>,
+                grid, Warps * 32, 0, 1, false, use_pdl, stream,
+                static_cast<const uint8_t*>(w.data), static_cast<const float*>(w.scales), w.rows,
+                w.cols, xp, m, scratch.split_partial, scratch.split_done, out_bf16, 0u);
+        }
+    });
 }
 
 template <weights::DenseFormat Fmt, l2::Evict Evict, NativeMmaOp Op, int Warps = 4>
@@ -382,6 +601,15 @@ bool supports_gemv(const weights::Dense& w, int rows) noexcept {
            w.cols == 8192 || w.cols == 9216 || w.cols == 10240;
 }
 
+bool supports_native_wide_gemv(const weights::Dense& w, int rows) noexcept {
+    return rows > k_max_decode_m && rows <= k_max_batch_decode_m &&
+           (w.format == weights::DenseFormat::int8 || w.format == weights::DenseFormat::fp8) &&
+           w.layout == weights::DenseLayout::row_major && w.row_map == nullptr &&
+           w.zeros == nullptr && w.group_elems == 0 && w.rows > 0 && w.cols > 0 &&
+           (w.cols & 255) == 0 && (w.data == nullptr || w.scales != nullptr) &&
+           (w.data == nullptr || (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u);
+}
+
 void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,
           const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
     run_gemv(x_bf16, m, k, w, out, nullptr, facts, paths, stream);
@@ -390,6 +618,40 @@ void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,
 void gemv_bf16(const void* x_bf16, int m, int k, const weights::Dense& w, void* out_bf16,
                const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
     run_gemv(x_bf16, m, k, w, nullptr, static_cast<uint16_t*>(out_bf16), facts, paths, stream);
+}
+
+void gemv_bf16_wide(const void* x_bf16, int m, int cols, const weights::Dense& w, void* out_bf16,
+                    const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
+    SEPPIA_CHECK(x_bf16 != nullptr && out_bf16 != nullptr && w.cols == cols && m >= 1 &&
+                     m <= k_max_batch_decode_m &&
+                     supports_native_wide_gemv(w, std::max(m, k_max_decode_m + 1)),
+                 "dense::gemv_bf16_wide: invalid arguments");
+    validate_weight(w, cols, false);
+    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
+    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    const int target_sms = (facts.sms > 0) ? facts.sms : 128;
+    const int m_blocks = std::max(2, (m + 7) / 8);
+    const int row_tiles = (w.rows + 15) / 16;
+    const int sk4 = pick_native_wide_split_k(w.rows, cols, m_blocks, target_sms, 4);
+    const int sk2 = (row_tiles * sk4 < target_sms)
+                        ? pick_native_wide_split_k(w.rows, cols, m_blocks, target_sms, 2)
+                        : 1;
+    const bool use_w2 = (sk4 < 4 && sk2 > sk4 && sk2 > 1);
+    const int split_k = use_w2 ? sk2 : sk4;
+    auto* dst = static_cast<uint16_t*>(out_bf16);
+    auto dispatch_warps = [&](auto mb_c) {
+        constexpr int k_mb = decltype(mb_c)::value;
+        if (use_w2) {
+            launch_native_mma_wide_impl<k_mb, 2>(w, x_bf16, m, split_k, dst, use_pdl, use_l2,
+                                                 stream);
+        } else {
+            launch_native_mma_wide_impl<k_mb, 4>(w, x_bf16, m, split_k, dst, use_pdl, use_l2,
+                                                 stream);
+        }
+    };
+    if (m_blocks == 2) dispatch_warps(std::integral_constant<int, 2>{});
+    else if (m_blocks == 3) dispatch_warps(std::integral_constant<int, 3>{});
+    else dispatch_warps(std::integral_constant<int, 4>{});
 }
 
 void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dense& w,

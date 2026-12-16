@@ -946,11 +946,28 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
         return true;
     };
 
-    constexpr std::size_t k_warm_graph_cap = 120;
+    constexpr std::size_t k_warm_graph_cap = 220;
     auto bucket_verify_limit = [&](int bucket_slots) -> int {
         const int suffix_or_neural_max =
             bucket_slots > 1 ? std::max(bucket_slots * max_slot_rows, 32) : max_slot_rows;
         return std::min(state_->fitted_spec_verify_rows, suffix_or_neural_max);
+    };
+
+    const std::array<const std::array<SlotSampling, k_max_active_slots>*, 3> sampling_modes = {
+        &greedy_sampling,
+        &topk_sampling,
+        &stochastic_sampling,
+    };
+
+    auto warm_modes = [&](int bucket_slots, int verify_rows, bool record_taps,
+                          uint8_t parity) -> bool {
+        for (const auto* mode_sampling : sampling_modes) {
+            if (batch_graphs_.entries.size() >= k_warm_graph_cap) return true;
+            if (!warm_one_forward(bucket_slots, verify_rows, *mode_sampling, record_taps, parity)) {
+                return false;
+            }
+        }
+        return true;
     };
 
     for (int bucket_slots : slot_buckets) {
@@ -959,68 +976,33 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
             if (!warm_one_commit(bucket_slots, true)) return;
         }
         if (!warm_one_commit(bucket_slots, false)) return;
-        if (!warm_one_forward(bucket_slots, 0, greedy_sampling, has_taps, 0)) return;
-        if (has_taps && !warm_one_forward(bucket_slots, 0, greedy_sampling, false, 0)) return;
-        if (state_->fitted_spec_verify_rows > 0) {
-            const int bucket_max_rows = bucket_verify_limit(bucket_slots);
-            for (int verify_rows : verify_row_buckets) {
-                if (verify_rows < bucket_slots || verify_rows > bucket_max_rows) continue;
-                for (uint8_t parity : {uint8_t{0}, uint8_t{1}}) {
-                    if (batch_graphs_.entries.size() >= k_warm_graph_cap) return;
-                    if (!warm_one_forward(bucket_slots, verify_rows, greedy_sampling, has_taps,
-                                          parity)) {
-                        return;
-                    }
-                }
-            }
-        }
     }
 
-    if (has_taps && state_->fitted_spec_verify_rows > 0) {
+    auto warm_pass = [&](bool record_taps) -> bool {
         for (int bucket_slots : slot_buckets) {
             if (bucket_slots < 1 || bucket_slots > state_->max_slots) continue;
-            const int bucket_max_rows = bucket_verify_limit(bucket_slots);
-            for (int verify_rows : verify_row_buckets) {
-                if (verify_rows < bucket_slots || verify_rows > bucket_max_rows) continue;
-                for (uint8_t parity : {uint8_t{0}, uint8_t{1}}) {
-                    if (batch_graphs_.entries.size() >= k_warm_graph_cap) return;
-                    if (!warm_one_forward(bucket_slots, verify_rows, greedy_sampling, false,
-                                          parity)) {
-                        return;
-                    }
-                }
-            }
-        }
-    }
-
-    for (int bucket_slots : slot_buckets) {
-        if (bucket_slots < 2 || bucket_slots > state_->max_slots) continue;
-        if (batch_graphs_.entries.size() >= k_warm_graph_cap) break;
-        if (!warm_one_forward(bucket_slots, 0, stochastic_sampling, has_taps, 0)) return;
-        if (state_->pruned_unembed.ready && batch_graphs_.entries.size() < k_warm_graph_cap) {
-            if (!warm_one_forward(bucket_slots, 0, topk_sampling, has_taps, 0)) return;
-        }
-        if (state_->fitted_spec_verify_rows > 0) {
-            const int bucket_max_rows = bucket_verify_limit(bucket_slots);
-            for (int verify_rows : verify_row_buckets) {
-                if (batch_graphs_.entries.size() >= k_warm_graph_cap) break;
-                if (verify_rows < bucket_slots || verify_rows > bucket_max_rows) continue;
-                for (uint8_t parity : {uint8_t{0}, uint8_t{1}}) {
-                    if (batch_graphs_.entries.size() >= k_warm_graph_cap) break;
-                    if (!warm_one_forward(bucket_slots, verify_rows, stochastic_sampling, has_taps,
-                                          parity)) {
-                        return;
-                    }
-                    if (state_->pruned_unembed.ready &&
-                        batch_graphs_.entries.size() < k_warm_graph_cap) {
-                        if (!warm_one_forward(bucket_slots, verify_rows, topk_sampling, has_taps,
-                                              parity)) {
-                            return;
+            if (batch_graphs_.entries.size() >= k_warm_graph_cap) return true;
+            if (!warm_modes(bucket_slots, 0, record_taps, 0)) return false;
+            if (state_->fitted_spec_verify_rows > 0) {
+                const int bucket_max_rows = bucket_verify_limit(bucket_slots);
+                for (int verify_rows : verify_row_buckets) {
+                    if (batch_graphs_.entries.size() >= k_warm_graph_cap) return true;
+                    if (verify_rows < bucket_slots || verify_rows > bucket_max_rows) continue;
+                    for (uint8_t parity : {uint8_t{0}, uint8_t{1}}) {
+                        if (batch_graphs_.entries.size() >= k_warm_graph_cap) return true;
+                        if (!warm_modes(bucket_slots, verify_rows, record_taps, parity)) {
+                            return false;
                         }
                     }
                 }
             }
         }
+        return true;
+    };
+
+    if (!warm_pass(has_taps)) return;
+    if (has_taps && batch_graphs_.entries.size() < k_warm_graph_cap) {
+        (void)warm_pass(false);
     }
 }
 

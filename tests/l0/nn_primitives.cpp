@@ -959,7 +959,7 @@ void test_linear_and_mlp_mx_paths(Rng& rng, const GpuContext& gpu) {
         perf::state().reset_request();
         nn::Ctx mc8 = nn::Ctx::measure();
         l8.forward(mc8, {nullptr, 16, k_in}, {nullptr, 16, k_hid});
-        cuda::Arena sc8(mc8.total_bytes());
+        cuda::Arena sc8(std::max<std::size_t>(mc8.total_bytes(), 256));
         nn::Ctx c8 = nn::Ctx::over(sc8.at(0), sc8.capacity_bytes(), gpu.stream.get());
         l8.forward(c8, {d_x16.get(), 16, k_in}, {d_y16.get(), 16, k_hid});
         gpu.sync();
@@ -991,7 +991,7 @@ void test_lm_head_wide_no_dequant_fallback(Rng& rng, const GpuContext& gpu) {
 
     for (const weights::Dense& w_desc : cases) {
         const nn::LmHead head{w_desc, &gpu.facts, &gpu.paths, std::size_t{4} << 20};
-        for (int m : {1, 8, 16, 32}) {
+        for (int m : {1, 8, 16, 32, 48, 64}) {
             const auto x = rand_bf16(rng, std::size_t(m) * k_hidden, 0.35);
             DeviceArray<__nv_bfloat16> d_x(x);
             DeviceArray<float> d_logits(std::size_t(m) * k_vocab);
@@ -1000,6 +1000,7 @@ void test_lm_head_wide_no_dequant_fallback(Rng& rng, const GpuContext& gpu) {
             nn::Ctx mc = nn::Ctx::measure();
             head.forward(mc, {nullptr, m, k_hidden}, {nullptr, m, k_vocab});
             SEPPIA_TEST_CHECK(perf::state().format_warnings().empty());
+            SEPPIA_TEST_CHECK(mc.total_bytes() < std::size_t(k_vocab) * k_hidden * sizeof(__nv_bfloat16));
 
             cuda::Arena scratch(std::max<std::size_t>(mc.total_bytes(), 256));
             nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get());
@@ -1011,6 +1012,98 @@ void test_lm_head_wide_no_dequant_fallback(Rng& rng, const GpuContext& gpu) {
             const auto got = d_logits.download();
             const auto ref = cpu_gemm_ref(x, w_bf, m, k_vocab, k_hidden);
             SEPPIA_TEST_CHECK(rel_l2(got, ref) < 3e-2);
+        }
+    }
+}
+
+void test_native_wide_linear(Rng& rng, const GpuContext& gpu) {
+    struct Shape {
+        int out;
+        int in;
+    };
+    const std::array<Shape, 3> shapes{{{64, 2048}, {512, 2048}, {2560, 2048}}};
+
+    gpu::Facts no_fp8_facts = gpu.facts;
+    no_fp8_facts.has_fp8 = false;
+    gpu::Paths no_fp8_paths = gpu.paths;
+    no_fp8_paths.dense_mma = gpu::DenseMmaPath::bf16_dequant;
+
+    for (const Shape sh : shapes) {
+        const auto w_bf = rand_bf16(rng, std::size_t(sh.out) * sh.in, 0.25);
+        const auto bias = rand_bf16(rng, static_cast<std::size_t>(sh.out), 0.15);
+        DeviceArray<__nv_bfloat16> d_w_bf(w_bf), d_bias(bias);
+        DeviceArray<uint8_t> d_wi8(std::size_t(sh.out) * sh.in);
+        DeviceArray<uint8_t> d_wfp8(std::size_t(sh.out) * sh.in);
+        DeviceArray<float> d_sci8(sh.out), d_scfp8(sh.out);
+        kernels::dense::quantize_int8_rows(d_w_bf.get(), sh.out, sh.in, d_wi8.get(), d_sci8.get(),
+                                           gpu.stream.get());
+        kernels::dense::quantize_fp8_rows(d_w_bf.get(), sh.out, sh.in, d_wfp8.get(), d_scfp8.get(),
+                                          gpu.stream.get());
+        gpu.sync();
+
+        struct Case {
+            weights::Dense w;
+            const gpu::Facts* facts;
+            const gpu::Paths* paths;
+            double tol;
+        };
+        const std::array<Case, 2> cases{{
+            {weights::Dense{d_wi8.get(), d_sci8.get(), nullptr, nullptr, sh.out, sh.in, 0,
+                            weights::DenseFormat::int8},
+             &gpu.facts, &gpu.paths, 1.5e-2},
+            {weights::Dense{d_wfp8.get(), d_scfp8.get(), nullptr, nullptr, sh.out, sh.in, 0,
+                            weights::DenseFormat::fp8},
+             &no_fp8_facts, &no_fp8_paths, 3.0e-2},
+        }};
+
+        for (const Case& cs : cases) {
+            const nn::Linear lin{cs.w, nullptr, cs.facts, cs.paths, 4096, std::size_t{4} << 20};
+            const nn::Linear lin_b{cs.w, d_bias.get(), cs.facts, cs.paths, 4096, std::size_t{4} << 20};
+            for (int m : {9, 16, 20, 24, 32}) {
+                const auto x = rand_bf16(rng, std::size_t(m) * sh.in, 0.35);
+                const auto base = rand_bf16(rng, std::size_t(m) * sh.out, 0.25);
+                DeviceArray<__nv_bfloat16> d_x(x), d_y(std::size_t(m) * sh.out), d_acc(base);
+
+                perf::state().reset_request();
+                nn::Ctx mc = nn::Ctx::measure();
+                lin.forward(mc, {nullptr, m, sh.in}, {nullptr, m, sh.out});
+                SEPPIA_TEST_CHECK(mc.total_bytes() == 0);
+                SEPPIA_TEST_CHECK(perf::state().format_warnings().empty());
+
+                cuda::Arena scratch(256);
+                nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get());
+                lin.forward(c, {d_x.get(), m, sh.in}, {d_y.get(), m, sh.out});
+                gpu.sync();
+                SEPPIA_TEST_CHECK(perf::state().format_warnings().find("dense_dequant_fallback") ==
+                                  std::string::npos);
+
+                const auto ref = cpu_gemm_ref(x, w_bf, m, sh.out, sh.in);
+                SEPPIA_TEST_CHECK(rel_l2(d_y.download(), ref) < cs.tol);
+
+                nn::Ctx cb = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get());
+                lin_b.forward(cb, {d_x.get(), m, sh.in}, {d_y.get(), m, sh.out});
+                gpu.sync();
+                auto ref_b = ref;
+                for (int r = 0; r < m; ++r) {
+                    for (int col = 0; col < sh.out; ++col) {
+                        ref_b[std::size_t(r) * sh.out + col] +=
+                            __bfloat162float(bias[static_cast<std::size_t>(col)]);
+                    }
+                }
+                SEPPIA_TEST_CHECK(rel_l2(d_y.download(), ref_b) < cs.tol);
+
+                nn::Ctx mca = nn::Ctx::measure();
+                lin.add_to(mca, {nullptr, m, sh.in}, {nullptr, m, sh.out});
+                cuda::Arena scratch_a(std::max<std::size_t>(mca.total_bytes(), 256));
+                nn::Ctx ca = nn::Ctx::over(scratch_a.at(0), scratch_a.capacity_bytes(), gpu.stream.get());
+                lin.add_to(ca, {d_x.get(), m, sh.in}, {d_acc.get(), m, sh.out});
+                gpu.sync();
+                auto ref_acc = ref;
+                for (std::size_t i = 0; i < ref_acc.size(); ++i) {
+                    ref_acc[i] += __bfloat162float(base[i]);
+                }
+                SEPPIA_TEST_CHECK(rel_l2(d_acc.download(), ref_acc) < cs.tol);
+            }
         }
     }
 }
@@ -1103,6 +1196,7 @@ int main() {
         test_large_int8_linear(rng, gpu);
         test_linear_and_mlp_mx_paths(rng, gpu);
         test_lm_head_wide_no_dequant_fallback(rng, gpu);
+        test_native_wide_linear(rng, gpu);
         test_moe_nvfp4_fp16tc_outlier_and_batch_r32(rng, gpu);
         test_mlp(rng, gpu);
         test_embedding(rng, gpu);

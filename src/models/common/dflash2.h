@@ -33,7 +33,7 @@ namespace seppia::dflash2 {
 inline constexpr int k_max_block_size = 16;
 inline constexpr int k_max_batch_draft_slots = 16;
 inline constexpr int k_max_batch_draft_rows = 64;
-inline constexpr int k_max_batch_draft_graphs = 32;
+inline constexpr int k_max_batch_draft_graphs = 64;
 inline constexpr int k_max_batch_layers = 16;
 inline constexpr float k_draft_temp_scale = 0.80f;
 inline constexpr int k_max_top_k = 32;
@@ -45,7 +45,7 @@ inline constexpr int k_q6k_topk_max_blocks = 512;
 inline constexpr std::size_t k_q4_tile_bytes = 288;
 inline constexpr int k_q4_topk_max_blocks = 256;
 inline constexpr int k_q4_max_top_k = 16;
-inline constexpr int k_shortlist_tier0 = 32768;
+inline constexpr int k_shortlist_tier0 = 65536;
 inline constexpr int k_shortlist_hot_slots = 512;
 inline constexpr int k_max_shortlist_tiers = 4;
 inline constexpr std::size_t k_compact_q4_vram_headroom_bytes = std::size_t{256} << 20;

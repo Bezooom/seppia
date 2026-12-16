@@ -1,3 +1,4 @@
+#include "kernels/common/mma.cuh"
 #include "kernels/common/topk.cuh"
 #include "kernels/dense/reduce.cuh"
 
@@ -382,113 +383,131 @@ router_softmax_256_fused_kernel(const __nv_bfloat16* __restrict__ x,
     }
 }
 
-template <l2::Evict Evict>
+template <int MBlocks, int RowsPerCta, l2::Evict Evict>
 __global__ void __launch_bounds__(256, 2)
 router_softmax_256_wide_kernel(const __nv_bfloat16* __restrict__ x,
                                const __nv_bfloat16* __restrict__ w,
                                const __nv_bfloat16* __restrict__ extra_w,
                                __nv_bfloat16* __restrict__ extra_out,
-                               float* __restrict__ ws_logits, uint32_t* __restrict__ cnt_rt,
-                               int32_t* __restrict__ idx, float* __restrict__ wts, int active_m,
+                               float* __restrict__ ws_logits, int active_m,
                                uint32_t zero_opaque) {
+    static_assert(MBlocks == 1 || MBlocks == 2);
+    static_assert(RowsPerCta == 2 || RowsPerCta == 4);
     constexpr int k_hidden_u4 = 256;
-    constexpr int k_grid = 256;
-    __shared__ float red[8 * 32];
-    __shared__ uint32_t s_last;
+    constexpr int k_grid = 256 / RowsPerCta;
+    constexpr int k_warps = 8;
+    constexpr int k_steps = k_hidden_u4 / (k_warps * 4);
+    // Stride 33 eliminates SMEM bank conflicts across warp reduction reads.
+    __shared__ float sm[k_warps][RowsPerCta][33];
 
     const int rank = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
     const uint64_t wpol = l2::policy<Evict>();
     const auto* xu4 = reinterpret_cast<const uint4*>(x);
-    const auto* wu4 = reinterpret_cast<const uint4*>(w);
+    const bool is_extra = (rank == k_grid);
+    const auto* wu4 = reinterpret_cast<const uint4*>(is_extra ? extra_w : w);
+    const int e0 = rank * RowsPerCta;
+    const bool load_w_lane = is_extra ? (g == 0) : (g < RowsPerCta);
+    const std::size_t w_row = is_extra ? std::size_t{0} : static_cast<std::size_t>(e0 + g);
+    const uint4* w_base = wu4 + w_row * k_hidden_u4 + warp * 4 + t;
 
-    if (rank == k_grid) {
-        const uint4 wve =
-            l2::ld_stream_256b<Evict>(reinterpret_cast<const uint4*>(extra_w) + tid, wpol);
-        pdl_wait_fenced(zero_opaque);
-        float wf[8];
-        unpack_bf16x8(wve, wf);
-        for (int m0 = 0; m0 < active_m; m0 += 8) {
-            const int loc_m = min(8, active_m - m0);
-            float acc_e[8];
+    float acc[MBlocks][4];
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                float a = 0.0f;
-                if (i < loc_m) {
-                    float xf[8];
-                    unpack_bf16x8(
-                        pdl_ldg_dep_u4(xu4 + static_cast<std::size_t>(m0 + i) * k_hidden_u4 + tid),
-                        xf);
+    for (int mb = 0; mb < MBlocks; ++mb) {
+        acc[mb][0] = 0.0f;
+        acc[mb][1] = 0.0f;
+        acc[mb][2] = 0.0f;
+        acc[mb][3] = 0.0f;
+    }
+
+    uint4 wv = load_w_lane ? l2::ld_stream_256b<Evict>(w_base, wpol) : make_uint4(0u, 0u, 0u, 0u);
+    pdl_wait_fenced(zero_opaque);
+
 #pragma unroll
-                    for (int j = 0; j < 8; ++j) a = fmaf(wf[j], xf[j], a);
-                }
-                acc_e[i] = a;
-            }
-            reduce_to_smem<8>(acc_e, red, warp, lane);
-            if (warp == 0 && lane < loc_m) {
-                float s = 0.0f;
-#pragma unroll
-                for (int widx = 0; widx < 8; ++widx) s += red[widx * 32 + lane];
-                extra_out[m0 + lane] = __float2bfloat16_rn(s);
-            }
-            if (m0 + 8 < active_m) __syncthreads();
+    for (int s = 0; s < k_steps; ++s) {
+        const std::size_t col_u4 = static_cast<std::size_t>(s * 32 + warp * 4 + t);
+        uint4 wv_next = make_uint4(0u, 0u, 0u, 0u);
+        if (s + 1 < k_steps && load_w_lane) {
+            wv_next = l2::ld_stream_256b<Evict>(w_base + static_cast<std::size_t>(s + 1) * 32u,
+                                                wpol);
         }
+#pragma unroll
+        for (int mb = 0; mb < MBlocks; ++mb) {
+            const int ma = mb * 16 + g;
+            const int mb_row = ma + 8;
+            const uint4 xa = (ma < active_m)
+                                 ? pdl_ldg_dep_u4(xu4 + static_cast<std::size_t>(ma) * k_hidden_u4 +
+                                                  col_u4)
+                                 : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 xb = (mb_row < active_m)
+                                 ? pdl_ldg_dep_u4(xu4 + static_cast<std::size_t>(mb_row) *
+                                                            k_hidden_u4 +
+                                                  col_u4)
+                                 : make_uint4(0u, 0u, 0u, 0u);
+            const uint32_t af0[4] = {xa.x, xb.x, xa.y, xb.y};
+            const uint32_t af1[4] = {xa.z, xb.z, xa.w, xb.w};
+            mma_m16n8k16_bf16(acc[mb], af0, wv.x, wv.y);
+            mma_m16n8k16_bf16(acc[mb], af1, wv.z, wv.w);
+        }
+        wv = wv_next;
+    }
+
+    if (is_extra) {
+        if (t == 0) {
+#pragma unroll
+            for (int mb = 0; mb < MBlocks; ++mb) {
+                sm[warp][0][mb * 16 + g] = acc[mb][0];
+                sm[warp][0][mb * 16 + g + 8] = acc[mb][2];
+            }
+        }
+        __syncthreads();
+        if (tid < active_m) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int widx = 0; widx < k_warps; ++widx) sum += sm[widx][0][tid];
+            extra_out[tid] = __float2bfloat16_rn(sum);
+        }
+        pdl_launch_dependents();
         return;
     }
 
-    const uint4 wv =
-        l2::ld_stream_256b<Evict>(wu4 + static_cast<std::size_t>(rank) * k_hidden_u4 + tid, wpol);
-    pdl_wait_fenced(zero_opaque);
-    float wf[8];
-    unpack_bf16x8(wv, wf);
-
-    for (int m0 = 0; m0 < active_m; m0 += 8) {
-        const int loc_m = min(8, active_m - m0);
-        float acc[8];
+    constexpr int k_valid_t = RowsPerCta / 2;
+    if (t < k_valid_t) {
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            float a = 0.0f;
-            if (i < loc_m) {
-                float xf[8];
-                unpack_bf16x8(
-                    pdl_ldg_dep_u4(xu4 + static_cast<std::size_t>(m0 + i) * k_hidden_u4 + tid), xf);
-#pragma unroll
-                for (int j = 0; j < 8; ++j) a = fmaf(wf[j], xf[j], a);
-            }
-            acc[i] = a;
-        }
-        reduce_to_smem<8>(acc, red, warp, lane);
-        if (warp == 0 && lane < loc_m) {
-            float s = 0.0f;
-#pragma unroll
-            for (int widx = 0; widx < 8; ++widx) s += red[widx * 32 + lane];
-            __stcg(ws_logits + static_cast<std::size_t>(m0 + lane) * 256 + rank, s);
-        }
-        if (m0 + 8 < active_m) __syncthreads();
-    }
-
-    if (warp == 0) {
-        __syncwarp();
-        if (lane == 0) {
-            uint32_t ticket;
-            asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
-                         : "=r"(ticket)
-                         : "l"(cnt_rt)
-                         : "memory");
-            s_last = ((ticket & (k_grid - 1u)) == (k_grid - 1u)) ? 1u : 0u;
+        for (int mb = 0; mb < MBlocks; ++mb) {
+            sm[warp][2 * t][mb * 16 + g] = acc[mb][0];
+            sm[warp][2 * t + 1][mb * 16 + g] = acc[mb][1];
+            sm[warp][2 * t][mb * 16 + g + 8] = acc[mb][2];
+            sm[warp][2 * t + 1][mb * 16 + g + 8] = acc[mb][3];
         }
     }
     __syncthreads();
-    if (s_last == 0u) return;
 
-    pdl_launch_dependents();
-    for (int tok = warp; tok < active_m; tok += 8) {
-        warp_softmax_top8_256_cg(ws_logits + static_cast<std::size_t>(tok) * 256,
-                                 idx + static_cast<std::size_t>(tok) * 8,
-                                 wts + static_cast<std::size_t>(tok) * 8);
+    if (tid < active_m * RowsPerCta) {
+        const int tok = tid / RowsPerCta;
+        const int r = tid - tok * RowsPerCta;
+        float sum = 0.0f;
+#pragma unroll
+        for (int widx = 0; widx < k_warps; ++widx) sum += sm[widx][r][tok];
+        ws_logits[static_cast<std::size_t>(tok) * 256 + e0 + r] = sum;
     }
+    pdl_launch_dependents();
+}
+
+__global__ void __launch_bounds__(32)
+router_softmax_256_wide_top8_kernel(const float* __restrict__ ws_logits,
+                                    int32_t* __restrict__ idx, float* __restrict__ wts,
+                                    uint32_t zero_opaque) {
+    const int tok = static_cast<int>(blockIdx.x);
+    pdl_wait_fenced(zero_opaque);
+    pdl_launch_dependents();
+    warp_softmax_top8_256_cg(ws_logits + static_cast<std::size_t>(tok) * 256,
+                             idx + static_cast<std::size_t>(tok) * 8,
+                             wts + static_cast<std::size_t>(tok) * 8);
 }
 
 template <l2::Evict Evict>
@@ -743,17 +762,33 @@ void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths
             auto* ex_w = static_cast<const __nv_bfloat16*>(args.extra_row_w_bf16);
             auto* ex_o = static_cast<__nv_bfloat16*>(args.extra_row_out_bf16);
             if (args.m > k_max_decode_m) {
-                if (args.workspace.counter_bytes < 3u * sizeof(uint32_t)) {
-                    router_strip_8(args, facts, paths, stream);
-                    return;
-                }
                 const unsigned extra = ex_w != nullptr ? 1u : 0u;
+                const bool use_r2 = (facts.sms >= 128);
                 l2::dispatch_evict(use_l2, [&](auto ev_c) {
-                    launch_dense(router_softmax_256_wide_kernel<decltype(ev_c)::value>,
-                                 dim3(256u + extra), 256, 0, 1, false, use_pdl, stream, xp, wp,
-                                 ex_w, ex_o, ws_logits, args.workspace.counters + 2, args.idx,
-                                 args.wts, args.m, 0u);
+                    constexpr l2::Evict k_ev = std::decay_t<decltype(ev_c)>::value;
+                    if (use_r2) {
+                        if (args.m <= 16) {
+                            launch_dense(router_softmax_256_wide_kernel<1, 2, k_ev>,
+                                         dim3(128u + extra), 256, 0, 1, false, use_pdl, stream, xp,
+                                         wp, ex_w, ex_o, ws_logits, args.m, 0u);
+                        } else {
+                            launch_dense(router_softmax_256_wide_kernel<2, 2, k_ev>,
+                                         dim3(128u + extra), 256, 0, 1, false, use_pdl, stream, xp,
+                                         wp, ex_w, ex_o, ws_logits, args.m, 0u);
+                        }
+                    } else if (args.m <= 16) {
+                        launch_dense(router_softmax_256_wide_kernel<1, 4, k_ev>, dim3(64u + extra),
+                                     256, 0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o,
+                                     ws_logits, args.m, 0u);
+                    } else {
+                        launch_dense(router_softmax_256_wide_kernel<2, 4, k_ev>, dim3(64u + extra),
+                                     256, 0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o,
+                                     ws_logits, args.m, 0u);
+                    }
                 });
+                launch_dense(router_softmax_256_wide_top8_kernel,
+                             dim3(static_cast<unsigned>(args.m)), 32, 0, 1, false, use_pdl, stream,
+                             ws_logits, args.idx, args.wts, 0u);
                 return;
             }
             dispatch_m(args.m, "dense::router: m must be in 1..8", [&](auto mc) {
