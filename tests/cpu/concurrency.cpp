@@ -423,6 +423,8 @@ void test_serve_http_sse_concurrent_stress() {
     std::mutex ids_mu;
     std::vector<std::string> completion_ids;
 
+    (void)make_client(port).Get("/health");
+
     std::vector<std::thread> clients;
     clients.reserve(k_clients);
     for (int t = 0; t < k_clients; ++t) {

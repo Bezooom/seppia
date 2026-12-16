@@ -158,8 +158,6 @@ SocketHandle listen_tcp(std::string_view host, int port, int backlog, int& bound
         }
         const int yes = 1;
 #ifdef _WIN32
-        (void)::setsockopt(to_native(fd), SOL_SOCKET, SO_REUSEADDR,
-                           reinterpret_cast<const char*>(&yes), sizeof(yes));
         (void)::setsockopt(to_native(fd), SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
                            reinterpret_cast<const char*>(&yes), sizeof(yes));
 #else
