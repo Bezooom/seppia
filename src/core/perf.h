@@ -185,10 +185,13 @@ struct State {
     Gate moe_mma;
     mutable std::mutex notes_mu;
     std::unordered_map<std::string, std::pair<std::size_t, std::string>> notes;
+    std::unordered_map<std::string, std::pair<std::size_t, std::string>> engine_notes;
 
     void reset();
     void reset_request();
     void note(const char* tag, const char* reason);
+    void note_engine(const char* tag, const char* reason);
+    std::size_t engine_note_count(std::string_view tag) const;
     std::string format_summary(const Summary& summary) const;
     std::string format_warnings() const;
     void emit(const Summary& summary) const;

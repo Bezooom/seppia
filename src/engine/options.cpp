@@ -350,6 +350,23 @@ Options options_from_env(Options base) {
     if (!env::str("SEPPIA_PRUNED_UNEMBED").empty()) {
         base.use_pruned_unembed = parse_env_bool("SEPPIA_PRUNED_UNEMBED");
     }
+    if (const std::string v = env::str("SEPPIA_MAX_BATCH"); !v.empty()) {
+        if (parse::ascii_lower(parse::trim_ascii(v)) == "auto") {
+            base.max_batch_slots = 0;
+        } else {
+            base.max_batch_slots = parse::number<int>("SEPPIA_MAX_BATCH", v, v);
+        }
+    }
+    if (const std::string v = env::str("SEPPIA_CACHE_ISOLATION"); !v.empty()) {
+        const auto parsed = tier::parse_cache_isolation(parse::ascii_lower(parse::trim_ascii(v)));
+        if (!parsed.has_value()) {
+            throw std::invalid_argument("SEPPIA_CACHE_ISOLATION must be global, tenant, or off");
+        }
+        base.cache_isolation = *parsed;
+    }
+    if (const std::string v = env::str("SEPPIA_ITL_TARGET_MS"); !v.empty()) {
+        base.itl_target_ms = parse::number<int>("SEPPIA_ITL_TARGET_MS", v, v);
+    }
     apply_env_named("SEPPIA_L2_HINTS", base.overrides.paths.l2_hints, k_l2_hint_names);
     apply_env_named("SEPPIA_PDL", base.overrides.paths.pdl, k_pdl_names);
     apply_env_named("SEPPIA_MOE_MMA", base.overrides.paths.moe_mma, k_moe_mma_names);
@@ -359,6 +376,17 @@ Options options_from_env(Options base) {
 void validate_options(const Options& options) {
     if (options.device_index < 0) {
         throw std::invalid_argument("device_index must be non-negative");
+    }
+    if (options.max_batch_slots < 0 || options.max_batch_slots > 64) {
+        throw std::invalid_argument("max_batch_slots must be in [0, 64] (0 = auto)");
+    }
+    if (options.itl_target_ms < 0) {
+        throw std::invalid_argument("itl_target_ms must be non-negative");
+    }
+    if (options.cache_isolation != tier::CacheIsolation::global &&
+        options.cache_isolation != tier::CacheIsolation::tenant &&
+        options.cache_isolation != tier::CacheIsolation::off) {
+        throw std::invalid_argument("cache_isolation must be global, tenant, or off");
     }
     if (options.overrides.ctx.has_value() && options.overrides.ctx->tokens <= 0) {
         throw std::invalid_argument("ctx tokens must be positive");

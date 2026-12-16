@@ -18,6 +18,26 @@ namespace detail {
 
 static_assert(k_carveout_default == static_cast<int>(cudaSharedmemCarveoutDefault));
 
+struct StreamCaptureModeGuard {
+    cudaStreamCaptureMode prev = cudaStreamCaptureModeGlobal;
+    bool active = false;
+
+    explicit StreamCaptureModeGuard(cudaStreamCaptureMode mode) noexcept {
+        prev = mode;
+        active = (cudaThreadExchangeStreamCaptureMode(&prev) == cudaSuccess);
+    }
+
+    ~StreamCaptureModeGuard() noexcept {
+        if (active) {
+            cudaStreamCaptureMode cur = prev;
+            (void)cudaThreadExchangeStreamCaptureMode(&cur);
+        }
+    }
+
+    StreamCaptureModeGuard(const StreamCaptureModeGuard&) = delete;
+    StreamCaptureModeGuard& operator=(const StreamCaptureModeGuard&) = delete;
+};
+
 inline void apply_cuda_kernel_attr(int, const void* kernel, KernelAttrKind kind, int value) {
     cudaFuncAttribute attr = cudaFuncAttributeMaxDynamicSharedMemorySize;
     switch (kind) {
@@ -31,6 +51,7 @@ inline void apply_cuda_kernel_attr(int, const void* kernel, KernelAttrKind kind,
             attr = cudaFuncAttributeNonPortableClusterSizeAllowed;
             break;
     }
+    StreamCaptureModeGuard guard(cudaStreamCaptureModeRelaxed);
     CUDA_CHECK(cudaFuncSetAttribute(kernel, attr, value));
 }
 

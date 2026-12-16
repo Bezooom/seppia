@@ -181,6 +181,7 @@ int serve(int argc, char** argv) {
         if (f.zdr) {
             base_options.tier.disk_dir.reset();
             base_options.tier.disk_budget_bytes.reset();
+            base_options.cache_isolation = tier::CacheIsolation::off;
         }
 
         const bool multi_model_cli = !f.models.empty() || !f.models_config.empty();

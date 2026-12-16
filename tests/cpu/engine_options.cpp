@@ -1181,6 +1181,21 @@ void test_serve_cli_flags_and_listen_parse() {
     SEPPIA_TEST_CHECK(sf.zdr);
 }
 
+void test_r3_batching_cli_flags() {
+    const Options o1 = parse_engine_args({"seppia", "model", "--max-batch", "16",
+                                          "--cache-isolation", "tenant", "--itl-target-ms", "45",
+                                          "--no-multi-slot-spec"});
+    SEPPIA_TEST_EQ(o1.max_batch_slots, 16);
+    SEPPIA_TEST_CHECK(o1.cache_isolation == tier::CacheIsolation::tenant);
+    SEPPIA_TEST_EQ(o1.itl_target_ms, 45);
+    SEPPIA_TEST_CHECK(!o1.use_multi_slot_spec);
+
+    SEPPIA_TEST_THROWS((void)parse_engine_args({"seppia", "model", "--cache-isolation", "invalid"}),
+                       std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)parse_engine_args({"seppia", "model", "--max-batch", "0"}),
+                       std::invalid_argument);
+}
+
 }  // namespace
 
 int main() {
@@ -1199,5 +1214,6 @@ int main() {
         test_control_vector_cli_and_env();
         test_ple_io_and_cache_cli_and_env();
         test_serve_cli_flags_and_listen_parse();
+        test_r3_batching_cli_flags();
     });
 }

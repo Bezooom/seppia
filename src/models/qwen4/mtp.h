@@ -137,6 +137,20 @@ class MtpDrafter final : public draft::Drafter {
                                         bool stochastic, Stream stream);
     void set_sampling(int32_t top_k, float top_p) noexcept override;
 
+    draft::SlotCaps slot_caps() const noexcept override;
+    void init_slots(int neural_slots, int suffix_slots, Stream stream) override;
+    void reset_slot(int32_t slot_id, Stream stream) override;
+    void observe_slot(int32_t slot_id, int start_token_pos, std::span<const int32_t> tokens,
+                      const uint16_t* taps_bf16_dev, Stream stream) override;
+    void observe_slots(std::span<const draft::ObserveSlot> slots,
+                       std::span<const int32_t> accepted_token_ids,
+                       const uint16_t* taps_bf16_dev, int tap_row_stride_elems,
+                       Stream stream) override;
+    void propose_slots(draft::Source source, std::span<const draft::ProposeSlot> slots,
+                       std::span<int32_t> out_tokens, std::span<float> out_confs,
+                       std::span<int32_t> out_counts, int slot_stride_tokens,
+                       Stream stream) override;
+
   private:
     int hc_dim() const noexcept;
     int32_t image_token_id() const noexcept;
@@ -232,6 +246,21 @@ class MtpDrafter final : public draft::Drafter {
     int32_t last_d1_tok_ = 0;
     bool has_checkpoint_ = false;
     std::vector<int32_t> ckpt_ctx_meta_;
+
+    struct SlotState {
+        void* kv_k = nullptr;
+        void* kv_v = nullptr;
+        __nv_bfloat16* pending_hc = nullptr;
+        MtpWindow window{};
+        int pending_hc_pos = -1;
+    };
+    void bind_slot_bank(int32_t slot_id) noexcept;
+    int slot_count_ = 1;
+    bool slots_initialized_ = false;
+    int active_slot_ = 0;
+    int slot_max_ctx_ = 0;
+    cuda::Arena extra_slots_arena_;
+    std::vector<SlotState> slot_states_;
 };
 
 class HybridMtpDrafter final : public models::SuffixHybridMixin<MtpDrafter> {

@@ -29,7 +29,7 @@ HOT_DIRS = (
     "src/tier/",
     "src/edit/",
     "src/engine/live.cpp",
-    "src/engine/session.",
+    "src/engine/loop.",
     "src/engine/validate.",
 )
 PIN_DIRS = (
@@ -39,7 +39,7 @@ PIN_DIRS = (
     "src/tier/",
     "src/edit/",
     "src/engine/live.cpp",
-    "src/engine/session.",
+    "src/engine/loop.",
     "src/engine/validate.",
 )
 KERNEL_NN_DIRS = ("src/kernels/", "src/nn/")

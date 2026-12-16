@@ -311,6 +311,219 @@ qsa_select_single_kernel(const float* __restrict__ scores, int compress_ratio, i
                           top_items, cand_eq, warp_buf, meta, tid, warp, lane);
 }
 
+__device__ __forceinline__ int qsa_find_slot_for_row(const SlotInput* __restrict__ slots,
+                                                     int bucket_slots, int row_idx) {
+    for (int b = 0; b < bucket_slots; ++b) {
+        const SlotInput s = slots[b];
+        if (s.slot_id >= 0 && row_idx >= s.offset_rows &&
+            row_idx <= s.offset_rows + s.draft_tokens) {
+            return b;
+        }
+    }
+    return -1;
+}
+
+__global__ void __launch_bounds__(256, 2)
+qsa_score_slots_paged_kernel(const uint16_t* __restrict__ q_idx,
+                             const uint8_t* __restrict__ k_pool_fp8,
+                             const int32_t* __restrict__ block_tables, int max_pages_per_slot,
+                             const SlotInput* __restrict__ slots_dev, int bucket_slots,
+                             int q_heads, int compress_ratio, int max_blocks,
+                             bool read_only_verify, float* __restrict__ scores,
+                             uint32_t zero_opaque) {
+    __shared__ float s_q[k_max_qsa_heads][k_qsa_head_dim];
+    __shared__ int s_meta[4];
+
+    const int row_idx = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    pdl_wait_fenced(zero_opaque);
+    if (tid == 0) {
+        const int b = qsa_find_slot_for_row(slots_dev, bucket_slots, row_idx);
+        if (b >= 0) {
+            const SlotInput s = slots_dev[b];
+            s_meta[0] = s.slot_id;
+            s_meta[1] = s.seq_tokens;
+            s_meta[2] = row_idx - s.offset_rows;
+        } else {
+            s_meta[0] = -1;
+            s_meta[1] = 0;
+            s_meta[2] = 0;
+        }
+    }
+    __syncthreads();
+
+    const int slot_id = s_meta[0];
+    if (slot_id < 0) {
+        pdl_launch_dependents();
+        return;
+    }
+
+    const int n_vis = (read_only_verify ? s_meta[1] : (s_meta[1] + s_meta[2] + 1)) / compress_ratio;
+    const int n_blocks = n_vis < max_blocks ? n_vis : max_blocks;
+    const int blocks_per_cta = 8 * 4;
+    const int b_first = static_cast<int>(blockIdx.x) * blocks_per_cta;
+    if (b_first >= n_blocks) {
+        pdl_launch_dependents();
+        return;
+    }
+
+    const auto* const q_row = q_idx + static_cast<int64_t>(row_idx) * q_heads * k_qsa_head_dim;
+    for (int idx = tid; idx < q_heads * 32; idx += 256) {
+        const int h = idx >> 5;
+        const int l = idx & 31;
+        float qv[4];
+        load_bf16x4(q_row + static_cast<int64_t>(h) * k_qsa_head_dim + 4 * l, qv);
+        *reinterpret_cast<float4*>(&s_q[h][4 * l]) = make_float4(qv[0], qv[1], qv[2], qv[3]);
+    }
+    __syncthreads();
+
+    const int32_t* const bt =
+        block_tables + static_cast<int64_t>(slot_id) * max_pages_per_slot;
+    float* const score_row = scores + static_cast<int64_t>(row_idx) * max_blocks;
+    const int blocks_per_page = k_kv_page_tokens / compress_ratio;
+    const int grid_stride = static_cast<int>(gridDim.x) * blocks_per_cta;
+
+    for (int b_base = b_first; b_base < n_blocks; b_base += grid_stride) {
+#pragma unroll
+        for (int step = 0; step < 4; ++step) {
+            const int b = b_base + step * 8 + warp;
+            if (b >= n_blocks) break;
+            const int lp = b / blocks_per_page;
+            const int phys_page = (lp >= 0 && lp < max_pages_per_slot) ? bt[lp] : 0;
+            const int64_t phys_b =
+                static_cast<int64_t>(phys_page) * blocks_per_page + (b % blocks_per_page);
+            const uint32_t pk = __ldg(
+                reinterpret_cast<const uint32_t*>(k_pool_fp8 + phys_b * k_qsa_head_dim + 4 * lane));
+            float k4[4];
+            fp8x::unpack_e4m3x4(pk, k4);
+            float total = 0.0f;
+            for (int h = 0; h < q_heads; ++h) {
+                const float4 qv = *reinterpret_cast<const float4*>(&s_q[h][4 * lane]);
+                const float d = warp_reduce_sum(
+                    fmaf(qv.x, k4[0], fmaf(qv.y, k4[1], fmaf(qv.z, k4[2], qv.w * k4[3]))));
+                total += fmaxf(d, 0.0f);
+            }
+            if (lane == 0) score_row[b] = fmaxf(total * k_rsqrt_d, 0.0f) + 0.0f;
+        }
+    }
+    pdl_launch_dependents();
+}
+
+__global__ void __launch_bounds__(256, 2)
+qsa_score_paged_prefill_kernel(const uint16_t* __restrict__ q_idx,
+                               const uint8_t* __restrict__ k_pool_fp8,
+                               const int32_t* __restrict__ block_table, int max_pages,
+                               int q_heads, int compress_ratio, int64_t pos0_val,
+                               const int64_t* __restrict__ pos_dev, int max_blocks,
+                               bool tree_mode, float* __restrict__ scores) {
+    __shared__ float s_q[k_max_qsa_heads][k_qsa_head_dim];
+
+    const int mi = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
+    const int64_t n_vis = (tree_mode ? p0 : (p0 + mi + 1)) / compress_ratio;
+    const int n_blocks = n_vis < max_blocks ? static_cast<int>(n_vis) : max_blocks;
+    const int blocks_per_cta = 8 * 4;
+    const int b_first = static_cast<int>(blockIdx.x) * blocks_per_cta;
+    if (b_first >= n_blocks) return;
+
+    const auto* const q_row = q_idx + static_cast<int64_t>(mi) * q_heads * k_qsa_head_dim;
+    for (int idx = tid; idx < q_heads * 32; idx += 256) {
+        const int h = idx >> 5;
+        const int l = idx & 31;
+        float qv[4];
+        load_bf16x4(q_row + static_cast<int64_t>(h) * k_qsa_head_dim + 4 * l, qv);
+        *reinterpret_cast<float4*>(&s_q[h][4 * l]) = make_float4(qv[0], qv[1], qv[2], qv[3]);
+    }
+    __syncthreads();
+
+    float* const score_row = scores + static_cast<int64_t>(mi) * max_blocks;
+    const int blocks_per_page = k_kv_page_tokens / compress_ratio;
+    const int grid_stride = static_cast<int>(gridDim.x) * blocks_per_cta;
+
+    for (int b_base = b_first; b_base < n_blocks; b_base += grid_stride) {
+#pragma unroll
+        for (int step = 0; step < 4; ++step) {
+            const int b = b_base + step * 8 + warp;
+            if (b >= n_blocks) break;
+            const int lp = b / blocks_per_page;
+            const int phys_page = (lp >= 0 && lp < max_pages) ? block_table[lp] : 0;
+            const int64_t phys_b =
+                static_cast<int64_t>(phys_page) * blocks_per_page + (b % blocks_per_page);
+            const uint32_t pk = __ldg(
+                reinterpret_cast<const uint32_t*>(k_pool_fp8 + phys_b * k_qsa_head_dim + 4 * lane));
+            float k4[4];
+            fp8x::unpack_e4m3x4(pk, k4);
+            float total = 0.0f;
+            for (int h = 0; h < q_heads; ++h) {
+                const float4 qv = *reinterpret_cast<const float4*>(&s_q[h][4 * lane]);
+                const float d = warp_reduce_sum(
+                    fmaf(qv.x, k4[0], fmaf(qv.y, k4[1], fmaf(qv.z, k4[2], qv.w * k4[3]))));
+                total += fmaxf(d, 0.0f);
+            }
+            if (lane == 0) score_row[b] = fmaxf(total * k_rsqrt_d, 0.0f) + 0.0f;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(k_fused_topk_nt, 2)
+qsa_select_slots_kernel(const float* __restrict__ scores, const SlotInput* __restrict__ slots_dev,
+                        int bucket_slots, int compress_ratio, int top_blocks, int max_blocks,
+                        bool read_only_verify, int32_t* __restrict__ selected_blocks,
+                        int32_t* __restrict__ selected_counts, bool sort_output,
+                        uint32_t zero_opaque) {
+    __shared__ uint32_t hist[k_topk_hist_bins];
+    __shared__ uint64_t top_items[k_qsa_max_top_blocks];
+    __shared__ uint64_t cand_eq[k_topk_smem_eq_cap];
+    __shared__ uint32_t warp_buf[k_fused_topk_nw];
+    __shared__ uint32_t meta[8];
+    __shared__ int s_meta[4];
+
+    const int row_idx = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    pdl_wait_fenced(zero_opaque);
+    if (tid == 0) {
+        const int b = qsa_find_slot_for_row(slots_dev, bucket_slots, row_idx);
+        if (b >= 0) {
+            const SlotInput s = slots_dev[b];
+            s_meta[0] = s.slot_id;
+            s_meta[1] = s.seq_tokens;
+            s_meta[2] = row_idx - s.offset_rows;
+        } else {
+            s_meta[0] = -1;
+            s_meta[1] = 0;
+            s_meta[2] = 0;
+        }
+    }
+    __syncthreads();
+
+    if (s_meta[0] < 0) {
+        if (tid == 0 && selected_counts != nullptr) selected_counts[row_idx] = 0;
+        pdl_launch_dependents();
+        return;
+    }
+
+    const int n_vis = (read_only_verify ? s_meta[1] : (s_meta[1] + s_meta[2] + 1)) / compress_ratio;
+    const int n_blocks = n_vis < max_blocks ? n_vis : max_blocks;
+    const int k = n_blocks < top_blocks ? n_blocks : top_blocks;
+
+    if (tid == 0 && selected_counts != nullptr) selected_counts[row_idx] = k;
+    select_single_cta_512(scores + static_cast<int64_t>(row_idx) * max_blocks, n_blocks, k,
+                          top_blocks, sort_output,
+                          selected_blocks + static_cast<int64_t>(row_idx) * top_blocks, hist,
+                          top_items, cand_eq, warp_buf, meta, tid, warp, lane);
+    pdl_launch_dependents();
+}
+
 }  // namespace
 
 std::size_t qsa_index_select_scratch_bytes(int max_m, int max_blocks) noexcept {
@@ -356,6 +569,7 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
                             static_cast<int>((args.pos0 + args.m) / args.compress_ratio));
 
     const bool has_fused_aux =
+        args.block_table == nullptr &&
         (args.m <= k_topk_multi_max_m && grid_blocks > k_fused_part_min_blocks &&
          args.scratch_bytes >= need);
     const std::size_t aux_off = (score_bytes + 127u) & ~std::size_t{127};
@@ -364,7 +578,19 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
 
     const int sms = cached_device_sms();
     if (grid_blocks > 0) {
-        launch_qsa_score_blocks(args, max_blocks, grid_blocks, sms, scores, fused_aux_base, s);
+        if (args.block_table != nullptr) {
+            SEPPIA_CHECK(args.max_pages > 0 && (k_kv_page_tokens % args.compress_ratio) == 0,
+                         "qsa_index_select: invalid paged block_table config");
+            const int x_ctas = std::clamp(math::ceil_div(grid_blocks, 32), 1, 128);
+            const dim3 sgrid(static_cast<unsigned>(x_ctas), static_cast<unsigned>(args.m));
+            qsa_score_paged_prefill_kernel<<<sgrid, 256, 0, s>>>(
+                static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8, args.block_table,
+                args.max_pages, args.q_heads, args.compress_ratio, args.pos0, args.pos_dev,
+                max_blocks, args.tree_mode, scores);
+            CUDA_CHECK(cudaGetLastError());
+        } else {
+            launch_qsa_score_blocks(args, max_blocks, grid_blocks, sms, scores, fused_aux_base, s);
+        }
     }
 
     if (has_fused_aux) {
@@ -389,6 +615,48 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
         scores, args.compress_ratio, top_blocks, args.pos0, args.pos_dev, max_blocks,
         args.selected_blocks, args.selected_counts, args.tree_mode, args.sort_output);
     CUDA_CHECK(cudaGetLastError());
+}
+
+std::size_t qsa_index_select_slots_scratch_bytes(int max_rows, int max_blocks) noexcept {
+    if (max_rows <= 0 || max_blocks <= 0) return 0;
+    return math::align_up(
+        static_cast<std::size_t>(max_rows) * static_cast<std::size_t>(max_blocks) * sizeof(float),
+        std::size_t{256});
+}
+
+void qsa_index_select_slots(const QsaIndexSelectSlots& args, Stream stream) {
+    SEPPIA_CHECK(args.bucket_slots >= 0 && args.bucket_slots <= k_max_active_slots &&
+                     args.max_rows >= 0 && args.max_rows <= k_max_spec_verify_rows,
+                 "qsa_index_select_slots: invalid dimensions");
+    if (args.bucket_slots == 0 || args.max_rows == 0 || args.max_blocks <= 0) return;
+    SEPPIA_CHECK(args.q_idx && args.k_pool_fp8 && args.block_tables && args.max_pages_per_slot > 0 &&
+                     args.slots_dev && args.selected_blocks && args.scratch &&
+                     args.q_heads >= 1 && args.q_heads <= k_max_qsa_heads &&
+                     args.head_dim == k_qsa_head_dim && args.compress_ratio >= 1 &&
+                     (k_kv_page_tokens % args.compress_ratio) == 0,
+                 "qsa_index_select_slots: invalid arguments");
+    const int top_blocks = args.budget_tokens / args.compress_ratio;
+    SEPPIA_CHECK(top_blocks >= 1 && top_blocks <= k_qsa_max_top_blocks,
+                 "qsa_index_select_slots: invalid top_blocks");
+    const std::size_t need = qsa_index_select_slots_scratch_bytes(args.max_rows, args.max_blocks);
+    SEPPIA_CHECK(args.scratch_bytes >= need, "qsa_index_select_slots: insufficient scratch");
+
+    auto s = static_cast<cudaStream_t>(stream);
+    const bool use_pdl = pdl_device_enabled();
+    const int x_ctas = std::clamp(math::ceil_div(args.max_blocks, 32), 1, 128);
+    const dim3 sgrid(static_cast<unsigned>(x_ctas), static_cast<unsigned>(args.max_rows));
+    CUDA_CHECK(pdl_launch(qsa_score_slots_paged_kernel, sgrid, dim3(256), 0, s, use_pdl,
+                          static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8,
+                          args.block_tables, args.max_pages_per_slot, args.slots_dev,
+                          args.bucket_slots, args.q_heads, args.compress_ratio, args.max_blocks,
+                          args.read_only_verify, static_cast<float*>(args.scratch), 0u));
+
+    const dim3 fgrid(1u, static_cast<unsigned>(args.max_rows));
+    CUDA_CHECK(pdl_launch(qsa_select_slots_kernel, fgrid, dim3(k_fused_topk_nt), 0, s, use_pdl,
+                          static_cast<const float*>(args.scratch), args.slots_dev,
+                          args.bucket_slots, args.compress_ratio, top_blocks, args.max_blocks,
+                          args.read_only_verify, args.selected_blocks, args.selected_counts,
+                          args.sort_output, 0u));
 }
 
 }  // namespace seppia::kernels::attn

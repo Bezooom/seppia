@@ -35,6 +35,8 @@ struct JobBatch {
 
 class Job {
   public:
+    static constexpr std::size_t k_max_buffered_tokens = 512;
+
     Job(std::vector<int32_t>&& prompt_ids, int max_new_tokens, Sampling sampling,
         std::vector<PromptImage>&& images = {},
         std::array<int, 4> checkpoint_splits = {0, 0, 0, 0}, int checkpoint_split_count = 0,
@@ -79,6 +81,7 @@ class Job {
     void record_prefill(int reused, int created);
     void record_stats(const GenerateStats& stats);
     void push(std::span<const int32_t> tokens, std::span<TokenLogprob> logprobs = {});
+    bool push_bounded(std::span<const int32_t> tokens, std::span<TokenLogprob> logprobs = {});
     void fail(std::string message);
     void finish();
 
@@ -126,14 +129,15 @@ class Scheduler {
     Engine& engine_;
     const std::vector<int32_t> stop_list_;
     const std::unordered_set<int32_t> stop_set_;
+    const int max_slots_;
     const int max_queue_;
     std::mutex close_mu_;
     mutable std::mutex mu_;
     std::condition_variable cv_;
     std::deque<std::shared_ptr<Job>> waiting_;
-    std::shared_ptr<Job> active_;
+    std::vector<std::shared_ptr<Job>> active_;
     bool closed_ = false;
-    std::thread worker_;
+    std::vector<std::thread> workers_;
 };
 
 }  // namespace seppia

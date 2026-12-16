@@ -22,6 +22,7 @@ inline constexpr int k_suffix_max_match = 64;
 inline constexpr int k_suffix_buckets = 65536;
 inline constexpr int k_suffix_max_probe = 64;
 inline constexpr int k_suffix_hist_cap = 524288;
+inline constexpr int k_slot_suffix_hist_tokens = 32768;
 inline constexpr uint32_t k_suffix_corpus_version = 1;
 inline constexpr uint32_t k_suffix_endian_tag = 0x01020304u;
 inline constexpr int32_t k_suffix_placeholder_sentinel = std::numeric_limits<int32_t>::max();
@@ -105,6 +106,7 @@ class SuffixIndex {
                          int32_t placeholder_id = k_suffix_placeholder_sentinel);
 
     void load_corpus(const std::filesystem::path& path);
+    void share_corpus_from(const SuffixIndex& other) noexcept;
     bool has_corpus() const noexcept { return corpus_entries_ > 0; }
     uint64_t corpus_fingerprint() const noexcept { return corpus_fp_; }
 
@@ -114,6 +116,7 @@ class SuffixIndex {
     void restore_checkpoint();
 
     std::size_t size() const noexcept { return hist_.size(); }
+    std::size_t capacity() const noexcept { return hist_.capacity(); }
     int origin_pos() const noexcept { return origin_pos_; }
 
     SuffixMatch lookup(int max_tokens = k_suffix_max_tokens) const noexcept;
@@ -152,6 +155,25 @@ class SuffixIndex {
     uint64_t corpus_tokens_n_ = 0;
     uint64_t corpus_entries_ = 0;
     uint64_t corpus_fp_ = 0;
+};
+
+class SuffixSlotPool {
+  public:
+    explicit SuffixSlotPool(int32_t placeholder_id = k_suffix_placeholder_sentinel) noexcept
+        : placeholder_id_(placeholder_id) {}
+
+    int init(int requested_slots, const SuffixIndex* corpus_owner = nullptr);
+    int slot_count() const noexcept { return static_cast<int>(slots_.size()); }
+    void reset_slot(int32_t slot_id) noexcept;
+    void observe_slot(int32_t slot_id, int start_pos, std::span<const int32_t> tokens);
+    void propose_slots(std::span<const ProposeSlot> reqs, std::span<int32_t> out_tokens,
+                       std::span<float> out_confs, std::span<int32_t> out_counts,
+                       int slot_stride_tokens) const noexcept;
+    std::size_t slot_capacity(int32_t slot_id) const noexcept;
+
+  private:
+    int32_t placeholder_id_ = k_suffix_placeholder_sentinel;
+    std::vector<SuffixIndex> slots_;
 };
 
 constexpr int32_t sanitize_token_id(int32_t token_id, int32_t placeholder_id) noexcept {

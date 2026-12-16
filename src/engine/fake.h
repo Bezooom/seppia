@@ -17,6 +17,7 @@ namespace seppia {
 struct FakeConfig {
     std::string model_id = "inkling-2-mini-fake";
     int max_ctx_tokens = 65536;
+    int max_batch_slots = 1;
     int device_index = 0;
     bool has_vision = true;
     bool supports_prompt_logprobs = false;
@@ -54,6 +55,9 @@ class FakeEngine final : public Engine {
 
     std::string_view model_id() const noexcept override { return config_.model_id; }
     int max_ctx_tokens() const noexcept override { return config_.max_ctx_tokens; }
+    int max_batch_slots() const noexcept override {
+        return config_.max_batch_slots > 1 ? config_.max_batch_slots : 1;
+    }
     bool has_vision() const noexcept override { return config_.has_vision; }
     bool supports_logprobs() const noexcept override { return supports_logprobs_; }
     bool supports_prompt_logprobs() const noexcept override {

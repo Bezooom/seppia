@@ -272,8 +272,8 @@ __device__ __forceinline__ void for_each_part_write(const float* __restrict__ ro
 __global__ void __launch_bounds__(k_fast)
 softmax_stats_kernel(const float* __restrict__ in, int vocab, int64_t stride, int parts,
                      float softcap, float inv_softcap, float inv_t, bool use_div_temp,
-                     float temperature, SoftmaxPartials* __restrict__ part,
-                     uint32_t* __restrict__ done, float* __restrict__ qstats_out) {
+                     float temperature, SoftmaxPartialsView part, uint32_t* __restrict__ done,
+                     float* __restrict__ qstats_out) {
     __shared__ FastReduce red;
     const int r = blockIdx.y;
     const int b = blockIdx.x;
@@ -287,12 +287,12 @@ softmax_stats_kernel(const float* __restrict__ in, int vocab, int64_t stride, in
     });
     float zmax = 0.0f;
     float sum = 0.0f;
-    if (!finalize_online_stats(b, parts, m, s, part->m[r], part->s[r], &done[r], red, zmax, sum)) {
-        return;
-    }
+    float* pm = part.m + static_cast<std::size_t>(r) * k_fast_parts;
+    float* ps = part.s + static_cast<std::size_t>(r) * k_fast_parts;
+    if (!finalize_online_stats(b, parts, m, s, pm, ps, &done[r], red, zmax, sum)) return;
     if (threadIdx.x == 0) {
-        part->zmax[r] = zmax;
-        part->sum[r] = sum;
+        part.zmax[r] = zmax;
+        part.sum[r] = sum;
         if (qstats_out != nullptr) {
             qstats_out[2 * r] = zmax;
             qstats_out[2 * r + 1] = sum;
@@ -303,40 +303,40 @@ softmax_stats_kernel(const float* __restrict__ in, int vocab, int64_t stride, in
 
 __global__ void __launch_bounds__(k_fast)
 softmax_write_kernel(const float* __restrict__ in, int vocab, int64_t stride, int parts,
-                     float softcap, float inv_softcap, float inv_t,
-                     const SoftmaxPartials* __restrict__ part, float* __restrict__ probs) {
+                     float softcap, float inv_softcap, float inv_t, SoftmaxPartialsView part,
+                     float* __restrict__ probs) {
     const int r = blockIdx.y;
     const int b = blockIdx.x;
     const float* row = in + static_cast<int64_t>(r) * stride;
     float* pr = probs + static_cast<int64_t>(r) * vocab;
-    const float zmax = part->zmax[r];
-    const float sum = part->sum[r];
+    const float zmax = part.zmax[r];
+    const float sum = part.sum[r];
     for_each_part_write(row, pr, vocab, parts, b, [&](float x) {
         return expf(transform_logit(x, softcap, inv_softcap, inv_t) - zmax) / sum;
     });
 }
 
 __global__ void __launch_bounds__(256)
-trunc_init_kernel(int top_k, TruncState* __restrict__ st) {
+trunc_init_kernel(int top_k, TruncStateView st) {
     const int r = blockIdx.x;
     const int i = threadIdx.x;
-    st->hist[r][i] = 0u;
-    st->mass[r][i] = 0ULL;
+    st.hist[static_cast<std::size_t>(r) * 256 + i] = 0u;
+    st.mass[static_cast<std::size_t>(r) * 256 + i] = 0ULL;
     if (i == 0) {
-        st->prefix[r] = 0u;
-        st->remaining[r] = top_k;
-        st->above[r] = 0ULL;
-        st->kth[r] = 0u;
-        st->min_thr[r] = 0u;
-        st->thr[r] = 0u;
-        st->nocut[r] = 0;
-        st->kept[r] = 1.0f;
+        st.prefix[r] = 0u;
+        st.remaining[r] = top_k;
+        st.above[r] = 0ULL;
+        st.kth[r] = 0u;
+        st.min_thr[r] = 0u;
+        st.thr[r] = 0u;
+        st.nocut[r] = 0;
+        st.kept[r] = 1.0f;
     }
 }
 
 __global__ void __launch_bounds__(k_fast)
 kth_pass_kernel(const float* __restrict__ in, int vocab, int64_t stride, int parts, float softcap,
-                float inv_softcap, float inv_t, int shift, TruncState* __restrict__ st,
+                float inv_softcap, float inv_t, int shift, TruncStateView st,
                 uint32_t* __restrict__ done) {
     __shared__ FastReduce red;
     __shared__ uint32_t h[256];
@@ -346,7 +346,7 @@ kth_pass_kernel(const float* __restrict__ in, int vocab, int64_t stride, int par
     h[threadIdx.x] = 0u;
     __syncthreads();
 
-    const uint32_t prefix = st->prefix[r];
+    const uint32_t prefix = st.prefix[r];
     const uint32_t mask = pass_mask(shift);
     uint32_t run_bin = 256u;
     uint32_t run = 0u;
@@ -356,14 +356,15 @@ kth_pass_kernel(const float* __restrict__ in, int vocab, int64_t stride, int par
     });
     if (run != 0u) atomicAdd(&h[run_bin], run);
     __syncthreads();
-    if (h[threadIdx.x] != 0u) atomicAdd(&st->hist[r][threadIdx.x], h[threadIdx.x]);
+    uint32_t* hist_r = st.hist + static_cast<std::size_t>(r) * 256;
+    if (h[threadIdx.x] != 0u) atomicAdd(&hist_r[threadIdx.x], h[threadIdx.x]);
     if (!finish_nparts(&done[r], parts, red)) return;
 
-    h[threadIdx.x] = const_cast<volatile uint32_t&>(st->hist[r][threadIdx.x]);
-    st->hist[r][threadIdx.x] = 0u;
+    h[threadIdx.x] = const_cast<volatile uint32_t&>(hist_r[threadIdx.x]);
+    hist_r[threadIdx.x] = 0u;
     __syncthreads();
     if (threadIdx.x == 0) {
-        int rem = st->remaining[r];
+        int rem = st.remaining[r];
         int d = 255;
         for (; d > 0; --d) {
             const int c = static_cast<int>(h[d]);
@@ -371,11 +372,11 @@ kth_pass_kernel(const float* __restrict__ in, int vocab, int64_t stride, int par
             rem -= c;
         }
         const uint32_t p = prefix | (static_cast<uint32_t>(d) << shift);
-        st->remaining[r] = rem;
-        st->prefix[r] = p;
+        st.remaining[r] = rem;
+        st.prefix[r] = p;
         if (shift == 0) {
-            st->kth[r] = p;
-            st->thr[r] = p;
+            st.kth[r] = p;
+            st.thr[r] = p;
         }
         done[r] = 0u;
     }
@@ -383,13 +384,13 @@ kth_pass_kernel(const float* __restrict__ in, int vocab, int64_t stride, int par
 
 __global__ void __launch_bounds__(k_fast)
 trunc_stats_kernel(const float* __restrict__ in, int vocab, int64_t stride, int parts,
-                   float softcap, float inv_softcap, float inv_t, float min_p,
-                   TruncState* __restrict__ st, uint32_t* __restrict__ done) {
+                   float softcap, float inv_softcap, float inv_t, float min_p, TruncStateView st,
+                   uint32_t* __restrict__ done) {
     __shared__ FastReduce red;
     const int r = blockIdx.y;
     const int b = blockIdx.x;
     const float* row = in + static_cast<int64_t>(r) * stride;
-    const uint32_t kth = st->kth[r];
+    const uint32_t kth = st.kth[r];
 
     float m = -CUDART_INF_F;
     float s = 0.0f;
@@ -405,16 +406,16 @@ trunc_stats_kernel(const float* __restrict__ in, int vocab, int64_t stride, int 
 
     float zmax = 0.0f;
     float sum = 0.0f;
-    if (!finalize_online_stats(b, parts, m, s, st->m[r], st->s[r], &done[r], red, zmax, sum)) {
-        return;
-    }
+    float* stm = st.m + static_cast<std::size_t>(r) * k_fast_parts;
+    float* sts = st.s + static_cast<std::size_t>(r) * k_fast_parts;
+    if (!finalize_online_stats(b, parts, m, s, stm, sts, &done[r], red, zmax, sum)) return;
     if (threadIdx.x == 0) {
         const uint32_t min_key = min_p_order_key(zmax, min_p);
-        st->zmax[r] = zmax;
-        st->sum[r] = sum;
-        st->min_thr[r] = min_key;
-        st->thr[r] = max(st->kth[r], min_key);
-        st->prefix[r] = 0u;
+        st.zmax[r] = zmax;
+        st.sum[r] = sum;
+        st.min_thr[r] = min_key;
+        st.thr[r] = max(st.kth[r], min_key);
+        st.prefix[r] = 0u;
         done[r] = 0u;
     }
 }
@@ -422,21 +423,21 @@ trunc_stats_kernel(const float* __restrict__ in, int vocab, int64_t stride, int 
 __global__ void __launch_bounds__(k_fast)
 mass_pass_kernel(const float* __restrict__ in, int vocab, int64_t stride, int parts, float softcap,
                  float inv_softcap, float inv_t, int shift, unsigned long long limit,
-                 TruncState* __restrict__ st, uint32_t* __restrict__ done) {
+                 TruncStateView st, uint32_t* __restrict__ done) {
     __shared__ FastReduce red;
     __shared__ unsigned long long h[256];
     const int r = blockIdx.y;
     const int b = blockIdx.x;
-    if (st->nocut[r] != 0) return;
+    if (st.nocut[r] != 0) return;
     const float* row = in + static_cast<int64_t>(r) * stride;
     h[threadIdx.x] = 0ULL;
     __syncthreads();
 
-    const uint32_t prefix = st->prefix[r];
+    const uint32_t prefix = st.prefix[r];
     const uint32_t mask = pass_mask(shift);
-    const uint32_t kth = st->kth[r];
-    const float zmax = st->zmax[r];
-    const float inv_sum = 1.0f / st->sum[r];
+    const uint32_t kth = st.kth[r];
+    const float zmax = st.zmax[r];
+    const float inv_sum = 1.0f / st.sum[r];
     uint32_t run_bin = 256u;
     unsigned long long run = 0ULL;
 
@@ -449,14 +450,15 @@ mass_pass_kernel(const float* __restrict__ in, int vocab, int64_t stride, int pa
     });
     if (run != 0ULL) atomicAdd(&h[run_bin], run);
     __syncthreads();
-    if (h[threadIdx.x] != 0ULL) atomicAdd(&st->mass[r][threadIdx.x], h[threadIdx.x]);
+    unsigned long long* mass_r = st.mass + static_cast<std::size_t>(r) * 256;
+    if (h[threadIdx.x] != 0ULL) atomicAdd(&mass_r[threadIdx.x], h[threadIdx.x]);
     if (!finish_nparts(&done[r], parts, red)) return;
 
-    h[threadIdx.x] = const_cast<volatile unsigned long long&>(st->mass[r][threadIdx.x]);
-    st->mass[r][threadIdx.x] = 0ULL;
+    h[threadIdx.x] = const_cast<volatile unsigned long long&>(mass_r[threadIdx.x]);
+    mass_r[threadIdx.x] = 0ULL;
     __syncthreads();
     if (threadIdx.x == 0) {
-        unsigned long long above = st->above[r];
+        unsigned long long above = st.above[r];
         int d = 255;
         bool hit = false;
         for (; d >= 0; --d) {
@@ -466,15 +468,15 @@ mass_pass_kernel(const float* __restrict__ in, int vocab, int64_t stride, int pa
             }
             above += h[d];
         }
-        st->above[r] = above;
-        const uint32_t min_key = st->min_thr[r];
+        st.above[r] = above;
+        const uint32_t min_key = st.min_thr[r];
         if (!hit) {
-            st->nocut[r] = 1;
-            st->thr[r] = max(kth, min_key);
+            st.nocut[r] = 1;
+            st.thr[r] = max(kth, min_key);
         } else {
             const uint32_t p = prefix | (static_cast<uint32_t>(d) << shift);
-            st->prefix[r] = p;
-            if (shift == 0) st->thr[r] = max(p, min_key);
+            st.prefix[r] = p;
+            if (shift == 0) st.thr[r] = max(p, min_key);
         }
         done[r] = 0u;
     }
@@ -482,16 +484,15 @@ mass_pass_kernel(const float* __restrict__ in, int vocab, int64_t stride, int pa
 
 __global__ void __launch_bounds__(k_fast)
 trunc_kept_kernel(const float* __restrict__ in, int vocab, int64_t stride, int parts, float softcap,
-                  float inv_softcap, float inv_t, TruncState* __restrict__ st,
-                  uint32_t* __restrict__ done) {
+                  float inv_softcap, float inv_t, TruncStateView st, uint32_t* __restrict__ done) {
     __shared__ FastReduce red;
     const int r = blockIdx.y;
     const int b = blockIdx.x;
-    const uint32_t thr = st->thr[r];
-    if (thr <= st->kth[r]) return;
+    const uint32_t thr = st.thr[r];
+    if (thr <= st.kth[r]) return;
     const float* row = in + static_cast<int64_t>(r) * stride;
-    const float zmax = st->zmax[r];
-    const float sum = st->sum[r];
+    const float zmax = st.zmax[r];
+    const float sum = st.sum[r];
     float k = 0.0f;
     for_each_part(row, vocab, parts, b, [&](float x) {
         const float z = transform_logit(x, softcap, inv_softcap, inv_t);
@@ -500,32 +501,33 @@ trunc_kept_kernel(const float* __restrict__ in, int vocab, int64_t stride, int p
     k = warp_reduce_sum(k);
     if ((threadIdx.x & 31) == 0) red.f[threadIdx.x >> 5] = k;
     __syncthreads();
+    float* sts = st.s + static_cast<std::size_t>(r) * k_fast_parts;
     if (threadIdx.x == 0) {
         float x = 0.0f;
         for (int w = 0; w < k_fast_warps; ++w) x += red.f[w];
-        st->s[r][b] = x;
+        sts[b] = x;
     }
     if (!finish_nparts(&done[r], parts, red)) return;
-    const float sk = threadIdx.x < parts ? const_cast<volatile float&>(st->s[r][threadIdx.x]) : 0.0f;
+    const float sk = threadIdx.x < parts ? const_cast<volatile float&>(sts[threadIdx.x]) : 0.0f;
     const float kept = fast_sum(sk, red);
     if (threadIdx.x == 0) {
-        st->kept[r] = kept;
+        st.kept[r] = kept;
         done[r] = 0u;
     }
 }
 
 __global__ void __launch_bounds__(k_fast)
 trunc_write_kernel(const float* __restrict__ in, int vocab, int64_t stride, int parts,
-                   float softcap, float inv_softcap, float inv_t, const TruncState* __restrict__ st,
+                   float softcap, float inv_softcap, float inv_t, TruncStateView st,
                    float* __restrict__ probs) {
     const int r = blockIdx.y;
     const int b = blockIdx.x;
     const float* row = in + static_cast<int64_t>(r) * stride;
     float* pr = probs + static_cast<int64_t>(r) * vocab;
-    const uint32_t thr = st->thr[r];
-    const float zmax = st->zmax[r];
-    const float sum = st->sum[r];
-    const float kept = st->kept[r];
+    const uint32_t thr = st.thr[r];
+    const float zmax = st.zmax[r];
+    const float sum = st.sum[r];
+    const float kept = st.kept[r];
     for_each_part_write(row, pr, vocab, parts, b, [&](float x) {
         const float z = transform_logit(x, softcap, inv_softcap, inv_t);
         return float_order_key(z) >= thr ? (expf(z - zmax) / sum) / kept : 0.0f;
@@ -609,7 +611,7 @@ void sampling_probs(const float* logits, int rows, int vocab, int64_t logits_str
     const float inv_softcap = softcap > 0.0f ? (1.0f / softcap) : 0.0f;
 
     if (rows <= k_fast_max_rows) {
-        const WorkspaceView wv = bind_workspace(ws, rows);
+        const WorkspaceView wv = bind_workspace_view(ws, rows);
         const int parts = fast_parts_for(rows);
         const dim3 grid(static_cast<unsigned>(parts), static_cast<unsigned>(rows));
         if (plain_sampling(params, vocab)) {
@@ -659,12 +661,12 @@ void sample(const float* logits, int rows, int vocab, int64_t logits_stride_elem
     const float inv_softcap = softcap > 0.0f ? (1.0f / softcap) : 0.0f;
 
     if (rows <= k_fast_max_rows) {
-        const WorkspaceView wv = bind_workspace(ws, rows);
+        const WorkspaceView wv = bind_workspace_view(ws, rows);
         const uint32_t* thr = nullptr;
         if (!plain_sampling(params, vocab)) {
             launch_truncation(logits, rows, vocab, logits_stride_elems, softcap, inv_t, params,
                               false, wv, stream);
-            thr = wv.trunc->thr;
+            thr = wv.trunc.thr;
         }
         launch_select_gumbel_logit(logits, rows, vocab, logits_stride_elems, softcap, inv_t,
                                    rng.seed, rng.counter++, thr, wv, out, stream);

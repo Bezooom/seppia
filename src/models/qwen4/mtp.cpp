@@ -274,7 +274,7 @@ void MtpDrafter::ensure_allocated(int ctx_tokens) {
     const int capped_ctx = std::min(ctx_tokens, k_mtp_max_ctx_tokens);
     if (max_ctx_tokens_ == capped_ctx && kv_k_ != nullptr && kv_v_ != nullptr) return;
 
-    draft_graphs_.clear();
+    draft_graphs_.clear(rt_.stream());
     max_ctx_tokens_ = capped_ctx;
     kv_k_bytes_ = kv::k_bytes(kv_fmt_, max_ctx_tokens_, rt_.model_);
     kv_v_bytes_ = kv::v_bytes(kv_fmt_, max_ctx_tokens_, rt_.model_);

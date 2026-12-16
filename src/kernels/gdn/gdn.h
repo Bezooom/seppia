@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
 
 #include <cuda_bf16.h>
@@ -172,6 +173,8 @@ struct CommitLayerDesc {
     int qkv_stride = 0;
     int ba_stride = 0;
     bool a_is_neg_exp = false;
+    int64_t conv_slot_stride_elems = 0;
+    int64_t rec_slot_stride_elems = 0;
 };
 static_assert(std::is_trivially_copyable_v<CommitLayerDesc>);
 static_assert(!std::is_polymorphic_v<CommitLayerDesc>);
@@ -187,6 +190,56 @@ void commit_rec_all_layers(const Shape& shape, const CommitLayerDesc* layers_dev
 void commit_all_layers(const Shape& shape, const CommitLayerDesc* layers_dev, int num_layers,
                        const TreeCommit* commit_dev, int linear_count, cudaStream_t stream,
                        const int32_t* linear_count_dev = nullptr);
+
+void conv1d_silu_slots(const __nv_bfloat16* x, int x_row_stride, const float* weight,
+                       float* conv_state_base, int64_t conv_slot_stride_elems, __nv_bfloat16* out,
+                       const SlotInput* slots_dev, int bucket_slots, int channels, int conv_k,
+                       cudaStream_t stream);
+
+void conv1d_silu_deferred_slots(const __nv_bfloat16* x, int x_row_stride, const float* weight,
+                                const float* conv_state_base, int64_t conv_slot_stride_elems,
+                                __nv_bfloat16* out, __nv_bfloat16* conv_in_stash,
+                                const SlotInput* slots_dev, int bucket_slots, int channels,
+                                int conv_k, cudaStream_t stream);
+
+void recurrent_step_slots(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,
+                          const __nv_bfloat16* v, int q_stride, int k_stride, int v_stride,
+                          const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log,
+                          const float* dt_bias, bool a_is_neg_exp, float* rec_state_base,
+                          int64_t rec_slot_stride_elems, __nv_bfloat16* out,
+                          const SlotInput* slots_dev, int bucket_slots, cudaStream_t stream,
+                          int ba_stride = 0);
+
+bool recurrent_step_fused_norm_gated_slots(
+    const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
+    int q_stride, int k_stride, int v_stride, const __nv_bfloat16* a, const __nv_bfloat16* b,
+    const float* a_log, const float* dt_bias, bool a_is_neg_exp, float* rec_state_base,
+    int64_t rec_slot_stride_elems, const __nv_bfloat16* z, int z_stride, const float* norm_w,
+    __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters,
+    const SlotInput* slots_dev, int bucket_slots, cudaStream_t stream, int ba_stride = 0);
+
+bool recurrent_step_deferred_norm_gated_slots(
+    const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
+    int q_stride, int k_stride, int v_stride, const __nv_bfloat16* a, const __nv_bfloat16* b,
+    const float* a_log, const float* dt_bias, bool a_is_neg_exp, const float* rec_state_base,
+    int64_t rec_slot_stride_elems, const __nv_bfloat16* z, int z_stride, const float* norm_w,
+    __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters,
+    const SlotInput* slots_dev, int bucket_slots, int total_rows, cudaStream_t stream,
+    int ba_stride = 0);
+
+void commit_conv_all_layers_slots(const CommitLayerDesc* layers_dev, int num_layers, int channels,
+                                  int conv_k, const SlotInput* slots_dev,
+                                  const int32_t* slot_accepted_dev, int bucket_slots,
+                                  cudaStream_t stream);
+
+void commit_rec_all_layers_slots(const Shape& shape, const CommitLayerDesc* layers_dev,
+                                 int num_layers, const SlotInput* slots_dev,
+                                 const int32_t* slot_accepted_dev, int bucket_slots,
+                                 cudaStream_t stream);
+
+void commit_all_layers_slots(const Shape& shape, const CommitLayerDesc* layers_dev, int num_layers,
+                             const SlotInput* slots_dev, const int32_t* slot_accepted_dev,
+                             int bucket_slots, cudaStream_t stream);
 
 [[nodiscard]] std::size_t prefill_workspace_bytes(const Shape& shape, int tokens) noexcept;
 

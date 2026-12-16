@@ -138,18 +138,30 @@ void Job::record_stats(const GenerateStats& stats) {
 }
 
 void Job::push(std::span<const int32_t> tokens, std::span<TokenLogprob> logprobs) {
-    if (tokens.empty() && logprobs.empty()) return;
+    (void)push_bounded(tokens, logprobs);
+}
+
+bool Job::push_bounded(std::span<const int32_t> tokens, std::span<TokenLogprob> logprobs) {
+    if (tokens.empty() && logprobs.empty()) return true;
     std::function<void()> cb;
+    bool overflow = false;
     {
         std::lock_guard lock(mu_);
-        tokens_.insert(tokens_.end(), tokens.begin(), tokens.end());
-        logprobs_.insert(logprobs_.end(),
-                         std::make_move_iterator(logprobs.begin()),
-                         std::make_move_iterator(logprobs.end()));
+        if (tokens_.size() + tokens.size() > k_max_buffered_tokens ||
+            logprobs_.size() + logprobs.size() > k_max_buffered_tokens) {
+            overflow = true;
+            cancel_.store(true, std::memory_order_release);
+            if (!failure_.has_value()) failure_ = "slow_loris_cancel";
+        } else {
+            tokens_.insert(tokens_.end(), tokens.begin(), tokens.end());
+            logprobs_.insert(logprobs_.end(), std::make_move_iterator(logprobs.begin()),
+                             std::make_move_iterator(logprobs.end()));
+        }
         cb = wake_cb_;
     }
     cv_.notify_all();
     if (cb) cb();
+    return !overflow;
 }
 
 void Job::fail(std::string message) {
@@ -179,8 +191,13 @@ Scheduler::Scheduler(Engine& engine, std::vector<int32_t> stop_ids, int max_queu
     : engine_(engine),
       stop_list_(std::move(stop_ids)),
       stop_set_(stop_list_.begin(), stop_list_.end()),
-      max_queue_(std::max(0, max_queue)),
-      worker_([this] { worker_loop(); }) {}
+      max_slots_(std::clamp(engine.max_batch_slots(), 1, 64)),
+      max_queue_(std::max(0, max_queue)) {
+    workers_.reserve(static_cast<std::size_t>(max_slots_));
+    for (int i = 0; i < max_slots_; ++i) {
+        workers_.emplace_back([this] { worker_loop(); });
+    }
+}
 
 Scheduler::~Scheduler() { close(); }
 
@@ -188,11 +205,12 @@ bool Scheduler::submit(std::shared_ptr<Job> job) {
     if (!job) return false;
     {
         std::lock_guard lock(mu_);
-        const int in_flight = static_cast<int>(waiting_.size()) + (active_ != nullptr ? 1 : 0);
-        if (closed_ || in_flight >= 1 + max_queue_) return false;
+        const int in_flight =
+            static_cast<int>(waiting_.size()) + static_cast<int>(active_.size());
+        if (closed_ || in_flight >= max_slots_ + max_queue_) return false;
         waiting_.push_back(std::move(job));
     }
-    cv_.notify_all();
+    cv_.notify_one();
     return true;
 }
 
@@ -215,7 +233,7 @@ SchedulerStats Scheduler::stats() const {
     std::lock_guard lock(mu_);
     return SchedulerStats{
         static_cast<int>(waiting_.size()),
-        active_ != nullptr ? 1 : 0,
+        static_cast<int>(active_.size()),
         max_queue_,
     };
 }
@@ -227,7 +245,9 @@ void Scheduler::close() {
         std::lock_guard lock(mu_);
         closed_ = true;
         drained.swap(waiting_);
-        if (active_) active_->cancel();
+        for (auto& job : active_) {
+            if (job) job->cancel();
+        }
     }
     for (auto& job : drained) {
         job->cancel();
@@ -235,26 +255,44 @@ void Scheduler::close() {
         job->finish();
     }
     cv_.notify_all();
-    if (worker_.joinable()) worker_.join();
+    for (std::thread& w : workers_) {
+        if (w.joinable()) w.join();
+    }
+    workers_.clear();
 }
 
 void Scheduler::worker_loop() {
-    for (;;) {
-        std::shared_ptr<Job> job;
-        {
-            std::unique_lock lock(mu_);
-            cv_.wait(lock, [&] { return !waiting_.empty() || closed_; });
-            if (closed_) return;
-            job = waiting_.front();
-            waiting_.pop_front();
-            active_ = job;
+    try {
+        for (;;) {
+            std::shared_ptr<Job> job;
+            {
+                std::unique_lock lock(mu_);
+                cv_.wait(lock, [&] { return !waiting_.empty() || closed_; });
+                if (closed_) return;
+                job = waiting_.front();
+                waiting_.pop_front();
+                active_.push_back(job);
+            }
+            try {
+                run_job(*job);
+            } catch (const std::exception& e) {
+                log::error(std::string("scheduler worker exception: ") + e.what());
+                job->fail(std::string("generation failed: ") + e.what());
+            } catch (...) {
+                log::error("scheduler worker exception: unknown");
+                job->fail("generation failed: unknown exception");
+            }
+            job->finish();
+            {
+                std::lock_guard lock(mu_);
+                auto it = std::find(active_.begin(), active_.end(), job);
+                if (it != active_.end()) active_.erase(it);
+            }
         }
-        run_job(*job);
-        job->finish();
-        {
-            std::lock_guard lock(mu_);
-            active_.reset();
-        }
+    } catch (const std::exception& e) {
+        log::error(std::string("scheduler fatal worker error: ") + e.what());
+    } catch (...) {
+        log::error("scheduler fatal worker error: unknown");
     }
 }
 
@@ -339,7 +377,9 @@ void Scheduler::run_job(Job& job) {
         if (!batch.empty() && job.sampling.constraint != nullptr) {
             job.sampling.constraint->commit();
         }
-        job.push(batch, lp_batch);
+        if (!job.push_bounded(batch, lp_batch)) {
+            keep_going = false;
+        }
         return keep_going;
     };
 

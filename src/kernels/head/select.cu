@@ -43,21 +43,22 @@ argmax_single_cta_kernel(const float* __restrict__ logits, int vocab, int64_t st
 }
 
 __device__ __forceinline__ void finalize_part_argmax(int r, int b, int parts, float bv, int bi,
-                                                     FastReduce& red,
-                                                     SelectPartials* __restrict__ part,
+                                                     FastReduce& red, SelectPartialsView part,
                                                      uint32_t* __restrict__ done,
                                                      int32_t* __restrict__ out) {
     fast_argmax(bv, bi, red);
+    float* pv = part.v + static_cast<std::size_t>(r) * k_fast_parts;
+    int32_t* pi = part.i + static_cast<std::size_t>(r) * k_fast_parts;
     if (threadIdx.x == 0) {
-        part->v[r][b] = bv;
-        part->i[r][b] = bi;
+        pv[b] = bv;
+        pi[b] = bi;
     }
     if (!finish_nparts(&done[r], parts, red)) return;
     bv = -CUDART_INF_F;
     bi = INT_MAX;
     if (threadIdx.x < parts) {
-        bv = const_cast<volatile float&>(part->v[r][threadIdx.x]);
-        bi = const_cast<volatile int32_t&>(part->i[r][threadIdx.x]);
+        bv = const_cast<volatile float&>(pv[threadIdx.x]);
+        bi = const_cast<volatile int32_t&>(pi[threadIdx.x]);
     }
     fast_argmax(bv, bi, red);
     if (threadIdx.x == 0) {
@@ -68,7 +69,7 @@ __device__ __forceinline__ void finalize_part_argmax(int r, int b, int parts, fl
 
 __global__ void __launch_bounds__(k_fast)
 argmax_fast_kernel(const float* __restrict__ logits, int vocab, int64_t stride, int parts,
-                   SelectPartials* __restrict__ part, uint32_t* __restrict__ done,
+                   SelectPartialsView part, uint32_t* __restrict__ done,
                    int32_t* __restrict__ out) {
     __shared__ FastReduce red;
     const int r = blockIdx.y;
@@ -86,7 +87,7 @@ template <SelectScore k_score>
 __global__ void __launch_bounds__(k_fast)
 select_gumbel_kernel(const float* __restrict__ in, int vocab, int64_t stride, int parts,
                      float softcap, float inv_softcap, float inv_t, unsigned long long seed,
-                     unsigned long long counter, SelectPartials* __restrict__ part,
+                     unsigned long long counter, SelectPartialsView part,
                      uint32_t* __restrict__ done, int32_t* __restrict__ out,
                      const uint32_t* __restrict__ thr) {
     __shared__ FastReduce red;
@@ -633,7 +634,7 @@ void argmax(const float* logits, int rows, int vocab, int64_t logits_stride_elem
     SEPPIA_CHECK((logits_stride_elems % 4) == 0,
                  "head::argmax: logits_stride_elems must be a multiple of 4");
     if (rows <= k_fast_max_rows) {
-        const WorkspaceView wv = bind_workspace(ws, rows);
+        const WorkspaceView wv = bind_workspace_view(ws, rows);
         const int parts = fast_parts_for(rows);
         argmax_fast_kernel<<<dim3(static_cast<unsigned>(parts), static_cast<unsigned>(rows)),
                              k_fast, 0, stream>>>(
@@ -682,7 +683,7 @@ void verify_accept(const float* target_logits, int m, int vocab, int64_t target_
     SEPPIA_CHECK((target_stride_elems % 4) == 0,
                  "head::verify_accept: target_stride_elems must be a multiple of 4");
 
-    const WorkspaceView wv = bind_workspace(ws, m);
+    const WorkspaceView wv = bind_workspace_view(ws, m);
     const int n_cap =
         proposal.max_tokens > 0 ? std::min(m - 1, proposal.max_tokens) : (m - 1);
     if (n_cap > 0) {
@@ -691,9 +692,9 @@ void verify_accept(const float* target_logits, int m, int vocab, int64_t target_
     }
 
     if (params.temperature <= 0.0f || scratch.forced_target_dev != nullptr) {
-        argmax(target_logits, m, vocab, target_stride_elems, wv.verify->target_argmax, ws, stream);
+        argmax(target_logits, m, vocab, target_stride_elems, wv.verify.target_argmax, ws, stream);
         const int32_t* tgt = scratch.forced_target_dev != nullptr ? scratch.forced_target_dev
-                                                                  : wv.verify->target_argmax;
+                                                                  : wv.verify.target_argmax;
         greedy_accept_kernel<<<1, 1, 0, stream>>>(tgt, proposal.tokens_dev, proposal.count_dev,
                                                   n_cap, out);
         CUDA_CHECK(cudaGetLastError());
@@ -707,7 +708,7 @@ void verify_accept(const float* target_logits, int m, int vocab, int64_t target_
 
     sampling_probs(target_logits, m, vocab, target_stride_elems, params, scratch.probs_f32, ws,
                    stream);
-    if (n_cap > 0) uniform(n_cap, rng, wv.verify->uniforms, stream);
+    if (n_cap > 0) uniform(n_cap, rng, wv.verify.uniforms, stream);
 
     const unsigned blocks = static_cast<unsigned>(residual_blocks(vocab));
     const bool use_sparse = (proposal.sparse_ids_dev != nullptr &&
@@ -720,7 +721,7 @@ void verify_accept(const float* target_logits, int m, int vocab, int64_t target_
         residual_sparse_kernel<<<blocks, k_res_threads, 0, stream>>>(
             scratch.probs_f32, vocab, proposal.tokens_dev, proposal.count_dev, n_cap,
             proposal.sparse_ids_dev, proposal.sparse_probs_dev, proposal.sparse_stride_elems,
-            proposal.sparse_k_elems, wv.verify->uniforms, wv.verify->residual_ws,
+            proposal.sparse_k_elems, wv.verify.uniforms, wv.verify.residual_ws,
             scratch.resid_f32, out);
     } else if (proposal.mode == draft::Mode::distribution) {
         if (n_cap > 0) {
@@ -733,22 +734,22 @@ void verify_accept(const float* target_logits, int m, int vocab, int64_t target_
         const float* qstats = scratch.draft_qstats_f32;
         if (qstats == nullptr && n_cap > 0) {
             launch_qstats(proposal.logits_dev, n_cap, vocab, proposal.logits_stride_elems,
-                          params.temperature, wv, wv.verify->qstats, stream);
-            qstats = wv.verify->qstats;
+                          params.temperature, wv, wv.verify.qstats, stream);
+            qstats = wv.verify.qstats;
         }
         residual_kernel<true><<<blocks, k_res_threads, 0, stream>>>(
             scratch.probs_f32, proposal.logits_dev, vocab, proposal.logits_stride_elems,
             proposal.tokens_dev, proposal.count_dev, n_cap, params.temperature, qstats,
-            wv.verify->uniforms, wv.verify->residual_ws, scratch.resid_f32, out);
+            wv.verify.uniforms, wv.verify.residual_ws, scratch.resid_f32, out);
     } else {
         residual_kernel<false><<<blocks, k_res_threads, 0, stream>>>(
             scratch.probs_f32, nullptr, vocab, 0, proposal.tokens_dev, proposal.count_dev, n_cap,
-            0.0f, nullptr, wv.verify->uniforms, wv.verify->residual_ws, scratch.resid_f32, out);
+            0.0f, nullptr, wv.verify.uniforms, wv.verify.residual_ws, scratch.resid_f32, out);
     }
     CUDA_CHECK(cudaGetLastError());
 
     residual_fallback_kernel<<<blocks, k_res_threads, 0, stream>>>(
-        scratch.probs_f32, vocab, wv.verify->residual_ws, scratch.resid_f32, out);
+        scratch.probs_f32, vocab, wv.verify.residual_ws, scratch.resid_f32, out);
     CUDA_CHECK(cudaGetLastError());
 
     select_gumbel_kernel<SelectScore::gumbel_prob>

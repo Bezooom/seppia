@@ -236,6 +236,7 @@ void State::reset() {
     moe_mma.reset();
     std::lock_guard<std::mutex> lk(notes_mu);
     notes.clear();
+    engine_notes.clear();
 }
 
 void State::reset_request() {
@@ -254,6 +255,19 @@ void State::note(const char* tag, const char* reason) {
     auto& entry = notes[tag ? tag : "unknown"];
     ++entry.first;
     if (entry.second.empty() && reason && *reason) entry.second = reason;
+}
+
+void State::note_engine(const char* tag, const char* reason) {
+    std::lock_guard<std::mutex> lk(notes_mu);
+    auto& entry = engine_notes[tag ? tag : "unknown"];
+    ++entry.first;
+    if (entry.second.empty() && reason && *reason) entry.second = reason;
+}
+
+std::size_t State::engine_note_count(std::string_view tag) const {
+    std::lock_guard<std::mutex> lk(notes_mu);
+    const auto it = engine_notes.find(std::string(tag));
+    return it == engine_notes.end() ? 0 : it->second.first;
 }
 
 void set_sink(Sink sink) {
@@ -309,6 +323,11 @@ std::string State::format_warnings() const {
     }
     {
         std::lock_guard<std::mutex> lk(notes_mu);
+        for (const auto& [tag, info] : engine_notes) {
+            add_warn(std::format("{}(x{}: {})", tag, info.first,
+                                 info.second.empty() ? std::string_view("fallback")
+                                                     : std::string_view(info.second)));
+        }
         for (const auto& [tag, info] : notes) {
             add_warn(std::format("{}(x{}: {})", tag, info.first,
                                  info.second.empty() ? std::string_view("fallback")
@@ -383,6 +402,15 @@ std::string format_warnings(const RequestScope& scope) {
             if (g->warn_off.load(std::memory_order_acquire)) {
                 add_warn(std::format("{}=OFF({})", name, g->reason_str()));
             }
+        }
+    }
+    {
+        const State& g = state();
+        std::lock_guard<std::mutex> lk(g.notes_mu);
+        for (const auto& [tag, info] : g.engine_notes) {
+            add_warn(std::format("{}(x{}: {})", tag, info.first,
+                                 info.second.empty() ? std::string_view("fallback")
+                                                     : std::string_view(info.second)));
         }
     }
     for (int i = 0; i < scope.note_count; ++i) {

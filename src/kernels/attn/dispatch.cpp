@@ -28,6 +28,11 @@ void ring_gather_impl(const void* k_ring_bf16, const void* v_ring_bf16, const in
 void ring_update_impl(const void* k_rows_bf16, const void* v_rows_bf16, int pos0, int tokens,
                       void* k_ring_bf16, void* v_ring_bf16, int64_t* ring_pos, Stream stream);
 void key_tile_bounds_impl(const int* kpos, int kv_len, void* bounds_int4, Stream stream);
+void decode_paged_impl(const DecodePaged& args, const gpu::Facts& facts, const gpu::Paths& paths,
+                       Stream stream);
+void pack_kv_paged_impl(const PackKvPaged& args, Stream stream);
+void seal_commit_slots_impl(const SealCommitSlots& args, Stream stream);
+void seal_step_slots_impl(const SealStepSlots& args, Stream stream);
 }  // namespace detail
 
 namespace {
@@ -249,6 +254,23 @@ void ring_update(const void* k_rows_bf16, const void* v_rows_bf16, int pos0, int
 void key_tile_bounds(const int* kpos, int kv_len, void* bounds_int4, Stream stream) {
     SEPPIA_CHECK(kpos && bounds_int4 && kv_len >= 0, "attn::key_tile_bounds: invalid argument");
     detail::key_tile_bounds_impl(kpos, kv_len, bounds_int4, stream);
+}
+
+void decode_paged(const DecodePaged& args, const gpu::Facts& facts, const gpu::Paths& paths,
+                  Stream stream) {
+    detail::decode_paged_impl(args, facts, paths, stream);
+}
+
+void pack_kv_paged(const PackKvPaged& args, Stream stream) {
+    detail::pack_kv_paged_impl(args, stream);
+}
+
+void seal_commit_slots(const SealCommitSlots& args, Stream stream) {
+    detail::seal_commit_slots_impl(args, stream);
+}
+
+void seal_step_slots(const SealStepSlots& args, Stream stream) {
+    detail::seal_step_slots_impl(args, stream);
 }
 
 }  // namespace seppia::kernels::attn

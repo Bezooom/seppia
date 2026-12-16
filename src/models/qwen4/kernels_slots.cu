@@ -1,0 +1,662 @@
+#include "models/qwen4/kernels.h"
+
+#include "core/check.h"
+#include "core/cuda_check.h"
+#include "core/math.h"
+#include "kernels/common/convert.cuh"
+#include "kernels/common/fp8x.cuh"
+#include "kernels/common/pdl.cuh"
+#include "kernels/common/quant_blocks.cuh"
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+
+namespace seppia::models::qwen4::kernels_q4 {
+namespace {
+
+constexpr int k_threads = 256;
+constexpr int k_idx_threads = 128;
+constexpr int k_ple_uva_warps = 4;
+constexpr int k_ple_uva_threads = k_ple_uva_warps * 32;
+
+__device__ __forceinline__ float select_slot9(int slot, float o0, float o1, float o2, float o3,
+                                              float o4, float o5, float o6, float o7, float o8) {
+    if (slot <= 3) {
+        if (slot <= 1) return slot == 0 ? o0 : o1;
+        return slot == 2 ? o2 : o3;
+    }
+    if (slot <= 5) return slot == 4 ? o4 : o5;
+    if (slot <= 7) return slot == 6 ? o6 : o7;
+    return o8;
+}
+
+__device__ __forceinline__ int find_slot_row(const kernels::SlotInput* __restrict__ slots,
+                                             int bucket_slots, int row_idx) {
+    for (int b = 0; b < bucket_slots; ++b) {
+        const kernels::SlotInput s = slots[b];
+        if (s.slot_id >= 0 && row_idx >= s.offset_rows &&
+            row_idx <= s.offset_rows + s.draft_tokens) {
+            return b;
+        }
+    }
+    return -1;
+}
+
+__global__ void __launch_bounds__(k_threads)
+ple_dilated_conv_slots_kernel(const __nv_bfloat16* __restrict__ x_norm,
+                              const __nv_bfloat16* __restrict__ gated_val,
+                              const float* __restrict__ conv_w, float* state_base,
+                              int64_t state_slot_stride_elems, __nv_bfloat16* __restrict__ hc_state,
+                              const kernels::SlotInput* __restrict__ slots, int channels,
+                              uint32_t zero_opaque) {
+    const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    const int b = static_cast<int>(blockIdx.y);
+
+    kernels::pdl_wait_fenced(zero_opaque);
+    const kernels::SlotInput s = slots[b];
+    if (s.slot_id < 0 || c >= channels) {
+        kernels::pdl_launch_dependents();
+        return;
+    }
+
+    const int64_t ch = static_cast<int64_t>(channels);
+    float* const st = state_base + static_cast<int64_t>(s.slot_id) * state_slot_stride_elems;
+    const float w0 = conv_w[static_cast<int64_t>(c) * 4 + 0];
+    const float w1 = conv_w[static_cast<int64_t>(c) * 4 + 1];
+    const float w2 = conv_w[static_cast<int64_t>(c) * 4 + 2];
+    const float w3 = conv_w[static_cast<int64_t>(c) * 4 + 3];
+
+    float s0 = st[0 * ch + c];
+    float s1 = st[1 * ch + c];
+    float s2 = st[2 * ch + c];
+    float s3 = st[3 * ch + c];
+    float s4 = st[4 * ch + c];
+    float s5 = st[5 * ch + c];
+    float s6 = st[6 * ch + c];
+    float s7 = st[7 * ch + c];
+    float s8 = st[8 * ch + c];
+
+    const int64_t off = static_cast<int64_t>(s.offset_rows) * ch + c;
+    const float xt = __bfloat162float(x_norm[off]);
+    const float acc = fmaf(w3, xt, fmaf(w2, s6, fmaf(w1, s3, w0 * s0)));
+    const float gv = __bfloat162float(gated_val[off]);
+    const float h = __bfloat162float(hc_state[off]);
+    hc_state[off] = __float2bfloat16_rn(h + gv + kernels::silu_f32(acc));
+
+    st[0 * ch + c] = s1;
+    st[1 * ch + c] = s2;
+    st[2 * ch + c] = s3;
+    st[3 * ch + c] = s4;
+    st[4 * ch + c] = s5;
+    st[5 * ch + c] = s6;
+    st[6 * ch + c] = s7;
+    st[7 * ch + c] = s8;
+    st[8 * ch + c] = xt;
+    kernels::pdl_launch_dependents();
+}
+
+__global__ void __launch_bounds__(k_threads)
+ple_dilated_conv_deferred_slots_kernel(const __nv_bfloat16* __restrict__ x_norm,
+                                       const __nv_bfloat16* __restrict__ gated_val,
+                                       const float* __restrict__ conv_w,
+                                       const float* __restrict__ state_base,
+                                       int64_t state_slot_stride_elems,
+                                       __nv_bfloat16* __restrict__ hc_state,
+                                       __nv_bfloat16* __restrict__ conv_in_stash,
+                                       const kernels::SlotInput* __restrict__ slots, int channels,
+                                       uint32_t zero_opaque) {
+    const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    const int b = static_cast<int>(blockIdx.y);
+
+    kernels::pdl_wait_fenced(zero_opaque);
+    const kernels::SlotInput s = slots[b];
+    if (s.slot_id < 0 || c >= channels) {
+        kernels::pdl_launch_dependents();
+        return;
+    }
+
+    const int n_tok = 1 + s.draft_tokens;
+    const int64_t ch = static_cast<int64_t>(channels);
+    const float* const st = state_base + static_cast<int64_t>(s.slot_id) * state_slot_stride_elems;
+    const float w0 = conv_w[static_cast<int64_t>(c) * 4 + 0];
+    const float w1 = conv_w[static_cast<int64_t>(c) * 4 + 1];
+    const float w2 = conv_w[static_cast<int64_t>(c) * 4 + 2];
+    const float w3 = conv_w[static_cast<int64_t>(c) * 4 + 3];
+
+    float s0 = st[0 * ch + c];
+    float s1 = st[1 * ch + c];
+    float s2 = st[2 * ch + c];
+    float s3 = st[3 * ch + c];
+    float s4 = st[4 * ch + c];
+    float s5 = st[5 * ch + c];
+    float s6 = st[6 * ch + c];
+    float s7 = st[7 * ch + c];
+    float s8 = st[8 * ch + c];
+
+    for (int t = 0; t < n_tok; ++t) {
+        const int64_t off = static_cast<int64_t>(s.offset_rows + t) * ch + c;
+        const __nv_bfloat16 x_raw = x_norm[off];
+        if (conv_in_stash != nullptr) conv_in_stash[off] = x_raw;
+        const float xt = __bfloat162float(x_raw);
+        const float acc = fmaf(w3, xt, fmaf(w2, s6, fmaf(w1, s3, w0 * s0)));
+        const float gv = __bfloat162float(gated_val[off]);
+        const float h = __bfloat162float(hc_state[off]);
+        hc_state[off] = __float2bfloat16_rn(h + gv + kernels::silu_f32(acc));
+
+        s0 = s1;
+        s1 = s2;
+        s2 = s3;
+        s3 = s4;
+        s4 = s5;
+        s5 = s6;
+        s6 = s7;
+        s7 = s8;
+        s8 = xt;
+    }
+    kernels::pdl_launch_dependents();
+}
+
+__global__ void __launch_bounds__(k_threads)
+ple_dilated_conv_commit_slots_kernel(const __nv_bfloat16* __restrict__ conv_in_stash,
+                                     float* state_base, int64_t state_slot_stride_elems,
+                                     int channels, const kernels::SlotInput* __restrict__ slots,
+                                     const int32_t* __restrict__ slot_accepted,
+                                     uint32_t zero_opaque) {
+    const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    const int b = static_cast<int>(blockIdx.y);
+
+    kernels::pdl_wait_fenced(zero_opaque);
+    const kernels::SlotInput s = slots[b];
+    const int acc = (s.slot_id >= 0) ? slot_accepted[b] : 0;
+    if (s.slot_id < 0 || acc <= 0 || acc > 1 + s.draft_tokens || c >= channels) {
+        kernels::pdl_launch_dependents();
+        return;
+    }
+
+    const int64_t ch = static_cast<int64_t>(channels);
+    float* const st = state_base + static_cast<int64_t>(s.slot_id) * state_slot_stride_elems;
+    const float o0 = st[0 * ch + c];
+    const float o1 = st[1 * ch + c];
+    const float o2 = st[2 * ch + c];
+    const float o3 = st[3 * ch + c];
+    const float o4 = st[4 * ch + c];
+    const float o5 = st[5 * ch + c];
+    const float o6 = st[6 * ch + c];
+    const float o7 = st[7 * ch + c];
+    const float o8 = st[8 * ch + c];
+
+    auto resolve = [&](int j) -> float {
+        const int src_i = acc - 9 + j;
+        if (src_i < 0) return select_slot9(src_i + 9, o0, o1, o2, o3, o4, o5, o6, o7, o8);
+        const int64_t row = static_cast<int64_t>(s.offset_rows + src_i);
+        return __bfloat162float(conv_in_stash[row * ch + c]);
+    };
+
+    st[0 * ch + c] = resolve(0);
+    st[1 * ch + c] = resolve(1);
+    st[2 * ch + c] = resolve(2);
+    st[3 * ch + c] = resolve(3);
+    st[4 * ch + c] = resolve(4);
+    st[5 * ch + c] = resolve(5);
+    st[6 * ch + c] = resolve(6);
+    st[7 * ch + c] = resolve(7);
+    st[8 * ch + c] = resolve(8);
+    kernels::pdl_launch_dependents();
+}
+
+template <weights::Storage k_fmt>
+__device__ __forceinline__ constexpr int slot_ple_block_bytes() {
+    if constexpr (k_fmt == weights::Storage::fp8_e4m3) return 32;
+    if constexpr (k_fmt == weights::Storage::q8_0) return 34;
+    if constexpr (k_fmt == weights::Storage::q4_1) return 20;
+    return 18;
+}
+
+template <weights::Storage k_fmt>
+__device__ __forceinline__ __nv_bfloat16 slot_ple_dequant(const uint8_t* bp, int off,
+                                                          float fp8_scale) {
+    if constexpr (k_fmt == weights::Storage::fp8_e4m3) {
+        const float2 v = kernels::fp8x::e4m3x2_to_f32x2(static_cast<uint16_t>(bp[off]));
+        return __float2bfloat16_rn(v.x * fp8_scale);
+    } else {
+        (void)fp8_scale;
+        const float d = kernels::quant_f16_to_f32(kernels::load_u16_unaligned(bp));
+        if constexpr (k_fmt == weights::Storage::q8_0) {
+            return __float2bfloat16_rn(static_cast<float>(static_cast<int8_t>(bp[2 + off])) * d);
+        } else if constexpr (k_fmt == weights::Storage::q4_1) {
+            const float m = kernels::quant_f16_to_f32(kernels::load_u16_unaligned(bp + 2));
+            const uint8_t qb = bp[4 + (off & 15)];
+            const uint8_t nib =
+                (off >= 16) ? static_cast<uint8_t>(qb >> 4) : static_cast<uint8_t>(qb & 0x0Fu);
+            return __float2bfloat16_rn(static_cast<float>(nib) * d + m);
+        } else {
+            const uint8_t qb = bp[2 + (off & 15)];
+            const uint8_t nib =
+                (off >= 16) ? static_cast<uint8_t>(qb >> 4) : static_cast<uint8_t>(qb & 0x0Fu);
+            return __float2bfloat16_rn(static_cast<float>(kernels::iq4nl_value(nib)) * d);
+        }
+    }
+}
+
+__device__ __forceinline__ uint64_t ple_hash_slot_row(const PleDeviceParams& p,
+                                                      const int32_t* __restrict__ tokens,
+                                                      const int32_t* __restrict__ prev_tokens,
+                                                      int row0, int dt, int head) {
+    const int n_prev = p.ngram_size - 1;
+    const int target_n = (head / p.heads_per_ngram) + 2;
+    const int32_t eos = p.eos_token_id;
+    const int32_t cur = tokens[row0 + dt];
+    const uint64_t c0 = static_cast<uint64_t>(
+        cur >= 0 ? static_cast<int64_t>(cur) : static_cast<int64_t>(p.fallback_token_id));
+    uint64_t mixed = c0 * p.multipliers[0];
+    bool cut = false;
+    int node = dt;
+    int prev_back = 0;
+    for (int s = 1; s < target_n; ++s) {
+        int32_t t = -1;
+        if (!cut) {
+            --node;
+            if (node >= 0) {
+                t = tokens[row0 + node];
+            } else {
+                ++prev_back;
+                const int pi = n_prev - prev_back;
+                if (pi >= 0 && prev_tokens != nullptr) {
+                    t = prev_tokens[pi];
+                }
+            }
+        }
+        int64_t cs = eos;
+        if (cut || t < 0 || t == eos) {
+            cut = true;
+            cs = eos;
+        } else {
+            cs = static_cast<int64_t>(t);
+        }
+        mixed ^= static_cast<uint64_t>(cs) * p.multipliers[s];
+    }
+    return (mixed % static_cast<uint64_t>(p.head_vocab_sizes[head])) +
+           static_cast<uint64_t>(p.head_offsets[head]);
+}
+
+template <weights::Storage k_fmt>
+__global__ void __launch_bounds__(k_ple_uva_threads)
+ple_uva_gather_dequant_slots_kernel(const uint8_t* __restrict__ table_dev, PleDeviceParams params,
+                                    const int32_t* __restrict__ tokens_dev,
+                                    const int32_t* __restrict__ slot_prev_tokens_dev,
+                                    int prev_stride_elems,
+                                    const kernels::SlotInput* __restrict__ slots_dev,
+                                    int bucket_slots, int max_rows,
+                                    __nv_bfloat16* __restrict__ out_bf16, uint32_t zero_opaque) {
+    constexpr int k_block_bytes = slot_ple_block_bytes<k_fmt>();
+    __shared__ uint8_t smem_blk[k_ple_uva_warps][k_block_bytes];
+
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row_linear = static_cast<int>(blockIdx.x) * k_ple_uva_warps + warp;
+    const int total_out_rows = max_rows * params.n_heads;
+
+    kernels::pdl_wait_fenced(zero_opaque);
+    if (row_linear >= total_out_rows) {
+        kernels::pdl_launch_dependents();
+        return;
+    }
+
+    const int row_idx = row_linear / params.n_heads;
+    const int head = row_linear - row_idx * params.n_heads;
+
+    int b = -1;
+    if (lane == 0) b = find_slot_row(slots_dev, bucket_slots, row_idx);
+    b = __shfl_sync(0xFFFFFFFFu, b, 0);
+    if (b < 0) {
+        kernels::pdl_launch_dependents();
+        return;
+    }
+
+    const kernels::SlotInput s = slots_dev[b];
+    const int32_t* const prev =
+        slot_prev_tokens_dev
+            ? (slot_prev_tokens_dev + static_cast<int64_t>(s.slot_id) * prev_stride_elems)
+            : nullptr;
+    uint64_t row_id = 0;
+    if (lane == 0) {
+        row_id = ple_hash_slot_row(params, tokens_dev, prev, s.offset_rows,
+                                   row_idx - s.offset_rows, head);
+    }
+    const uint32_t lo = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(row_id), 0);
+    const uint32_t hi = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(row_id >> 32), 0);
+    row_id = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+    if (row_id >= params.total_rows) {
+        kernels::pdl_launch_dependents();
+        return;
+    }
+
+    const int blocks_per_row = params.head_dim >> 5;
+    const std::size_t row_bytes = static_cast<std::size_t>(blocks_per_row) * k_block_bytes;
+    const uint8_t* src_row = table_dev + row_id * row_bytes;
+    __nv_bfloat16* dst = out_bf16 + static_cast<int64_t>(row_linear) * params.head_dim;
+    for (int blk = 0; blk < blocks_per_row; ++blk) {
+        const uint8_t* src_blk = src_row + static_cast<std::size_t>(blk) * k_block_bytes;
+        if (lane < k_block_bytes) smem_blk[warp][lane] = src_blk[lane];
+        __syncwarp();
+        dst[blk * 32 + lane] = slot_ple_dequant<k_fmt>(smem_blk[warp], lane, params.fp8_scale);
+        __syncwarp();
+    }
+    kernels::pdl_launch_dependents();
+}
+
+template <int k_nt>
+__device__ __forceinline__ void slot_rmsnorm_neox_rope(
+    const __nv_bfloat16* __restrict__ src, const float* __restrict__ norm_w,
+    __nv_bfloat16* __restrict__ dst, int head_dim, int rotary_dim, float eps,
+    float neg_2_log_theta_over_d, int64_t pos, bool apply_rope, float* smem, float* s_rot) {
+    const int tid = static_cast<int>(threadIdx.x);
+    float ss = 0.0f;
+    for (int d = tid; d < head_dim; d += k_nt) {
+        const float v = __bfloat162float(src[d]);
+        ss += v * v;
+    }
+    ss = kernels::warp_reduce_sum(ss);
+    if ((tid & 31) == 0) smem[tid >> 5] = ss;
+    __syncthreads();
+    if (tid < 32) {
+        float w = tid < (k_nt >> 5) ? smem[tid] : 0.0f;
+        w = kernels::warp_reduce_sum(w);
+        if (tid == 0) smem[0] = rsqrtf(w / static_cast<float>(head_dim) + eps);
+    }
+    __syncthreads();
+    const float inv = smem[0];
+
+    for (int d = tid; d < head_dim; d += k_nt) {
+        s_rot[d] = __bfloat162float(src[d]) * inv * (norm_w != nullptr ? norm_w[d] : 1.0f);
+    }
+    __syncthreads();
+
+    if (apply_rope && rotary_dim > 0) {
+        const int half_rot = rotary_dim >> 1;
+        for (int p = tid; p < half_rot; p += k_nt) {
+            const float inv_freq = __expf(static_cast<float>(p) * neg_2_log_theta_over_d);
+            float s = 0.0f;
+            float c = 0.0f;
+            __sincosf(static_cast<float>(pos) * inv_freq, &s, &c);
+            const float x0 = s_rot[p];
+            const float x1 = s_rot[p + half_rot];
+            dst[p] = __float2bfloat16_rn(fmaf(x0, c, -x1 * s));
+            dst[p + half_rot] = __float2bfloat16_rn(fmaf(x0, s, x1 * c));
+        }
+        for (int d = rotary_dim + tid; d < head_dim; d += k_nt) {
+            dst[d] = __float2bfloat16_rn(s_rot[d]);
+        }
+    } else {
+        for (int d = tid; d < head_dim; d += k_nt) {
+            dst[d] = __float2bfloat16_rn(s_rot[d]);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(k_threads)
+qsa_qkv_prep_slots_kernel(const __nv_bfloat16* qg, int qg_row_stride, const __nv_bfloat16* k_src,
+                          int k_row_stride, const __nv_bfloat16* v_src, int v_row_stride,
+                          const float* __restrict__ q_norm_w, const float* __restrict__ k_norm_w,
+                          __nv_bfloat16* q_out, __nv_bfloat16* k_out, __nv_bfloat16* v_out,
+                          const kernels::SlotInput* __restrict__ slots_dev, int bucket_slots,
+                          int q_heads, int kv_heads, int total_slots, int head_dim, int rotary_dim,
+                          float eps, float neg_2_log_theta_over_d, bool apply_rope,
+                          uint32_t zero_opaque) {
+    __shared__ float smem[k_threads >> 5];
+    __shared__ float s_rot[k_threads];
+    __shared__ int64_t s_pos;
+
+    const int blk = static_cast<int>(blockIdx.x);
+    const int row_idx = blk / total_slots;
+    const int slot = blk - row_idx * total_slots;
+    const int tid = static_cast<int>(threadIdx.x);
+
+    kernels::pdl_wait_fenced(zero_opaque);
+    if (tid == 0) {
+        const int b = find_slot_row(slots_dev, bucket_slots, row_idx);
+        if (b >= 0) {
+            const kernels::SlotInput si = slots_dev[b];
+            s_pos = static_cast<int64_t>(si.seq_tokens) + (row_idx - si.offset_rows);
+        } else {
+            s_pos = -1;
+        }
+    }
+    __syncthreads();
+    if (s_pos < 0) {
+        kernels::pdl_launch_dependents();
+        return;
+    }
+
+    if (slot >= q_heads + kv_heads) {
+        const int vh = slot - q_heads - kv_heads;
+        if (tid < head_dim) {
+            const int64_t src_off = static_cast<int64_t>(row_idx) * v_row_stride +
+                                    static_cast<int64_t>(vh) * head_dim + tid;
+            const int64_t dst_off =
+                (static_cast<int64_t>(row_idx) * kv_heads + vh) * head_dim + tid;
+            v_out[dst_off] = v_src[src_off];
+        }
+        kernels::pdl_launch_dependents();
+        return;
+    }
+
+    const __nv_bfloat16* src = nullptr;
+    __nv_bfloat16* dst = nullptr;
+    const float* norm_w = nullptr;
+    if (slot < q_heads) {
+        src = qg + static_cast<int64_t>(row_idx) * qg_row_stride +
+              static_cast<int64_t>(slot) * (2 * head_dim);
+        dst = q_out + (static_cast<int64_t>(row_idx) * q_heads + slot) * head_dim;
+        norm_w = q_norm_w;
+    } else {
+        const int kh = slot - q_heads;
+        src = k_src + static_cast<int64_t>(row_idx) * k_row_stride +
+              static_cast<int64_t>(kh) * head_dim;
+        dst = k_out + (static_cast<int64_t>(row_idx) * kv_heads + kh) * head_dim;
+        norm_w = k_norm_w;
+    }
+
+    slot_rmsnorm_neox_rope<k_threads>(src, norm_w, dst, head_dim, rotary_dim, eps,
+                                      neg_2_log_theta_over_d, s_pos, apply_rope, smem, s_rot);
+    kernels::pdl_launch_dependents();
+}
+
+__global__ void __launch_bounds__(k_idx_threads)
+qsa_idx_prep_slots_kernel(const __nv_bfloat16* qk_src, int src_row_stride,
+                          const float* __restrict__ q_norm_w, __nv_bfloat16* q_out,
+                          __nv_bfloat16* __restrict__ k_out,
+                          const kernels::SlotInput* __restrict__ slots_dev, int bucket_slots,
+                          int idx_q_heads, int idx_kv_heads, int q_slots, int total_slots,
+                          int head_dim, int rotary_dim, float eps, float neg_2_log_theta_over_d,
+                          uint32_t zero_opaque) {
+    __shared__ float smem[k_idx_threads >> 5];
+    __shared__ float s_rot[k_idx_threads];
+    __shared__ int64_t s_pos;
+
+    const int blk = static_cast<int>(blockIdx.x);
+    const int row_idx = blk / total_slots;
+    const int slot = blk - row_idx * total_slots;
+    const int tid = static_cast<int>(threadIdx.x);
+
+    kernels::pdl_wait_fenced(zero_opaque);
+    if (tid == 0) {
+        const int b = find_slot_row(slots_dev, bucket_slots, row_idx);
+        if (b >= 0) {
+            const kernels::SlotInput si = slots_dev[b];
+            s_pos = static_cast<int64_t>(si.seq_tokens) + (row_idx - si.offset_rows);
+        } else {
+            s_pos = -1;
+        }
+    }
+    __syncthreads();
+    if (s_pos < 0) {
+        kernels::pdl_launch_dependents();
+        return;
+    }
+
+    if (slot >= q_slots) {
+        const int kh = slot - q_slots;
+        if (tid < head_dim) {
+            const int64_t src_off = static_cast<int64_t>(row_idx) * src_row_stride +
+                                    static_cast<int64_t>(idx_q_heads + kh) * head_dim + tid;
+            const int64_t dst_off =
+                (static_cast<int64_t>(row_idx) * idx_kv_heads + kh) * head_dim + tid;
+            k_out[dst_off] = qk_src[src_off];
+        }
+        kernels::pdl_launch_dependents();
+        return;
+    }
+
+    const __nv_bfloat16* src = qk_src + static_cast<int64_t>(row_idx) * src_row_stride +
+                               static_cast<int64_t>(slot) * head_dim;
+    __nv_bfloat16* dst = q_out + (static_cast<int64_t>(row_idx) * idx_q_heads + slot) * head_dim;
+    slot_rmsnorm_neox_rope<k_idx_threads>(src, q_norm_w, dst, head_dim, rotary_dim, eps,
+                                          neg_2_log_theta_over_d, s_pos, true, smem, s_rot);
+    kernels::pdl_launch_dependents();
+}
+
+}  // namespace
+
+void ple_dilated_conv1d_slots(const __nv_bfloat16* x_norm, const __nv_bfloat16* gated_val,
+                              const float* conv_w, float* state_base,
+                              int64_t state_slot_stride_elems, __nv_bfloat16* hc_state,
+                              const kernels::SlotInput* slots_dev, int bucket_slots, int channels,
+                              int conv_k, int dilation, cudaStream_t stream) {
+    if (bucket_slots <= 0 || channels <= 0) return;
+    SEPPIA_CHECK(conv_k == 4 && dilation == 3,
+                 "qwen4::ple_dilated_conv1d_slots: requires conv_k=4, dilation=3");
+    const dim3 grid(static_cast<unsigned>(math::ceil_div(channels, k_threads)),
+                    static_cast<unsigned>(bucket_slots));
+    CUDA_CHECK(kernels::pdl_launch(ple_dilated_conv_slots_kernel, grid, dim3(k_threads), 0, stream,
+                                   kernels::pdl_device_enabled(), x_norm, gated_val, conv_w,
+                                   state_base, state_slot_stride_elems, hc_state, slots_dev,
+                                   channels, 0u));
+}
+
+void ple_dilated_conv1d_deferred_slots(const __nv_bfloat16* x_norm, const __nv_bfloat16* gated_val,
+                                       const float* conv_w, const float* state_base,
+                                       int64_t state_slot_stride_elems, __nv_bfloat16* hc_state,
+                                       __nv_bfloat16* conv_in_stash,
+                                       const kernels::SlotInput* slots_dev, int bucket_slots,
+                                       int channels, int conv_k, int dilation,
+                                       cudaStream_t stream) {
+    if (bucket_slots <= 0 || channels <= 0) return;
+    SEPPIA_CHECK(conv_k == 4 && dilation == 3,
+                 "qwen4::ple_dilated_conv1d_deferred_slots: requires conv_k=4, dilation=3");
+    const dim3 grid(static_cast<unsigned>(math::ceil_div(channels, k_threads)),
+                    static_cast<unsigned>(bucket_slots));
+    CUDA_CHECK(kernels::pdl_launch(ple_dilated_conv_deferred_slots_kernel, grid, dim3(k_threads), 0,
+                                   stream, kernels::pdl_device_enabled(), x_norm, gated_val, conv_w,
+                                   state_base, state_slot_stride_elems, hc_state, conv_in_stash,
+                                   slots_dev, channels, 0u));
+}
+
+void ple_dilated_conv1d_commit_slots(const __nv_bfloat16* conv_in_stash, float* state_base,
+                                     int64_t state_slot_stride_elems, int channels,
+                                     const kernels::SlotInput* slots_dev,
+                                     const int32_t* slot_accepted_dev, int bucket_slots,
+                                     cudaStream_t stream) {
+    if (bucket_slots <= 0 || channels <= 0) return;
+    SEPPIA_CHECK(conv_in_stash && state_base && slots_dev && slot_accepted_dev,
+                 "qwen4::ple_dilated_conv1d_commit_slots: null pointer");
+    const dim3 grid(static_cast<unsigned>(math::ceil_div(channels, k_threads)),
+                    static_cast<unsigned>(bucket_slots));
+    CUDA_CHECK(kernels::pdl_launch(ple_dilated_conv_commit_slots_kernel, grid, dim3(k_threads), 0,
+                                   stream, kernels::pdl_device_enabled(), conv_in_stash, state_base,
+                                   state_slot_stride_elems, channels, slots_dev, slot_accepted_dev,
+                                   0u));
+}
+
+void ple_uva_gather_dequant_slots(weights::Storage storage, const void* table_dev,
+                                  const PleDeviceParams& params, const int32_t* tokens_dev,
+                                  const int32_t* slot_prev_tokens_dev, int prev_stride_elems,
+                                  const kernels::SlotInput* slots_dev, int bucket_slots,
+                                  int max_rows, __nv_bfloat16* out_bf16, cudaStream_t stream) {
+    if (bucket_slots <= 0 || max_rows <= 0) return;
+    SEPPIA_CHECK(table_dev && tokens_dev && slots_dev && out_bf16,
+                 "qwen4::ple_uva_gather_dequant_slots: null pointer");
+    const int total_out_rows = max_rows * params.n_heads;
+    const dim3 grid(static_cast<unsigned>(math::ceil_div(total_out_rows, k_ple_uva_warps)));
+    const bool use_pdl = kernels::pdl_device_enabled();
+    const auto* table_u8 = static_cast<const uint8_t*>(table_dev);
+    switch (storage) {
+        case weights::Storage::iq4_nl:
+            CUDA_CHECK(kernels::pdl_launch(
+                ple_uva_gather_dequant_slots_kernel<weights::Storage::iq4_nl>, grid,
+                dim3(k_ple_uva_threads), 0, stream, use_pdl, table_u8, params, tokens_dev,
+                slot_prev_tokens_dev, prev_stride_elems, slots_dev, bucket_slots, max_rows,
+                out_bf16, 0u));
+            return;
+        case weights::Storage::q4_1:
+            CUDA_CHECK(kernels::pdl_launch(
+                ple_uva_gather_dequant_slots_kernel<weights::Storage::q4_1>, grid,
+                dim3(k_ple_uva_threads), 0, stream, use_pdl, table_u8, params, tokens_dev,
+                slot_prev_tokens_dev, prev_stride_elems, slots_dev, bucket_slots, max_rows,
+                out_bf16, 0u));
+            return;
+        case weights::Storage::q8_0:
+            CUDA_CHECK(kernels::pdl_launch(
+                ple_uva_gather_dequant_slots_kernel<weights::Storage::q8_0>, grid,
+                dim3(k_ple_uva_threads), 0, stream, use_pdl, table_u8, params, tokens_dev,
+                slot_prev_tokens_dev, prev_stride_elems, slots_dev, bucket_slots, max_rows,
+                out_bf16, 0u));
+            return;
+        case weights::Storage::fp8_e4m3:
+            CUDA_CHECK(kernels::pdl_launch(
+                ple_uva_gather_dequant_slots_kernel<weights::Storage::fp8_e4m3>, grid,
+                dim3(k_ple_uva_threads), 0, stream, use_pdl, table_u8, params, tokens_dev,
+                slot_prev_tokens_dev, prev_stride_elems, slots_dev, bucket_slots, max_rows,
+                out_bf16, 0u));
+            return;
+        default:
+            SEPPIA_CHECK(false, "qwen4::ple_uva_gather_dequant_slots: unsupported PLE storage");
+    }
+}
+
+void qsa_qkv_prep_slots_bf16(const __nv_bfloat16* qg, int qg_row_stride,
+                             const __nv_bfloat16* k_src, int k_row_stride,
+                             const __nv_bfloat16* v_src, int v_row_stride, const float* q_norm_w,
+                             const float* k_norm_w, __nv_bfloat16* q_out, __nv_bfloat16* k_out,
+                             __nv_bfloat16* v_out, const kernels::SlotInput* slots_dev,
+                             int bucket_slots, int max_rows, int q_heads, int kv_heads,
+                             int head_dim, int rotary_dim, float eps, float rope_theta,
+                             bool apply_rope, cudaStream_t stream) {
+    if (bucket_slots <= 0 || max_rows <= 0) return;
+    const int total_slots = q_heads + 2 * kv_heads;
+    const float neg_2_log_theta_over_d =
+        rotary_dim > 0 ? static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
+                                            static_cast<double>(rotary_dim))
+                       : 0.0f;
+    const dim3 grid(static_cast<unsigned>(max_rows * total_slots));
+    CUDA_CHECK(kernels::pdl_launch(qsa_qkv_prep_slots_kernel, grid, dim3(k_threads), 0, stream,
+                                   kernels::pdl_device_enabled(), qg, qg_row_stride, k_src,
+                                   k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w, q_out,
+                                   k_out, v_out, slots_dev, bucket_slots, q_heads, kv_heads,
+                                   total_slots, head_dim, rotary_dim, eps, neg_2_log_theta_over_d,
+                                   apply_rope, 0u));
+}
+
+void qsa_idx_prep_slots_bf16(const __nv_bfloat16* qk_src, int src_row_stride,
+                             const float* q_norm_w, __nv_bfloat16* q_out, __nv_bfloat16* k_out,
+                             const kernels::SlotInput* slots_dev, int bucket_slots, int max_rows,
+                             int idx_q_heads, int idx_kv_heads, int head_dim, int rotary_dim,
+                             float eps, float rope_theta, bool prepare_q, bool copy_k,
+                             cudaStream_t stream) {
+    if (bucket_slots <= 0 || max_rows <= 0 || (!prepare_q && !copy_k)) return;
+    const int q_slots = prepare_q ? idx_q_heads : 0;
+    const int total_slots = q_slots + (copy_k ? idx_kv_heads : 0);
+    const float neg_2_log_theta_over_d =
+        rotary_dim > 0 ? static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
+                                            static_cast<double>(rotary_dim))
+                       : 0.0f;
+    const dim3 grid(static_cast<unsigned>(max_rows * total_slots));
+    CUDA_CHECK(kernels::pdl_launch(qsa_idx_prep_slots_kernel, grid, dim3(k_idx_threads), 0, stream,
+                                   kernels::pdl_device_enabled(), qk_src, src_row_stride, q_norm_w,
+                                   q_out, k_out, slots_dev, bucket_slots, idx_q_heads, idx_kv_heads,
+                                   q_slots, total_slots, head_dim, rotary_dim, eps,
+                                   neg_2_log_theta_over_d, 0u));
+}
+
+}  // namespace seppia::models::qwen4::kernels_q4
