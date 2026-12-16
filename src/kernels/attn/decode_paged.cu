@@ -96,12 +96,12 @@ template <bool Full, bool IsFp8>
 __global__ void __launch_bounds__(k_pg_nt, 4)
 decode_paged_std_kernel(DecodePaged p, uint32_t zero_opaque) {
     static_assert(Full || !IsFp8);
-    __shared__ float s_q[k_gqa][k_d];
-    __shared__ float s_rel[k_gqa][k_rel_dim];
+    __shared__ alignas(16) float s_q[k_gqa][k_d];
+    __shared__ alignas(16) float s_rel[k_gqa][k_rel_dim];
     __shared__ float s_sink[k_gqa];
-    __shared__ float s_k_cur[k_d];
-    __shared__ float s_v_cur[k_d];
-    __shared__ float s_red_o[k_pg_nw][k_gqa][k_d];
+    __shared__ alignas(16) float s_k_cur[k_d];
+    __shared__ alignas(16) float s_v_cur[k_d];
+    __shared__ alignas(16) float s_red_o[k_pg_nw][k_gqa][k_d];
     __shared__ float s_red_m[k_pg_nw][k_gqa];
     __shared__ float s_red_l[k_pg_nw][k_gqa];
     __shared__ int s_meta[4];
@@ -215,7 +215,10 @@ decode_paged_std_kernel(DecodePaged p, uint32_t zero_opaque) {
                 store_bf16x4(kd + 4 * lane, kf);
                 store_bf16x4(vd + 4 * lane, vf);
                 if (g == 0 && lane == 0) {
-                    p.kpos_base[static_cast<int64_t>(slot_id) * k_window + rslot] = pos0;
+                    const int64_t kpos_slot_stride =
+                        p.ring_slot_stride_bytes /
+                        static_cast<int64_t>(k_hkv * k_d * sizeof(uint16_t));
+                    p.kpos_base[static_cast<int64_t>(slot_id) * kpos_slot_stride + rslot] = pos0;
                 }
             }
         }
@@ -241,8 +244,10 @@ decode_paged_std_kernel(DecodePaged p, uint32_t zero_opaque) {
 
     const int32_t* const bt =
         Full ? (p.block_tables + static_cast<int64_t>(slot_id) * p.max_pages_per_slot) : nullptr;
+    const int64_t kpos_slot_stride =
+        p.ring_slot_stride_bytes / static_cast<int64_t>(k_hkv * k_d * sizeof(uint16_t));
     const int64_t* const kpos =
-        Full ? nullptr : (p.kpos_base + static_cast<int64_t>(slot_id) * k_window);
+        Full ? nullptr : (p.kpos_base + static_cast<int64_t>(slot_id) * kpos_slot_stride);
     const int n_hist = Full ? (pos0 + 1) : (pos0 + 1 < k_window ? (pos0 + 1) : k_window);
 
     for (int idx = warp; idx < n_hist; idx += k_pg_nw) {
@@ -369,11 +374,11 @@ decode_paged_std_kernel(DecodePaged p, uint32_t zero_opaque) {
 template <class Codec>
 __global__ void __launch_bounds__(k_pg_nt, 2)
 decode_paged_lb_kernel(DecodePaged p, uint32_t zero_opaque) {
-    __shared__ __half s_qh[8][k_d + 8];
-    __shared__ float s_qsum[8];
-    __shared__ float s_rel[k_gqa][k_rel_dim];
+    __shared__ alignas(16) __half s_qh[8][k_d + 8];
+    __shared__ alignas(16) float s_qsum[8];
+    __shared__ alignas(16) float s_rel[k_gqa][k_rel_dim];
     __shared__ float s_sink[k_gqa];
-    __shared__ float s_red_o[k_pg_nw][k_gqa][k_d];
+    __shared__ alignas(16) float s_red_o[k_pg_nw][k_gqa][k_d];
     __shared__ float s_red_m[k_pg_nw][k_gqa];
     __shared__ float s_red_l[k_pg_nw][k_gqa];
     __shared__ int s_meta[4];
@@ -557,12 +562,12 @@ __global__ void __launch_bounds__(k_pg_nt, 2)
 decode_paged_seal_kernel(DecodePaged p, uint32_t zero_opaque) {
     extern __shared__ __align__(16) char smc[];
     auto* const s_lut = reinterpret_cast<uint16_t*>(smc);
-    __shared__ float s_q[k_gqa][k_d];
-    __shared__ float s_rel[k_gqa][k_rel_dim];
+    __shared__ alignas(16) float s_q[k_gqa][k_d];
+    __shared__ alignas(16) float s_rel[k_gqa][k_rel_dim];
     __shared__ float s_sink[k_gqa];
-    __shared__ float s_k_cur[k_d];
-    __shared__ float s_v_cur[k_d];
-    __shared__ float s_red_o[k_pg_nw][k_gqa][k_d];
+    __shared__ alignas(16) float s_k_cur[k_d];
+    __shared__ alignas(16) float s_v_cur[k_d];
+    __shared__ alignas(16) float s_red_o[k_pg_nw][k_gqa][k_d];
     __shared__ float s_red_m[k_pg_nw][k_gqa];
     __shared__ float s_red_l[k_pg_nw][k_gqa];
     __shared__ int s_meta[4];

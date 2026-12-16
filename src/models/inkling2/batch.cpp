@@ -9,6 +9,7 @@
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
+#include "kernels/head/head.h"
 #include "models/common/weight_helpers.h"
 #include "nn/moe.h"
 
@@ -249,8 +250,7 @@ void Inkling2Runtime::allocate_batch_state(const PoolConfig& cfg) {
 
     state_->host_slot_pages.assign(static_cast<std::size_t>(slots), {});
     state_->host_slot_pos.assign(static_cast<std::size_t>(total_slots), 0);
-    state_->batch_sampler.init(k_vocab_unpadded, slots, max_rows, k_batch_logit_softcap,
-                               kernels::head::pruned::k_max_rows,
+    state_->batch_sampler.init(k_vocab_unpadded, slots, max_rows, 0.0f, std::min(max_rows, 32),
                                kernels::head::pruned::k_max_top_k);
 }
 
@@ -486,19 +486,41 @@ void Inkling2Runtime::unpack_pages(std::span<const int32_t> page_ids,
 
 std::size_t Inkling2Runtime::measure_batch_scratch_bytes(int max_rows) {
     if (max_rows <= 0) return 4096;
-    nn::Ctx m = nn::Ctx::measure();
-    BatchRequest dummy{};
-    dummy.bucket_slots = std::min(max_rows, state_->max_slots);
-    dummy.verify_bucket_rows = max_rows > dummy.bucket_slots ? max_rows : 0;
-    dummy.active_slots = dummy.bucket_slots;
-    dummy.total_rows = max_rows;
-    BatchGraphKey key{};
-    key.bucket_slots = dummy.bucket_slots;
-    key.verify_bucket_rows = dummy.verify_bucket_rows;
-    key.record_taps = true;
-    key.kv_format = state_->kv_format;
-    emit_batch_full(m, dummy, key);
-    return std::max(m.total_bytes(), std::size_t{4096});
+    auto measure_one = [&](models::HeadPath head_path, uint16_t top_k, bool is_spec) {
+        nn::Ctx m = nn::Ctx::measure();
+        BatchRequest dummy{};
+        dummy.bucket_slots = std::min(max_rows, state_->max_slots);
+        dummy.verify_bucket_rows = is_spec ? max_rows : 0;
+        dummy.active_slots = dummy.bucket_slots;
+        dummy.total_rows = is_spec ? max_rows : dummy.bucket_slots;
+        BatchGraphKey key{};
+        key.sampler.head_path = head_path;
+        key.sampler.pruned_top_k = top_k;
+        key.bucket_slots = dummy.bucket_slots;
+        key.verify_bucket_rows = dummy.verify_bucket_rows;
+        key.record_taps = true;
+        key.kv_format = state_->kv_format;
+        emit_batch_full(m, dummy, key);
+        return m.total_bytes();
+    };
+    std::size_t peak = 4096;
+    const bool has_spec = max_rows > state_->max_slots;
+    for (bool is_spec : {false, true}) {
+        if (is_spec && !has_spec) continue;
+        peak = std::max(peak, measure_one(models::HeadPath::dense_logits, 0, is_spec));
+        peak = std::max(peak, measure_one(models::HeadPath::pruned_argmax, 1, is_spec));
+        peak = std::max(
+            peak, measure_one(models::HeadPath::pruned_topk,
+                              static_cast<uint16_t>(kernels::head::pruned::k_max_top_k), is_spec));
+        if (dense::supports_s8tc_q6k_topk(weights_->unembed, max_rows,
+                                          kernels::head::pruned::k_max_top_k)) {
+            peak = std::max(
+                peak,
+                measure_one(models::HeadPath::s8tc_q6k_topk,
+                            static_cast<uint16_t>(kernels::head::pruned::k_max_top_k), is_spec));
+        }
+    }
+    return peak;
 }
 
 void Inkling2Runtime::emit_batch_full(nn::Ctx& c, const BatchRequest& req,
@@ -560,21 +582,21 @@ void Inkling2Runtime::emit_batch_full(nn::Ctx& c, const BatchRequest& req,
                 if (msgs) {
                     auto mixf = c.alloc<float>(3 * R, k_hidden);
                     if (!c.is_measuring()) {
-                        for (int i = 0; i < 4; ++i) {
-                            const int mi = p - 1;
-                            dense::Mix mp = make_mix_args(
-                                R, bt->msg_blocks_dev[static_cast<std::size_t>(mi)], 1, base,
-                                i == 0 ? write : nullptr, prev_mlp_edit, nullptr,
-                                layer.mlp_query + static_cast<std::size_t>(i) * k_hidden, 1,
-                                nullptr, nullptr, msgs_buf.data + static_cast<std::size_t>(i) * slab);
-                            dense::block_residual_prefill(mp, c.stream);
-                            if (i == 0) write = nullptr;
-                        }
-                        dense::Mix ap = make_mix_args(
+                        const int i = l - k_loop_start;
+                        const auto pm1 = static_cast<std::size_t>(p - 1);
+                        const float* src_base = i == 0 ? part.data : rb.e[pm1];
+                        const float* src_write = i == 0 ? y2.data : nullptr;
+                        dense::Mix msg_mix = make_mix_args(
+                            R, bt->msg_blocks_dev[pm1], 1, src_base, src_write, prev_mlp_edit,
+                            i == 0 ? rb.e[pm1] : nullptr,
+                            weights_->message_queries + static_cast<std::size_t>(i) * 4 * k_hidden,
+                            4, nullptr, nullptr, msgs_buf.data);
+                        if (i == 0) write = nullptr;
+                        dense::Mix attn_mix = make_mix_args(
                             R, bt->attn_blocks_dev[vu], bt->attn_nblocks[vu], base, write,
                             prev_mlp_edit, partial_out, attn_q, attn_nq, nullptr, nullptr,
                             mixf.data);
-                        dense::block_residual_prefill(ap, c.stream);
+                        dense::mix_pair(attn_mix, msg_mix, no_pdl_paths, c.stream);
                     }
                     dense::GateRows grows{};
                     grows.h[0] = mixf.data;
@@ -688,8 +710,11 @@ void Inkling2Runtime::emit_batch_full(nn::Ctx& c, const BatchRequest& req,
                 attn::decode_paged(dp, cfg_.facts, no_pdl_paths, c.stream);
             }
 
+            uint16_t* const attn_stash_ptr =
+                vu < state_->batch_conv_attn_stash.size() ? state_->batch_conv_attn_stash[vu]
+                                                          : nullptr;
             nn::Tensor<uint16_t> wo_out =
-                is_spec ? nn::Tensor<uint16_t>{state_->batch_conv_attn_stash[vu], R, k_hidden}
+                is_spec ? nn::Tensor<uint16_t>{attn_stash_ptr, R, k_hidden}
                         : c.alloc<uint16_t>(R, k_hidden);
             const DensePart wo_part{0, k_hidden, 0};
             run_dense_prefill(c, layer.wo, attn_out.data, 1, wo_out.data, k_hidden, R, &wo_part, 1,
@@ -731,9 +756,11 @@ void Inkling2Runtime::emit_batch_full(nn::Ctx& c, const BatchRequest& req,
             }
 
             auto router_logits = c.alloc<float>(R, k_experts);
+            uint16_t* const mlp_stash_ptr =
+                vu < state_->batch_conv_mlp_stash.size() ? state_->batch_conv_mlp_stash[vu]
+                                                         : nullptr;
             nn::Tensor<__nv_bfloat16> moe_sum =
-                is_spec ? nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(
-                                                        state_->batch_conv_mlp_stash[vu]),
+                is_spec ? nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(mlp_stash_ptr),
                                                     R, k_hidden}
                         : c.alloc<__nv_bfloat16>(R, k_hidden);
             if (!c.is_measuring()) {
@@ -760,25 +787,95 @@ void Inkling2Runtime::emit_batch_full(nn::Ctx& c, const BatchRequest& req,
     }
 
     auto xf = c.alloc<uint16_t>(R, k_hidden);
-    if (c.is_measuring()) return;
-
-    dense::Mix fp = make_mix_args(R, bt->final_blocks_dev, 4, part.data, y2.data,
-                                  edit_.mlp_at(prev_v), nullptr, weights_->final_query, 1,
-                                  weights_->final_norm, xf.data, nullptr);
-    dense::block_residual_prefill(fp, c.stream);
-    if (key.record_taps && state_->dev_batch_taps != nullptr) {
-        CUDA_CHECK(cudaMemcpy2DAsync(
-            state_->dev_batch_taps + static_cast<std::size_t>(k_num_taps - 1) * k_hidden,
-            static_cast<std::size_t>(k_num_taps) * k_hidden * sizeof(uint16_t), xf.data,
-            static_cast<std::size_t>(k_hidden) * sizeof(uint16_t),
-            static_cast<std::size_t>(k_hidden) * sizeof(uint16_t), static_cast<std::size_t>(R),
-            cudaMemcpyDeviceToDevice, c.stream));
+    if (!c.is_measuring()) {
+        dense::Mix fp = make_mix_args(R, bt->final_blocks_dev, 4, part.data, y2.data,
+                                      edit_.mlp_at(prev_v), nullptr, weights_->final_query, 1,
+                                      weights_->final_norm, xf.data, nullptr);
+        dense::block_residual_prefill(fp, c.stream);
+        if (key.record_taps && state_->dev_batch_taps != nullptr) {
+            CUDA_CHECK(cudaMemcpy2DAsync(
+                state_->dev_batch_taps + static_cast<std::size_t>(k_num_taps - 1) * k_hidden,
+                static_cast<std::size_t>(k_num_taps) * k_hidden * sizeof(uint16_t), xf.data,
+                static_cast<std::size_t>(k_hidden) * sizeof(uint16_t),
+                static_cast<std::size_t>(k_hidden) * sizeof(uint16_t), static_cast<std::size_t>(R),
+                cudaMemcpyDeviceToDevice, c.stream));
+        }
     }
 
-    dense::head(xf.data, R, weights_->unembed, state_->dev_batch_logits, cfg_.facts, no_pdl_paths,
-                c.stream);
-    state_->batch_sampler.emit_apply_and_sample(state_->dev_batch_logits, k_logits_stride, req,
-                                                c.stream, key.sampler.has_modifiers);
+    const models::HeadPath head_path = key.sampler.head_path;
+    const int requested_top_k = static_cast<int>(key.sampler.pruned_top_k);
+    if (head_path == models::HeadPath::pruned_argmax) {
+        auto head_scope = c.scope();
+        auto argmax_ids = c.alloc<int32_t>(R, 1);
+        if (!c.is_measuring()) {
+            constexpr int k_strip_rows = kernels::head::pruned::k_max_rows;
+            for (int row = 0; row < R; row += k_strip_rows) {
+                const int chunk_rows = std::min(k_strip_rows, R - row);
+                kernels::head::pruned::argmax(
+                    xf.data + static_cast<std::size_t>(row) * static_cast<std::size_t>(k_hidden),
+                    chunk_rows, pruned_unembed_.weights, pruned_unembed_.index,
+                    argmax_ids.data + row, pruned_unembed_.ws, c.stream, nullptr,
+                    k_batch_logit_softcap);
+            }
+            state_->batch_sampler.emit_sample_argmax(argmax_ids.data, req, c.stream);
+        }
+    } else if (head_path == models::HeadPath::pruned_topk) {
+        auto head_scope = c.scope();
+        auto topk_ids = c.alloc<int32_t>(R, requested_top_k);
+        auto topk_vals = c.alloc<float>(R, requested_top_k);
+        if (!c.is_measuring()) {
+            constexpr int k_strip_rows = kernels::head::pruned::k_max_rows;
+            for (int row = 0; row < R; row += k_strip_rows) {
+                const int chunk_rows = std::min(k_strip_rows, R - row);
+                const std::size_t topk_offset =
+                    static_cast<std::size_t>(row) * static_cast<std::size_t>(requested_top_k);
+                kernels::head::pruned::topk(
+                    xf.data + static_cast<std::size_t>(row) * static_cast<std::size_t>(k_hidden),
+                    chunk_rows, requested_top_k, pruned_unembed_.weights, pruned_unembed_.index,
+                    topk_ids.data + topk_offset, topk_vals.data + topk_offset, pruned_unembed_.ws,
+                    c.stream, nullptr, true);
+            }
+            state_->batch_sampler.emit_sample_topk(topk_ids.data, topk_vals.data, requested_top_k,
+                                                   req, c.stream);
+        }
+    } else if (head_path == models::HeadPath::s8tc_q6k_topk) {
+        auto head_scope = c.scope();
+        auto topk_ws = c.alloc_ws(dense::s8tc_q6k_topk_scratch_bytes(
+            R, weights_->unembed.cols, k_vocab_unpadded, requested_top_k));
+        if (requested_top_k == 1) {
+            auto argmax_ids = c.alloc<int32_t>(R, 1);
+            if (!c.is_measuring()) {
+                dense::s8tc_q6k_topk(xf.data, R, weights_->unembed, k_vocab_unpadded, 1,
+                                     argmax_ids.data, nullptr, topk_ws.data, topk_ws.bytes,
+                                     cfg_.facts, no_pdl_paths, c.stream);
+                state_->batch_sampler.emit_sample_argmax(argmax_ids.data, req, c.stream);
+            }
+        } else {
+            auto topk_ids = c.alloc<int32_t>(R, requested_top_k);
+            auto topk_vals = c.alloc<float>(R, requested_top_k);
+            if (!c.is_measuring()) {
+                dense::s8tc_q6k_topk(xf.data, R, weights_->unembed, k_vocab_unpadded,
+                                     requested_top_k, topk_ids.data, topk_vals.data, topk_ws.data,
+                                     topk_ws.bytes, cfg_.facts, no_pdl_paths, c.stream);
+                state_->batch_sampler.emit_sample_topk(topk_ids.data, topk_vals.data,
+                                                       requested_top_k, req, c.stream);
+            }
+        }
+    } else if (!c.is_measuring()) {
+        for (int row = 0; row < R; row += dense::k_max_decode_m) {
+            const int chunk_rows = std::min(dense::k_max_decode_m, R - row);
+            dense::head(xf.data + static_cast<std::size_t>(row) * static_cast<std::size_t>(k_hidden),
+                        chunk_rows, weights_->unembed,
+                        state_->dev_batch_logits +
+                            static_cast<std::size_t>(row) *
+                                static_cast<std::size_t>(k_logits_stride),
+                        cfg_.facts, no_pdl_paths, c.stream);
+        }
+        state_->batch_sampler.emit_apply_and_sample(state_->dev_batch_logits, k_logits_stride, req,
+                                                    c.stream, key.sampler.has_modifiers);
+    }
+
+    if (c.is_measuring()) return;
 
     const int32_t* const accepted_dev = state_->batch_sampler.slot_accepted_tokens_dev();
     if (is_spec) {
@@ -847,7 +944,34 @@ BatchResult Inkling2Runtime::step_batch(const BatchRequest& req) {
                  "inkling2::step_batch: bucket dimensions out of range");
 
     Stream s = stream_.get();
-    state_->batch_sampler.stage_request(req, s);
+    SEPPIA_CHECK(req.active_slots >= 0 && req.active_slots <= B,
+                 "inkling2::step_batch: active_slots out of range");
+
+    const bool supports_s8tc_q6k = dense::supports_s8tc_q6k_topk(weights_->unembed, R, 1);
+    BatchGraphKey key{};
+    key.sampler =
+        state_->batch_sampler.select_graph_key(req, pruned_unembed_.ready, supports_s8tc_q6k);
+    key.bucket_slots = B;
+    key.verify_bucket_rows = req.verify_bucket_rows;
+    key.record_taps = req.record_taps;
+    key.kv_format = state_->kv_format;
+
+    const bool needs_sampler_softcap =
+        key.sampler.head_path == models::HeadPath::pruned_topk ||
+        (key.sampler.head_path == models::HeadPath::s8tc_q6k_topk &&
+         key.sampler.pruned_top_k > 1);
+    std::array<SlotSampling, k_max_active_slots> softcapped_sampling{};
+    BatchRequest stage_req = req;
+    if (needs_sampler_softcap && req.active_slots > 0) {
+        for (int b = 0; b < req.active_slots; ++b) {
+            SlotSampling ss = req.sampling[static_cast<std::size_t>(b)];
+            if (ss.params.softcap <= 0.0f) ss.params.softcap = k_batch_logit_softcap;
+            softcapped_sampling[static_cast<std::size_t>(b)] = ss;
+        }
+        stage_req.sampling = std::span<const SlotSampling>(
+            softcapped_sampling.data(), static_cast<std::size_t>(req.active_slots));
+    }
+    state_->batch_sampler.stage_request(stage_req, s);
 
     std::memset(state_->host_batch_tokens_pinned, 0, static_cast<std::size_t>(R) * sizeof(int64_t));
     for (int b = 0; b < req.active_slots; ++b) {
@@ -863,13 +987,6 @@ BatchResult Inkling2Runtime::step_batch(const BatchRequest& req) {
     CUDA_CHECK(cudaMemcpyAsync(state_->dev_batch_tokens, state_->host_batch_tokens_pinned,
                                static_cast<std::size_t>(R) * sizeof(int64_t),
                                cudaMemcpyHostToDevice, s));
-
-    BatchGraphKey key{};
-    key.sampler = state_->batch_sampler.select_graph_key(req, false, false);
-    key.bucket_slots = B;
-    key.verify_bucket_rows = req.verify_bucket_rows;
-    key.record_taps = req.record_taps;
-    key.kv_format = state_->kv_format;
 
     bool was_capture = false;
     const bool use_graph = req.allow_graph && cfg_.use_cuda_graphs;
@@ -891,8 +1008,6 @@ BatchResult Inkling2Runtime::step_batch(const BatchRequest& req) {
         if (!cfg_.use_cuda_graphs) {
             (req.is_spec_verify() ? perf::state().spec_graph : perf::state().decode_graph)
                 .hit(false, "disabled by config", false);
-        } else if (req.allow_graph) {
-            perf::state().note("batch_graph_bypass", "per-slot penalties/biases active");
         }
         nn::Ctx c = nn::Ctx::over(state_->batch_scratch_arena.data(),
                                   state_->batch_scratch_arena.capacity_bytes(), s);
@@ -911,8 +1026,11 @@ BatchResult Inkling2Runtime::step_batch(const BatchRequest& req) {
         }
     }
 
-    BatchResult res = state_->batch_sampler.download_and_commit(req, s, state_->dev_batch_logits,
-                                                                k_logits_stride);
+    const float* const logits_for_logprobs =
+        (key.sampler.head_path == models::HeadPath::dense_logits) ? state_->dev_batch_logits
+                                                                  : nullptr;
+    BatchResult res =
+        state_->batch_sampler.download_and_commit(req, s, logits_for_logprobs, k_logits_stride);
     res.was_graph_capture = was_capture;
     if (key.record_taps && state_->dev_batch_taps != nullptr) {
         res.verified_taps_bf16_dev = state_->dev_batch_taps;

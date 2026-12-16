@@ -1138,6 +1138,181 @@ bool test_sample_slots_and_verify_coupled(GpuContext& ctx) {
     return ok;
 }
 
+bool test_verify_coupled_argmax_and_topk_slots(GpuContext& ctx) {
+    constexpr int k_v = 64;
+    constexpr int k_top_k = 4;
+    constexpr float k_softcap = 30.0f;
+    HeadWs hws(16);
+
+    bool ok = true;
+    {
+        constexpr int k_slots = 4;
+        constexpr int k_rows = 9;
+        std::vector<kernels::SlotInput> h_slots(k_slots);
+        h_slots[0].slot_id = 0;
+        h_slots[0].offset_rows = 0;
+        h_slots[0].draft_tokens = 2;
+        h_slots[1].slot_id = 1;
+        h_slots[1].offset_rows = 3;
+        h_slots[1].draft_tokens = 2;
+        h_slots[2].slot_id = -1;
+        h_slots[2].offset_rows = 6;
+        h_slots[2].draft_tokens = 0;
+        h_slots[3].slot_id = 3;
+        h_slots[3].offset_rows = 7;
+        h_slots[3].draft_tokens = 1;
+
+        std::vector<head::SlotSampling> h_samp(k_slots);
+        h_samp[3].forced_token_id = 41;
+
+        const std::vector<int32_t> h_argmax = {5, 6, 7, 8, 9, 10, 0, 12, 13};
+        const std::vector<int32_t> h_draft = {5, 6, 8, 99, 41};
+
+        DeviceArray<int32_t> d_argmax(h_argmax), d_draft(h_draft), d_tok(k_rows), d_acc(k_slots);
+        DeviceArray<kernels::SlotInput> d_slots(h_slots);
+        DeviceArray<head::SlotSampling> d_samp(h_samp);
+        DeviceArray<kernels::SlotError> d_err(k_slots);
+
+        head::verify_coupled_argmax_slots(d_argmax.get(), k_slots, k_v, d_slots.get(), d_samp.get(),
+                                          d_draft.get(), d_tok.get(), d_acc.get(), d_err.get(),
+                                          ctx.stream.get());
+        ctx.sync();
+
+        const auto tok = d_tok.download();
+        const auto acc = d_acc.download();
+        const auto err = d_err.download();
+        ok &= (err[0] == kernels::SlotError::none && acc[0] == 3 && tok[0] == 5 && tok[1] == 6 &&
+               tok[2] == 7);
+        ok &= (err[1] == kernels::SlotError::none && acc[1] == 2 && tok[3] == 8 && tok[4] == 9);
+        ok &= (err[2] == kernels::SlotError::none && acc[2] == 0);
+        ok &= (err[3] == kernels::SlotError::none && acc[3] == 2 && tok[7] == 41 && tok[8] == 13);
+
+        std::vector<int32_t> bad_argmax = h_argmax;
+        bad_argmax[3] = k_v + 5;
+        DeviceArray<int32_t> d_bad_argmax(bad_argmax);
+        head::verify_coupled_argmax_slots(d_bad_argmax.get(), k_slots, k_v, d_slots.get(),
+                                          d_samp.get(), d_draft.get(), d_tok.get(), d_acc.get(),
+                                          d_err.get(), ctx.stream.get());
+        ctx.sync();
+        const auto bad_err = d_err.download();
+        const auto bad_acc = d_acc.download();
+        ok &= (bad_err[0] == kernels::SlotError::none && bad_acc[0] == 3);
+        ok &= (bad_err[1] == kernels::SlotError::invalid_logits && bad_acc[1] == 0);
+        ok &= (bad_err[3] == kernels::SlotError::none && bad_acc[3] == 2);
+    }
+
+    {
+        constexpr int k_slots = 3;
+        constexpr int k_rows = 5;
+        const std::array<std::array<int32_t, k_top_k>, k_rows> ids_ref = {{
+            {10, 20, 30, 40},
+            {11, 21, 31, 41},
+            {12, 22, 32, 42},
+            {13, 23, 33, 43},
+            {14, 24, 34, 44},
+        }};
+        const std::array<std::array<float, k_top_k>, k_rows> raw_vals = {{
+            {120.0f, 60.0f, 30.0f, 15.0f},
+            {90.0f, 45.0f, 20.0f, 10.0f},
+            {48.0f, 42.0f, 36.0f, 12.0f},
+            {44.0f, 40.0f, 25.0f, 5.0f},
+            {60.0f, 30.0f, 10.0f, 0.0f},
+        }};
+
+        std::vector<int32_t> h_topk_ids(sz(k_rows, k_top_k));
+        std::vector<float> h_topk_vals(sz(k_rows, k_top_k));
+        std::vector<float> h_dense_softcapped(sz(k_rows, k_v), -1e9f);
+        for (int r = 0; r < k_rows; ++r) {
+            for (int k = 0; k < k_top_k; ++k) {
+                const int32_t id = ids_ref[sz(r)][sz(k)];
+                const float raw = raw_vals[sz(r)][sz(k)];
+                h_topk_ids[sz(r, k_top_k) + sz(k)] = id;
+                h_topk_vals[sz(r, k_top_k) + sz(k)] = raw;
+                h_dense_softcapped[sz(r, k_v) + sz(id)] =
+                    std::tanh(raw / k_softcap) * k_softcap;
+            }
+        }
+
+        std::vector<kernels::SlotInput> h_slots(k_slots);
+        h_slots[0].slot_id = 0;
+        h_slots[0].offset_rows = 0;
+        h_slots[0].draft_tokens = 1;
+        h_slots[1].slot_id = 1;
+        h_slots[1].offset_rows = 2;
+        h_slots[1].draft_tokens = 1;
+        h_slots[2].slot_id = 2;
+        h_slots[2].offset_rows = 4;
+        h_slots[2].draft_tokens = 0;
+
+        std::vector<head::SlotSampling> h_samp_topk(k_slots);
+        h_samp_topk[0].params = {.temperature = 0.0f, .top_k = 1, .top_p = 1.0f, .softcap = k_softcap};
+        h_samp_topk[1].params = {
+            .temperature = 0.85f, .top_k = k_top_k, .top_p = 0.9f, .softcap = k_softcap, .min_p = 0.02f};
+        h_samp_topk[1].rng_seed = 202607;
+        h_samp_topk[1].rng_counter = 11;
+        h_samp_topk[2].params = {
+            .temperature = 1.0f, .top_k = k_top_k, .top_p = 1.0f, .softcap = k_softcap, .min_p = 0.0f};
+        h_samp_topk[2].rng_seed = 202607;
+        h_samp_topk[2].rng_counter = 29;
+
+        std::vector<head::SlotSampling> h_samp_dense = h_samp_topk;
+        for (auto& ss : h_samp_dense) ss.params.softcap = 0.0f;
+
+        const std::vector<int32_t> h_draft = {10, 12};
+
+        DeviceArray<int32_t> d_ids(h_topk_ids), d_draft(h_draft);
+        DeviceArray<float> d_vals(h_topk_vals), d_dense(h_dense_softcapped);
+        DeviceArray<kernels::SlotInput> d_slots(h_slots);
+        DeviceArray<head::SlotSampling> d_samp_topk(h_samp_topk), d_samp_dense(h_samp_dense);
+        DeviceArray<int32_t> d_tok_topk(k_rows), d_acc_topk(k_slots);
+        DeviceArray<int32_t> d_tok_dense(k_rows), d_acc_dense(k_slots);
+        DeviceArray<kernels::SlotError> d_err_topk(k_slots), d_err_dense(k_slots);
+
+        head::verify_coupled_topk_slots(d_ids.get(), d_vals.get(), k_top_k, k_slots, k_v,
+                                        d_slots.get(), d_samp_topk.get(), d_draft.get(),
+                                        d_tok_topk.get(), d_acc_topk.get(), d_err_topk.get(),
+                                        ctx.stream.get());
+        head::verify_coupled(d_dense.get(), k_slots, k_rows, k_v, k_v, d_slots.get(),
+                             d_samp_dense.get(), d_draft.get(), nullptr, 0, d_tok_dense.get(),
+                             d_acc_dense.get(), d_err_dense.get(), hws.view(), ctx.stream.get());
+        ctx.sync();
+
+        const auto tok_topk = d_tok_topk.download();
+        const auto acc_topk = d_acc_topk.download();
+        const auto err_topk = d_err_topk.download();
+        const auto tok_dense = d_tok_dense.download();
+        const auto acc_dense = d_acc_dense.download();
+        const auto err_dense = d_err_dense.download();
+        for (int b = 0; b < k_slots; ++b) {
+            ok &= (err_topk[sz(b)] == kernels::SlotError::none && err_dense[sz(b)] == kernels::SlotError::none);
+            ok &= (acc_topk[sz(b)] == acc_dense[sz(b)]);
+            for (int j = 0; j < acc_topk[sz(b)]; ++j) {
+                const int row = h_slots[sz(b)].offset_rows + j;
+                ok &= (tok_topk[sz(row)] == tok_dense[sz(row)]);
+            }
+        }
+        ok &= (acc_topk[0] == 2 && tok_topk[0] == 10 && tok_topk[1] == 11);
+
+        std::vector<float> nan_vals = h_topk_vals;
+        nan_vals[sz(2, k_top_k)] = std::numeric_limits<float>::quiet_NaN();
+        DeviceArray<float> d_nan_vals(nan_vals);
+        head::verify_coupled_topk_slots(d_ids.get(), d_nan_vals.get(), k_top_k, k_slots, k_v,
+                                        d_slots.get(), d_samp_topk.get(), d_draft.get(),
+                                        d_tok_topk.get(), d_acc_topk.get(), d_err_topk.get(),
+                                        ctx.stream.get());
+        ctx.sync();
+        const auto nan_err = d_err_topk.download();
+        const auto nan_acc = d_acc_topk.download();
+        ok &= (nan_err[0] == kernels::SlotError::none && nan_acc[0] == 2);
+        ok &= (nan_err[1] == kernels::SlotError::invalid_logits && nan_acc[1] == 0);
+        ok &= (nan_err[2] == kernels::SlotError::none && nan_acc[2] == 1);
+    }
+
+    std::printf("%s verify_coupled_argmax_slots + verify_coupled_topk_slots (softcap=30 parity)\n",
+                ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1158,6 +1333,7 @@ int main() {
         ok &= test_rejection_sampling_invariance(ctx, rng);
         ok &= test_verify_accept_oob_draft_rejected(ctx);
         ok &= test_sample_slots_and_verify_coupled(ctx);
+        ok &= test_verify_coupled_argmax_and_topk_slots(ctx);
         SEPPIA_TEST_CHECK(ok);
     });
 }
