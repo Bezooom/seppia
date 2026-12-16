@@ -293,6 +293,7 @@ seppia_link(seppia_image PRIVATE seppia_stb seppia_webp)
 
 seppia_static_library(seppia_engine_host
   src/engine/fake.cpp
+  src/engine/grammar_async.cpp
   src/engine/kv_hash.cpp
   src/engine/kv_pool.cpp
   src/engine/kv_pool_tier.cpp
@@ -847,6 +848,8 @@ if(SEPPIA_BUILD_TESTS)
   target_sources(test_cli_sampling_defaults PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/sampling_defaults.cpp")
   seppia_add_test(cpu engine_scheduler tests/cpu/engine_scheduler.cpp seppia_engine_host)
   seppia_add_test(cpu engine_loop tests/cpu/engine_loop.cpp seppia_engine_host)
+  seppia_add_test(cpu grammar_async_spec_tsan tests/cpu/grammar_async_spec_tsan.cpp
+                  seppia_engine_host seppia_text seppia_model_qwen4_host nlohmann_json::nlohmann_json)
   seppia_add_test(cpu models_kv_pool tests/cpu/models_kv_pool.cpp seppia_engine_host)
   seppia_add_test(cpu spec_policy tests/cpu/spec_policy.cpp seppia_models_common_host)
   seppia_add_test(cpu core_log_json tests/cpu/core_log_json.cpp seppia_core_host nlohmann_json::nlohmann_json)
@@ -902,6 +905,7 @@ if(SEPPIA_BUILD_TESTS)
     engine_options
     engine_scheduler
     engine_loop
+    grammar_async_spec_tsan
     models_kv_pool
     PROPERTIES LABELS "cpu;mt"
   )

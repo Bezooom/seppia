@@ -1,16 +1,18 @@
 #pragma once
 
+#ifdef SEPPIA_HAS_CUDA
 #include "core/cuda_check.h"
+#include "models/common/sampler.h"
+#include <cuda_runtime.h>
+#endif
+
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/head/head.h"
 #include "models/common/model.h"
-#include "models/common/sampler.h"
 #include "models/common/suffix.h"
 #include "seppia/draft.h"
 #include "seppia/engine.h"
-
-#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cmath>
@@ -45,14 +47,24 @@ inline kernels::head::SamplingParams to_sampling_params(const Sampling& s) noexc
 inline int clip_constrained_draft(TokenConstraint* constraint,
                                   std::span<const int32_t> draft_tokens) {
     if (constraint == nullptr || draft_tokens.empty()) return static_cast<int>(draft_tokens.size());
+    struct RollbackGuard {
+        TokenConstraint* target;
+        int mark;
+        ~RollbackGuard() noexcept {
+            try {
+                target->rollback_to(mark);
+            } catch (...) {
+            }
+        }
+    };
     const int mark = constraint->checkpoint();
-    int valid = 0;
-    for (int32_t tok : draft_tokens) {
-        if (!constraint->try_accept(tok)) break;
-        ++valid;
+    const RollbackGuard rollback_guard{constraint, mark};
+    int valid_tokens = 0;
+    for (int32_t token_id : draft_tokens) {
+        if (!constraint->try_accept(token_id)) break;
+        ++valid_tokens;
     }
-    constraint->rollback_to(mark);
-    return valid;
+    return valid_tokens;
 }
 
 struct WideVerifyPolicy {
@@ -123,6 +135,7 @@ struct TreeModeGuard {
     ~TreeModeGuard() noexcept { drafter.set_tree_mode(false, 0.0f, 0.95f, 4); }
 };
 
+#ifdef SEPPIA_HAS_CUDA
 inline int download_draft_tokens(const draft::Proposal& prop, int max_tokens,
                                  int32_t* host_count_pinned, int32_t* host_tokens_pinned,
                                  Stream stream) {
@@ -148,6 +161,7 @@ inline int download_draft_tokens(const draft::Proposal& prop, int max_tokens,
     const int dev_k = prop.count_dev != nullptr ? *host_count_pinned : max_tokens;
     return std::clamp(dev_k, 0, max_tokens);
 }
+#endif
 
 template <class Inner, class Base = draft::Drafter>
 class SuffixHybridMixin : public Base {

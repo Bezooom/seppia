@@ -178,7 +178,8 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     void run_greedy_step1() override {}
     const float* decode_logits(int32_t, int) override { return &dummy_logit_; }
     models::SpecStats run_spec_decode(const float*, int start_pos, int max_new_tokens,
-                                      const Sampling&, std::span<const int32_t>, draft::Drafter&,
+                                      const Sampling&, std::span<const int32_t> stop_ids,
+                                      draft::Drafter&,
                                       const std::function<bool(std::span<const int32_t>)>& on_tokens,
                                       CancelToken cancel, std::span<const int32_t>,
                                       const models::SpecRoundHook* hook) override {
@@ -186,6 +187,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
         auto& s0 = slot_state_[0];
         int pos = start_pos;
         int gen = 0;
+        bool hit_stop = false;
         while (gen < max_new_tokens) {
             if (cancel.is_requested()) {
                 st.finish = FinishReason::cancelled;
@@ -198,15 +200,25 @@ class FakeBatchRuntime final : public models::ModelRuntime {
             }
             std::vector<int32_t> batch;
             for (int k = 0; k < step; ++k) {
-                batch.push_back((s0.tag * 10 + pos + k) % 900 + 1);
+                const int32_t tok = (s0.tag * 10 + pos + k) % 900 + 1;
+                batch.push_back(tok);
+                if (std::find(stop_ids.begin(), stop_ids.end(), tok) != stop_ids.end()) {
+                    hit_stop = true;
+                    break;
+                }
             }
+            const int emitted = static_cast<int>(batch.size());
             const bool keep = on_tokens(batch);
-            pos += step;
-            gen += step;
+            pos += emitted;
+            gen += emitted;
             s0.pos = pos;
             st.generated_tokens = gen;
-            st.accepted_tokens += step - 1;
+            st.accepted_tokens += std::max(0, emitted - 1);
             ++st.rounds;
+            if (hit_stop) {
+                st.finish = FinishReason::stop;
+                break;
+            }
             if (hook != nullptr && hook->after_round && !hook->after_round(pos, batch)) {
                 st.finish = FinishReason::cancelled;
                 break;
@@ -216,7 +228,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
                 break;
             }
         }
-        if (gen >= max_new_tokens && st.finish == FinishReason::stop) {
+        if (!hit_stop && gen >= max_new_tokens && st.finish == FinishReason::stop) {
             st.finish = FinishReason::length;
         }
         return st;
@@ -1346,6 +1358,7 @@ void test_batch_draft_overlap_cancel_safety() {
             });
         }
         for (auto& worker : workers) worker.join();
+        loop.stop();
 
         SEPPIA_TEST_CHECK(!threw[0]);
         SEPPIA_TEST_CHECK(!threw[1]);
@@ -1403,6 +1416,7 @@ void test_batch_draft_overlap_cancel_safety() {
             });
         }
         for (auto& worker : workers) worker.join();
+        loop.stop();
         SEPPIA_TEST_EQ(drafter.neural_begin_calls, 0);
         SEPPIA_TEST_CHECK(runtime.spec_verify_steps > 0);
         SEPPIA_TEST_CHECK(emitted[0] == expected_tokens(60, 16, 16));
@@ -1461,6 +1475,7 @@ void test_batch_draft_overlap_cancel_safety() {
             });
         }
         for (auto& worker : workers) worker.join();
+        loop.stop();
         SEPPIA_TEST_EQ(runtime.max_observed_active_slots, 6);
         for (int idx = 0; idx < 8; ++idx) {
             SEPPIA_TEST_EQ(static_cast<int>(finishes[static_cast<std::size_t>(idx)]),
