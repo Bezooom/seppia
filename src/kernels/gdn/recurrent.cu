@@ -15,6 +15,11 @@ constexpr int k_warps = 4;
 constexpr int k_rows_per_warp = 2;
 constexpr int k_cta_rows = k_warps * k_rows_per_warp;
 constexpr int k_threads = k_warps * 32;
+constexpr int k_s4_warps = 16;
+constexpr int k_s4_rows_per_warp = 2;
+constexpr int k_s4_cta_rows = k_s4_warps * k_s4_rows_per_warp;
+constexpr int k_s4_threads = k_s4_warps * 32;
+constexpr int k_s4_chunk = 8;
 
 __global__ void __launch_bounds__(k_gate_threads)
 compute_gates_kernel(const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b,
@@ -734,6 +739,529 @@ recurrent_step_deferred_norm_gated_128_kernel(
     pdl_trigger();
 }
 
+template <bool k_tiled_heads, bool k_is_tree, bool k_emit_q8, bool k_evict_state>
+__global__ void __launch_bounds__(k_s4_threads, k_is_tree ? 1 : 2)
+recurrent_step_deferred_norm_gated_128_s4_kernel(
+    const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
+    const __nv_bfloat16* __restrict__ v, int q_stride, int k_stride, int v_stride,
+    const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b,
+    const float* __restrict__ a_log, const float* __restrict__ dt_bias, bool a_is_neg_exp,
+    int gate_stride, const float* __restrict__ state_in, const __nv_bfloat16* __restrict__ z,
+    int z_stride, const float* __restrict__ norm_w, __nv_bfloat16* __restrict__ out,
+    int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds, int32_t* __restrict__ head_counters,
+    int k_heads, int v_heads, int v_per_k, int tokens, float eps,
+    const TreeSpec* __restrict__ tree_spec) {
+    using V = VecTraits<128>;
+    using Vec = typename V::Vec;
+    constexpr int k_head_dim = 128;
+    constexpr int k_elems = V::k_elems;
+    const float inv_sqrt_d = rsqrtf(static_cast<float>(k_head_dim));
+
+    __shared__ int s_is_last;
+    __shared__ __align__(16) float4 s_q[k_s4_chunk][32];
+    __shared__ __align__(16) float4 s_k[k_s4_chunk][32];
+    __shared__ __align__(16) __nv_bfloat16 s_v[k_s4_chunk][k_s4_cta_rows];
+    __shared__ float s_decay[k_s4_chunk];
+    __shared__ float s_beta[k_s4_chunk];
+    extern __shared__ __align__(16) float4 sm_dyn[];
+
+    const int h = static_cast<int>(blockIdx.x);
+    const int hk = detail::key_head_of<k_tiled_heads>(h, k_heads, v_per_k);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int j_base = static_cast<int>(blockIdx.y) * k_s4_cta_rows;
+    const int j0 = j_base + wid * k_s4_rows_per_warp;
+    const int i0 = lane * k_elems;
+
+    const std::size_t state_head_stride =
+        static_cast<std::size_t>(k_head_dim) * static_cast<std::size_t>(k_head_dim);
+    const std::size_t off0 = static_cast<std::size_t>(h) * state_head_stride +
+                             static_cast<std::size_t>(j0) * k_head_dim +
+                             static_cast<std::size_t>(i0);
+    const std::size_t off1 = off0 + static_cast<std::size_t>(k_head_dim);
+
+    Vec s0 = state_in ? V::template load_state<float, k_evict_state>(state_in + off0) : V::zero();
+    Vec s1 = state_in ? V::template load_state<float, k_evict_state>(state_in + off1) : V::zero();
+
+    const float neg_a = a_is_neg_exp ? a_log[h] : -expf(a_log[h]);
+    const float dt_b = dt_bias[h];
+
+    pdl_wait();
+    uint64_t load_slots_u64 = 0ULL;
+    uint64_t save_slots_u64 = 0ULL;
+    if constexpr (k_is_tree) {
+        const auto* ld32 = reinterpret_cast<const int32_t*>(tree_spec->load_slot);
+        const auto* sv32 = reinterpret_cast<const int32_t*>(tree_spec->save_slot);
+        load_slots_u64 =
+            static_cast<uint64_t>(static_cast<uint32_t>(pdl_ldg_dep_i32(ld32))) |
+            (static_cast<uint64_t>(static_cast<uint32_t>(pdl_ldg_dep_i32(ld32 + 1))) << 32);
+        save_slots_u64 =
+            static_cast<uint64_t>(static_cast<uint32_t>(pdl_ldg_dep_i32(sv32))) |
+            (static_cast<uint64_t>(static_cast<uint32_t>(pdl_ldg_dep_i32(sv32 + 1))) << 32);
+    } else {
+        (void)tree_spec;
+    }
+
+    constexpr int k_stack_slot_stride = k_s4_warps * 2 * 32;
+    const int stack_lane_off = (wid * 2) * 32 + lane;
+    for (int base = 0; base < tokens; base += k_s4_chunk) {
+        const int chunk = min(k_s4_chunk, tokens - base);
+        if (wid < chunk) {
+            const int t_p = base + wid;
+            Vec qv_p = V::load_bf16(q + static_cast<std::size_t>(t_p) * q_stride +
+                                    static_cast<std::size_t>(hk) * k_head_dim + i0);
+            Vec kv_p = V::load_bf16(k + static_cast<std::size_t>(t_p) * k_stride +
+                                    static_cast<std::size_t>(hk) * k_head_dim + i0);
+            s_v[wid][lane] =
+                v[static_cast<std::size_t>(t_p) * v_stride +
+                  static_cast<std::size_t>(h) * k_head_dim + j_base + lane];
+            const float qinv_p = rsqrtf(warp_reduce_sum(V::dot(qv_p, qv_p)) + eps) * inv_sqrt_d;
+            const float kinv_p = rsqrtf(warp_reduce_sum(V::dot(kv_p, kv_p)) + eps);
+            s_q[wid][lane] = V::scale(qv_p, qinv_p);
+            s_k[wid][lane] = V::scale(kv_p, kinv_p);
+            if (lane == 0) {
+                const std::size_t gh = static_cast<std::size_t>(t_p) * gate_stride + h;
+                const float g_val = neg_a * softplus_f32(__bfloat162float(a[gh]) + dt_b);
+                s_decay[wid] = expf(g_val);
+                s_beta[wid] = sigmoid_f32(__bfloat162float(b[gh]));
+            }
+        }
+        __syncthreads();
+
+        for (int c = 0; c < chunk; ++c) {
+            const int t = base + c;
+            if constexpr (k_is_tree) {
+                if (t > 0) {
+                    const int ld =
+                        static_cast<int>(static_cast<int8_t>((load_slots_u64 >> (t * 8)) & 0xFFu));
+                    if (ld >= 0) {
+                        const int base_off = ld * k_stack_slot_stride + stack_lane_off;
+                        s0 = sm_dyn[base_off];
+                        s1 = sm_dyn[base_off + 32];
+                    }
+                }
+            }
+            const Vec qv = s_q[c][lane];
+            const Vec kv = s_k[c][lane];
+            const float decay = s_decay[c];
+            const float beta_t = s_beta[c];
+            const float2 vf = __bfloat1622float2(
+                *reinterpret_cast<const __nv_bfloat162*>(&s_v[c][wid * k_s4_rows_per_warp]));
+            s0 = V::scale(s0, decay);
+            s1 = V::scale(s1, decay);
+            const float kv_mem0 = warp_reduce_sum(V::dot(s0, kv));
+            const float kv_mem1 = warp_reduce_sum(V::dot(s1, kv));
+            s0 = V::fma(kv, (vf.x - kv_mem0) * beta_t, s0);
+            s1 = V::fma(kv, (vf.y - kv_mem1) * beta_t, s1);
+            const float o0 = warp_reduce_sum(V::dot(s0, qv));
+            const float o1 = warp_reduce_sum(V::dot(s1, qv));
+            if (lane == 0) {
+                const int row = t * v_heads + h;
+                const std::size_t row_base = static_cast<std::size_t>(row) * k_head_dim;
+                detail::store_out_pair<__nv_bfloat16>(out + row_base + j0, o0, o1);
+            }
+            if constexpr (k_is_tree) {
+                const int sv =
+                    static_cast<int>(static_cast<int8_t>((save_slots_u64 >> (t * 8)) & 0xFFu));
+                if (sv >= 0) {
+                    const int base_off = sv * k_stack_slot_stride + stack_lane_off;
+                    sm_dyn[base_off] = s0;
+                    sm_dyn[base_off + 32] = s1;
+                }
+            }
+        }
+        if (base + k_s4_chunk < tokens) __syncthreads();
+    }
+
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        const int prev = atomicAdd(head_counters + h, 1);
+        s_is_last = (prev == static_cast<int>(gridDim.y) - 1) ? 1 : 0;
+    }
+    __syncthreads();
+
+    if (s_is_last) {
+        if (tid == 0) head_counters[h] = 0;
+        for (int t = wid; t < tokens; t += k_s4_warps) {
+            const int row = t * v_heads + h;
+            const std::size_t row_base = static_cast<std::size_t>(row) * k_head_dim;
+            const std::size_t z_off = static_cast<std::size_t>(t) * z_stride +
+                                      static_cast<std::size_t>(h) * k_head_dim;
+            detail::rms_norm_gated_128_warp<__nv_bfloat16, float, k_emit_q8, true>(
+                out + row_base, z + z_off, norm_w, row, eps, out + row_base, q8_qs, q8_ds, lane);
+        }
+    }
+    pdl_trigger();
+}
+
+template <bool k_tiled_heads, bool k_emit_q8, bool k_evict_state>
+__global__ void __launch_bounds__(k_s4_threads, 2)
+conv1d_recurrent_deferred_norm_gated_128_s4_kernel(
+    const __nv_bfloat16* __restrict__ qkv_raw, int qkv_stride, const float* __restrict__ conv_w,
+    const float* __restrict__ conv_state_in, __nv_bfloat16* __restrict__ qkv_conv_stash,
+    __nv_bfloat16* __restrict__ conv_in_stash, const __nv_bfloat16* __restrict__ a,
+    const __nv_bfloat16* __restrict__ b, const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias, bool a_is_neg_exp, int gate_stride,
+    const float* __restrict__ rec_state_in, const __nv_bfloat16* __restrict__ z, int z_stride,
+    const float* __restrict__ norm_w, __nv_bfloat16* __restrict__ out, int32_t* __restrict__ q8_qs,
+    float2* __restrict__ q8_ds, int32_t* __restrict__ head_counters, int k_heads, int v_heads,
+    int v_per_k, int tokens, float eps) {
+    using V = VecTraits<128>;
+    using Vec = typename V::Vec;
+    constexpr int k_head_dim = 128;
+    constexpr int k_elems = V::k_elems;
+    const float inv_sqrt_d = rsqrtf(static_cast<float>(k_head_dim));
+
+    __shared__ int s_is_last;
+    __shared__ __align__(16) float s_q[k_s4_chunk][k_head_dim];
+    __shared__ __align__(16) float s_k[k_s4_chunk][k_head_dim];
+    __shared__ __align__(16) __nv_bfloat16 s_v[k_s4_chunk][k_s4_cta_rows];
+    __shared__ float s_hist[3][2 * k_head_dim + k_s4_cta_rows];
+    __shared__ float s_decay[k_s4_chunk];
+    __shared__ float s_beta[k_s4_chunk];
+
+    const int h = static_cast<int>(blockIdx.x);
+    const int hk = detail::key_head_of<k_tiled_heads>(h, k_heads, v_per_k);
+    const bool owns_qk =
+        (blockIdx.y == 0) && detail::owns_key_head<k_tiled_heads>(h, k_heads, v_per_k);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int j_base = static_cast<int>(blockIdx.y) * k_s4_cta_rows;
+    const int j0 = j_base + wid * k_s4_rows_per_warp;
+    const int i0 = lane * k_elems;
+    const int key_dim = k_heads * k_head_dim;
+    const int qkv_dim = 2 * key_dim + v_heads * k_head_dim;
+    const std::size_t qkv_dim_sz = static_cast<std::size_t>(qkv_dim);
+
+    constexpr int k_conv_threads = 2 * k_head_dim + k_s4_cta_rows;
+    const int role = tid >> 7;
+    const int ch_d = tid & 127;
+    int conv_ch = 0;
+    if (role == 0) {
+        conv_ch = hk * k_head_dim + ch_d;
+    } else if (role == 1) {
+        conv_ch = key_dim + hk * k_head_dim + ch_d;
+    } else if (tid < k_conv_threads) {
+        conv_ch = 2 * key_dim + h * k_head_dim + j_base + ch_d;
+    }
+    if (tid < k_conv_threads) {
+        s_hist[0][tid] = conv_state_in ? conv_state_in[0u * qkv_dim_sz + conv_ch] : 0.0f;
+        s_hist[1][tid] = conv_state_in ? conv_state_in[1u * qkv_dim_sz + conv_ch] : 0.0f;
+        s_hist[2][tid] = conv_state_in ? conv_state_in[2u * qkv_dim_sz + conv_ch] : 0.0f;
+    }
+
+    const std::size_t state_head_stride =
+        static_cast<std::size_t>(k_head_dim) * static_cast<std::size_t>(k_head_dim);
+    const std::size_t off0 = static_cast<std::size_t>(h) * state_head_stride +
+                             static_cast<std::size_t>(j0) * k_head_dim +
+                             static_cast<std::size_t>(i0);
+    const std::size_t off1 = off0 + static_cast<std::size_t>(k_head_dim);
+    Vec s0 = rec_state_in ? V::template load_state<float, k_evict_state>(rec_state_in + off0)
+                          : V::zero();
+    Vec s1 = rec_state_in ? V::template load_state<float, k_evict_state>(rec_state_in + off1)
+                          : V::zero();
+
+    const float neg_a = a_is_neg_exp ? a_log[h] : -expf(a_log[h]);
+    const float dt_b = dt_bias[h];
+
+    pdl_wait();
+    for (int base = 0; base < tokens; base += k_s4_chunk) {
+        const int chunk = min(k_s4_chunk, tokens - base);
+        if (tid < k_conv_threads) {
+            const float4 cw = detail::load_conv_w4(conv_w, conv_ch);
+            float h0 = s_hist[0][tid];
+            float h1 = s_hist[1][tid];
+            float h2 = s_hist[2][tid];
+            const bool write_cin = (conv_in_stash != nullptr) && (role == 2 || owns_qk);
+            const bool write_qkv = (qkv_conv_stash != nullptr) && (role == 2 || owns_qk);
+            for (int c = 0; c < chunk; ++c) {
+                const std::size_t t_sz = static_cast<std::size_t>(base + c);
+                const __nv_bfloat16 x_raw = qkv_raw[t_sz * qkv_stride + conv_ch];
+                if (write_cin) conv_in_stash[t_sz * qkv_dim_sz + conv_ch] = x_raw;
+                const float xt = __bfloat162float(x_raw);
+                const float acc = fmaf(cw.w, xt, fmaf(cw.z, h2, fmaf(cw.y, h1, cw.x * h0)));
+                h0 = h1;
+                h1 = h2;
+                h2 = xt;
+                const __nv_bfloat16 y_bf16 = __float2bfloat16_rn(silu_f32(acc));
+                if (write_qkv) qkv_conv_stash[t_sz * qkv_dim_sz + conv_ch] = y_bf16;
+                if (role == 0) {
+                    s_q[c][ch_d] = __bfloat162float(y_bf16);
+                } else if (role == 1) {
+                    s_k[c][ch_d] = __bfloat162float(y_bf16);
+                } else {
+                    s_v[c][ch_d] = y_bf16;
+                }
+            }
+            if (base + k_s4_chunk < tokens) {
+                s_hist[0][tid] = h0;
+                s_hist[1][tid] = h1;
+                s_hist[2][tid] = h2;
+            }
+        } else if (tid >= 384 && tid < 384 + chunk) {
+            const int c = tid - 384;
+            const std::size_t gh = static_cast<std::size_t>(base + c) * gate_stride + h;
+            const float g_val = neg_a * softplus_f32(__bfloat162float(a[gh]) + dt_b);
+            s_decay[c] = expf(g_val);
+            s_beta[c] = sigmoid_f32(__bfloat162float(b[gh]));
+        }
+        __syncthreads();
+
+        if (wid < chunk) {
+            Vec qv_p = reinterpret_cast<const Vec*>(s_q[wid])[lane];
+            Vec kv_p = reinterpret_cast<const Vec*>(s_k[wid])[lane];
+            const float qinv_p = rsqrtf(warp_reduce_sum(V::dot(qv_p, qv_p)) + eps) * inv_sqrt_d;
+            const float kinv_p = rsqrtf(warp_reduce_sum(V::dot(kv_p, kv_p)) + eps);
+            reinterpret_cast<Vec*>(s_q[wid])[lane] = V::scale(qv_p, qinv_p);
+            reinterpret_cast<Vec*>(s_k[wid])[lane] = V::scale(kv_p, kinv_p);
+        }
+        __syncthreads();
+
+        for (int c = 0; c < chunk; ++c) {
+            const int t = base + c;
+            const Vec qv = reinterpret_cast<const Vec*>(s_q[c])[lane];
+            const Vec kv = reinterpret_cast<const Vec*>(s_k[c])[lane];
+            const float decay = s_decay[c];
+            const float beta_t = s_beta[c];
+            const float2 vf = __bfloat1622float2(
+                *reinterpret_cast<const __nv_bfloat162*>(&s_v[c][wid * k_s4_rows_per_warp]));
+            s0 = V::scale(s0, decay);
+            s1 = V::scale(s1, decay);
+            const float kv_mem0 = warp_reduce_sum(V::dot(s0, kv));
+            const float kv_mem1 = warp_reduce_sum(V::dot(s1, kv));
+            s0 = V::fma(kv, (vf.x - kv_mem0) * beta_t, s0);
+            s1 = V::fma(kv, (vf.y - kv_mem1) * beta_t, s1);
+            const float o0 = warp_reduce_sum(V::dot(s0, qv));
+            const float o1 = warp_reduce_sum(V::dot(s1, qv));
+            if (lane == 0) {
+                const int row = t * v_heads + h;
+                const std::size_t row_base = static_cast<std::size_t>(row) * k_head_dim;
+                detail::store_out_pair<__nv_bfloat16>(out + row_base + j0, o0, o1);
+            }
+        }
+        if (base + k_s4_chunk < tokens) __syncthreads();
+    }
+
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        const int prev = atomicAdd(head_counters + h, 1);
+        s_is_last = (prev == static_cast<int>(gridDim.y) - 1) ? 1 : 0;
+    }
+    __syncthreads();
+
+    if (s_is_last) {
+        if (tid == 0) head_counters[h] = 0;
+        for (int t = wid; t < tokens; t += k_s4_warps) {
+            const int row = t * v_heads + h;
+            const std::size_t row_base = static_cast<std::size_t>(row) * k_head_dim;
+            const std::size_t z_off = static_cast<std::size_t>(t) * z_stride +
+                                      static_cast<std::size_t>(h) * k_head_dim;
+            detail::rms_norm_gated_128_warp<__nv_bfloat16, float, k_emit_q8, true>(
+                out + row_base, z + z_off, norm_w, row, eps, out + row_base, q8_qs, q8_ds, lane);
+        }
+    }
+    pdl_trigger();
+}
+
+template <int k_t_cols>
+__device__ __forceinline__ float fetch_tree_anc_bf16(const __nv_bfloat16* __restrict__ sm_x,
+                                                     int tx, int idx, float s0, float s1,
+                                                     float s2) {
+    if (idx >= 0) return __bfloat162float(sm_x[idx * k_t_cols + tx]);
+    return idx == -3 ? s0 : (idx == -2 ? s1 : s2);
+}
+
+template <bool k_tiled_heads, bool k_emit_q8, bool k_evict_state>
+__global__ void __launch_bounds__(k_s4_threads, 1)
+conv1d_recurrent_deferred_norm_gated_128_tree_kernel(
+    const __nv_bfloat16* __restrict__ qkv_raw, int qkv_stride, const float* __restrict__ conv_w,
+    const float* __restrict__ conv_state_in, __nv_bfloat16* __restrict__ qkv_conv_stash,
+    __nv_bfloat16* __restrict__ conv_in_stash, const __nv_bfloat16* __restrict__ a,
+    const __nv_bfloat16* __restrict__ b, const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias, bool a_is_neg_exp, int gate_stride,
+    const float* __restrict__ rec_state_in, const __nv_bfloat16* __restrict__ z, int z_stride,
+    const float* __restrict__ norm_w, __nv_bfloat16* __restrict__ out, int32_t* __restrict__ q8_qs,
+    float2* __restrict__ q8_ds, int32_t* __restrict__ head_counters, int k_heads, int v_heads,
+    int v_per_k, int tokens, float eps, const TreeSpec* __restrict__ tree_spec) {
+    using V = VecTraits<128>;
+    using Vec = typename V::Vec;
+    constexpr int k_head_dim = 128;
+    constexpr int k_elems = V::k_elems;
+    constexpr int k_conv_threads = 2 * k_head_dim + k_s4_cta_rows;
+    const float inv_sqrt_d = rsqrtf(static_cast<float>(k_head_dim));
+
+    __shared__ int s_is_last;
+    __shared__ int8_t sm_anc[k_max_tree_nodes][3];
+    __shared__ __align__(16) float s_q[k_max_tree_nodes][k_head_dim];
+    __shared__ __align__(16) float s_k[k_max_tree_nodes][k_head_dim];
+    __shared__ __align__(16) __nv_bfloat16 s_v[k_max_tree_nodes][k_s4_cta_rows];
+    __shared__ float s_decay[k_max_tree_nodes];
+    __shared__ float s_beta[k_max_tree_nodes];
+    extern __shared__ __align__(16) float4 sm_dyn[];
+    auto* const sm_x = reinterpret_cast<__nv_bfloat16*>(sm_dyn);
+
+    const int h = static_cast<int>(blockIdx.x);
+    const int hk = detail::key_head_of<k_tiled_heads>(h, k_heads, v_per_k);
+    const bool owns_qk =
+        (blockIdx.y == 0) && detail::owns_key_head<k_tiled_heads>(h, k_heads, v_per_k);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int j_base = static_cast<int>(blockIdx.y) * k_s4_cta_rows;
+    const int j0 = j_base + wid * k_s4_rows_per_warp;
+    const int i0 = lane * k_elems;
+    const int key_dim = k_heads * k_head_dim;
+    const int qkv_dim = 2 * key_dim + v_heads * k_head_dim;
+    const std::size_t qkv_dim_sz = static_cast<std::size_t>(qkv_dim);
+
+    const std::size_t state_head_stride =
+        static_cast<std::size_t>(k_head_dim) * static_cast<std::size_t>(k_head_dim);
+    const std::size_t off0 = static_cast<std::size_t>(h) * state_head_stride +
+                             static_cast<std::size_t>(j0) * k_head_dim +
+                             static_cast<std::size_t>(i0);
+    const std::size_t off1 = off0 + static_cast<std::size_t>(k_head_dim);
+    Vec s0 = rec_state_in ? V::template load_state<float, k_evict_state>(rec_state_in + off0)
+                          : V::zero();
+    Vec s1 = rec_state_in ? V::template load_state<float, k_evict_state>(rec_state_in + off1)
+                          : V::zero();
+
+    const float neg_a = a_is_neg_exp ? a_log[h] : -expf(a_log[h]);
+    const float dt_b = dt_bias[h];
+
+    pdl_wait();
+    if (tid < tokens * 3) {
+        sm_anc[tid / 3][tid % 3] = tree_spec->gdn_anc[tid / 3][tid % 3];
+    }
+    const auto* ld32 = reinterpret_cast<const int32_t*>(tree_spec->load_slot);
+    const auto* sv32 = reinterpret_cast<const int32_t*>(tree_spec->save_slot);
+    const uint64_t load_slots_u64 =
+        static_cast<uint64_t>(static_cast<uint32_t>(pdl_ldg_dep_i32(ld32))) |
+        (static_cast<uint64_t>(static_cast<uint32_t>(pdl_ldg_dep_i32(ld32 + 1))) << 32);
+    const uint64_t save_slots_u64 =
+        static_cast<uint64_t>(static_cast<uint32_t>(pdl_ldg_dep_i32(sv32))) |
+        (static_cast<uint64_t>(static_cast<uint32_t>(pdl_ldg_dep_i32(sv32 + 1))) << 32);
+    __syncthreads();
+
+    if (tid < k_conv_threads) {
+        const int role = tid >> 7;
+        const int ch_d = tid & 127;
+        const int conv_ch = (role == 0) ? (hk * k_head_dim + ch_d)
+                                        : ((role == 1) ? (key_dim + hk * k_head_dim + ch_d)
+                                                       : (2 * key_dim + h * k_head_dim + j_base + ch_d));
+        const bool write_cin = (conv_in_stash != nullptr) && (role == 2 || owns_qk);
+        const bool write_qkv = (qkv_conv_stash != nullptr) && (role == 2 || owns_qk);
+        const float4 cw = detail::load_conv_w4(conv_w, conv_ch);
+        const float cs0 = conv_state_in ? conv_state_in[0u * qkv_dim_sz + conv_ch] : 0.0f;
+        const float cs1 = conv_state_in ? conv_state_in[1u * qkv_dim_sz + conv_ch] : 0.0f;
+        const float cs2 = conv_state_in ? conv_state_in[2u * qkv_dim_sz + conv_ch] : 0.0f;
+        for (int t = 0; t < tokens; ++t) {
+            const std::size_t t_sz = static_cast<std::size_t>(t);
+            const __nv_bfloat16 x_raw = qkv_raw[t_sz * qkv_stride + conv_ch];
+            if (write_cin) conv_in_stash[t_sz * qkv_dim_sz + conv_ch] = x_raw;
+            sm_x[t * k_conv_threads + tid] = x_raw;
+            const float xt = __bfloat162float(x_raw);
+            const float h0 =
+                fetch_tree_anc_bf16<k_conv_threads>(sm_x, tid, sm_anc[t][0], cs0, cs1, cs2);
+            const float h1 =
+                fetch_tree_anc_bf16<k_conv_threads>(sm_x, tid, sm_anc[t][1], cs0, cs1, cs2);
+            const float h2 =
+                fetch_tree_anc_bf16<k_conv_threads>(sm_x, tid, sm_anc[t][2], cs0, cs1, cs2);
+            const float acc = fmaf(cw.w, xt, fmaf(cw.z, h2, fmaf(cw.y, h1, cw.x * h0)));
+            const __nv_bfloat16 y_bf16 = __float2bfloat16_rn(silu_f32(acc));
+            if (write_qkv) qkv_conv_stash[t_sz * qkv_dim_sz + conv_ch] = y_bf16;
+            if (role == 0) {
+                s_q[t][ch_d] = __bfloat162float(y_bf16);
+            } else if (role == 1) {
+                s_k[t][ch_d] = __bfloat162float(y_bf16);
+            } else {
+                s_v[t][ch_d] = y_bf16;
+            }
+        }
+    } else if (tid >= 384 && tid < 384 + tokens) {
+        const int t = tid - 384;
+        const std::size_t gh = static_cast<std::size_t>(t) * gate_stride + h;
+        const float g_val = neg_a * softplus_f32(__bfloat162float(a[gh]) + dt_b);
+        s_decay[t] = expf(g_val);
+        s_beta[t] = sigmoid_f32(__bfloat162float(b[gh]));
+    }
+    __syncthreads();
+
+    if (wid < tokens) {
+        Vec qv_p = reinterpret_cast<const Vec*>(s_q[wid])[lane];
+        Vec kv_p = reinterpret_cast<const Vec*>(s_k[wid])[lane];
+        const float qinv_p = rsqrtf(warp_reduce_sum(V::dot(qv_p, qv_p)) + eps) * inv_sqrt_d;
+        const float kinv_p = rsqrtf(warp_reduce_sum(V::dot(kv_p, kv_p)) + eps);
+        reinterpret_cast<Vec*>(s_q[wid])[lane] = V::scale(qv_p, qinv_p);
+        reinterpret_cast<Vec*>(s_k[wid])[lane] = V::scale(kv_p, kinv_p);
+    }
+    __syncthreads();
+
+    constexpr int k_stack_slot_stride = k_s4_warps * 2 * 32;
+    const int stack_lane_off = (wid * 2) * 32 + lane;
+    for (int t = 0; t < tokens; ++t) {
+        if (t > 0) {
+            const int ld =
+                static_cast<int>(static_cast<int8_t>((load_slots_u64 >> (t * 8)) & 0xFFu));
+            if (ld >= 0) {
+                const int base_off = ld * k_stack_slot_stride + stack_lane_off;
+                s0 = sm_dyn[base_off];
+                s1 = sm_dyn[base_off + 32];
+            }
+        }
+        const Vec qv = reinterpret_cast<const Vec*>(s_q[t])[lane];
+        const Vec kv = reinterpret_cast<const Vec*>(s_k[t])[lane];
+        const float decay = s_decay[t];
+        const float beta_t = s_beta[t];
+        const float2 vf = __bfloat1622float2(
+            *reinterpret_cast<const __nv_bfloat162*>(&s_v[t][wid * k_s4_rows_per_warp]));
+        s0 = V::scale(s0, decay);
+        s1 = V::scale(s1, decay);
+        const float kv_mem0 = warp_reduce_sum(V::dot(s0, kv));
+        const float kv_mem1 = warp_reduce_sum(V::dot(s1, kv));
+        s0 = V::fma(kv, (vf.x - kv_mem0) * beta_t, s0);
+        s1 = V::fma(kv, (vf.y - kv_mem1) * beta_t, s1);
+        const float o0 = warp_reduce_sum(V::dot(s0, qv));
+        const float o1 = warp_reduce_sum(V::dot(s1, qv));
+        if (lane == 0) {
+            const int row = t * v_heads + h;
+            const std::size_t row_base = static_cast<std::size_t>(row) * k_head_dim;
+            detail::store_out_pair<__nv_bfloat16>(out + row_base + j0, o0, o1);
+        }
+        const int sv =
+            static_cast<int>(static_cast<int8_t>((save_slots_u64 >> (t * 8)) & 0xFFu));
+        if (sv >= 0) {
+            const int base_off = sv * k_stack_slot_stride + stack_lane_off;
+            sm_dyn[base_off] = s0;
+            sm_dyn[base_off + 32] = s1;
+        }
+    }
+
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        const int prev = atomicAdd(head_counters + h, 1);
+        s_is_last = (prev == static_cast<int>(gridDim.y) - 1) ? 1 : 0;
+    }
+    __syncthreads();
+
+    if (s_is_last) {
+        if (tid == 0) head_counters[h] = 0;
+        for (int t = wid; t < tokens; t += k_s4_warps) {
+            const int row = t * v_heads + h;
+            const std::size_t row_base = static_cast<std::size_t>(row) * k_head_dim;
+            const std::size_t z_off = static_cast<std::size_t>(t) * z_stride +
+                                      static_cast<std::size_t>(h) * k_head_dim;
+            detail::rms_norm_gated_128_warp<__nv_bfloat16, float, k_emit_q8, true>(
+                out + row_base, z + z_off, norm_w, row, eps, out + row_base, q8_qs, q8_ds, lane);
+        }
+    }
+    pdl_trigger();
+}
+
 template <int k_head_dim, bool k_tiled_heads, bool k_evict_state>
 __global__ void __launch_bounds__(k_threads, 6)
 commit_rec_all_layers_kernel(const CommitLayerDesc* __restrict__ layers, int k_heads, int v_heads,
@@ -1209,6 +1737,33 @@ bool recurrent_step_deferred_norm_gated_q8(
                            ((eff_z_stride & 3) == 0) &&
                            ((reinterpret_cast<std::uintptr_t>(norm_w) & 15u) == 0u);
     const bool emit_q8 = (q8_qs != nullptr && q8_ds != nullptr);
+    if (shape.head_dim == 128 && aligned_z && head_counters != nullptr && tokens > 1) {
+        const int gate_stride = ba_stride > 0 ? ba_stride : shape.v_heads;
+        const dim3 grid(static_cast<unsigned>(shape.v_heads),
+                        static_cast<unsigned>(shape.head_dim / k_s4_cta_rows));
+        const bool use_pdl = pdl_device_enabled();
+        constexpr std::size_t k_tree_dyn_smem =
+            static_cast<std::size_t>(k_max_tree_stack) * k_s4_warps * 2 * 32 * sizeof(float4);
+        for_bools(
+            [&](auto tiled_c, auto tree_c, auto q8_c, auto evict_c) {
+                auto fn = recurrent_step_deferred_norm_gated_128_s4_kernel<
+                    decltype(tiled_c)::value, decltype(tree_c)::value, decltype(q8_c)::value,
+                    decltype(evict_c)::value>;
+                const std::size_t dyn_smem = decltype(tree_c)::value ? k_tree_dyn_smem : 0u;
+                if constexpr (decltype(tree_c)::value) {
+                    set_dynamic_smem_once(fn, k_tree_dyn_smem, true);
+                }
+                CUDA_CHECK(pdl_launch(fn, grid, dim3(k_s4_threads), dyn_smem, stream, use_pdl, q,
+                                      k, v, q_stride, k_stride, v_stride, a, b, a_log, dt_bias,
+                                      a_is_neg_exp, gate_stride, state_in, z, eff_z_stride, norm_w,
+                                      out, q8_qs, reinterpret_cast<float2*>(q8_ds), head_counters,
+                                      shape.k_heads, shape.v_heads, shape.v_per_k(), tokens,
+                                      shape.rms_eps, tree_spec));
+            },
+            shape.head_map == HeadMap::tiled, tree_spec != nullptr, emit_q8,
+            !shape.persist_state_l2);
+        return emit_q8;
+    }
     if (shape.head_dim == 128 && aligned_z && head_counters != nullptr) {
         const int gate_stride = ba_stride > 0 ? ba_stride : shape.v_heads;
         const dim3 grid(static_cast<unsigned>(shape.v_heads),
@@ -1247,6 +1802,94 @@ bool recurrent_step_deferred_norm_gated_q8(
     rms_norm_gated_sigmoid_strided(out, z, eff_z_stride, norm_w, tokens, shape.v_heads,
                                    shape.head_dim, shape.rms_eps, out, stream);
     return false;
+}
+
+bool conv1d_recurrent_deferred_norm_gated_q8(
+    const Shape& shape, const __nv_bfloat16* qkv_raw, int qkv_stride, const float* conv_w,
+    const float* conv_state_in, __nv_bfloat16* qkv_conv_stash, __nv_bfloat16* conv_in_stash,
+    const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log, const float* dt_bias,
+    bool a_is_neg_exp, const float* rec_state_in, const __nv_bfloat16* z, int z_stride,
+    const float* norm_w, __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters,
+    int tokens, const TreeSpec* tree_spec, cudaStream_t stream, int ba_stride) {
+    SEPPIA_CHECK(shape.k_heads > 0 && shape.v_heads > 0 && (shape.v_heads % shape.k_heads) == 0,
+                 "gdn::conv1d_recurrent_deferred_norm_gated_q8: invalid head counts");
+    SEPPIA_CHECK(shape.head_dim == 128 || shape.head_dim == 64,
+                 "gdn::conv1d_recurrent_deferred_norm_gated_q8: head_dim must be 64 or 128");
+    SEPPIA_CHECK(shape.conv_k >= 2 && shape.conv_k <= 4,
+                 "gdn::conv1d_recurrent_deferred_norm_gated_q8: conv_k must be in [2, 4]");
+    SEPPIA_CHECK(tokens >= 0, "gdn::conv1d_recurrent_deferred_norm_gated_q8: negative tokens");
+    if (tokens == 0) return false;
+    SEPPIA_CHECK(qkv_raw && conv_w && a && b && a_log && dt_bias && z && norm_w && out,
+                 "gdn::conv1d_recurrent_deferred_norm_gated_q8: null pointer");
+    const int qkv_dim = shape.qkv_dim();
+    SEPPIA_CHECK(qkv_stride >= qkv_dim,
+                 "gdn::conv1d_recurrent_deferred_norm_gated_q8: qkv_stride smaller than qkv_dim");
+    const int eff_z_stride = z_stride > 0 ? z_stride : shape.value_dim();
+    SEPPIA_CHECK(eff_z_stride >= shape.value_dim(),
+                 "gdn::conv1d_recurrent_deferred_norm_gated_q8: z_stride smaller than value_dim");
+
+    const bool aligned =
+        ((reinterpret_cast<std::uintptr_t>(conv_w) & 15u) == 0u) &&
+        ((reinterpret_cast<std::uintptr_t>(z) & 7u) == 0u) &&
+        ((reinterpret_cast<std::uintptr_t>(out) & 7u) == 0u) &&
+        ((eff_z_stride & 3) == 0) &&
+        ((reinterpret_cast<std::uintptr_t>(norm_w) & 15u) == 0u) &&
+        (rec_state_in == nullptr || (reinterpret_cast<std::uintptr_t>(rec_state_in) & 15u) == 0u);
+    const bool emit_q8 = (q8_qs != nullptr && q8_ds != nullptr);
+    const int gate_stride = ba_stride > 0 ? ba_stride : shape.v_heads;
+    const bool use_pdl = pdl_device_enabled();
+
+    if (shape.head_dim == 128 && shape.conv_k == 4 && aligned && head_counters != nullptr) {
+        if (tree_spec == nullptr) {
+            const dim3 grid(static_cast<unsigned>(shape.v_heads),
+                            static_cast<unsigned>(shape.head_dim / k_s4_cta_rows));
+            for_bools(
+                [&](auto tiled_c, auto q8_c, auto evict_c) {
+                    CUDA_CHECK(pdl_launch(
+                        conv1d_recurrent_deferred_norm_gated_128_s4_kernel<
+                            decltype(tiled_c)::value, decltype(q8_c)::value,
+                            decltype(evict_c)::value>,
+                        grid, dim3(k_s4_threads), 0, stream, use_pdl, qkv_raw, qkv_stride, conv_w,
+                        conv_state_in, qkv_conv_stash, conv_in_stash, a, b, a_log, dt_bias,
+                        a_is_neg_exp, gate_stride, rec_state_in, z, eff_z_stride, norm_w, out,
+                        q8_qs, reinterpret_cast<float2*>(q8_ds), head_counters, shape.k_heads,
+                        shape.v_heads, shape.v_per_k(), tokens, shape.rms_eps));
+                },
+                shape.head_map == HeadMap::tiled, emit_q8, !shape.persist_state_l2);
+            return emit_q8;
+        }
+        if (tokens <= k_max_tree_nodes) {
+            constexpr std::size_t k_tree_dyn_smem =
+                static_cast<std::size_t>(k_max_tree_stack) * k_s4_warps * 2 * 32 * sizeof(float4);
+            const dim3 grid(static_cast<unsigned>(shape.v_heads),
+                            static_cast<unsigned>(shape.head_dim / k_s4_cta_rows));
+            for_bools(
+                [&](auto tiled_c, auto q8_c, auto evict_c) {
+                    auto fn = conv1d_recurrent_deferred_norm_gated_128_tree_kernel<
+                        decltype(tiled_c)::value, decltype(q8_c)::value, decltype(evict_c)::value>;
+                    set_dynamic_smem_once(fn, k_tree_dyn_smem, true);
+                    CUDA_CHECK(pdl_launch(
+                        fn, grid, dim3(k_s4_threads), k_tree_dyn_smem, stream, use_pdl, qkv_raw,
+                        qkv_stride, conv_w, conv_state_in, qkv_conv_stash, conv_in_stash, a, b,
+                        a_log, dt_bias, a_is_neg_exp, gate_stride, rec_state_in, z, eff_z_stride,
+                        norm_w, out, q8_qs, reinterpret_cast<float2*>(q8_ds), head_counters,
+                        shape.k_heads, shape.v_heads, shape.v_per_k(), tokens, shape.rms_eps,
+                        tree_spec));
+                },
+                shape.head_map == HeadMap::tiled, emit_q8, !shape.persist_state_l2);
+            return emit_q8;
+        }
+    }
+
+    SEPPIA_CHECK(qkv_conv_stash != nullptr,
+                 "gdn::conv1d_recurrent_deferred_norm_gated_q8: fallback requires qkv_conv_stash");
+    conv1d_silu_deferred(qkv_raw, qkv_stride, conv_w, conv_state_in, qkv_conv_stash, conv_in_stash,
+                         tokens, qkv_dim, shape.conv_k, tree_spec, stream);
+    return recurrent_step_deferred_norm_gated_q8(
+        shape, qkv_conv_stash, qkv_conv_stash + shape.key_dim(),
+        qkv_conv_stash + 2 * shape.key_dim(), qkv_dim, qkv_dim, qkv_dim, a, b, a_log, dt_bias,
+        a_is_neg_exp, rec_state_in, z, eff_z_stride, norm_w, out, q8_qs, q8_ds, head_counters,
+        tokens, tree_spec, stream, ba_stride);
 }
 
 void commit_rec_all_layers(const Shape& shape, const CommitLayerDesc* layers_dev, int num_layers,

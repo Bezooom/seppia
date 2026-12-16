@@ -42,6 +42,19 @@ __device__ __forceinline__ int key_head_of(int v_head, int k_heads, int v_per_k)
     }
 }
 
+template <bool k_tiled_heads>
+__device__ __forceinline__ bool owns_key_head(int v_head, int k_heads, int v_per_k) {
+    if constexpr (k_tiled_heads) {
+        return v_head < k_heads;
+    } else {
+        return (v_head % v_per_k) == 0;
+    }
+}
+
+__device__ __forceinline__ float4 load_conv_w4(const float* __restrict__ weight, int c) {
+    return __ldg(reinterpret_cast<const float4*>(weight + static_cast<std::size_t>(c) * 4));
+}
+
 // ld.global.cg bypasses L1 for cross-CTA visibility after __threadfence.
 __device__ __forceinline__ float4 load_bf16x4_cg(const __nv_bfloat16* p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800

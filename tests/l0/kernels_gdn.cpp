@@ -1186,6 +1186,568 @@ bool test_deferred_commit_fold_slots(const GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
+bool test_conv1d_recurrent_deferred_norm_gated_q8(const GpuContext& ctx, Rng& rng) {
+    bool ok = true;
+    auto make_branch_tree = [](int num_nodes) {
+        kernels::TreeSpec ts = kernels::make_linear_tree_spec(num_nodes);
+        if (num_nodes >= 4) {
+            ts.parent[2] = 0;
+            ts.depth[2] = 1;
+            ts.load_slot[2] = 0;
+            ts.save_slot[0] = 0;
+            ts.gdn_anc[2][0] = -2;
+            ts.gdn_anc[2][1] = -1;
+            ts.gdn_anc[2][2] = 0;
+            ts.parent[3] = 2;
+            ts.depth[3] = 2;
+            ts.gdn_anc[3][0] = -1;
+            ts.gdn_anc[3][1] = 0;
+            ts.gdn_anc[3][2] = 2;
+        }
+        if (num_nodes == 8) {
+            ts.parent[4] = 1;
+            ts.depth[4] = 2;
+            ts.load_slot[4] = 1;
+            ts.save_slot[1] = 1;
+            ts.gdn_anc[4][0] = -1;
+            ts.gdn_anc[4][1] = 0;
+            ts.gdn_anc[4][2] = 1;
+            ts.parent[5] = 4;
+            ts.depth[5] = 3;
+            ts.gdn_anc[5][0] = 0;
+            ts.gdn_anc[5][1] = 1;
+            ts.gdn_anc[5][2] = 4;
+            ts.parent[6] = 2;
+            ts.depth[6] = 2;
+            ts.load_slot[6] = 2;
+            ts.save_slot[2] = 2;
+            ts.gdn_anc[6][0] = -1;
+            ts.gdn_anc[6][1] = 0;
+            ts.gdn_anc[6][2] = 2;
+            ts.parent[7] = 6;
+            ts.depth[7] = 3;
+            ts.gdn_anc[7][0] = 0;
+            ts.gdn_anc[7][1] = 2;
+            ts.gdn_anc[7][2] = 6;
+        }
+        return ts;
+    };
+
+    for (gdn::HeadMap hm : {gdn::HeadMap::grouped, gdn::HeadMap::tiled}) {
+        for (bool persist_l2 : {false, true}) {
+            gdn::Shape s{};
+            s.k_heads = 4;
+            s.v_heads = 8;
+            s.head_dim = 128;
+            s.conv_k = 4;
+            s.head_map = hm;
+            s.persist_state_l2 = persist_l2;
+            const int ch = s.qkv_dim();
+            const int val_dim = s.value_dim();
+            const int qkvz_stride = ch + val_dim;
+
+            const std::vector<float> cw = randn(rng, static_cast<std::size_t>(ch) * s.conv_k, 0.35);
+            const std::vector<float> cs0 = randn(rng, s.conv_state_elems(), 0.3);
+            const std::vector<float> rs0 = randn(rng, s.recurrent_state_elems(), 0.15);
+            const std::vector<float> a_log = randn(rng, s.v_heads, 0.2, -1.0);
+            const std::vector<float> dt = randn(rng, s.v_heads, 0.2, 0.0);
+            const std::vector<float> nw = randn(rng, s.head_dim, 0.3, 1.0);
+            DeviceArray<float> d_cw(cw), d_cs(cs0), d_rs(rs0), d_alog(a_log), d_dt(dt), d_nw(nw);
+
+            for (int tok : {1, 4, 8, 16}) {
+                const std::vector<float> qkvz_f =
+                    randn_bf16(rng, static_cast<std::size_t>(tok) * qkvz_stride, 0.5);
+                const std::vector<float> ba_f =
+                    randn_bf16(rng, static_cast<std::size_t>(tok) * 2 * s.v_heads, 0.4);
+                DeviceArray<uint16_t> d_qkvz(to_bf16(qkvz_f));
+                DeviceArray<uint16_t> d_ba(to_bf16(ba_f));
+                DeviceArray<uint16_t> d_qkv_ref(static_cast<std::size_t>(tok) * ch);
+                DeviceArray<uint16_t> d_qkv_fus(static_cast<std::size_t>(tok) * ch);
+                DeviceArray<uint16_t> d_cin_ref(static_cast<std::size_t>(tok) * ch);
+                DeviceArray<uint16_t> d_cin_fus(static_cast<std::size_t>(tok) * ch);
+                DeviceArray<uint16_t> d_out_ref(static_cast<std::size_t>(tok) * val_dim);
+                DeviceArray<uint16_t> d_out_fus(static_cast<std::size_t>(tok) * val_dim);
+                DeviceArray<uint16_t> d_out_nostash(static_cast<std::size_t>(tok) * val_dim);
+                const std::size_t q8_blks = static_cast<std::size_t>(tok) * s.v_heads * 4;
+                DeviceArray<int32_t> d_qs_ref(q8_blks * 8), d_qs_fus(q8_blks * 8);
+                DeviceArray<float> d_ds_ref(q8_blks * 2), d_ds_fus(q8_blks * 2);
+                const std::vector<int32_t> zeros(s.v_heads, 0);
+                DeviceArray<int32_t> d_cnt(zeros);
+
+                const auto* qkvz_p = reinterpret_cast<const __nv_bfloat16*>(d_qkvz.get());
+                const auto* z_p = qkvz_p + ch;
+                const auto* ba_p = reinterpret_cast<const __nv_bfloat16*>(d_ba.get());
+
+                gdn::conv1d_silu_deferred(
+                    qkvz_p, qkvz_stride, d_cw.get(), d_cs.get(),
+                    reinterpret_cast<__nv_bfloat16*>(d_qkv_ref.get()),
+                    reinterpret_cast<__nv_bfloat16*>(d_cin_ref.get()), tok, ch, s.conv_k, nullptr,
+                    ctx.stream.get());
+                const auto* qr_p = reinterpret_cast<const __nv_bfloat16*>(d_qkv_ref.get());
+                const bool ref_ok = gdn::recurrent_step_deferred_norm_gated_q8(
+                    s, qr_p, qr_p + s.key_dim(), qr_p + 2 * s.key_dim(), ch, ch, ch,
+                    ba_p + s.v_heads, ba_p, d_alog.get(), d_dt.get(), true, d_rs.get(), z_p,
+                    qkvz_stride, d_nw.get(), reinterpret_cast<__nv_bfloat16*>(d_out_ref.get()),
+                    d_qs_ref.get(), d_ds_ref.get(), d_cnt.get(), tok, nullptr, ctx.stream.get(),
+                    2 * s.v_heads);
+
+                const bool fus_ok = gdn::conv1d_recurrent_deferred_norm_gated_q8(
+                    s, qkvz_p, qkvz_stride, d_cw.get(), d_cs.get(),
+                    reinterpret_cast<__nv_bfloat16*>(d_qkv_fus.get()),
+                    reinterpret_cast<__nv_bfloat16*>(d_cin_fus.get()), ba_p + s.v_heads, ba_p,
+                    d_alog.get(), d_dt.get(), true, d_rs.get(), z_p, qkvz_stride, d_nw.get(),
+                    reinterpret_cast<__nv_bfloat16*>(d_out_fus.get()), d_qs_fus.get(),
+                    d_ds_fus.get(), d_cnt.get(), tok, nullptr, ctx.stream.get(), 2 * s.v_heads);
+
+                const bool nostash_ok = !gdn::conv1d_recurrent_deferred_norm_gated_q8(
+                    s, qkvz_p, qkvz_stride, d_cw.get(), d_cs.get(), nullptr, nullptr,
+                    ba_p + s.v_heads, ba_p, d_alog.get(), d_dt.get(), true, d_rs.get(), z_p,
+                    qkvz_stride, d_nw.get(), reinterpret_cast<__nv_bfloat16*>(d_out_nostash.get()),
+                    nullptr, nullptr, d_cnt.get(), tok, nullptr, ctx.stream.get(), 2 * s.v_heads);
+
+                DeviceArray<uint16_t> d_out_gt(static_cast<std::size_t>(tok) * val_dim);
+                DeviceArray<int32_t> d_qs_gt(q8_blks * 8);
+                DeviceArray<float> d_ds_gt(q8_blks * 2);
+                gdn::recurrent_step_fused_snap16(
+                    s, qr_p, qr_p + s.key_dim(), qr_p + 2 * s.key_dim(), ch, ch, ch,
+                    ba_p + s.v_heads, ba_p, d_alog.get(), d_dt.get(), true, d_rs.get(),
+                    static_cast<float*>(nullptr), reinterpret_cast<__nv_bfloat16*>(d_out_gt.get()),
+                    tok, ctx.stream.get(), nullptr, 0, 0, 2 * s.v_heads);
+                const bool gt_ok = gdn::rms_norm_gated_sigmoid_strided_q8(
+                    reinterpret_cast<const __nv_bfloat16*>(d_out_gt.get()), z_p, qkvz_stride,
+                    d_nw.get(), tok, s.v_heads, s.head_dim, s.rms_eps,
+                    reinterpret_cast<__nv_bfloat16*>(d_out_gt.get()), d_qs_gt.get(), d_ds_gt.get(),
+                    ctx.stream.get());
+                ctx.sync();
+
+                const bool exact =
+                    ref_ok && fus_ok && nostash_ok && gt_ok &&
+                    (d_qkv_ref.download() == d_qkv_fus.download()) &&
+                    (d_cin_ref.download() == d_cin_fus.download()) &&
+                    (d_out_ref.download() == d_out_fus.download()) &&
+                    (d_out_ref.download() == d_out_nostash.download()) &&
+                    (d_out_gt.download() == d_out_fus.download()) &&
+                    (d_qs_ref.download() == d_qs_fus.download()) &&
+                    (d_qs_gt.download() == d_qs_fus.download()) &&
+                    (d_ds_ref.download() == d_ds_fus.download()) &&
+                    (d_ds_gt.download() == d_ds_fus.download()) &&
+                    (d_cs.download() == cs0) && (d_rs.download() == rs0) &&
+                    (d_cnt.download() == zeros);
+                std::printf("%s conv1d_rec_deferred linear %s l2=%d M=%d bit-exact=%d\n",
+                            exact ? "PASS" : "FAIL",
+                            hm == gdn::HeadMap::tiled ? "tiled" : "grouped", int(persist_l2), tok,
+                            int(exact));
+                ok &= exact;
+            }
+
+            for (int tok : {4, 8}) {
+                const kernels::TreeSpec h_tree = make_branch_tree(tok);
+                DeviceArray<kernels::TreeSpec> d_tree(std::vector<kernels::TreeSpec>{h_tree});
+                const std::vector<float> qkvz_f =
+                    randn_bf16(rng, static_cast<std::size_t>(tok) * qkvz_stride, 0.5);
+                const std::vector<float> ba_f =
+                    randn_bf16(rng, static_cast<std::size_t>(tok) * 2 * s.v_heads, 0.4);
+                DeviceArray<uint16_t> d_qkvz(to_bf16(qkvz_f));
+                DeviceArray<uint16_t> d_ba(to_bf16(ba_f));
+                DeviceArray<uint16_t> d_qkv_ref(static_cast<std::size_t>(tok) * ch);
+                DeviceArray<uint16_t> d_qkv_fus(static_cast<std::size_t>(tok) * ch);
+                DeviceArray<uint16_t> d_cin_ref(static_cast<std::size_t>(tok) * ch);
+                DeviceArray<uint16_t> d_cin_fus(static_cast<std::size_t>(tok) * ch);
+                DeviceArray<uint16_t> d_out_ref(static_cast<std::size_t>(tok) * val_dim);
+                DeviceArray<uint16_t> d_out_fus(static_cast<std::size_t>(tok) * val_dim);
+                const std::size_t q8_blks = static_cast<std::size_t>(tok) * s.v_heads * 4;
+                DeviceArray<int32_t> d_qs_ref(q8_blks * 8), d_qs_fus(q8_blks * 8);
+                DeviceArray<float> d_ds_ref(q8_blks * 2), d_ds_fus(q8_blks * 2);
+                const std::vector<int32_t> zeros(s.v_heads, 0);
+                DeviceArray<int32_t> d_cnt(zeros);
+
+                const auto* qkvz_p = reinterpret_cast<const __nv_bfloat16*>(d_qkvz.get());
+                const auto* z_p = qkvz_p + ch;
+                const auto* ba_p = reinterpret_cast<const __nv_bfloat16*>(d_ba.get());
+
+                gdn::conv1d_silu_deferred(
+                    qkvz_p, qkvz_stride, d_cw.get(), d_cs.get(),
+                    reinterpret_cast<__nv_bfloat16*>(d_qkv_ref.get()),
+                    reinterpret_cast<__nv_bfloat16*>(d_cin_ref.get()), tok, ch, s.conv_k,
+                    d_tree.get(), ctx.stream.get());
+                const auto* qr_p = reinterpret_cast<const __nv_bfloat16*>(d_qkv_ref.get());
+                const bool ref_ok = gdn::recurrent_step_deferred_norm_gated_q8(
+                    s, qr_p, qr_p + s.key_dim(), qr_p + 2 * s.key_dim(), ch, ch, ch,
+                    ba_p + s.v_heads, ba_p, d_alog.get(), d_dt.get(), false, d_rs.get(), z_p,
+                    qkvz_stride, d_nw.get(), reinterpret_cast<__nv_bfloat16*>(d_out_ref.get()),
+                    d_qs_ref.get(), d_ds_ref.get(), d_cnt.get(), tok, d_tree.get(),
+                    ctx.stream.get(), 2 * s.v_heads);
+
+                const bool fus_ok = gdn::conv1d_recurrent_deferred_norm_gated_q8(
+                    s, qkvz_p, qkvz_stride, d_cw.get(), d_cs.get(),
+                    reinterpret_cast<__nv_bfloat16*>(d_qkv_fus.get()),
+                    reinterpret_cast<__nv_bfloat16*>(d_cin_fus.get()), ba_p + s.v_heads, ba_p,
+                    d_alog.get(), d_dt.get(), false, d_rs.get(), z_p, qkvz_stride, d_nw.get(),
+                    reinterpret_cast<__nv_bfloat16*>(d_out_fus.get()), d_qs_fus.get(),
+                    d_ds_fus.get(), d_cnt.get(), tok, d_tree.get(), ctx.stream.get(),
+                    2 * s.v_heads);
+                ctx.sync();
+
+                const auto h_qkvz_u16 = d_qkvz.download();
+                const auto h_ba_u16 = d_ba.download();
+                const auto h_out_fus = d_out_fus.download();
+                bool path_exact = true;
+                for (int leaf : (tok == 8 ? std::vector<int>{3, 5, 7} : std::vector<int>{1, 3})) {
+                    std::vector<int> path;
+                    for (int cur = leaf; cur >= 0; cur = h_tree.parent[cur]) path.push_back(cur);
+                    std::reverse(path.begin(), path.end());
+                    const int plen = static_cast<int>(path.size());
+                    std::vector<uint16_t> p_qkvz(static_cast<std::size_t>(plen) * qkvz_stride);
+                    std::vector<uint16_t> p_ba(static_cast<std::size_t>(plen) * 2 * s.v_heads);
+                    for (int pi = 0; pi < plen; ++pi) {
+                        const int nid = path[static_cast<std::size_t>(pi)];
+                        std::copy_n(h_qkvz_u16.data() + static_cast<std::size_t>(nid) * qkvz_stride,
+                                    qkvz_stride,
+                                    p_qkvz.data() + static_cast<std::size_t>(pi) * qkvz_stride);
+                        std::copy_n(
+                            h_ba_u16.data() + static_cast<std::size_t>(nid) * 2 * s.v_heads,
+                            2 * s.v_heads,
+                            p_ba.data() + static_cast<std::size_t>(pi) * 2 * s.v_heads);
+                    }
+                    DeviceArray<uint16_t> dp_qkvz(p_qkvz), dp_ba(p_ba);
+                    DeviceArray<uint16_t> dp_qkv_conv(static_cast<std::size_t>(plen) * ch);
+                    DeviceArray<uint16_t> dp_out(static_cast<std::size_t>(plen) * val_dim);
+                    const auto* pq_in = reinterpret_cast<const __nv_bfloat16*>(dp_qkvz.get());
+                    const auto* pz_in = pq_in + ch;
+                    const auto* pba_in = reinterpret_cast<const __nv_bfloat16*>(dp_ba.get());
+                    gdn::conv1d_silu_strided(
+                        pq_in, qkvz_stride, d_cw.get(), d_cs.get(), nullptr,
+                        reinterpret_cast<__nv_bfloat16*>(dp_qkv_conv.get()), plen, ch, s.conv_k,
+                        ctx.stream.get(), nullptr, 0, 0);
+                    const auto* pqc = reinterpret_cast<const __nv_bfloat16*>(dp_qkv_conv.get());
+                    gdn::recurrent_step_fused_snap16(
+                        s, pqc, pqc + s.key_dim(), pqc + 2 * s.key_dim(), ch, ch, ch,
+                        pba_in + s.v_heads, pba_in, d_alog.get(), d_dt.get(), false, d_rs.get(),
+                        static_cast<float*>(nullptr),
+                        reinterpret_cast<__nv_bfloat16*>(dp_out.get()), plen, ctx.stream.get(),
+                        nullptr, 0, 0, 2 * s.v_heads);
+                    gdn::rms_norm_gated_sigmoid_strided(
+                        reinterpret_cast<const __nv_bfloat16*>(dp_out.get()), pz_in, qkvz_stride,
+                        d_nw.get(), plen, s.v_heads, s.head_dim, s.rms_eps,
+                        reinterpret_cast<__nv_bfloat16*>(dp_out.get()), ctx.stream.get());
+                    ctx.sync();
+                    const auto hp_out = dp_out.download();
+                    for (int pi = 0; pi < plen; ++pi) {
+                        const int nid = path[static_cast<std::size_t>(pi)];
+                        path_exact &= std::equal(
+                            hp_out.begin() + static_cast<std::size_t>(pi) * val_dim,
+                            hp_out.begin() + static_cast<std::size_t>(pi + 1) * val_dim,
+                            h_out_fus.begin() + static_cast<std::size_t>(nid) * val_dim);
+                    }
+                }
+
+                const bool exact =
+                    ref_ok && fus_ok && path_exact &&
+                    (d_qkv_ref.download() == d_qkv_fus.download()) &&
+                    (d_cin_ref.download() == d_cin_fus.download()) &&
+                    (d_out_ref.download() == h_out_fus) &&
+                    (d_qs_ref.download() == d_qs_fus.download()) &&
+                    (d_ds_ref.download() == d_ds_fus.download()) &&
+                    (d_cs.download() == cs0) && (d_rs.download() == rs0) &&
+                    (d_cnt.download() == zeros);
+                std::printf("%s conv1d_rec_deferred tree %s l2=%d M=%d bit-exact=%d\n",
+                            exact ? "PASS" : "FAIL",
+                            hm == gdn::HeadMap::tiled ? "tiled" : "grouped", int(persist_l2), tok,
+                            int(exact));
+                ok &= exact;
+            }
+        }
+    }
+
+    {
+        gdn::Shape s{};
+        s.k_heads = 2;
+        s.v_heads = 4;
+        s.head_dim = 128;
+        s.conv_k = 4;
+        const int ch = s.qkv_dim();
+        const int val_dim = s.value_dim();
+        constexpr int k_tok = 4;
+        DeviceArray<uint16_t> d_qkv(to_bf16(randn_bf16(rng, std::size_t{k_tok} * ch, 0.5)));
+        DeviceArray<uint16_t> d_z(to_bf16(randn_bf16(rng, std::size_t{k_tok} * val_dim, 0.5)));
+        DeviceArray<uint16_t> d_ba(
+            to_bf16(randn_bf16(rng, std::size_t{k_tok} * 2 * s.v_heads, 0.4)));
+        DeviceArray<float> d_cw(randn(rng, static_cast<std::size_t>(ch) * s.conv_k, 0.3));
+        DeviceArray<float> d_alog(randn(rng, s.v_heads, 0.2, -1.0));
+        DeviceArray<float> d_dt(randn(rng, s.v_heads, 0.2));
+        DeviceArray<float> d_nw(randn(rng, s.head_dim, 0.3, 1.0));
+        DeviceArray<uint16_t> d_qkv_ref(std::size_t{k_tok} * ch);
+        DeviceArray<uint16_t> d_out_ref(std::size_t{k_tok} * val_dim);
+        DeviceArray<uint16_t> d_out_fus(std::size_t{k_tok} * val_dim);
+        DeviceArray<int32_t> d_cnt(std::vector<int32_t>(s.v_heads, 0));
+        const auto* qkv_p = reinterpret_cast<const __nv_bfloat16*>(d_qkv.get());
+        const auto* z_p = reinterpret_cast<const __nv_bfloat16*>(d_z.get());
+        const auto* ba_p = reinterpret_cast<const __nv_bfloat16*>(d_ba.get());
+
+        const bool noop_ret = gdn::conv1d_recurrent_deferred_norm_gated_q8(
+            s, nullptr, ch, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            false, nullptr, nullptr, val_dim, nullptr, nullptr, nullptr, nullptr, nullptr, 0,
+            nullptr, ctx.stream.get());
+        gdn::conv1d_silu_deferred(qkv_p, ch, d_cw.get(), nullptr,
+                                  reinterpret_cast<__nv_bfloat16*>(d_qkv_ref.get()), nullptr, k_tok,
+                                  ch, s.conv_k, nullptr, ctx.stream.get());
+        const auto* qr_p = reinterpret_cast<const __nv_bfloat16*>(d_qkv_ref.get());
+        gdn::recurrent_step_deferred_norm_gated_q8(
+            s, qr_p, qr_p + s.key_dim(), qr_p + 2 * s.key_dim(), ch, ch, ch, ba_p + s.v_heads, ba_p,
+            d_alog.get(), d_dt.get(), false, nullptr, z_p, val_dim, d_nw.get(),
+            reinterpret_cast<__nv_bfloat16*>(d_out_ref.get()), nullptr, nullptr, d_cnt.get(), k_tok,
+            nullptr, ctx.stream.get(), 2 * s.v_heads);
+        gdn::conv1d_recurrent_deferred_norm_gated_q8(
+            s, qkv_p, ch, d_cw.get(), nullptr, nullptr, nullptr, ba_p + s.v_heads, ba_p,
+            d_alog.get(), d_dt.get(), false, nullptr, z_p, val_dim, d_nw.get(),
+            reinterpret_cast<__nv_bfloat16*>(d_out_fus.get()), nullptr, nullptr, d_cnt.get(), k_tok,
+            nullptr, ctx.stream.get(), 2 * s.v_heads);
+        ctx.sync();
+        const bool edge_ok = !noop_ret && (d_out_ref.download() == d_out_fus.download());
+        std::printf("%s conv1d_rec_deferred edge zero-init/noop=%d\n", edge_ok ? "PASS" : "FAIL",
+                    int(edge_ok));
+        ok &= edge_ok;
+    }
+    return ok;
+}
+
+bool test_conv1d_recurrent_deferred_norm_gated_slots(const GpuContext& ctx, Rng& rng) {
+    bool ok = true;
+    struct SlotCase {
+        const char* name;
+        std::vector<int> slot_ids;
+        std::vector<int> counts;
+    };
+    const SlotCase cases[] = {
+        {"B4_M5", {0, 1, 2, 3}, {5, 5, 5, 5}},
+        {"B8_M4", {0, 1, 2, 3, 4, 5, 6, 7}, {4, 4, 4, 4, 4, 4, 4, 4}},
+        {"mixed_gt8_inactive", {2, -1, 0, 1}, {10, 1, 3, 1}},
+    };
+
+    for (gdn::HeadMap hm : {gdn::HeadMap::grouped, gdn::HeadMap::tiled}) {
+        gdn::Shape s{};
+        s.k_heads = 4;
+        s.v_heads = 8;
+        s.head_dim = 128;
+        s.conv_k = 4;
+        s.head_map = hm;
+        const int ch = s.qkv_dim();
+        const int val_dim = s.value_dim();
+        const int qkvz_stride = ch + val_dim;
+        const std::size_t conv_stride = s.conv_state_elems();
+        const std::size_t rec_stride = s.recurrent_state_elems();
+        constexpr int k_pool_slots = 8;
+
+        const std::vector<float> cw = randn(rng, static_cast<std::size_t>(ch) * s.conv_k, 0.3);
+        const std::vector<float> a_log = randn(rng, s.v_heads, 0.2, -1.0);
+        const std::vector<float> dt = randn(rng, s.v_heads, 0.2, 0.0);
+        const std::vector<float> nw = randn(rng, s.head_dim, 0.3, 1.0);
+        const std::vector<float> cs0 =
+            randn(rng, static_cast<std::size_t>(k_pool_slots) * conv_stride, 0.3);
+        const std::vector<float> rs0 =
+            randn(rng, static_cast<std::size_t>(k_pool_slots) * rec_stride, 0.15);
+        DeviceArray<float> d_cw(cw), d_alog(a_log), d_dt(dt), d_nw(nw), d_cs(cs0), d_rs(rs0);
+
+        for (const SlotCase& sc : cases) {
+            const int bs = static_cast<int>(sc.slot_ids.size());
+            std::vector<kernels::SlotInput> slots(static_cast<std::size_t>(bs));
+            int total_rows = 0;
+            for (int i = 0; i < bs; ++i) {
+                slots[static_cast<std::size_t>(i)].slot_id = sc.slot_ids[static_cast<std::size_t>(i)];
+                slots[static_cast<std::size_t>(i)].offset_rows = total_rows;
+                slots[static_cast<std::size_t>(i)].draft_tokens =
+                    sc.counts[static_cast<std::size_t>(i)] - 1;
+                total_rows += sc.counts[static_cast<std::size_t>(i)];
+            }
+            DeviceArray<kernels::SlotInput> d_slots(slots);
+            DeviceArray<uint16_t> d_qkvz(
+                to_bf16(randn_bf16(rng, static_cast<std::size_t>(total_rows) * qkvz_stride, 0.5)));
+            DeviceArray<uint16_t> d_ba(
+                to_bf16(randn_bf16(rng, static_cast<std::size_t>(total_rows) * 2 * s.v_heads, 0.4)));
+            const std::vector<uint16_t> init_qkv(static_cast<std::size_t>(total_rows) * ch, 0);
+            const std::vector<uint16_t> init_out(static_cast<std::size_t>(total_rows) * val_dim, 0);
+            DeviceArray<uint16_t> d_qkv_ref(init_qkv), d_qkv_fus(init_qkv);
+            DeviceArray<uint16_t> d_cin_ref(init_qkv), d_cin_fus(init_qkv);
+            DeviceArray<uint16_t> d_out_ref(init_out), d_out_fus(init_out), d_out_nostash(init_out);
+            const std::size_t q8_blks = static_cast<std::size_t>(total_rows) * s.v_heads * 4;
+            DeviceArray<int32_t> d_qs_ref(std::vector<int32_t>(q8_blks * 8, 0));
+            DeviceArray<int32_t> d_qs_fus(std::vector<int32_t>(q8_blks * 8, 0));
+            DeviceArray<float> d_ds_ref(std::vector<float>(q8_blks * 2, 0.0f));
+            DeviceArray<float> d_ds_fus(std::vector<float>(q8_blks * 2, 0.0f));
+
+            const auto* qkvz_p = reinterpret_cast<const __nv_bfloat16*>(d_qkvz.get());
+            const auto* z_p = qkvz_p + ch;
+            const auto* ba_p = reinterpret_cast<const __nv_bfloat16*>(d_ba.get());
+
+            gdn::conv1d_silu_deferred_slots(
+                qkvz_p, qkvz_stride, d_cw.get(), d_cs.get(), static_cast<int64_t>(conv_stride),
+                reinterpret_cast<__nv_bfloat16*>(d_qkv_ref.get()),
+                reinterpret_cast<__nv_bfloat16*>(d_cin_ref.get()), d_slots.get(), bs, ch, s.conv_k,
+                ctx.stream.get());
+            const auto* qr_p = reinterpret_cast<const __nv_bfloat16*>(d_qkv_ref.get());
+            const bool ref_ok = gdn::recurrent_step_deferred_norm_gated_slots(
+                s, qr_p, qr_p + s.key_dim(), qr_p + 2 * s.key_dim(), ch, ch, ch, ba_p + s.v_heads,
+                ba_p, d_alog.get(), d_dt.get(), true, d_rs.get(), static_cast<int64_t>(rec_stride),
+                z_p, qkvz_stride, d_nw.get(), reinterpret_cast<__nv_bfloat16*>(d_out_ref.get()),
+                d_qs_ref.get(), d_ds_ref.get(), nullptr, d_slots.get(), bs, total_rows,
+                ctx.stream.get(), 2 * s.v_heads);
+
+            const bool fus_ok = gdn::conv1d_recurrent_deferred_norm_gated_slots(
+                s, qkvz_p, qkvz_stride, d_cw.get(), d_cs.get(), static_cast<int64_t>(conv_stride),
+                reinterpret_cast<__nv_bfloat16*>(d_qkv_fus.get()),
+                reinterpret_cast<__nv_bfloat16*>(d_cin_fus.get()), ba_p + s.v_heads, ba_p,
+                d_alog.get(), d_dt.get(), true, d_rs.get(), static_cast<int64_t>(rec_stride), z_p,
+                qkvz_stride, d_nw.get(), reinterpret_cast<__nv_bfloat16*>(d_out_fus.get()),
+                d_qs_fus.get(), d_ds_fus.get(), nullptr, d_slots.get(), bs, total_rows,
+                ctx.stream.get(), 2 * s.v_heads);
+
+            const bool nostash_ok = !gdn::conv1d_recurrent_deferred_norm_gated_slots(
+                s, qkvz_p, qkvz_stride, d_cw.get(), d_cs.get(), static_cast<int64_t>(conv_stride),
+                nullptr, nullptr, ba_p + s.v_heads, ba_p, d_alog.get(), d_dt.get(), true,
+                d_rs.get(), static_cast<int64_t>(rec_stride), z_p, qkvz_stride, d_nw.get(),
+                reinterpret_cast<__nv_bfloat16*>(d_out_nostash.get()), nullptr, nullptr, nullptr,
+                d_slots.get(), bs, total_rows, ctx.stream.get(), 2 * s.v_heads);
+            ctx.sync();
+
+            const auto h_out_fus = d_out_fus.download();
+            const auto h_qs_fus = d_qs_fus.download();
+            const auto h_ds_fus = d_ds_fus.download();
+            bool slot_gt_exact = true;
+            for (int bi = 0; bi < bs; ++bi) {
+                const int sid = sc.slot_ids[static_cast<std::size_t>(bi)];
+                if (sid < 0) continue;
+                const int n_tok = sc.counts[static_cast<std::size_t>(bi)];
+                const int r0 = slots[static_cast<std::size_t>(bi)].offset_rows;
+                DeviceArray<uint16_t> d_sqkv(static_cast<std::size_t>(n_tok) * ch);
+                DeviceArray<uint16_t> d_sout(static_cast<std::size_t>(n_tok) * val_dim);
+                const std::size_t s_q8 = static_cast<std::size_t>(n_tok) * s.v_heads * 4;
+                DeviceArray<int32_t> d_sqs(s_q8 * 8);
+                DeviceArray<float> d_sds(s_q8 * 2);
+                const auto* sq_in = qkvz_p + static_cast<std::size_t>(r0) * qkvz_stride;
+                const auto* sz_in = sq_in + ch;
+                const auto* sba_in = ba_p + static_cast<std::size_t>(r0) * 2 * s.v_heads;
+                gdn::conv1d_silu_strided(
+                    sq_in, qkvz_stride, d_cw.get(),
+                    d_cs.get() + static_cast<std::size_t>(sid) * conv_stride, nullptr,
+                    reinterpret_cast<__nv_bfloat16*>(d_sqkv.get()), n_tok, ch, s.conv_k,
+                    ctx.stream.get(), nullptr, 0, 0);
+                const auto* sqc = reinterpret_cast<const __nv_bfloat16*>(d_sqkv.get());
+                gdn::recurrent_step_fused_snap16(
+                    s, sqc, sqc + s.key_dim(), sqc + 2 * s.key_dim(), ch, ch, ch,
+                    sba_in + s.v_heads, sba_in, d_alog.get(), d_dt.get(), true,
+                    d_rs.get() + static_cast<std::size_t>(sid) * rec_stride,
+                    static_cast<float*>(nullptr), reinterpret_cast<__nv_bfloat16*>(d_sout.get()),
+                    n_tok, ctx.stream.get(), nullptr, 0, 0, 2 * s.v_heads);
+                const bool sq8_ok = gdn::rms_norm_gated_sigmoid_strided_q8(
+                    reinterpret_cast<const __nv_bfloat16*>(d_sout.get()), sz_in, qkvz_stride,
+                    d_nw.get(), n_tok, s.v_heads, s.head_dim, s.rms_eps,
+                    reinterpret_cast<__nv_bfloat16*>(d_sout.get()), d_sqs.get(), d_sds.get(),
+                    ctx.stream.get());
+                ctx.sync();
+                const auto hs_out = d_sout.download();
+                const auto hs_qs = d_sqs.download();
+                const auto hs_ds = d_sds.download();
+                slot_gt_exact &= sq8_ok;
+                slot_gt_exact &= std::equal(
+                    hs_out.begin(), hs_out.end(),
+                    h_out_fus.begin() + static_cast<std::size_t>(r0) * val_dim);
+                slot_gt_exact &= std::equal(
+                    hs_qs.begin(), hs_qs.end(),
+                    h_qs_fus.begin() + static_cast<std::size_t>(r0) * s.v_heads * 32);
+                slot_gt_exact &= std::equal(
+                    hs_ds.begin(), hs_ds.end(),
+                    h_ds_fus.begin() + static_cast<std::size_t>(r0) * s.v_heads * 8);
+            }
+
+            const bool exact =
+                ref_ok && fus_ok && nostash_ok && slot_gt_exact &&
+                (d_qkv_ref.download() == d_qkv_fus.download()) &&
+                (d_cin_ref.download() == d_cin_fus.download()) &&
+                (d_out_ref.download() == h_out_fus) &&
+                (d_out_ref.download() == d_out_nostash.download()) &&
+                (d_qs_ref.download() == h_qs_fus) &&
+                (d_ds_ref.download() == h_ds_fus) &&
+                (d_cs.download() == cs0) && (d_rs.download() == rs0);
+            std::printf("%s conv1d_rec_deferred_slots %s %s bit-exact=%d\n",
+                        exact ? "PASS" : "FAIL", sc.name,
+                        hm == gdn::HeadMap::tiled ? "tiled" : "grouped", int(exact));
+            ok &= exact;
+        }
+
+        {
+            constexpr int k_bs = 4;
+            std::vector<kernels::SlotInput> slots(k_bs);
+            const int ids[k_bs] = {3, -1, 0, 2};
+            for (int i = 0; i < k_bs; ++i) {
+                slots[static_cast<std::size_t>(i)].slot_id = ids[i];
+                slots[static_cast<std::size_t>(i)].offset_rows = i;
+                slots[static_cast<std::size_t>(i)].draft_tokens = 0;
+            }
+            DeviceArray<kernels::SlotInput> d_slots(slots);
+            DeviceArray<uint16_t> d_qkvz(
+                to_bf16(randn_bf16(rng, std::size_t{k_bs} * qkvz_stride, 0.5)));
+            DeviceArray<uint16_t> d_ba(
+                to_bf16(randn_bf16(rng, std::size_t{k_bs} * 2 * s.v_heads, 0.4)));
+            DeviceArray<float> d_rs_ref(rs0), d_rs_fus(rs0);
+            const std::vector<uint16_t> init_out(std::size_t{k_bs} * val_dim, 0);
+            DeviceArray<uint16_t> d_out_ref(init_out), d_out_fus(init_out);
+            const std::size_t q8_blks = std::size_t{k_bs} * s.v_heads * 4;
+            DeviceArray<int32_t> d_qs_ref(std::vector<int32_t>(q8_blks * 8, 0));
+            DeviceArray<int32_t> d_qs_fus(std::vector<int32_t>(q8_blks * 8, 0));
+            DeviceArray<float> d_ds_ref(std::vector<float>(q8_blks * 2, 0.0f));
+            DeviceArray<float> d_ds_fus(std::vector<float>(q8_blks * 2, 0.0f));
+            const auto* qkvz_p = reinterpret_cast<const __nv_bfloat16*>(d_qkvz.get());
+            const auto* z_p = qkvz_p + ch;
+            const auto* ba_p = reinterpret_cast<const __nv_bfloat16*>(d_ba.get());
+
+            gdn::recurrent_step_slots(
+                s, qkvz_p, qkvz_p + s.key_dim(), qkvz_p + 2 * s.key_dim(), qkvz_stride, qkvz_stride,
+                qkvz_stride, ba_p + s.v_heads, ba_p, d_alog.get(), d_dt.get(), true, d_rs_ref.get(),
+                static_cast<int64_t>(rec_stride),
+                reinterpret_cast<__nv_bfloat16*>(d_out_ref.get()), d_slots.get(), k_bs,
+                ctx.stream.get(), 2 * s.v_heads);
+            const bool ref_q8 = gdn::rms_norm_gated_sigmoid_strided_q8(
+                reinterpret_cast<const __nv_bfloat16*>(d_out_ref.get()), z_p, qkvz_stride,
+                d_nw.get(), k_bs, s.v_heads, s.head_dim, s.rms_eps,
+                reinterpret_cast<__nv_bfloat16*>(d_out_ref.get()), d_qs_ref.get(), d_ds_ref.get(),
+                ctx.stream.get());
+            const bool fus_q8 = gdn::recurrent_step_fused_norm_gated_slots(
+                s, qkvz_p, qkvz_p + s.key_dim(), qkvz_p + 2 * s.key_dim(), qkvz_stride, qkvz_stride,
+                qkvz_stride, ba_p + s.v_heads, ba_p, d_alog.get(), d_dt.get(), true, d_rs_fus.get(),
+                static_cast<int64_t>(rec_stride), z_p, qkvz_stride, d_nw.get(),
+                reinterpret_cast<__nv_bfloat16*>(d_out_fus.get()), d_qs_fus.get(), d_ds_fus.get(),
+                nullptr, d_slots.get(), k_bs, ctx.stream.get(), 2 * s.v_heads);
+            ctx.sync();
+            const auto out_r = d_out_ref.download();
+            const auto out_f = d_out_fus.download();
+            const auto qs_r = d_qs_ref.download();
+            const auto qs_f = d_qs_fus.download();
+            const auto ds_r = d_ds_ref.download();
+            const auto ds_f = d_ds_fus.download();
+            bool active_exact = ref_q8 && fus_q8 && (d_rs_ref.download() == d_rs_fus.download());
+            for (int bi = 0; bi < k_bs; ++bi) {
+                if (ids[bi] < 0) continue;
+                const std::size_t o0 = static_cast<std::size_t>(bi) * val_dim;
+                const std::size_t q0 = static_cast<std::size_t>(bi) * s.v_heads * 4 * 8;
+                const std::size_t d0 = static_cast<std::size_t>(bi) * s.v_heads * 4 * 2;
+                active_exact &= std::equal(out_r.begin() + o0, out_r.begin() + o0 + val_dim,
+                                           out_f.begin() + o0);
+                active_exact &= std::equal(qs_r.begin() + q0,
+                                           qs_r.begin() + q0 + static_cast<std::size_t>(s.v_heads) * 32,
+                                           qs_f.begin() + q0);
+                active_exact &= std::equal(ds_r.begin() + d0,
+                                           ds_r.begin() + d0 + static_cast<std::size_t>(s.v_heads) * 8,
+                                           ds_f.begin() + d0);
+            }
+            std::printf("%s recurrent_step_fused_norm_gated_slots v128 %s bit-exact=%d\n",
+                        active_exact ? "PASS" : "FAIL",
+                        hm == gdn::HeadMap::tiled ? "tiled" : "grouped", int(active_exact));
+            ok &= active_exact;
+        }
+    }
+    return ok;
+}
+
 bool test_l2_persist_raii(const GpuContext& ctx) {
     bool ok = true;
     int dev = 0;
@@ -1440,6 +2002,277 @@ void run_bench(GpuContext& ctx) {
                 conv_m1 * 1e3, norm_m1 * 1e3, sep_m1 * 1e3, fus_m1 * 1e3, (fus_m1 - sep_m1) * 1e3,
                 sep_m8 * 1e3, fus_m8 * 1e3, (fus_m8 - sep_m8) * 1e3);
 
+    auto time_graph_us = [&](auto fn) {
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        CUDA_CHECK(cudaStreamBeginCapture(ctx.stream.get(), cudaStreamCaptureModeThreadLocal));
+        fn();
+        CUDA_CHECK(cudaStreamEndCapture(ctx.stream.get(), &graph));
+        CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
+        for (int i = 0; i < 10; ++i) CUDA_CHECK(cudaGraphLaunch(exec, ctx.stream.get()));
+        ctx.sync();
+        cudaEvent_t t0, t1;
+        CUDA_CHECK(cudaEventCreate(&t0));
+        CUDA_CHECK(cudaEventCreate(&t1));
+        constexpr int k_rep = 50;
+        CUDA_CHECK(cudaEventRecord(t0, ctx.stream.get()));
+        for (int i = 0; i < k_rep; ++i) CUDA_CHECK(cudaGraphLaunch(exec, ctx.stream.get()));
+        CUDA_CHECK(cudaEventRecord(t1, ctx.stream.get()));
+        CUDA_CHECK(cudaEventSynchronize(t1));
+        float ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, t0, t1));
+        CUDA_CHECK(cudaEventDestroy(t0));
+        CUDA_CHECK(cudaEventDestroy(t1));
+        CUDA_CHECK(cudaGraphExecDestroy(exec));
+        CUDA_CHECK(cudaGraphDestroy(graph));
+        return static_cast<double>(ms) * 1e3 / k_rep;
+    };
+
+    const int qkv_dim = s.qkv_dim();
+    const int val_dim = s.value_dim();
+    const int key_dim = s.key_dim();
+    DeviceArray<uint16_t> d_cin_stash(std::size_t{32} * qkv_dim);
+    DeviceArray<uint16_t> d_qkv_b(std::size_t{32} * qkv_dim);
+    DeviceArray<uint16_t> d_qkv_conv_b(std::size_t{32} * qkv_dim);
+    DeviceArray<uint16_t> d_ba_b(std::size_t{32} * 2 * s.v_heads);
+    DeviceArray<uint16_t> d_z_b(std::size_t{32} * val_dim);
+    DeviceArray<uint16_t> d_out_b(std::size_t{32} * val_dim);
+    DeviceArray<int32_t> d_qs_b(std::size_t{32} * s.v_heads * 4 * 8);
+    DeviceArray<float> d_ds_b(std::size_t{32} * s.v_heads * 4 * 2);
+    DeviceArray<int32_t> d_cnt_b(std::vector<int32_t>(std::size_t{8} * s.v_heads, 0));
+
+    kernels::TreeSpec h_tree = kernels::make_linear_tree_spec(8);
+    h_tree.parent[4] = 1;
+    h_tree.depth[4] = 2;
+    h_tree.load_slot[4] = 0;
+    h_tree.save_slot[1] = 0;
+    h_tree.gdn_anc[4][0] = -1;
+    h_tree.gdn_anc[4][1] = 0;
+    h_tree.gdn_anc[4][2] = 1;
+    h_tree.parent[5] = 4;
+    h_tree.depth[5] = 3;
+    h_tree.gdn_anc[5][0] = 0;
+    h_tree.gdn_anc[5][1] = 1;
+    h_tree.gdn_anc[5][2] = 4;
+    h_tree.parent[6] = 2;
+    h_tree.depth[6] = 3;
+    h_tree.load_slot[6] = 1;
+    h_tree.save_slot[2] = 1;
+    h_tree.gdn_anc[6][0] = 0;
+    h_tree.gdn_anc[6][1] = 1;
+    h_tree.gdn_anc[6][2] = 2;
+    h_tree.parent[7] = 6;
+    h_tree.depth[7] = 4;
+    h_tree.gdn_anc[7][0] = 1;
+    h_tree.gdn_anc[7][1] = 2;
+    h_tree.gdn_anc[7][2] = 6;
+    DeviceArray<kernels::TreeSpec> d_tree(std::vector<kernels::TreeSpec>{h_tree});
+
+    const auto* qkv_raw_p = reinterpret_cast<const __nv_bfloat16*>(d_qkv_b.get());
+    auto* qkv_conv_p = reinterpret_cast<__nv_bfloat16*>(d_qkv_conv_b.get());
+    auto* cin_p = reinterpret_cast<__nv_bfloat16*>(d_cin_stash.get());
+    const auto* ba_b_p = reinterpret_cast<const __nv_bfloat16*>(d_ba_b.get());
+    const auto* z_b_p = reinterpret_cast<const __nv_bfloat16*>(d_z_b.get());
+    auto* out_b_p = reinterpret_cast<__nv_bfloat16*>(d_out_b.get());
+
+    for (bool persist_l2 : {false, true}) {
+        gdn::Shape sl = s;
+        sl.persist_state_l2 = persist_l2;
+        const double solo_m1_rec = time_graph_us([&] {
+            for (int l = 0; l < k_layers; ++l) {
+                const float* rs = d_s_f32.get() + static_cast<std::size_t>(l) * st_elems;
+                gdn::recurrent_step_deferred_norm_gated_q8(
+                    sl, qkv_conv_p, qkv_conv_p + key_dim, qkv_conv_p + 2 * key_dim, qkv_dim,
+                    qkv_dim, qkv_dim, ba_b_p + sl.v_heads, ba_b_p, d_a_log.get(), d_dt.get(), true,
+                    rs, z_b_p, val_dim, d_nw.get(), out_b_p, d_qs_b.get(), d_ds_b.get(),
+                    d_cnt_b.get(), 1, nullptr, ctx.stream.get(), 2 * sl.v_heads);
+            }
+        });
+        const double solo_m1_2k = time_graph_us([&] {
+            for (int l = 0; l < k_layers; ++l) {
+                const float* cs = d_conv_s.get() + static_cast<std::size_t>(l) * sl.conv_state_elems();
+                const float* cw = d_conv_w.get() + static_cast<std::size_t>(l) * qkv_dim * sl.conv_k;
+                const float* rs = d_s_f32.get() + static_cast<std::size_t>(l) * st_elems;
+                gdn::conv1d_silu_deferred(qkv_raw_p, qkv_dim, cw, cs, qkv_conv_p, cin_p, 1, qkv_dim,
+                                          sl.conv_k, nullptr, ctx.stream.get());
+                gdn::recurrent_step_deferred_norm_gated_q8(
+                    sl, qkv_conv_p, qkv_conv_p + key_dim, qkv_conv_p + 2 * key_dim, qkv_dim,
+                    qkv_dim, qkv_dim, ba_b_p + sl.v_heads, ba_b_p, d_a_log.get(), d_dt.get(), true,
+                    rs, z_b_p, val_dim, d_nw.get(), out_b_p, d_qs_b.get(), d_ds_b.get(),
+                    d_cnt_b.get(), 1, nullptr, ctx.stream.get(), 2 * sl.v_heads);
+            }
+        });
+        const double solo_m8_lin_rec = time_graph_us([&] {
+            for (int l = 0; l < k_layers; ++l) {
+                const float* rs = d_s_f32.get() + static_cast<std::size_t>(l) * st_elems;
+                gdn::recurrent_step_deferred_norm_gated_q8(
+                    sl, qkv_conv_p, qkv_conv_p + key_dim, qkv_conv_p + 2 * key_dim, qkv_dim,
+                    qkv_dim, qkv_dim, ba_b_p + sl.v_heads, ba_b_p, d_a_log.get(), d_dt.get(), true,
+                    rs, z_b_p, val_dim, d_nw.get(), out_b_p, d_qs_b.get(), d_ds_b.get(),
+                    d_cnt_b.get(), 8, nullptr, ctx.stream.get(), 2 * sl.v_heads);
+            }
+        });
+        const double solo_m8_lin_2k = time_graph_us([&] {
+            for (int l = 0; l < k_layers; ++l) {
+                const float* cs = d_conv_s.get() + static_cast<std::size_t>(l) * sl.conv_state_elems();
+                const float* cw = d_conv_w.get() + static_cast<std::size_t>(l) * qkv_dim * sl.conv_k;
+                const float* rs = d_s_f32.get() + static_cast<std::size_t>(l) * st_elems;
+                gdn::conv1d_silu_deferred(qkv_raw_p, qkv_dim, cw, cs, qkv_conv_p, cin_p, 8, qkv_dim,
+                                          sl.conv_k, nullptr, ctx.stream.get());
+                gdn::recurrent_step_deferred_norm_gated_q8(
+                    sl, qkv_conv_p, qkv_conv_p + key_dim, qkv_conv_p + 2 * key_dim, qkv_dim,
+                    qkv_dim, qkv_dim, ba_b_p + sl.v_heads, ba_b_p, d_a_log.get(), d_dt.get(), true,
+                    rs, z_b_p, val_dim, d_nw.get(), out_b_p, d_qs_b.get(), d_ds_b.get(),
+                    d_cnt_b.get(), 8, nullptr, ctx.stream.get(), 2 * sl.v_heads);
+            }
+        });
+        const double solo_m8_tree_rec = time_graph_us([&] {
+            for (int l = 0; l < k_layers; ++l) {
+                const float* rs = d_s_f32.get() + static_cast<std::size_t>(l) * st_elems;
+                gdn::recurrent_step_deferred_norm_gated_q8(
+                    sl, qkv_conv_p, qkv_conv_p + key_dim, qkv_conv_p + 2 * key_dim, qkv_dim,
+                    qkv_dim, qkv_dim, ba_b_p + sl.v_heads, ba_b_p, d_a_log.get(), d_dt.get(), true,
+                    rs, z_b_p, val_dim, d_nw.get(), out_b_p, d_qs_b.get(), d_ds_b.get(),
+                    d_cnt_b.get(), 8, d_tree.get(), ctx.stream.get(), 2 * sl.v_heads);
+            }
+        });
+        const double solo_m8_tree_2k = time_graph_us([&] {
+            for (int l = 0; l < k_layers; ++l) {
+                const float* cs = d_conv_s.get() + static_cast<std::size_t>(l) * sl.conv_state_elems();
+                const float* cw = d_conv_w.get() + static_cast<std::size_t>(l) * qkv_dim * sl.conv_k;
+                const float* rs = d_s_f32.get() + static_cast<std::size_t>(l) * st_elems;
+                gdn::conv1d_silu_deferred(qkv_raw_p, qkv_dim, cw, cs, qkv_conv_p, cin_p, 8, qkv_dim,
+                                          sl.conv_k, d_tree.get(), ctx.stream.get());
+                gdn::recurrent_step_deferred_norm_gated_q8(
+                    sl, qkv_conv_p, qkv_conv_p + key_dim, qkv_conv_p + 2 * key_dim, qkv_dim,
+                    qkv_dim, qkv_dim, ba_b_p + sl.v_heads, ba_b_p, d_a_log.get(), d_dt.get(), true,
+                    rs, z_b_p, val_dim, d_nw.get(), out_b_p, d_qs_b.get(), d_ds_b.get(),
+                    d_cnt_b.get(), 8, d_tree.get(), ctx.stream.get(), 2 * sl.v_heads);
+            }
+        });
+        const double solo_m1_fus = time_graph_us([&] {
+            for (int l = 0; l < k_layers; ++l) {
+                const float* cs = d_conv_s.get() + static_cast<std::size_t>(l) * sl.conv_state_elems();
+                const float* cw = d_conv_w.get() + static_cast<std::size_t>(l) * qkv_dim * sl.conv_k;
+                const float* rs = d_s_f32.get() + static_cast<std::size_t>(l) * st_elems;
+                gdn::conv1d_recurrent_deferred_norm_gated_q8(
+                    sl, qkv_raw_p, qkv_dim, cw, cs, qkv_conv_p, cin_p, ba_b_p + sl.v_heads, ba_b_p,
+                    d_a_log.get(), d_dt.get(), true, rs, z_b_p, val_dim, d_nw.get(), out_b_p,
+                    d_qs_b.get(), d_ds_b.get(), d_cnt_b.get(), 1, nullptr, ctx.stream.get(),
+                    2 * sl.v_heads);
+            }
+        });
+        const double solo_m8_lin_fus = time_graph_us([&] {
+            for (int l = 0; l < k_layers; ++l) {
+                const float* cs = d_conv_s.get() + static_cast<std::size_t>(l) * sl.conv_state_elems();
+                const float* cw = d_conv_w.get() + static_cast<std::size_t>(l) * qkv_dim * sl.conv_k;
+                const float* rs = d_s_f32.get() + static_cast<std::size_t>(l) * st_elems;
+                gdn::conv1d_recurrent_deferred_norm_gated_q8(
+                    sl, qkv_raw_p, qkv_dim, cw, cs, qkv_conv_p, cin_p, ba_b_p + sl.v_heads, ba_b_p,
+                    d_a_log.get(), d_dt.get(), true, rs, z_b_p, val_dim, d_nw.get(), out_b_p,
+                    d_qs_b.get(), d_ds_b.get(), d_cnt_b.get(), 8, nullptr, ctx.stream.get(),
+                    2 * sl.v_heads);
+            }
+        });
+        const double solo_m8_tree_fus = time_graph_us([&] {
+            for (int l = 0; l < k_layers; ++l) {
+                const float* cs = d_conv_s.get() + static_cast<std::size_t>(l) * sl.conv_state_elems();
+                const float* cw = d_conv_w.get() + static_cast<std::size_t>(l) * qkv_dim * sl.conv_k;
+                const float* rs = d_s_f32.get() + static_cast<std::size_t>(l) * st_elems;
+                gdn::conv1d_recurrent_deferred_norm_gated_q8(
+                    sl, qkv_raw_p, qkv_dim, cw, cs, qkv_conv_p, cin_p, ba_b_p + sl.v_heads, ba_b_p,
+                    d_a_log.get(), d_dt.get(), true, rs, z_b_p, val_dim, d_nw.get(), out_b_p,
+                    d_qs_b.get(), d_ds_b.get(), d_cnt_b.get(), 8, d_tree.get(), ctx.stream.get(),
+                    2 * sl.v_heads);
+            }
+        });
+        std::printf("BENCH graph30L solo (l2=%d): M=1 rec=%.1f us 2k=%.1f us fus=%.1f us | "
+                    "M=8 lin rec=%.1f us 2k=%.1f us fus=%.1f us | "
+                    "M=8 tree rec=%.1f us 2k=%.1f us fus=%.1f us\n",
+                    int(persist_l2), solo_m1_rec, solo_m1_2k, solo_m1_fus, solo_m8_lin_rec,
+                    solo_m8_lin_2k, solo_m8_lin_fus, solo_m8_tree_rec, solo_m8_tree_2k,
+                    solo_m8_tree_fus);
+    }
+
+    {
+        constexpr int k_max_b = 8;
+        DeviceArray<float> d_rec_slots(std::size_t{k_layers} * k_max_b * st_elems);
+        DeviceArray<float> d_conv_slots(std::size_t{k_layers} * k_max_b * s.conv_state_elems());
+        const std::pair<int, int> cases[] = {{4, 5}, {8, 4}};
+        for (auto [bs, ms] : cases) {
+            const int total_rows = bs * ms;
+            std::vector<kernels::SlotInput> h_slots(static_cast<std::size_t>(bs));
+            for (int bi = 0; bi < bs; ++bi) {
+                h_slots[static_cast<std::size_t>(bi)].slot_id = bi;
+                h_slots[static_cast<std::size_t>(bi)].offset_rows = bi * ms;
+                h_slots[static_cast<std::size_t>(bi)].draft_tokens = ms - 1;
+            }
+            DeviceArray<kernels::SlotInput> d_slots(h_slots);
+            const double slot_rec = time_graph_us([&] {
+                for (int l = 0; l < k_layers; ++l) {
+                    const float* rs =
+                        d_rec_slots.get() + static_cast<std::size_t>(l) * k_max_b * st_elems;
+                    gdn::recurrent_step_deferred_norm_gated_slots(
+                        s, qkv_conv_p, qkv_conv_p + key_dim, qkv_conv_p + 2 * key_dim, qkv_dim,
+                        qkv_dim, qkv_dim, ba_b_p + s.v_heads, ba_b_p, d_a_log.get(), d_dt.get(),
+                        true, rs, static_cast<int64_t>(st_elems), z_b_p, val_dim, d_nw.get(),
+                        out_b_p, d_qs_b.get(), d_ds_b.get(), d_cnt_b.get(), d_slots.get(), bs,
+                        total_rows, ctx.stream.get(), 2 * s.v_heads);
+                }
+            });
+            const double slot_2k = time_graph_us([&] {
+                for (int l = 0; l < k_layers; ++l) {
+                    const float* cs = d_conv_slots.get() +
+                                      static_cast<std::size_t>(l) * k_max_b * s.conv_state_elems();
+                    const float* cw =
+                        d_conv_w.get() + static_cast<std::size_t>(l) * qkv_dim * s.conv_k;
+                    const float* rs =
+                        d_rec_slots.get() + static_cast<std::size_t>(l) * k_max_b * st_elems;
+                    gdn::conv1d_silu_deferred_slots(
+                        qkv_raw_p, qkv_dim, cw, cs, static_cast<int64_t>(s.conv_state_elems()),
+                        qkv_conv_p, cin_p, d_slots.get(), bs, qkv_dim, s.conv_k, ctx.stream.get());
+                    gdn::recurrent_step_deferred_norm_gated_slots(
+                        s, qkv_conv_p, qkv_conv_p + key_dim, qkv_conv_p + 2 * key_dim, qkv_dim,
+                        qkv_dim, qkv_dim, ba_b_p + s.v_heads, ba_b_p, d_a_log.get(), d_dt.get(),
+                        true, rs, static_cast<int64_t>(st_elems), z_b_p, val_dim, d_nw.get(),
+                        out_b_p, d_qs_b.get(), d_ds_b.get(), d_cnt_b.get(), d_slots.get(), bs,
+                        total_rows, ctx.stream.get(), 2 * s.v_heads);
+                }
+            });
+            const double slot_m1 = time_graph_us([&] {
+                for (int l = 0; l < k_layers; ++l) {
+                    float* rs =
+                        d_rec_slots.get() + static_cast<std::size_t>(l) * k_max_b * st_elems;
+                    gdn::recurrent_step_fused_norm_gated_slots(
+                        s, qkv_conv_p, qkv_conv_p + key_dim, qkv_conv_p + 2 * key_dim, qkv_dim,
+                        qkv_dim, qkv_dim, ba_b_p + s.v_heads, ba_b_p, d_a_log.get(), d_dt.get(),
+                        true, rs, static_cast<int64_t>(st_elems), z_b_p, val_dim, d_nw.get(),
+                        out_b_p, d_qs_b.get(), d_ds_b.get(), d_cnt_b.get(), d_slots.get(), bs,
+                        ctx.stream.get(), 2 * s.v_heads);
+                }
+            });
+            const double slot_fus = time_graph_us([&] {
+                for (int l = 0; l < k_layers; ++l) {
+                    const float* cs = d_conv_slots.get() +
+                                      static_cast<std::size_t>(l) * k_max_b * s.conv_state_elems();
+                    const float* cw =
+                        d_conv_w.get() + static_cast<std::size_t>(l) * qkv_dim * s.conv_k;
+                    const float* rs =
+                        d_rec_slots.get() + static_cast<std::size_t>(l) * k_max_b * st_elems;
+                    gdn::conv1d_recurrent_deferred_norm_gated_slots(
+                        s, qkv_raw_p, qkv_dim, cw, cs, static_cast<int64_t>(s.conv_state_elems()),
+                        qkv_conv_p, cin_p, ba_b_p + s.v_heads, ba_b_p, d_a_log.get(), d_dt.get(),
+                        true, rs, static_cast<int64_t>(st_elems), z_b_p, val_dim, d_nw.get(),
+                        out_b_p, d_qs_b.get(), d_ds_b.get(), d_cnt_b.get(), d_slots.get(), bs,
+                        total_rows, ctx.stream.get(), 2 * s.v_heads);
+                }
+            });
+            std::printf("BENCH graph30L slots B=%d M=%d (R=%d): rec=%.1f us 2k=%.1f us "
+                        "fus=%.1f us | M=1 fused_slots=%.1f us\n",
+                        bs, ms, total_rows, slot_rec, slot_2k, slot_fus, slot_m1);
+        }
+    }
+
     const std::size_t max_ws = gdn::prefill_workspace_bytes(s, 2048);
     DeviceArray<uint8_t> d_ws(max_ws);
     for (int tok : {512, 1024, 2048}) {
@@ -1488,6 +2321,8 @@ int main(int argc, char** argv) {
         ok &= test_strided_and_fused_norm_gated(ctx, rng);
         ok &= test_commit_all_layers_dev_count(ctx, rng);
         ok &= test_deferred_commit_fold_slots(ctx, rng);
+        ok &= test_conv1d_recurrent_deferred_norm_gated_q8(ctx, rng);
+        ok &= test_conv1d_recurrent_deferred_norm_gated_slots(ctx, rng);
         ok &= test_l2_persist_raii(ctx);
         SEPPIA_TEST_CHECK(ok);
         if (bench) run_bench(ctx);
