@@ -160,6 +160,8 @@ class AsyncServer {
     void run();
     void stop() noexcept;
 
+    void set_max_connections(int max_connections) noexcept;
+    int max_connections() const noexcept;
     ServerStats stats() const noexcept;
 
   private:

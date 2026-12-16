@@ -277,18 +277,37 @@ std::string hex_u64(uint64_t value) {
 
 std::string local_time_hms_ms() {
     const auto now = std::chrono::system_clock::now();
-    const auto ms =
-        std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
-    const std::time_t tt = std::chrono::system_clock::to_time_t(now);
+    const auto secs = std::chrono::floor<std::chrono::seconds>(now);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - secs);
+    const std::time_t tt = std::chrono::system_clock::to_time_t(secs);
     std::tm tm_buf{};
 #ifdef _WIN32
-    localtime_s(&tm_buf, &tt);
+    if (localtime_s(&tm_buf, &tt) != 0) return {};
 #else
-    localtime_r(&tt, &tm_buf);
+    if (localtime_r(&tt, &tm_buf) == nullptr) return {};
 #endif
     char buf[32];
     const int n = std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d.%03d", tm_buf.tm_hour,
                                 tm_buf.tm_min, tm_buf.tm_sec, static_cast<int>(ms.count()));
+    return n > 0 ? std::string(buf, static_cast<std::size_t>(n)) : std::string();
+}
+
+std::string utc_time_iso8601_ms() {
+    const auto now = std::chrono::system_clock::now();
+    const auto secs = std::chrono::floor<std::chrono::seconds>(now);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - secs);
+    const std::time_t tt = std::chrono::system_clock::to_time_t(secs);
+    std::tm tm_buf{};
+#ifdef _WIN32
+    if (gmtime_s(&tm_buf, &tt) != 0) return {};
+#else
+    if (gmtime_r(&tt, &tm_buf) == nullptr) return {};
+#endif
+    char buf[32];
+    const int n = std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
+                                tm_buf.tm_year + 1900, tm_buf.tm_mon + 1, tm_buf.tm_mday,
+                                tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec,
+                                static_cast<int>(ms.count()));
     return n > 0 ? std::string(buf, static_cast<std::size_t>(n)) : std::string();
 }
 

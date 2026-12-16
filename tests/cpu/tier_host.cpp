@@ -280,5 +280,26 @@ int main() {
 
     test_auto_host_budget_and_retry();
 
+    {
+        SEPPIA_TEST_EQ(seppia::tier::parse_tier_mask("l1_vram"), seppia::tier::TierMask::l1_vram);
+        SEPPIA_TEST_EQ(seppia::tier::parse_tier_mask("l2_ram"), seppia::tier::TierMask::l2_ram);
+        SEPPIA_TEST_EQ(seppia::tier::parse_tier_mask("l3_disk"), seppia::tier::TierMask::l3_disk);
+        SEPPIA_TEST_EQ(seppia::tier::parse_tier_mask("all"), seppia::tier::TierMask::all);
+        SEPPIA_TEST_CHECK(!seppia::tier::parse_tier_mask("bogus").has_value());
+
+        const auto tmp = std::filesystem::temp_directory_path() / "seppia_tier_mask_test";
+        std::filesystem::remove_all(tmp);
+        auto disk = seppia::tier::disk::open(tmp, std::size_t{4} << 20, seppia::tier::Fingerprint{});
+        const std::vector<std::byte> payload(4096, std::byte{0x42});
+        const auto id = disk->park_bytes(make_entry({1, 2, 3, 4}), payload, 0);
+        SEPPIA_TEST_CHECK(id.has_value());
+        disk->clear(seppia::tier::TierMask::l2_ram);
+        SEPPIA_TEST_CHECK(disk->stats().disk.has_value());
+        SEPPIA_TEST_EQ(disk->stats().disk->slots_used, 1);
+        disk->clear(seppia::tier::TierMask::l3_disk);
+        SEPPIA_TEST_EQ(disk->stats().disk->slots_used, 0);
+        std::filesystem::remove_all(tmp);
+    }
+
     });
 }

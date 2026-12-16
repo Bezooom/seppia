@@ -1,0 +1,39 @@
+# Optional Prometheus metric_relabel_configs to mirror seppia_* names into vllm:* names
+# for teams migrating existing vLLM Grafana dashboards.
+metric_relabel_configs:
+  - source_labels: [__name__]
+    regex: seppia_requests_running
+    target_label: __name__
+    replacement: vllm:num_requests_running
+  - source_labels: [__name__]
+    regex: seppia_requests_waiting
+    target_label: __name__
+    replacement: vllm:num_requests_waiting
+  - source_labels: [__name__]
+    regex: seppia_kv_cache_usage_ratio
+    target_label: __name__
+    replacement: vllm:gpu_cache_usage_perc
+  - source_labels: [__name__]
+    regex: seppia_ttft_seconds(_bucket|_sum|_count)?
+    target_label: __name__
+    replacement: vllm:time_to_first_token_seconds$1
+  - source_labels: [__name__]
+    regex: seppia_tpot_seconds(_bucket|_sum|_count)?
+    target_label: __name__
+    replacement: vllm:time_per_output_token_seconds$1
+  - source_labels: [__name__]
+    regex: seppia_itl_seconds(_bucket|_sum|_count)?
+    target_label: __name__
+    replacement: vllm:inter_token_latency_seconds$1
+  - source_labels: [__name__]
+    regex: seppia_e2e_request_latency_seconds(_bucket|_sum|_count)?
+    target_label: __name__
+    replacement: vllm:e2e_request_latency_seconds$1
+  - source_labels: [__name__]
+    regex: seppia_tokens_prompt_total
+    target_label: __name__
+    replacement: vllm:prompt_tokens_total
+  - source_labels: [__name__]
+    regex: seppia_tokens_generated_total
+    target_label: __name__
+    replacement: vllm:generation_tokens_total

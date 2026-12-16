@@ -26,23 +26,35 @@ std::string random_hex32() {
     return std::string(buf, 32);
 }
 
+JobSpec make_simple_spec(std::vector<int32_t>&& prompt_ids, int max_new_tokens,
+                         Sampling sampling) {
+    JobSpec spec{};
+    spec.prompt_ids = std::move(prompt_ids);
+    spec.max_new_tokens = max_new_tokens;
+    spec.sampling = std::move(sampling);
+    return spec;
+}
+
 }  // namespace
 
-Job::Job(std::vector<int32_t>&& prompt_ids_in, int max_new_tokens_in, Sampling sampling_in,
-         std::vector<PromptImage>&& images_in, std::array<int, 4> checkpoint_splits_in,
-         int checkpoint_split_count_in, uint64_t tenant_ns_in, std::string request_id_in,
-         std::string prefix_hash_hex_in)
+Job::Job(JobSpec spec)
     : id("chatcmpl-" + random_hex32()),
-      request_id(std::move(request_id_in)),
-      prefix_hash_hex(std::move(prefix_hash_hex_in)),
-      prompt_ids(std::move(prompt_ids_in)),
-      images(std::move(images_in)),
-      checkpoint_splits(checkpoint_splits_in),
-      checkpoint_split_count(std::clamp(checkpoint_split_count_in, 0, 4)),
-      tenant_ns(tenant_ns_in),
-      max_new_tokens(max_new_tokens_in),
-      sampling(std::move(sampling_in)),
+      request_id(std::move(spec.request_id)),
+      prefix_hash_hex(std::move(spec.prefix_hash_hex)),
+      trace_id(std::move(spec.trace_id)),
+      span_id(std::move(spec.span_id)),
+      model_id(std::move(spec.model_id)),
+      prompt_ids(std::move(spec.prompt_ids)),
+      images(std::move(spec.images)),
+      checkpoint_splits(spec.checkpoint_splits),
+      checkpoint_split_count(std::clamp(spec.checkpoint_split_count, 0, 4)),
+      tenant_ns(spec.tenant_ns),
+      max_new_tokens(spec.max_new_tokens),
+      sampling(std::move(spec.sampling)),
       submitted_at(Clock::now()) {}
+
+Job::Job(std::vector<int32_t>&& prompt_ids_in, int max_new_tokens_in, Sampling sampling_in)
+    : Job(make_simple_spec(std::move(prompt_ids_in), max_new_tokens_in, std::move(sampling_in))) {}
 
 void Job::set_wake_callback(std::function<void()> cb) {
     bool should_fire = false;
@@ -71,6 +83,7 @@ GenerateStats Job::wait_stats() const {
     fallback.prompt_tokens = static_cast<int>(prompt_ids.size());
     fallback.reused_tokens = reused_tokens_.load(std::memory_order_acquire);
     fallback.cache_created_tokens = cache_created_tokens_.load(std::memory_order_acquire);
+    if (is_cancelled()) fallback.finish = FinishReason::cancelled;
     return fallback;
 }
 
@@ -82,6 +95,7 @@ std::optional<GenerateStats> Job::try_stats() const {
     fallback.prompt_tokens = static_cast<int>(prompt_ids.size());
     fallback.reused_tokens = reused_tokens_.load(std::memory_order_acquire);
     fallback.cache_created_tokens = cache_created_tokens_.load(std::memory_order_acquire);
+    if (is_cancelled()) fallback.finish = FinishReason::cancelled;
     return fallback;
 }
 
@@ -115,9 +129,18 @@ void Job::mark_started() {
     started_at_ = Clock::now();
 }
 
+void Job::record_prefill_progress(int done, int total) noexcept {
+    prefill_done_tokens_.store(done > 0 ? done : 0, std::memory_order_release);
+    prefill_total_tokens_.store(total > 0 ? total : 0, std::memory_order_release);
+}
+
 void Job::record_prefill(int reused, int created) {
     reused_tokens_.store(reused > 0 ? reused : 0, std::memory_order_release);
     cache_created_tokens_.store(created > 0 ? created : 0, std::memory_order_release);
+    const int prompt_n = static_cast<int>(prompt_ids.size());
+    const int to_prefill = std::max(0, prompt_n - std::max(0, reused));
+    prefill_total_tokens_.store(to_prefill, std::memory_order_release);
+    prefill_done_tokens_.store(to_prefill, std::memory_order_release);
     prefill_done_.store(true, std::memory_order_release);
     std::function<void()> cb;
     {
@@ -126,6 +149,10 @@ void Job::record_prefill(int reused, int created) {
     }
     cv_.notify_all();
     if (cb) cb();
+}
+
+void Job::record_generated(int count) noexcept {
+    generated_tokens_.store(count > 0 ? count : 0, std::memory_order_release);
 }
 
 void Job::record_stats(const GenerateStats& stats) {
@@ -142,6 +169,9 @@ void Job::push(std::span<const int32_t> tokens, std::span<TokenLogprob> logprobs
     std::function<void()> cb;
     {
         std::lock_guard lock(mu_);
+        if (!first_token_at_.has_value() && !tokens.empty()) {
+            first_token_at_ = Clock::now();
+        }
         tokens_.insert(tokens_.end(), tokens.begin(), tokens.end());
         logprobs_.insert(logprobs_.end(),
                          std::make_move_iterator(logprobs.begin()),
@@ -175,6 +205,44 @@ void Job::finish() {
     if (cb) cb();
 }
 
+JobSnapshot Job::snapshot(bool is_active, Clock::time_point now) const {
+    JobSnapshot s{};
+    s.job_id = id;
+    s.request_id = request_id;
+    s.trace_id = trace_id;
+    s.model_id = model_id;
+    s.prompt_tokens = static_cast<int>(prompt_ids.size());
+    s.reused_tokens = reused_tokens_.load(std::memory_order_acquire);
+    s.prefill_done = prefill_done_tokens_.load(std::memory_order_acquire);
+    s.prefill_total = prefill_total_tokens_.load(std::memory_order_acquire);
+    s.generated_tokens = generated_tokens_.load(std::memory_order_acquire);
+    s.cancel_requested = is_cancelled();
+    s.elapsed_s = std::max(0.0, std::chrono::duration<double>(now - submitted_at).count());
+
+    std::optional<Clock::time_point> started;
+    std::optional<Clock::time_point> first_tok;
+    {
+        std::lock_guard lock(mu_);
+        started = started_at_;
+        first_tok = first_token_at_;
+    }
+    if (!is_active) {
+        s.phase = "queued";
+        s.queue_wait_s = s.elapsed_s;
+    } else {
+        s.queue_wait_s = started.has_value()
+                             ? std::max(0.0, std::chrono::duration<double>(*started - submitted_at).count())
+                             : 0.0;
+        s.phase = prefill_done_.load(std::memory_order_acquire) ? "decode" : "prefill";
+        if (first_tok.has_value() && s.generated_tokens > 1) {
+            const double dec_s =
+                std::max(1e-6, std::chrono::duration<double>(now - *first_tok).count());
+            s.tok_s = static_cast<double>(s.generated_tokens - 1) / dec_s;
+        }
+    }
+    return s;
+}
+
 Scheduler::Scheduler(Engine& engine, std::vector<int32_t> stop_ids, int max_queue)
     : engine_(engine),
       stop_list_(std::move(stop_ids)),
@@ -188,17 +256,18 @@ bool Scheduler::submit(std::shared_ptr<Job> job) {
     if (!job) return false;
     {
         std::lock_guard lock(mu_);
+        const int cap = max_queue_.load(std::memory_order_acquire);
         const int in_flight = static_cast<int>(waiting_.size()) + (active_ != nullptr ? 1 : 0);
-        if (closed_ || in_flight >= 1 + max_queue_) return false;
+        if (closed_ || in_flight >= 1 + cap) return false;
         waiting_.push_back(std::move(job));
     }
     cv_.notify_all();
     return true;
 }
 
-void Scheduler::withdraw(const std::shared_ptr<Job>& job) {
+void Scheduler::withdraw(const std::shared_ptr<Job>& job, CancelReason reason) {
     if (!job) return;
-    job->cancel();
+    job->cancel(reason);
     bool removed = false;
     {
         std::lock_guard lock(mu_);
@@ -211,12 +280,74 @@ void Scheduler::withdraw(const std::shared_ptr<Job>& job) {
     if (removed) job->finish();
 }
 
+bool Scheduler::cancel_by_id(std::string_view id, CancelReason reason) {
+    if (id.empty()) return false;
+    std::shared_ptr<Job> removed_queued;
+    std::shared_ptr<Job> matched_active;
+    {
+        std::lock_guard lock(mu_);
+        if (active_ && (active_->id == id || (!active_->request_id.empty() && active_->request_id == id))) {
+            matched_active = active_;
+        } else {
+            for (auto it = waiting_.begin(); it != waiting_.end(); ++it) {
+                if ((*it)->id == id) {
+                    removed_queued = *it;
+                    waiting_.erase(it);
+                    break;
+                }
+            }
+            if (!removed_queued) {
+                for (auto it = waiting_.begin(); it != waiting_.end(); ++it) {
+                    if (!(*it)->request_id.empty() && (*it)->request_id == id) {
+                        removed_queued = *it;
+                        waiting_.erase(it);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (matched_active) {
+        matched_active->cancel(reason);
+        return true;
+    }
+    if (removed_queued) {
+        removed_queued->cancel(reason);
+        removed_queued->fail("request cancelled by admin");
+        removed_queued->finish();
+        return true;
+    }
+    return false;
+}
+
+std::vector<JobSnapshot> Scheduler::in_flight() const {
+    std::shared_ptr<Job> active_copy;
+    std::vector<std::shared_ptr<Job>> waiting_copy;
+    {
+        std::lock_guard lock(mu_);
+        active_copy = active_;
+        waiting_copy.assign(waiting_.begin(), waiting_.end());
+    }
+    const Clock::time_point now = Clock::now();
+    std::vector<JobSnapshot> out;
+    out.reserve((active_copy ? 1 : 0) + waiting_copy.size());
+    if (active_copy) out.push_back(active_copy->snapshot(true, now));
+    for (const auto& j : waiting_copy) {
+        if (j) out.push_back(j->snapshot(false, now));
+    }
+    return out;
+}
+
+void Scheduler::set_max_queue(int max_queue) noexcept {
+    max_queue_.store(std::max(0, max_queue), std::memory_order_release);
+}
+
 SchedulerStats Scheduler::stats() const {
     std::lock_guard lock(mu_);
     return SchedulerStats{
         static_cast<int>(waiting_.size()),
         active_ != nullptr ? 1 : 0,
-        max_queue_,
+        max_queue_.load(std::memory_order_acquire),
     };
 }
 
@@ -227,10 +358,10 @@ void Scheduler::close() {
         std::lock_guard lock(mu_);
         closed_ = true;
         drained.swap(waiting_);
-        if (active_) active_->cancel();
+        if (active_) active_->cancel(CancelReason::shutdown);
     }
     for (auto& job : drained) {
-        job->cancel();
+        job->cancel(CancelReason::shutdown);
         job->fail("server shutting down");
         job->finish();
     }
@@ -259,6 +390,12 @@ void Scheduler::worker_loop() {
 }
 
 void Scheduler::run_job(Job& job) {
+    log::ScopedContext log_ctx(log::LogContext{
+        .request_id = job.request_id,
+        .trace_id = job.trace_id,
+        .span_id = job.span_id,
+        .model = job.model_id,
+    });
     if (job.is_cancelled()) return;
     job.mark_started();
     const double queue_wait_s =
@@ -317,6 +454,7 @@ void Scheduler::run_job(Job& job) {
                 break;
             }
         }
+        job.record_generated(emitted);
         if (!batch.empty() && keep_going) {
             const auto now = std::chrono::steady_clock::now();
             if (now - last_report >= std::chrono::milliseconds(200)) {
@@ -353,9 +491,12 @@ void Scheduler::run_job(Job& job) {
                           created);
             log::progress("prefilled", done);
         };
+        const auto on_prefill_progress = [&](int done, int total) {
+            job.record_prefill_progress(done, total);
+        };
         GenerateStats st = engine_.generate(
             prompt, job.max_new_tokens, job.sampling, stop_list_, on_tokens, job.cancel_token(),
-            on_prefill, on_token_logprobs);
+            on_prefill, on_token_logprobs, on_prefill_progress);
         st.queue_wait_s = queue_wait_s;
         job.record_stats(st);
         char fields[256];

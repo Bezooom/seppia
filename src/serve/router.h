@@ -174,7 +174,17 @@ class ModelRouter {
     RouterResult unload(std::string_view id);
     RouterResult sleep(std::string_view id);
     RouterResult wake(std::string_view id);
-    RouterResult clear_caches(std::string_view id = {});
+    RouterResult clear_caches(std::string_view id = {}, tier::TierMask mask = tier::TierMask::all);
+    RouterResult reload_with_loras(std::string_view id, std::vector<LoraAdapterSpec> loras);
+    std::vector<LoraAdapterSpec> configured_loras(std::string_view id) const;
+
+    bool cancel_request(std::string_view id, CancelReason reason = CancelReason::admin_cancel);
+    std::vector<JobSnapshot> in_flight_requests() const;
+
+    void set_max_queue(int max_queue) noexcept;
+    int max_queue() const noexcept { return max_queue_.load(std::memory_order_acquire); }
+    int active_max_batch() const noexcept;
+    bool set_max_batch_limit(int max_batch) noexcept;
 
     int ready_count() const noexcept;
     std::size_t parked_bytes() const noexcept {
@@ -208,6 +218,7 @@ class ModelRouter {
     std::unordered_map<int, std::string> card_owner_;
     std::unordered_map<std::string, int> pending_swaps_;
     uint64_t lru_clock_ = 0;
+    std::atomic<int> max_queue_{64};
     std::atomic<std::size_t> parked_total_bytes_{0};
     bool draining_ = false;
     bool closed_ = false;

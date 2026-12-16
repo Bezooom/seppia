@@ -886,7 +886,8 @@ class ConstraintDrivingEngine final : public Engine {
     GenerateStats generate(const Prompt& prompt, int, const Sampling& sampling, std::span<const int32_t>,
                            const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken,
                            const std::function<void(int, int)>&,
-                           const std::function<void(std::span<const TokenLogprob>)>&) override {
+                           const std::function<void(std::span<const TokenLogprob>)>&,
+                           const std::function<void(int, int)>&) override {
         perf::state().reset_request();
         const text::Tokenizer& tok = fmt_.tokenizer();
         const int32_t think_close = *tok.token_id("</think>");

@@ -19,6 +19,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -90,6 +91,14 @@ struct PrefillResult {
     bool cancelled = false;
 };
 
+struct KvMemoryStats {
+    std::size_t committed_bytes = 0;
+    std::size_t reserved_bytes = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<KvMemoryStats> &&
+              !std::is_polymorphic_v<KvMemoryStats>);
+
 struct SpecStats {
     int generated_tokens = 0;
     int rounds = 0;
@@ -97,6 +106,15 @@ struct SpecStats {
     FinishReason finish = FinishReason::stop;
     bool drafter_synced = true;
 };
+
+constexpr FinishReason finish_reason_of(bool cancel, bool stop, bool len,
+                                        bool ctx = false) noexcept {
+    return stop   ? FinishReason::stop
+         : len    ? FinishReason::length
+         : ctx    ? FinishReason::ctx_limit
+         : cancel ? FinishReason::cancelled
+                  : FinishReason::ctx_limit;
+}
 
 class ModelRuntime {
   public:
@@ -184,6 +202,7 @@ class ModelRuntime {
     virtual bool sleep_to_ram(std::size_t /*ram_floor_bytes*/) { return false; }
     virtual bool wake_from_ram() { return false; }
     virtual void clear_caches() {}
+    virtual KvMemoryStats kv_memory_stats() const noexcept { return {}; }
 };
 
 inline uint64_t resolve_seed(std::optional<uint64_t> seed) {

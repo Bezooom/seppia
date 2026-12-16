@@ -1,4 +1,5 @@
 #include "cli/args.h"
+#include "serve/auth.h"
 #include "cli/doctor.h"
 #include "cli/opencode.h"
 #include "cli/warm.h"
@@ -381,8 +382,8 @@ void test_arg_parser() {
             {"/tmp/a.gguf", 1.0f}, {"D:\\l\\b.gguf", 0.5f}, {"C:\\l\\c.gguf", 1.0f}, {"/tmp/peft_dir", -0.25f}};
         SEPPIA_TEST_EQ(lo.loras.size(), std::size_t{4});
         for (std::size_t i = 0; i < 4; ++i) {
-            SEPPIA_TEST_CHECK(lo.loras[i].first == std::filesystem::path(want[i].first));
-            SEPPIA_TEST_NEAR(lo.loras[i].second, want[i].second, 1e-6f);
+            SEPPIA_TEST_CHECK(lo.loras[i].path == std::filesystem::path(want[i].first));
+            SEPPIA_TEST_NEAR(lo.loras[i].strength, want[i].second, 1e-6f);
         }
         SEPPIA_TEST_THROWS((void)parse({"seppia", "model", "--lora", "/tmp/a.gguf:nan"}), std::invalid_argument);
     }
@@ -1179,6 +1180,47 @@ void test_serve_cli_flags_and_listen_parse() {
     SEPPIA_TEST_EQ(sf.drain_timeout_s, 10.0);
     SEPPIA_TEST_EQ(sf.max_connections, 1024);
     SEPPIA_TEST_CHECK(sf.zdr);
+
+    {
+        cli::ServeFlags sf2;
+        cli::ArgParser ap2("seppia serve", "test r9 flags");
+        cli::add_flags(ap2, sf2);
+        parse_argv_with(ap2, {"seppia", "model-a", "--admin-api-key", "adm-secret",
+                              "--stats-history", "512", "--log-format", "json", "--lang", "ja",
+                              "--rpm-limit", "120", "--tpm-limit", "50000",
+                              "--unsafe-admin-no-auth"});
+        cli::check_flags(ap2, sf2, 4096);
+        SEPPIA_TEST_EQ(sf2.admin_api_key, std::string("adm-secret"));
+        SEPPIA_TEST_EQ(sf2.stats_history, 512);
+        SEPPIA_TEST_EQ(sf2.log_format, std::string("json"));
+        SEPPIA_TEST_EQ(sf2.lang, std::string("ja"));
+        SEPPIA_TEST_EQ(sf2.rpm_limit, 120);
+        SEPPIA_TEST_EQ(sf2.tpm_limit, 50000);
+        SEPPIA_TEST_CHECK(sf2.unsafe_admin_no_auth);
+    }
+    {
+        cli::ServeFlags bad;
+        cli::ArgParser apb("seppia serve", "bad lang");
+        cli::add_flags(apb, bad);
+        parse_argv_with(apb, {"seppia", "model-a", "--lang", "xx-INVALID"});
+        SEPPIA_TEST_THROWS(cli::check_flags(apb, bad, 4096), std::invalid_argument);
+    }
+    {
+        cli::ServeFlags bad;
+        cli::ArgParser apb("seppia serve", "bad history");
+        cli::add_flags(apb, bad);
+        parse_argv_with(apb, {"seppia", "model-a", "--stats-history", "9999"});
+        SEPPIA_TEST_THROWS(cli::check_flags(apb, bad, 4096), std::invalid_argument);
+    }
+    SEPPIA_TEST_CHECK(serve::is_loopback_host("127.0.0.1"));
+    SEPPIA_TEST_CHECK(serve::is_loopback_host("127.255.255.254"));
+    SEPPIA_TEST_CHECK(serve::is_loopback_host("localhost"));
+    SEPPIA_TEST_CHECK(serve::is_loopback_host("::1"));
+    SEPPIA_TEST_CHECK(serve::is_loopback_host("[::1]"));
+    SEPPIA_TEST_CHECK(!serve::is_loopback_host("127.999.0.1"));
+    SEPPIA_TEST_CHECK(!serve::is_loopback_host("127..1"));
+    SEPPIA_TEST_CHECK(!serve::is_loopback_host("127.0.0.1.2"));
+    SEPPIA_TEST_CHECK(!serve::is_loopback_host("0.0.0.0"));
 }
 
 }  // namespace

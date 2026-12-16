@@ -2,8 +2,12 @@
 #include "engine/options.h"
 #include "models/common/registry.h"
 #include "models/qwen4/placement.h"
+#include "serve/admin.h"
+#include "serve/i18n.h"
 #include "serve/openai.h"
 #include "serve/protocol.h"
+#include "serve/stats_history.h"
+#include "serve/trace.h"
 #include "seppia/gpu.h"
 #include "text/chat.h"
 #include "text/grammar.h"
@@ -171,6 +175,19 @@ void exercise_hot_stack_paths() {
             std::nullopt);
         SEPPIA_TEST_CHECK(!plan.infeasible);
         SEPPIA_TEST_EQ(plan.slots.size(), expert_bytes.size());
+    }
+    {
+        const serve::TraceContext tc = serve::parse_or_create_traceparent("");
+        SEPPIA_TEST_EQ(serve::format_traceparent(tc).size(), std::size_t{55});
+        SEPPIA_TEST_EQ(serve::resolve_locale("", "", "ja-JP,ja;q=0.9", "en"), std::string_view("ja"));
+        serve::RateLimiter rl(100, 10000);
+        SEPPIA_TEST_CHECK(rl.try_admit(64).allowed);
+        serve::StatsHistory sh(64);
+        serve::HistorySample hs{};
+        hs.ts_ms = 1000;
+        hs.decode_tok_s = 40.0;
+        sh.record_sample(std::move(hs));
+        SEPPIA_TEST_EQ(sh.history_json().at("samples").size(), std::size_t{1});
     }
 }
 

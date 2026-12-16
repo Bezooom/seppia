@@ -51,6 +51,7 @@ struct HudState {
     serve::telemetry::Snapshot tel{};
     std::string url;
     std::string key_mode = "none";
+    std::string lang = "en";
     bool structured_outputs = true;
     HudInFlight in_flight{};
     std::vector<HudMessage> messages;

@@ -235,7 +235,9 @@ class SpyStore final : public tier::Store {
     }
     bool restore_bytes(uint64_t, std::span<std::byte>) override { return false; }
     void remove(uint64_t id) override { entries_.erase(id); }
-    void clear() override { entries_.clear(); }
+    void clear(tier::TierMask mask = tier::TierMask::all) override {
+        if (tier::has_tier(mask, tier::TierMask::l2_ram)) entries_.clear();
+    }
     tier::Stats stats() const override { return {}; }
 
     int park_calls = 0;
@@ -366,7 +368,7 @@ void test_checkpoint_split_and_metadata_rejection() {
     SEPPIA_TEST_EQ(o3.reused_tokens, 0);
     SEPPIA_TEST_EQ(store.restore_calls, 0);
 
-    std::atomic<bool> cancel{true};
+    std::atomic<uint8_t> cancel{static_cast<uint8_t>(CancelReason::client_disconnect)};
     const auto oc = sess.prepare_and_prefill(Prompt{make_seq(9000, 24), {}}, CancelToken{&cancel});
     SEPPIA_TEST_CHECK(oc.cancelled);
     sess.forget_state();

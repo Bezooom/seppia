@@ -363,23 +363,16 @@ SpecStats Qwen4Runtime::run_plain_decode(
             const std::array<int32_t, 1> emitted{tok};
             capture.drain(emitted, on_token_logprobs);
         }
+        bool keep_going = true;
         if (on_tokens) {
             const std::array<int32_t, 1> emitted{tok};
-            if (!on_tokens(emitted)) {
-                stats.finish = FinishReason::cancelled;
-                break;
-            }
+            keep_going = on_tokens(emitted);
         }
-        if (stop_hit) {
-            stats.finish = FinishReason::stop;
-            break;
-        }
-        if (step + 1 >= max_new_tokens) {
-            stats.finish = FinishReason::length;
-            break;
-        }
-        if (pos >= state_->max_ctx) {
-            stats.finish = FinishReason::ctx_limit;
+        const bool hit_len = step + 1 >= max_new_tokens;
+        const bool hit_ctx = pos >= state_->max_ctx;
+        const bool hit_cancel = !keep_going || cancel.is_requested();
+        if (stop_hit || hit_len || hit_ctx || hit_cancel) {
+            stats.finish = finish_reason_of(hit_cancel, stop_hit, hit_len, hit_ctx);
             break;
         }
         const bool constrain_next = (constraint != nullptr && constraint->is_active());
@@ -453,28 +446,22 @@ SpecStats Qwen4Runtime::run_spec_decode(
     modifier.commit(std::span<const int32_t>(&anchor, 1), stream_.get());
     ++stats.generated_tokens;
 
+    bool go_initial = true;
     if (on_tokens) {
         const std::array<int32_t, 1> emitted{anchor};
-        if (!on_tokens(emitted)) {
-            stats.finish = FinishReason::cancelled;
-            return stats;
-        }
+        go_initial = on_tokens(emitted);
     }
     sync_pending_draft_prompt();
-    if (is_stop_token(anchor, stop_ids)) {
-        stats.finish = FinishReason::stop;
-        return stats;
-    }
-    if (stats.generated_tokens >= max_new_tokens) {
-        stats.finish = FinishReason::length;
+    const bool hit_stop0 = is_stop_token(anchor, stop_ids);
+    const bool hit_len0 = stats.generated_tokens >= max_new_tokens;
+    const bool hit_ctx0 = start_pos >= state_->max_ctx;
+    const bool hit_cancel0 = !go_initial || cancel.is_requested();
+    if (hit_stop0 || hit_len0 || hit_ctx0 || hit_cancel0) {
+        stats.finish = finish_reason_of(hit_cancel0, hit_stop0, hit_len0, hit_ctx0);
         return stats;
     }
 
     int pos = start_pos;
-    if (pos >= state_->max_ctx) {
-        stats.finish = FinishReason::ctx_limit;
-        return stats;
-    }
 
     uint64_t draft_seed = rng.seed;
     auto next_draft_seed = [&]() noexcept { return draft_seed++; };
@@ -698,7 +685,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                         const std::array<int32_t, 1> emitted{single_tok};
                         if (!on_tokens(emitted)) hit_cancel = true;
                     }
-                    stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len);
+                    stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len, hit_ctx);
                     break;
                 }
                 const std::array<int32_t, 1> verified{single_tok};
@@ -846,7 +833,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             if (on_tokens && !emit_span.empty() && !on_tokens(emit_span)) {
                 hit_cancel = true;
             }
-            stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len);
+            stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len, hit_ctx);
             break;
         }
 

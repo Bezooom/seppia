@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -10,6 +11,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #if defined(__has_include)
 #if __has_include(<nvtx3/nvToolsExt.h>)
@@ -100,6 +102,8 @@ struct GraphStats : Gate {
     std::string format() const;
 };
 
+inline constexpr std::size_t k_max_perf_note_tags = 64;
+
 struct EnginePerf {
     GraphStats decode_graph;
     GraphStats spec_graph;
@@ -107,6 +111,11 @@ struct EnginePerf {
     Gate prefill_gemm_pin;
     Gate sliding_l2_split;
     Gate moe_mma;
+    mutable std::mutex fallback_mu;
+    std::unordered_map<std::string, uint64_t> fallback_counts;
+
+    void record_fallback(std::string_view tag, uint64_t delta = 1);
+    std::vector<std::pair<std::string, uint64_t>> snapshot_fallbacks() const;
 };
 
 static_assert(!std::is_polymorphic_v<Gate>);
@@ -189,6 +198,7 @@ struct State {
     void reset();
     void reset_request();
     void note(const char* tag, const char* reason);
+    std::vector<std::pair<std::string, uint64_t>> snapshot_notes() const;
     std::string format_summary(const Summary& summary) const;
     std::string format_warnings() const;
     void emit(const Summary& summary) const;
