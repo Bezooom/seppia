@@ -131,7 +131,8 @@ void test_env_parsing() {
     SEPPIA_TEST_EQ(opt.overrides.prefill_chunk_tokens.value_or(0), 1024);
     SEPPIA_TEST_CHECK(opt.overrides.drafter == draft::Kind::dspark);
     SEPPIA_TEST_NEAR(opt.drafter.min_confidence, 0.75, 1e-6);
-    SEPPIA_TEST_CHECK(opt.overrides.is_embed_host == true && opt.overrides.has_vision == false);
+    SEPPIA_TEST_CHECK(opt.overrides.is_embed_host == true &&
+                      opt.overrides.vision_mode == gpu::VisionMode::off);
     SEPPIA_TEST_NEAR(opt.edit.steer_scale, 1.5, 1e-6);
     SEPPIA_TEST_CHECK(opt.tier.host_mode == tier::HostMode::fixed_bytes);
     SEPPIA_TEST_EQ(opt.tier.host_budget_bytes, std::size_t{8} << 30);
@@ -188,9 +189,11 @@ void test_validation_and_resolve() {
     {
         Options opt;
         opt.preset = gpu::Preset::none;
-        opt.overrides.has_vision = false;
+        opt.overrides.vision_mode = gpu::VisionMode::off;
         const ResolvedOptions res = resolve_options(opt, f3090);
-        SEPPIA_TEST_CHECK(!res.profile.has_vision && res.profile.precision.kv == kv::Format::int8);
+        SEPPIA_TEST_CHECK(!res.profile.has_vision &&
+                          res.profile.vision_mode == gpu::VisionMode::off &&
+                          res.profile.precision.kv == kv::Format::int8);
     }
     {
         Options opt;
@@ -339,10 +342,17 @@ void test_arg_parser() {
         }
     }
     {
-        SEPPIA_TEST_CHECK(parse({"seppia", "model", "--vision"}).overrides.has_vision == true);
-        SEPPIA_TEST_CHECK(parse({"seppia", "model", "--vision", "off"}).overrides.has_vision == false);
-        SEPPIA_TEST_CHECK(parse({"seppia", "model", "--no-vision"}).overrides.has_vision == false);
-        SEPPIA_TEST_CHECK(!parse({"seppia", "model", "--vision", "auto"}).overrides.has_vision.has_value());
+        SEPPIA_TEST_CHECK(parse({"seppia", "model", "--vision"}).overrides.vision_mode ==
+                          gpu::VisionMode::resident);
+        SEPPIA_TEST_CHECK(parse({"seppia", "model", "--vision", "resident"}).overrides.vision_mode ==
+                          gpu::VisionMode::resident);
+        SEPPIA_TEST_CHECK(parse({"seppia", "model", "--vision", "dynamic"}).overrides.vision_mode ==
+                          gpu::VisionMode::dynamic);
+        SEPPIA_TEST_CHECK(parse({"seppia", "model", "--vision", "off"}).overrides.vision_mode ==
+                          gpu::VisionMode::off);
+        SEPPIA_TEST_CHECK(parse({"seppia", "model", "--no-vision"}).overrides.vision_mode ==
+                          gpu::VisionMode::off);
+        SEPPIA_TEST_CHECK(!parse({"seppia", "model", "--vision", "auto"}).overrides.vision_mode.has_value());
         SEPPIA_TEST_CHECK(parse({"seppia", "model", "--vision", "/m/mmproj-f16.gguf"}).vision_path ==
                           std::filesystem::path("/m/mmproj-f16.gguf"));
         SEPPIA_TEST_CHECK(parse({"seppia", "model", "--vision-path", "/m/side"}).vision_path ==
@@ -350,7 +360,60 @@ void test_arg_parser() {
         SEPPIA_TEST_CHECK(parse({"seppia", "model", "--mmproj=/m/mmproj.gguf"}).vision_path ==
                           std::filesystem::path("/m/mmproj.gguf"));
         const Options bare = parse({"seppia", "--vision", "model"});
-        SEPPIA_TEST_CHECK(bare.overrides.has_vision == true && bare.model_path == std::filesystem::path("model"));
+        SEPPIA_TEST_CHECK(bare.overrides.vision_mode == gpu::VisionMode::resident &&
+                          bare.model_path == std::filesystem::path("model"));
+    }
+    {
+        const Options d0 = parse({"seppia", "model", "--draft-experts", "0"});
+        SEPPIA_TEST_EQ(d0.drafter.max_active_experts, 0);
+        validate_options(d0);
+        const Options d32 = parse({"seppia", "model", "--draft-experts", "32"});
+        SEPPIA_TEST_EQ(d32.drafter.max_active_experts, 32);
+        validate_options(d32);
+        for (int bad_e : {-1, 2, 129}) {
+            Options bad;
+            bad.drafter.max_active_experts = bad_e;
+            SEPPIA_TEST_THROWS(validate_options(bad), std::invalid_argument);
+        }
+        const Options nps = parse({"seppia", "model", "--no-prompt-skip"});
+        SEPPIA_TEST_CHECK(!nps.allow_prompt_skip);
+        test::TempDir ptmp("seppia_test_draft_profile");
+        const auto good_p = ptmp.path() / "good.json";
+        {
+            std::ofstream out(good_p);
+            out << "[0, 1, 2, 3]";
+        }
+        Options ok_p;
+        ok_p.drafter.max_active_experts = 4;
+        ok_p.drafter.expert_profile_path = good_p;
+        validate_options(ok_p);
+        Options missing_p;
+        missing_p.drafter.expert_profile_path = ptmp.path() / "missing.json";
+        SEPPIA_TEST_THROWS(validate_options(missing_p), std::invalid_argument);
+        const auto corrupt_p = ptmp.path() / "corrupt.json";
+        {
+            std::ofstream out(corrupt_p);
+            out << "[0, \"bad\"]";
+        }
+        Options bad_corrupt;
+        bad_corrupt.drafter.expert_profile_path = corrupt_p;
+        SEPPIA_TEST_THROWS(validate_options(bad_corrupt), std::invalid_argument);
+        const auto dupe_p = ptmp.path() / "dupe.json";
+        {
+            std::ofstream out(dupe_p);
+            out << "[1, 2, 1]";
+        }
+        Options bad_dupe;
+        bad_dupe.drafter.expert_profile_path = dupe_p;
+        SEPPIA_TEST_THROWS(validate_options(bad_dupe), std::invalid_argument);
+        const auto oob_p = ptmp.path() / "oob.json";
+        {
+            std::ofstream out(oob_p);
+            out << "[0, 1, 128]";
+        }
+        Options bad_oob;
+        bad_oob.drafter.expert_profile_path = oob_p;
+        SEPPIA_TEST_THROWS(validate_options(bad_oob), std::invalid_argument);
     }
     {
         SEPPIA_TEST_CHECK(parse({"seppia", "model", "--embed-host"}).overrides.is_embed_host == true);
@@ -834,12 +897,13 @@ void test_cli_flag_fixes_and_subcommands() {
         const std::string dir_str = tmp.path().string();
         test::ScopedEnv e_vis_off("SEPPIA_VISION", "off");
         const Options vp = parse_engine_args({"seppia", "model", "--vision", dir_str.c_str()});
-        SEPPIA_TEST_CHECK(vp.vision_path == tmp.path() && vp.overrides.has_vision == true &&
+        SEPPIA_TEST_CHECK(vp.vision_path == tmp.path() &&
+                          vp.overrides.vision_mode == gpu::VisionMode::resident &&
                           resolve_options(vp, f4090).profile.has_vision &&
                           resolve_options(vp, f3090).profile.has_vision);
         const Options vp_gguf = parse_engine_args({"seppia", "model", "--vision", "/m/mmproj.gguf"});
         SEPPIA_TEST_CHECK(vp_gguf.vision_path == std::filesystem::path("/m/mmproj.gguf") &&
-                          vp_gguf.overrides.has_vision == true &&
+                          vp_gguf.overrides.vision_mode == gpu::VisionMode::resident &&
                           resolve_options(vp_gguf, f4090).profile.has_vision);
     }
     {
@@ -850,7 +914,7 @@ void test_cli_flag_fixes_and_subcommands() {
         test::ScopedEnv e1("SEPPIA_DRAFTER", "auto"), e2("SEPPIA_VISION", "auto"), e3("SEPPIA_EMBED_HOST", "auto"),
             e4("SEPPIA_DRAFT_TOKENS", "5"), e5("SEPPIA_KV_DISK_DIR", "auto");
         const Options env_opt = options_from_env();
-        SEPPIA_TEST_CHECK(!env_opt.overrides.drafter.has_value() && !env_opt.overrides.has_vision.has_value() &&
+        SEPPIA_TEST_CHECK(!env_opt.overrides.drafter.has_value() && !env_opt.overrides.vision_mode.has_value() &&
                           !env_opt.overrides.is_embed_host.has_value() && env_opt.drafter.max_tokens_explicit &&
                           env_opt.drafter.max_tokens == 5 && env_opt.tier.disk_dir.has_value() &&
                           env_opt.tier.disk_dir->filename().string() == "kv" &&

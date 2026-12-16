@@ -294,7 +294,8 @@ void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
 
 void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_logits,
                   Tensor<__nv_bfloat16> out, const kernels::moe::Workspace& ws,
-                  const kernels::moe::cache::Table* cache, bool softmax_topk) const {
+                  const kernels::moe::cache::Table* cache, RouterScore score,
+                  const std::uint8_t* alt_bias_mask) const {
     if (x.cols != shape.hidden || out.rows != x.rows || out.cols != shape.hidden) {
         throw std::invalid_argument("MoE::prefill: shape mismatch");
     }
@@ -337,8 +338,11 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
     kernels::moe::RouteWork work{};
     if (!c.is_measuring()) {
         work = kernels::moe::bind_route_work(route_ws, tokens, shape);
+        const RouterScore active_score =
+            score != RouterScore::sigmoid ? score : router_score;
         kernels::moe::topk(logits, router_bias, tokens, idx.data, wts.data, work.counts, c.stream,
-                           shape, softmax_topk);
+                           shape, active_score, routed_scaling_factor, router_bias_alt,
+                           alt_bias_mask);
         kernels::moe::route(idx.data, tokens, work, c.stream);
     }
 

@@ -1634,7 +1634,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             rcall.workspace = kernels::dense::Workspace{
                 state_->router_scratch, state_->router_scratch_bytes, state_->router_counters,
                 state_->router_counter_bytes};
-            rcall.use_softmax = true;
+            rcall.score = RouterScore::softmax;
             if (piggyback_gate) {
                 rcall.extra_row_w_bf16 = lw.moe.shared_gate_inp.data;
                 rcall.extra_row_out_bf16 = shared_gate.data;
@@ -1717,7 +1717,8 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     auto moe_bf16 = c.alloc<__nv_bfloat16>(tokens, hidden);
     const nn::MoE moe{lw.moe.experts, lw.moe.router_w, nullptr, &cfg_.facts,
                       &cfg_.profile.precision.paths, shape};
-    moe.prefill(c, x, nullptr, moe_bf16, {}, cache.is_backed() ? &cache : nullptr, true);
+    moe.prefill(c, x, nullptr, moe_bf16, {}, cache.is_backed() ? &cache : nullptr,
+                RouterScore::softmax);
 
     if (!c.is_measuring()) {
         kernels_q4::hc_post_combine(hc_state.data, nullptr, moe_bf16.data, shared_out.data,

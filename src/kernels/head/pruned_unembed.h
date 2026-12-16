@@ -10,12 +10,10 @@
 
 namespace seppia::kernels::head::pruned {
 
-inline constexpr int k_hidden = 2304;
-inline constexpr int k_max_hidden = 2304;
+inline constexpr int k_min_hidden = 512;
+inline constexpr int k_max_hidden = 8192;
 inline constexpr int k_max_rows = 8;
 inline constexpr int k_max_top_k = 64;
-inline constexpr int k_words_per_plane = k_hidden / 32;
-inline constexpr int k_k_tiles = k_hidden / 256;
 inline constexpr int k_max_k_tiles = k_max_hidden / 256;
 inline constexpr int k_max_ctas = 512;
 inline constexpr std::size_t k_align_bytes = 256;
@@ -37,10 +35,12 @@ constexpr MmaMode default_mma_mode(int cc_major) noexcept {
     return cc_major >= 10 ? MmaMode::s8 : MmaMode::b1_xor;
 }
 
-static_assert(k_hidden == 2304 && (k_hidden % 256) == 0);
-static_assert(k_words_per_plane == 72 && k_k_tiles == 9);
+static_assert((k_min_hidden % 256) == 0 && (k_max_hidden % 256) == 0 &&
+              k_max_k_tiles == 32);
 
-constexpr bool is_supported_cols(int cols) noexcept { return cols == 2048 || cols == 2304; }
+constexpr bool is_supported_cols(int cols) noexcept {
+    return cols >= k_min_hidden && cols <= k_max_hidden && (cols % 256) == 0;
+}
 
 constexpr bool supports_format(
     weights::DenseFormat fmt,
@@ -175,7 +175,7 @@ static_assert(std::is_trivially_copyable_v<Workspace>);
 static_assert(std::is_trivially_copyable_v<Handle>);
 static_assert(std::is_trivially_copyable_v<Stats>);
 
-constexpr IndexBytes index_bytes(int rows, int cols = k_hidden) noexcept {
+constexpr IndexBytes index_bytes(int rows, int cols = 2304) noexcept {
     if (rows <= 0 || !is_supported_cols(cols)) return IndexBytes{};
     const std::size_t v = static_cast<std::size_t>(rows);
     const std::size_t v16 = math::align_up(v, static_cast<std::size_t>(16));
@@ -219,11 +219,11 @@ constexpr std::size_t workspace_bytes(int max_m, int rows) noexcept {
     return k_header_bytes + est + surv_rows + surv_masks + topk_vals + topk_ids;
 }
 
-constexpr std::size_t reserve_bytes(int rows, int cols = k_hidden) noexcept {
+constexpr std::size_t reserve_bytes(int rows, int cols = 2304) noexcept {
     return index_bytes(rows, cols).total_bytes + workspace_bytes(k_max_rows, rows);
 }
 
-inline Index bind_index(void* base, std::size_t bytes, int rows, int cols = k_hidden, int sms = 0,
+inline Index bind_index(void* base, std::size_t bytes, int rows, int cols = 2304, int sms = 0,
                         MmaMode mma_mode = MmaMode::auto_select) noexcept {
     const IndexBytes b = index_bytes(rows, cols);
     if (!base || b.total_bytes == 0 || bytes < b.total_bytes) return Index{};

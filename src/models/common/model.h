@@ -62,6 +62,7 @@ struct RuntimeConfig {
     std::optional<std::size_t> ple_cache_bytes;
     std::vector<std::pair<std::filesystem::path, float>> loras;
     bool vision_disabled = false;
+    gpu::VisionMode vision_mode = gpu::VisionMode::resident;
     ModelConfig model = ModelConfig::inkling2_mini();
     gpu::Facts facts{};
     gpu::Profile profile{};
@@ -71,6 +72,7 @@ struct RuntimeConfig {
     bool use_cuda_graphs = true;
     bool use_pruned_unembed = true;
     bool kv_grow = true;
+    bool allow_prompt_skip = true;
     bool enable_spec = false;
     std::size_t vram_budget_bytes = 0;
     std::optional<std::size_t> moe_host_bytes;
@@ -110,11 +112,21 @@ class ModelRuntime {
     virtual const weights::Policy& resolved_policy() const noexcept = 0;
     virtual uint64_t model_hash() const noexcept = 0;
     virtual std::string_view family_name() const noexcept = 0;
+    virtual std::string_view default_model_id() const noexcept { return "inkling-2-mini"; }
+    virtual draft::Kind default_drafter_kind() const noexcept { return draft::Kind::none; }
     virtual int vocab_size() const noexcept = 0;
     virtual int max_ctx_tokens() const noexcept = 0;
     virtual kv::Format kv_format() const noexcept = 0;
+    virtual std::size_t kv_bytes_for(int ctx_tokens) const noexcept {
+        return kv::total_bytes(kv_format(), ctx_tokens, config());
+    }
+    virtual int fit_ctx_tokens(std::size_t free_vram_bytes, std::size_t margin_bytes,
+                               int cap_tokens) const noexcept {
+        return gpu::fit_ctx(free_vram_bytes, margin_bytes, kv_format(), cap_tokens, config());
+    }
     virtual bool has_vision() const noexcept = 0;
-    virtual int vision_tile_px() const noexcept { return 40; }
+    virtual image::GridSpec vision_grid() const noexcept { return image::GridSpec{}; }
+    virtual int vision_tile_px() const noexcept { return vision_grid().tile_px; }
     virtual bool has_drafter() const noexcept = 0;
     virtual bool has_native_mtp() const noexcept { return false; }
     virtual bool has_width(int m) const noexcept = 0;

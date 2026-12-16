@@ -305,6 +305,7 @@ draft::SharedWeights Qwen4Runtime::shared_drafter_weights() const noexcept {
         sw.embed_norm_dev = nullptr;
         sw.unembed = weights_->lm_head;
         sw.valid_vocab_size = model_.vocab_size;
+        sw.image_placeholder_token_id = model_.ple_image_token_id;
         sw.embed_on_host = weights_->embed_on_host;
     }
     return sw;

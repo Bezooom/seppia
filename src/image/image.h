@@ -1,5 +1,7 @@
 #pragma once
 
+#include "seppia/engine.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -19,6 +21,7 @@ struct Limits {
     int max_side_px = 16384;
     std::int64_t max_pixels = std::int64_t(1) << 26;
     int tile_px = k_tile_px;
+    GridSpec grid{};
 };
 
 struct Error : std::runtime_error {
@@ -31,12 +34,17 @@ struct Image {
     int source_width_px = 0;
     int source_height_px = 0;
     int tile_px = k_tile_px;
+    GridSpec grid{};
     std::vector<std::uint8_t> rgb;
     std::uint64_t hash = 0;
 
     [[nodiscard]] int rows() const noexcept { return (height_px + tile_px - 1) / tile_px; }
     [[nodiscard]] int cols() const noexcept { return (width_px + tile_px - 1) / tile_px; }
-    [[nodiscard]] int tokens() const noexcept { return rows() * cols(); }
+    [[nodiscard]] int tokens() const noexcept {
+        GridSpec g = grid;
+        g.tile_px = tile_px;
+        return g.tokens(height_px, width_px);
+    }
 };
 
 [[nodiscard]] inline int tokens(int height_px, int width_px, int tile_px = k_tile_px) noexcept {
@@ -45,8 +53,14 @@ struct Image {
     return ((height_px + step - 1) / step) * ((width_px + step - 1) / step);
 }
 
+[[nodiscard]] inline int tokens(int height_px, int width_px, const GridSpec& grid) noexcept {
+    return grid.tokens(height_px, width_px);
+}
+
 [[nodiscard]] std::pair<int, int> fit(int height_px, int width_px, int max_tokens,
                                       int tile_px = k_tile_px);
+
+[[nodiscard]] std::pair<int, int> fit(int height_px, int width_px, const GridSpec& grid);
 
 [[nodiscard]] std::string decode_base64(std::string_view text);
 

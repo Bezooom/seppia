@@ -46,7 +46,7 @@ inline Options make_base_options(const std::filesystem::path& model_path,
     opt.preset = gpu::Preset::auto_pick;
     opt.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, ctx_tokens};
     opt.overrides.drafter = draft::Kind::none;
-    opt.overrides.has_vision = enable_vision;
+    opt.overrides.vision_mode = enable_vision ? gpu::VisionMode::resident : gpu::VisionMode::off;
     return opt;
 }
 

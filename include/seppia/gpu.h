@@ -48,6 +48,18 @@ inline constexpr auto k_vision_format_names =
         {"w4a8", VisionFormat::int4},
     });
 
+enum class VisionMode : uint8_t {
+    off = 0,
+    resident,
+    dynamic,
+};
+
+inline constexpr auto k_vision_mode_names = std::to_array<std::pair<std::string_view, VisionMode>>({
+    {"off", VisionMode::off},
+    {"resident", VisionMode::resident},
+    {"dynamic", VisionMode::dynamic},
+});
+
 enum class CtxMode : uint8_t {
     fixed,
     auto_fit,
@@ -96,7 +108,7 @@ struct Overrides {
     std::optional<int> prefill_chunk_tokens;
     std::optional<draft::Kind> drafter;
     std::optional<bool> is_embed_host;
-    std::optional<bool> has_vision;
+    std::optional<VisionMode> vision_mode;
     PathOverrides paths{};
 };
 
@@ -108,6 +120,7 @@ struct Profile {
     draft::Kind drafter = draft::Kind::none;
     bool is_embed_host = false;
     bool has_vision = true;
+    VisionMode vision_mode = VisionMode::resident;
 };
 
 Facts read(int device_index = 0);
@@ -133,6 +146,12 @@ constexpr std::optional<Preset> parse(std::string_view s) noexcept { return look
 constexpr std::string_view name_of(VisionFormat fmt) noexcept { return lookup_name(k_vision_format_names, fmt); }
 constexpr std::optional<VisionFormat> parse_vision(std::string_view s) noexcept {
     return lookup_value(k_vision_format_names, s);
+}
+constexpr std::string_view name_of(VisionMode mode) noexcept {
+    return lookup_name(k_vision_mode_names, mode);
+}
+constexpr std::optional<VisionMode> parse_vision_mode(std::string_view s) noexcept {
+    return lookup_value(k_vision_mode_names, s);
 }
 
 }  // namespace seppia::gpu

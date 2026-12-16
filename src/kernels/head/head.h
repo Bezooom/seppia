@@ -143,7 +143,7 @@ void sample(const float* logits, int rows, int vocab, int64_t logits_stride_elem
 void uniform(int n, SamplerRng& rng, float* out, Stream stream);
 
 void verify_accept(const float* target_logits, int m, int vocab, int64_t target_stride_elems,
-                   const draft::Proposal& proposal, const SamplingParams& params, SamplerRng& rng,
+                   const ::seppia::draft::Proposal& proposal, const SamplingParams& params, SamplerRng& rng,
                    const VerifyScratch& scratch, AcceptResult* out, const Workspace& ws,
                    Stream stream);
 
@@ -173,7 +173,7 @@ void apply_logit_bias(float* logits, const int32_t* bias_ids, const float* bias_
 void update_token_counts(uint32_t* counts, const int32_t* tokens, int count_tokens, int delta,
                          int vocab, Stream stream);
 
-void verify_accept_greedy(const int32_t* target_argmax, int m, const draft::Proposal& proposal,
+void verify_accept_greedy(const int32_t* target_argmax, int m, const ::seppia::draft::Proposal& proposal,
                           AcceptResult* out, Stream stream);
 
 void sample_sparse_topk(const int32_t* cand_ids_dev, const float* cand_logits_dev, int k_elems,
@@ -188,7 +188,7 @@ void sample_topk(const int32_t* topk_ids, const float* topk_vals, int rows, int 
                  const SamplingParams& params, SamplerRng& rng, int32_t* out, Stream stream);
 
 void verify_accept_topk(const int32_t* topk_ids, const float* topk_vals, int m, int top_k,
-                        const draft::Proposal& proposal, const SamplingParams& params,
+                        const ::seppia::draft::Proposal& proposal, const SamplingParams& params,
                         SamplerRng& rng, AcceptResult* out, Stream stream);
 
 void verify_accept_tree_greedy(const int32_t* target_argmax, const TreeSpec* tree_spec,

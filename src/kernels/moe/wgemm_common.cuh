@@ -286,7 +286,7 @@ __device__ __forceinline__ void store_wgemm_8bit_epilogue(
                 const float c1 = acc[mt][nt][2 * half + 1] * row_scale;
                 if constexpr (k_mode == WgemmMode::up) {
                     out[static_cast<std::size_t>(pb + row) * inter + (n0 + cl) / 2] =
-                        f32_to_bf16_bits(swiglu_act<k_softcap>(c0, c1));
+                        f32_to_bf16_bits(swiglu_act<k_softcap>(c0, c1, w.shape.swiglu_limit));
                 } else {
                     *reinterpret_cast<uint32_t*>(out + static_cast<std::size_t>(dst) * hidden +
                                                  n0 + cl) = pack_bf16x2(c0, c1);
@@ -334,8 +334,9 @@ __device__ __forceinline__ void store_wgemm_smem_epilogue(
                 const float u0 = maybe_scale<k_has_a_scales>(acc[mt][1][2 * half], xs);
                 const float g1 = maybe_scale<k_has_a_scales>(acc[mt][0][2 * half + 1], xs);
                 const float u1 = maybe_scale<k_has_a_scales>(acc[mt][1][2 * half + 1], xs);
-                const uint32_t packed = pack_bf16x2(swiglu_act<k_softcap>(g0, u0),
-                                                    swiglu_act<k_softcap>(g1, u1));
+                const uint32_t packed =
+                    pack_bf16x2(swiglu_act<k_softcap>(g0, u0, w.shape.swiglu_limit),
+                                swiglu_act<k_softcap>(g1, u1, w.shape.swiglu_limit));
                 *reinterpret_cast<uint32_t*>(epi + row * k_epi_stride + warp * 8 + c * 2) = packed;
             } else if constexpr (k_is_up) {
 #pragma unroll
@@ -343,7 +344,7 @@ __device__ __forceinline__ void store_wgemm_smem_epilogue(
                     const float g0 = maybe_scale<k_has_a_scales>(acc[mt][nt][2 * half], xs);
                     const float u0 = maybe_scale<k_has_a_scales>(acc[mt][nt][2 * half + 1], xs);
                     epi[row * k_epi_stride + warp * 8 + nt * 4 + c] =
-                        f32_to_bf16_bits(swiglu_act<k_softcap>(g0, u0));
+                        f32_to_bf16_bits(swiglu_act<k_softcap>(g0, u0, w.shape.swiglu_limit));
                 }
             } else {
 #pragma unroll

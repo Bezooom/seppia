@@ -19,6 +19,7 @@ struct FakeConfig {
     int max_ctx_tokens = 65536;
     int device_index = 0;
     bool has_vision = true;
+    image::GridSpec vision_grid{};
     bool supports_prompt_logprobs = false;
     bool supports_ram_park = false;
     std::size_t resident_vram_bytes = 0;
@@ -55,6 +56,7 @@ class FakeEngine final : public Engine {
     std::string_view model_id() const noexcept override { return config_.model_id; }
     int max_ctx_tokens() const noexcept override { return config_.max_ctx_tokens; }
     bool has_vision() const noexcept override { return config_.has_vision; }
+    image::GridSpec vision_grid() const noexcept override { return config_.vision_grid; }
     bool supports_logprobs() const noexcept override { return supports_logprobs_; }
     bool supports_prompt_logprobs() const noexcept override {
         return config_.supports_prompt_logprobs;
@@ -84,7 +86,7 @@ class FakeEngine final : public Engine {
 
   private:
     static bool sleep_cancellable(double delay_s, CancelToken cancel);
-    static int image_tile_tokens(const PromptImage& img) noexcept;
+    int image_tile_tokens(const PromptImage& img) const noexcept;
 
     FakeConfig config_;
     bool supports_logprobs_ = true;

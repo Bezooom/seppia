@@ -2,6 +2,7 @@
 
 #include "seppia/edit_visit.h"
 #include "seppia/gpu_facts.h"
+#include "seppia/model_config.h"
 #include "seppia/types.h"
 #include "seppia/weights.h"
 
@@ -364,7 +365,10 @@ struct Router {
     int experts = 128;
     int top_k = 8;
     Workspace workspace{};
-    bool use_softmax = false;
+    RouterScore score = RouterScore::sigmoid;
+    float routed_scaling_factor = 1.0f;
+    const float* bias_alt = nullptr;
+    const uint8_t* alt_bias_mask = nullptr;
     const void* extra_row_w_bf16 = nullptr;
     void* extra_row_out_bf16 = nullptr;
 };

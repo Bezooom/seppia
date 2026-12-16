@@ -276,7 +276,11 @@ Profile pick(const Facts& facts, Preset preset, const Overrides& overrides, cons
     }
     if (overrides.drafter) p.drafter = *overrides.drafter;
     if (overrides.is_embed_host) p.is_embed_host = *overrides.is_embed_host;
-    if (overrides.has_vision) p.has_vision = *overrides.has_vision;
+    p.vision_mode = p.has_vision ? VisionMode::resident : VisionMode::off;
+    if (overrides.vision_mode) {
+        p.vision_mode = *overrides.vision_mode;
+        p.has_vision = (*overrides.vision_mode != VisionMode::off);
+    }
 
     const PathOverrides& po = overrides.paths;
     if (po.attn) p.precision.paths.attn = *po.attn;
@@ -353,6 +357,16 @@ std::string describe(const Precision& p) {
 
 int fit_ctx(std::size_t free_vram_bytes, std::size_t margin_bytes, kv::Format kv,
             int cap_tokens, const ModelConfig& model) noexcept {
+    if (model.kv_bytes_per_token_fp8 > 0 || model.kv_bytes_per_token_fp16 > 0) {
+        if (cap_tokens <= 0 || free_vram_bytes <= margin_bytes) return 0;
+        const std::size_t avail_bytes = free_vram_bytes - margin_bytes;
+        const std::size_t bpt = kv::total_bytes(kv, 1, model);
+        if (bpt == 0) return 0;
+        const std::size_t max_tokens = std::min<std::size_t>(
+            avail_bytes / bpt, static_cast<std::size_t>(cap_tokens));
+        return static_cast<int>(std::min<std::size_t>(
+            max_tokens, static_cast<std::size_t>(std::numeric_limits<int>::max())));
+    }
     const std::size_t fixed = kv::fixed_bytes(kv, model);
     if (cap_tokens <= 0 || free_vram_bytes <= margin_bytes + fixed) return 0;
     const std::size_t avail_bytes = free_vram_bytes - margin_bytes - fixed;

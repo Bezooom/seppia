@@ -14,6 +14,7 @@
 #include "models/common/dflash2.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
+#include "models/deepseek/deepseek.h"
 #include "models/inkling2/inkling2.h"
 #include "models/qwen4/qwen4.h"
 
@@ -41,6 +42,7 @@ void register_builtin_models() {
     std::call_once(once, [] {
         models::inkling2::register_family();
         models::qwen4::register_family();
+        models::deepseek::register_family();
     });
 }
 
@@ -53,8 +55,10 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
     cfg.ple_io = resolved.options.ple_io;
     cfg.ple_cache_bytes = resolved.options.ple_cache_bytes;
     cfg.loras = resolved.options.loras;
-    cfg.vision_disabled = resolved.options.overrides.has_vision.has_value() &&
-                          !*resolved.options.overrides.has_vision;
+    cfg.vision_mode = resolved.profile.vision_mode;
+    cfg.vision_disabled = resolved.options.overrides.vision_mode.has_value() &&
+                          *resolved.options.overrides.vision_mode == gpu::VisionMode::off;
+    cfg.allow_prompt_skip = resolved.options.allow_prompt_skip;
     cfg.model = ModelConfig{};
     cfg.facts = facts;
     cfg.profile = resolved.profile;
@@ -116,7 +120,7 @@ double seconds_since(std::chrono::steady_clock::time_point t0) noexcept {
 
 
 
-void validate_prompt_images(const Prompt& prompt, bool has_vision, int tile_px) {
+void validate_prompt_images(const Prompt& prompt, bool has_vision, const image::GridSpec& grid) {
     if (!prompt.images.empty() && !has_vision) {
         throw std::invalid_argument("LiveEngine::generate: prompt has images but vision is disabled");
     }
@@ -129,7 +133,7 @@ void validate_prompt_images(const Prompt& prompt, bool has_vision, int tile_px) 
                                    static_cast<std::size_t>(img.width_px) * 3) {
             throw std::invalid_argument("LiveEngine::generate: invalid prompt image dimensions");
         }
-        const int tokens = image::tokens(img.height_px, img.width_px, tile_px);
+        const int tokens = image::tokens(img.height_px, img.width_px, grid);
         if (img.token_pos < end || static_cast<int64_t>(img.token_pos) + tokens > n) {
             throw std::invalid_argument("LiveEngine::generate: prompt images overlap or out of bounds");
         }
@@ -143,7 +147,7 @@ void validate_prompt_images(const Prompt& prompt, bool has_vision, int tile_px) 
     }
     bool covered = negative_count == total_img_tokens;
     for (const PromptImage& img : prompt.images) {
-        const int tokens = image::tokens(img.height_px, img.width_px, tile_px);
+        const int tokens = image::tokens(img.height_px, img.width_px, grid);
         for (int k = 0; covered && k < tokens; ++k) {
             covered = prompt.ids[static_cast<std::size_t>(img.token_pos + k)] < 0;
         }
@@ -154,12 +158,61 @@ void validate_prompt_images(const Prompt& prompt, bool has_vision, int tile_px) 
     }
 }
 
-std::string derive_model_id(std::string_view family, edit::Kind edit_kind) {
-    const std::string base = (family == "qwen4") ? "qwen4-35b-a3b" : "inkling-2-mini";
+std::string derive_model_id(std::string_view base_id, edit::Kind edit_kind) {
+    std::string base(base_id);
     if (edit_kind == edit::Kind::ablation || edit_kind == edit::Kind::combined) {
         return base + "-abliterated";
     }
     return base;
+}
+
+int fit_runtime_ctx_or_throw(const ResolvedOptions& resolved, std::size_t margin_bytes,
+                             const char* caller, const models::ModelRuntime& runtime) {
+    const gpu::Profile& profile = resolved.profile;
+    if (profile.ctx.mode != gpu::CtxMode::auto_fit) return profile.ctx.tokens;
+    std::size_t free_bytes = free_vram_bytes();
+    if (resolved.options.vram_budget_bytes > 0 && resolved.free_vram_bytes >= free_bytes) {
+        const std::size_t used = resolved.free_vram_bytes - free_bytes;
+        const std::size_t left =
+            resolved.vram_budget_bytes > used ? resolved.vram_budget_bytes - used : 0;
+        free_bytes = std::min(free_bytes, left + margin_bytes);
+    }
+    const int fitted = runtime.fit_ctx_tokens(free_bytes, margin_bytes, profile.ctx.tokens);
+    if (fitted < 16) {
+        throw std::runtime_error(std::string(caller) +
+                                 ": insufficient free VRAM to fit minimum context");
+    }
+    return fitted;
+}
+
+draft::Kind resolve_drafter_kind(const ResolvedOptions& resolved, const models::ModelRuntime& runtime,
+                                 const draft::SharedWeights& shared_weights,
+                                 const draft::Settings& draft_settings, bool has_dflash2_path) {
+    const std::optional<draft::Kind> requested = resolved.options.overrides.drafter;
+    draft::Kind kind = requested.value_or(resolved.profile.drafter);
+    if (!requested.has_value() && kind != draft::Kind::none) {
+        if (has_dflash2_path) {
+            kind = draft_settings.has_dflash2_suffix ? draft::Kind::hybrid : draft::Kind::dflash2;
+        } else {
+            const draft::Kind family_default = runtime.default_drafter_kind();
+            if (family_default != draft::Kind::none) {
+                kind = family_default;
+            } else if (kind == draft::Kind::dspark || kind == draft::Kind::hybrid ||
+                       kind == draft::Kind::mtp) {
+                kind = draft::Kind::none;
+            }
+        }
+    }
+    if (draft_settings.suffix_corpus_path.has_value() &&
+        (kind == draft::Kind::dflash2 || kind == draft::Kind::dspark || kind == draft::Kind::mtp)) {
+        kind = draft::Kind::hybrid;
+    }
+    if (shared_weights.embed.data == nullptr &&
+        (kind == draft::Kind::dspark || kind == draft::Kind::dflash2 ||
+         kind == draft::Kind::mtp || kind == draft::Kind::hybrid)) {
+        kind = draft::Kind::none;
+    }
+    return kind;
 }
 
 class LiveEngine final : public Engine {
@@ -194,34 +247,8 @@ class LiveEngine final : public Engine {
         }
         const bool has_dflash2_path = draft_settings.weights_path.has_value() &&
                                       dflash2::is_dflash2_checkpoint(*draft_settings.weights_path);
-        const bool has_native_mtp = runtime_->has_native_mtp();
-        draft::Kind drafter_kind = resolved.profile.drafter;
-        if (!requested && has_dflash2_path && drafter_kind != draft::Kind::none) {
-            drafter_kind =
-                draft_settings.has_dflash2_suffix ? draft::Kind::hybrid : draft::Kind::dflash2;
-        }
-        if (runtime_->family_name() != "inkling2" && !requested) {
-            if (has_dflash2_path) {
-                drafter_kind =
-                    draft_settings.has_dflash2_suffix ? draft::Kind::hybrid : draft::Kind::dflash2;
-            } else if (has_native_mtp) {
-                drafter_kind = draft::Kind::mtp;
-            } else if (drafter_kind == draft::Kind::dspark ||
-                       drafter_kind == draft::Kind::hybrid ||
-                       drafter_kind == draft::Kind::mtp) {
-                drafter_kind = draft::Kind::none;
-            }
-        }
-        if (draft_settings.suffix_corpus_path.has_value() &&
-            (drafter_kind == draft::Kind::dflash2 || drafter_kind == draft::Kind::dspark ||
-             drafter_kind == draft::Kind::mtp)) {
-            drafter_kind = draft::Kind::hybrid;
-        }
-        if (shared_weights.embed.data == nullptr &&
-            (drafter_kind == draft::Kind::dspark || drafter_kind == draft::Kind::dflash2 ||
-             drafter_kind == draft::Kind::mtp || drafter_kind == draft::Kind::hybrid)) {
-            drafter_kind = draft::Kind::none;
-        }
+        const draft::Kind drafter_kind =
+            resolve_drafter_kind(resolved, *runtime_, shared_weights, draft_settings, has_dflash2_path);
         if (resolved.options.overrides.draft.has_value()) {
             draft_settings.weight_format = *resolved.options.overrides.draft;
         } else if (drafter_kind == draft::Kind::dflash2 ||
@@ -236,19 +263,13 @@ class LiveEngine final : public Engine {
                     ? weights::DenseFormat::int8
                     : weights::DenseFormat::bf16;
         }
-        const bool use_native_mtp =
-            has_native_mtp &&
-            (drafter_kind == draft::Kind::mtp || drafter_kind == draft::Kind::dspark ||
-             (drafter_kind == draft::Kind::hybrid && !has_dflash2_path));
         const std::size_t fit_margin_bytes =
             k_auto_fit_margin_bytes + runtime_->finalize_reserve_bytes();
         const int draft_ctx =
-            fit_ctx_or_throw(resolved, fit_margin_bytes, "open_engine", runtime_->config(),
-                             runtime_->kv_format());
+            fit_runtime_ctx_or_throw(resolved, fit_margin_bytes, "open_engine", *runtime_);
         std::size_t draft_reserve_bytes = runtime_->finalize_reserve_bytes();
         if (resolved.profile.ctx.mode == gpu::CtxMode::fixed) {
-            draft_reserve_bytes +=
-                kv::total_bytes(runtime_->kv_format(), draft_ctx, runtime_->config());
+            draft_reserve_bytes += runtime_->kv_bytes_for(draft_ctx);
         }
         if (resolved.options.vram_budget_bytes > 0) {
             const std::size_t free_now = free_vram_bytes();
@@ -264,9 +285,13 @@ class LiveEngine final : public Engine {
             log::progress("load", "done=0 total=0 label=" +
                                       std::string(draft::name_of(drafter_kind)) + " drafter");
         }
-        if (use_native_mtp) {
+        const bool try_native =
+            drafter_kind == draft::Kind::mtp || drafter_kind == draft::Kind::dspark ||
+            (drafter_kind == draft::Kind::hybrid && !has_dflash2_path);
+        if (try_native) {
             drafter_ = runtime_->make_native_drafter(drafter_kind, draft_settings, draft_ctx);
-        } else {
+        }
+        if (!drafter_ && drafter_kind != draft::Kind::none) {
             drafter_ = draft::make(drafter_kind, draft_settings, facts,
                                    resolved.options.use_cuda_graphs, resolved.options.model_path,
                                    &shared_weights, draft_ctx, runtime_->stream());
@@ -275,9 +300,8 @@ class LiveEngine final : public Engine {
 
         log::progress("load", "done=0 total=0 label=warmup");
         const int fitted_ctx =
-            drafter_ ? std::min(draft_ctx,
-                                fit_ctx_or_throw(resolved, fit_margin_bytes, "open_engine",
-                                                 runtime_->config(), runtime_->kv_format()))
+            drafter_ ? std::min(draft_ctx, fit_runtime_ctx_or_throw(resolved, fit_margin_bytes,
+                                                                    "open_engine", *runtime_))
                      : draft_ctx;
         runtime_->finalize_ctx_and_graphs(fitted_ctx);
 
@@ -318,7 +342,7 @@ class LiveEngine final : public Engine {
         std::size_t total_bytes = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
 
-        model_id_ = derive_model_id(runtime_->family_name(), runtime_->edit_plan().kind);
+        model_id_ = derive_model_id(runtime_->default_model_id(), runtime_->edit_plan().kind);
 
         LiveStats st{};
         st.model_id = model_id_;
@@ -334,7 +358,7 @@ class LiveEngine final : public Engine {
         }
         st.dense_summary = weights::summarize(resolved_policy);
         st.kv_format = kv_format_;
-        st.kv_bytes = kv::total_bytes(kv_format_, runtime_->max_ctx_tokens(), runtime_->config());
+        st.kv_bytes = runtime_->kv_bytes_for(runtime_->max_ctx_tokens());
         st.max_ctx_tokens = runtime_->max_ctx_tokens();
         st.used_ctx_tokens = 0;
         st.prefill_chunk_tokens = resolved.profile.prefill_chunk_tokens;
@@ -358,7 +382,7 @@ class LiveEngine final : public Engine {
     int max_ctx_tokens() const noexcept override { return runtime_->max_ctx_tokens(); }
     bool has_vision() const noexcept override { return runtime_->has_vision(); }
     bool supports_logprobs() const noexcept override { return runtime_->supports_logprobs(); }
-    int vision_tile_px() const noexcept override { return runtime_->vision_tile_px(); }
+    image::GridSpec vision_grid() const noexcept override { return runtime_->vision_grid(); }
 
     std::size_t resident_vram_bytes() const noexcept override {
         std::lock_guard lock(stats_mu_);
@@ -449,7 +473,7 @@ class LiveEngine final : public Engine {
         if (max_new_tokens < 0) {
             throw std::invalid_argument("LiveEngine::generate: max_new_tokens must be non-negative");
         }
-        validate_prompt_images(prompt, runtime_->has_vision(), runtime_->vision_tile_px());
+        validate_prompt_images(prompt, runtime_->has_vision(), runtime_->vision_grid());
         CUDA_CHECK(cudaSetDevice(device_index_));
         perf::RequestScope perf_scope(&engine_perf_);
 

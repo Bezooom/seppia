@@ -278,7 +278,8 @@ struct PrefillSetup {
         d_act.poison_nan(ctx.stream.get());
         d_down.poison_nan(ctx.stream.get());
         moe::topk(d_logits.get(), with_bias ? d_bias.get() : nullptr, tokens, d_idx.get(),
-                  d_wts.get(), d_counts.get(), ctx.stream.get(), sh, use_softmax);
+                  d_wts.get(), d_counts.get(), ctx.stream.get(), sh,
+                  use_softmax ? RouterScore::softmax : RouterScore::sigmoid);
         moe::route(d_idx.get(), tokens, work, ctx.stream.get());
     }
 
@@ -1499,7 +1500,7 @@ void run_prefill_wgemm_bench(const GpuContext& ctx) {
             d_x.poison(0x3c, ctx.stream.get());
             MoeWs ws(pol, 8, tokens, sh);
             const auto work = moe::bind_route_work(ws.view(), tokens, sh);
-            moe::topk(d_logits.get(), nullptr, tokens, d_idx.get(), d_wts.get(), d_cnt.get(), ctx.stream.get(), sh, true);
+            moe::topk(d_logits.get(), nullptr, tokens, d_idx.get(), d_wts.get(), d_cnt.get(), ctx.stream.get(), sh, RouterScore::softmax);
             moe::route(d_idx.get(), tokens, work, ctx.stream.get());
             const auto [up_us, dn_us] = run_case(tokens, work, d_x, d_act, d_down);
             const double macs = static_cast<double>(tokens) * sh.top_k * 2.0 * sh.inter * sh.hidden;
@@ -1596,7 +1597,8 @@ bool test_arbitrary_route_topk_combine(const GpuContext& ctx, Rng& rng) {
         const auto work = moe::bind_route_work(ws.view(false), tc.tokens, sh);
 
         moe::topk(d_logits.get(), tc.use_softmax ? nullptr : d_bias.get(), tc.tokens, d_idx.get(),
-                  d_wts.get(), d_cnt.get(), ctx.stream.get(), sh, tc.use_softmax);
+                  d_wts.get(), d_cnt.get(), ctx.stream.get(), sh,
+                  tc.use_softmax ? RouterScore::softmax : RouterScore::sigmoid);
         moe::route(d_idx.get(), tc.tokens, work, ctx.stream.get());
         moe::combine(d_down.get(), d_wts.get(), tc.tokens, d_out.get(), ctx.stream.get(), sh);
         ctx.sync();
@@ -1665,7 +1667,8 @@ bool test_topk_nonfinite(const GpuContext& ctx) {
         MoeWs ws(nn::moe_policy(ctx.facts, ctx.paths), 1, tokens, sh);
         const auto work = moe::bind_route_work(ws.view(false), tokens, sh);
         moe::topk(d_logits.get(), nullptr, tokens, d_idx.get(), d_wts.get(), d_cnt.get(),
-                  ctx.stream.get(), sh, tc.use_softmax);
+                  ctx.stream.get(), sh,
+                  tc.use_softmax ? RouterScore::softmax : RouterScore::sigmoid);
         moe::route(d_idx.get(), tokens, work, ctx.stream.get());
         SEPPIA_TEST_EQ(cudaStreamSynchronize(ctx.stream.get()), cudaSuccess);
 
@@ -2362,7 +2365,8 @@ bool test_prefill_moe_nvfp4_120a(const GpuContext& ctx, Rng& rng) {
             const float dummy = 0.0f;
             nn::Ctx m = nn::Ctx::measure();
             layer.prefill(m, nn::Tensor<const __nv_bfloat16>{nullptr, tok, k_q4.hidden}, &dummy,
-                          nn::Tensor<__nv_bfloat16>{nullptr, tok, k_q4.hidden}, {}, nullptr, true);
+                          nn::Tensor<__nv_bfloat16>{nullptr, tok, k_q4.hidden}, {}, nullptr,
+                          RouterScore::softmax);
             return m.total_bytes();
         };
         const std::size_t b_nv = measure_prefill(moe_nv, 600), b_fp8 = measure_prefill(moe_fp8, 600);
@@ -2385,7 +2389,7 @@ bool test_prefill_moe_nvfp4_120a(const GpuContext& ctx, Rng& rng) {
                 nn::Ctx c = nn::Ctx::over(scr.get(), scr.bytes(), ctx.stream.get());
                 layer.prefill(c, {reinterpret_cast<const __nv_bfloat16*>(pf.d_x.get()), tokens, k_q4.hidden},
                               pf.d_logits.get(), {reinterpret_cast<__nv_bfloat16*>(out.get()), tokens, k_q4.hidden},
-                              {}, nullptr, true);
+                              {}, nullptr, RouterScore::softmax);
             };
             run_layer(moe_nv, scr_nv, d_out_nv);
             run_layer(moe_fp8, scr_ref, d_out_ref);

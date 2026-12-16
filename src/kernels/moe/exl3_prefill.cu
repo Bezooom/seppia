@@ -415,6 +415,7 @@ exl3_moe_prefill_down_v2_k4_kernel(const uint32_t* __restrict__ w2,
 }  // namespace
 
 bool exl3_prefill_v2_supported(const Expert& expert, const Shape& shape) noexcept {
+    if (shape.swiglu_limit > 0.0f) return false;
     if (expert.w13_format != ExpertFormat::exl3 ||
         expert.w2_format != ExpertFormat::exl3) {
         return false;

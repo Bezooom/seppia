@@ -3,12 +3,17 @@
 #include "core/os.h"
 #include "core/parse.h"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <utility>
 
 namespace seppia {
@@ -264,6 +269,15 @@ Options options_from_env(Options base) {
         base.drafter.max_tokens = parse::number<int>("SEPPIA_DRAFT_TOKENS", v, v);
         base.drafter.max_tokens_explicit = true;
     }
+    if (const std::string v = env::str("SEPPIA_DRAFT_EXPERTS"); !v.empty()) {
+        base.drafter.max_active_experts = parse::number<int>("SEPPIA_DRAFT_EXPERTS", v, v);
+    }
+    if (const std::string v = env::str("SEPPIA_DRAFT_PROFILE"); !v.empty()) {
+        base.drafter.expert_profile_path = os::path_from_utf8(v);
+    }
+    if (!env::str("SEPPIA_PROMPT_SKIP").empty()) {
+        base.allow_prompt_skip = parse_env_bool("SEPPIA_PROMPT_SKIP");
+    }
     if (const std::string v = env::str("SEPPIA_DFLASH2_HOST_CODEBOOKS"); !v.empty()) {
         if (parse::ascii_lower(parse::trim_ascii(v)) == "auto") {
             base.drafter.host_codebooks.reset();
@@ -282,10 +296,16 @@ Options options_from_env(Options base) {
         }
     }
     if (const std::string v = env::str("SEPPIA_VISION"); !v.empty()) {
-        if (parse::ascii_lower(v) == "auto") {
-            base.overrides.has_vision.reset();
+        const std::string lo = parse::ascii_lower(v);
+        if (lo == "auto") {
+            base.overrides.vision_mode.reset();
+        } else if (lo == "resident") {
+            base.overrides.vision_mode = gpu::VisionMode::resident;
+        } else if (lo == "dynamic") {
+            base.overrides.vision_mode = gpu::VisionMode::dynamic;
         } else {
-            base.overrides.has_vision = parse_env_bool("SEPPIA_VISION");
+            base.overrides.vision_mode = parse_env_bool("SEPPIA_VISION") ? gpu::VisionMode::resident
+                                                                         : gpu::VisionMode::off;
         }
     }
     if (const std::string v = env::str("SEPPIA_VRAM_BUDGET"); !v.empty()) {
@@ -379,6 +399,90 @@ void validate_options(const Options& options) {
     }
     if (options.drafter.max_tokens < 1 || options.drafter.max_tokens > k_max_draft_tokens) {
         throw std::invalid_argument("drafter.max_tokens must be in [1, 16]");
+    }
+    if (options.drafter.max_active_experts != 0 &&
+        (options.drafter.max_active_experts < 3 || options.drafter.max_active_experts > 128)) {
+        throw std::invalid_argument("drafter.max_active_experts must be 0 or in [3, 128]");
+    }
+    if (options.drafter.expert_profile_path.has_value()) {
+        const auto& p = *options.drafter.expert_profile_path;
+        std::error_code ec;
+        if (p.empty() || !std::filesystem::is_regular_file(p, ec)) {
+            throw std::invalid_argument("drafter.expert_profile_path does not exist: " +
+                                        os::path_utf8(p));
+        }
+        std::ifstream f(p);
+        if (!f) {
+            throw std::invalid_argument("drafter.expert_profile_path cannot be opened: " +
+                                        os::path_utf8(p));
+        }
+        std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        const std::string_view trimmed = parse::trim_ascii(content);
+        if (trimmed.empty()) {
+            throw std::invalid_argument("drafter.expert_profile_path is empty");
+        }
+        std::vector<int> ids;
+        if (trimmed.front() == '[' || trimmed.front() == '{') {
+            nlohmann::json j;
+            try {
+                j = nlohmann::json::parse(trimmed);
+            } catch (const std::exception& e) {
+                throw std::invalid_argument(std::string("drafter.expert_profile_path invalid JSON: ") +
+                                            e.what());
+            }
+            const nlohmann::json* arr = nullptr;
+            if (j.is_array()) {
+                arr = &j;
+            } else if (j.is_object() && j.contains("experts") && j["experts"].is_array()) {
+                arr = &j["experts"];
+            }
+            if (arr == nullptr || arr->empty()) {
+                throw std::invalid_argument("drafter.expert_profile_path missing expert ID list");
+            }
+            for (const auto& elem : *arr) {
+                if (!elem.is_number_integer()) {
+                    throw std::invalid_argument("drafter.expert_profile_path non-integer expert ID");
+                }
+                ids.push_back(elem.get<int>());
+            }
+        } else {
+            std::size_t pos = 0;
+            while (pos < trimmed.size()) {
+                while (pos < trimmed.size() &&
+                       (trimmed[pos] == ' ' || trimmed[pos] == '\t' || trimmed[pos] == '\r' ||
+                        trimmed[pos] == '\n' || trimmed[pos] == ',')) {
+                    ++pos;
+                }
+                if (pos >= trimmed.size()) break;
+                std::size_t end = pos;
+                while (end < trimmed.size() && trimmed[end] != ' ' && trimmed[end] != '\t' &&
+                       trimmed[end] != '\r' && trimmed[end] != '\n' && trimmed[end] != ',') {
+                    ++end;
+                }
+                ids.push_back(parse::number<int>("drafter.expert_profile_path",
+                                                 trimmed.substr(pos, end - pos),
+                                                 trimmed.substr(pos, end - pos)));
+                pos = end;
+            }
+        }
+        if (ids.empty()) {
+            throw std::invalid_argument("drafter.expert_profile_path contains no expert IDs");
+        }
+        std::unordered_set<int> seen;
+        seen.reserve(ids.size());
+        for (int id : ids) {
+            if (id < 0 || id >= 128) {
+                throw std::invalid_argument("drafter.expert_profile_path expert ID out of range [0, 128)");
+            }
+            if (!seen.insert(id).second) {
+                throw std::invalid_argument("drafter.expert_profile_path contains duplicate expert ID");
+            }
+        }
+        if (options.drafter.max_active_experts > 0 &&
+            static_cast<int>(ids.size()) < options.drafter.max_active_experts) {
+            throw std::invalid_argument(
+                "drafter.expert_profile_path has fewer IDs than --draft-experts");
+        }
     }
     if (options.tier.min_park_tokens < 0) {
         throw std::invalid_argument("tier.min_park_tokens must be non-negative");

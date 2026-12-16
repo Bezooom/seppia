@@ -24,7 +24,7 @@ void up_120a(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& ex
                                     std::decay_t<decltype(fmt_c)>::value,
                                     std::decay_t<decltype(soft_c)>::value>(
                     x_bf16, m, idx, expert, out_bf16, policy, split, evict_first, enable_pdl,
-                    stream, delta_gu);
+                    stream, delta_gu, shape.swiglu_limit);
             });
         });
     });

@@ -425,11 +425,17 @@ class Qwen4Runtime final : public ModelRuntime {
     }
     uint64_t model_hash() const noexcept override { return weights_->hash; }
     std::string_view family_name() const noexcept override { return "qwen4"; }
+    std::string_view default_model_id() const noexcept override { return "qwen4-35b-a3b"; }
+    draft::Kind default_drafter_kind() const noexcept override {
+        return has_native_mtp() ? draft::Kind::mtp : draft::Kind::none;
+    }
     int vocab_size() const noexcept override { return model_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return state_->max_ctx; }
     kv::Format kv_format() const noexcept override { return state_->kv_fmt; }
     bool has_vision() const noexcept override { return vision_ != nullptr; }
-    int vision_tile_px() const noexcept override { return vk::k_tile_px; }
+    image::GridSpec vision_grid() const noexcept override {
+        return image::GridSpec{.tile_px = vk::k_tile_px};
+    }
     bool has_drafter() const noexcept override { return drafter_ != nullptr; }
     bool has_native_mtp() const noexcept override;
     bool has_width(int m) const noexcept override { return m >= 1 && m <= k_max_decode_m; }

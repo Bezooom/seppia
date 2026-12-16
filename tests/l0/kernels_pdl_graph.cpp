@@ -430,7 +430,7 @@ void test_s8tc_router_qwen4_moe_pdl_chain(const GpuContext& ctx, Rng& rng) {
             rargs.hidden = 2048;
             rargs.experts = 256;
             rargs.top_k = 8;
-            rargs.use_softmax = true;
+            rargs.score = RouterScore::softmax;
             rargs.extra_row_w_bf16 = ex_w.get();
             rargs.extra_row_out_bf16 = ex_out.get();
             rargs.workspace = {rscr.get(), rscr.bytes(), rcnt.get(), rcnt.bytes()};

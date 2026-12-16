@@ -17,7 +17,7 @@ namespace seppia::kernels {
 
 inline constexpr int k_moe_s8tc_tile_rows = 16;
 inline constexpr int k_moe_s8tc_tile_cols = 256;
-inline constexpr int k_moe_s8tc_max_cols = 4096;
+inline constexpr int k_moe_s8tc_max_cols = 8192;
 inline constexpr std::size_t k_moe_s8tc_block_iq4_xs_bytes = 136;
 inline constexpr std::size_t k_moe_s8tc_block_q4_k_bytes = 144;
 inline constexpr std::size_t k_moe_s8tc_block_q2_k_bytes = 84;

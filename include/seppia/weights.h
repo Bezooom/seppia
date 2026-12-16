@@ -332,7 +332,7 @@ inline void validate_expert(const Expert& e, int hidden, int inter, int experts,
             throw std::runtime_error("weights::validate_expert: cols not aligned to qk");
         }
         if (layout == ExpertLayout::s8tc_16x256) {
-            if (spec.s8tc_tile_bytes == 0 || (rows % 16) != 0 || (cols % 256) != 0 || cols > 4096) {
+            if (spec.s8tc_tile_bytes == 0 || (rows % 16) != 0 || (cols % 256) != 0 || cols > 8192) {
                 throw std::runtime_error("weights::validate_expert: invalid s8tc_16x256 layout");
             }
             if (is_w13 && gu == GateUpLayout::split && (inter_dim % 16) != 0) {

@@ -472,6 +472,7 @@ cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
                                      gemm_f32.data, mid_bf16.data};
                 vk::merge_project(h.data, n_tiles, tiles_padded, w.format, mgw, mgs,
                                   static_cast<uint16_t*>(out.data()), blas, c.stream);
+                streamer_.finish_epilogue(w.storage, c.stream);
             }
         }
     };
