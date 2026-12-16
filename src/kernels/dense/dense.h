@@ -70,6 +70,28 @@ void small_gemm_bf16(const void* x_bf16, int m, int cols, const weights::Dense& 
                      void* ws, std::size_t ws_bytes, bool x_q8_ready, const gpu::Facts& facts,
                      const gpu::Paths& paths, Stream stream);
 
+bool supports_mx_mma(const weights::Dense& w, int m, const gpu::Facts& facts,
+                     const gpu::Paths& paths) noexcept;
+
+bool supports_mx_mma_pair(const weights::Dense& w_gate, const weights::Dense& w_up, int m,
+                          const gpu::Facts& facts, const gpu::Paths& paths) noexcept;
+
+void mx_mma_bf16(const void* x_bf16, int m, const weights::Dense& w, void* out_bf16,
+                 const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+
+void mx_mma_gate_up_bf16(const void* x_bf16, int m, const weights::Dense& w_gate,
+                         const weights::Dense& w_up, void* out_bf16, const gpu::Facts& facts,
+                         const gpu::Paths& paths, Stream stream);
+
+bool supports_block_gemm_120a(const weights::Dense& w, int m, const gpu::Facts& facts,
+                              const gpu::Paths& paths) noexcept;
+
+std::size_t block_gemm_120a_scratch_bytes(const weights::Dense& w, int m) noexcept;
+
+void block_gemm_120a(const void* x_bf16, int m, const weights::Dense& w, void* out_bf16, void* ws,
+                     std::size_t ws_bytes, const gpu::Facts& facts, const gpu::Paths& paths,
+                     Stream stream);
+
 struct Q8Scratch {
     int32_t* qs = nullptr;
     float* ds = nullptr;

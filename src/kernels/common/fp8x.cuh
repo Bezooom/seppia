@@ -104,6 +104,12 @@ __device__ __forceinline__ float dot_e4m3x4_bf16(uint32_t w, uint32_t xlo, uint3
 #endif
 }
 
+__device__ __forceinline__ float e4m3_pos_to_f32(uint32_t u) {
+    const float norm = __uint_as_float((u << 20) + 0x3C000000u);
+    const float sub = __uint_as_float(0x3C800000u | (u << 20)) - __uint_as_float(0x3C800000u);
+    return u >= 8u ? norm : sub;
+}
+
 __device__ __forceinline__ float e4m3_round(float x) {
     return __half2float(__half(
         __nv_cvt_fp8_to_halfraw(__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3), __NV_E4M3)));

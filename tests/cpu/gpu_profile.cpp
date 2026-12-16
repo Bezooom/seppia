@@ -124,6 +124,8 @@ int main() {
         SEPPIA_TEST_CHECK(!p.is_embed_host);
         SEPPIA_TEST_CHECK(p.has_vision);
         SEPPIA_TEST_CHECK(p.precision.paths.moe_mma == MoeMmaPath::block_scaled_120a);
+        SEPPIA_TEST_CHECK(p.precision.paths.dense_mma == DenseMmaPath::block_scaled_120a);
+        SEPPIA_TEST_CHECK(p.precision.paths.dense_m1 == DenseM1Path::auto_pick);
         SEPPIA_TEST_CHECK(p.precision.paths.pdl == PdlMode::on);
         SEPPIA_TEST_CHECK(p.precision.paths.l2_hints == L2HintMode::evict_first);
         SEPPIA_TEST_CHECK(p.precision.paths.gates_router == GatesRouterPath::non_coop);
@@ -131,6 +133,7 @@ int main() {
 
         const Profile p_no120a = pick(f5090_no120a, Preset::auto_pick);
         SEPPIA_TEST_CHECK(p_no120a.precision.paths.moe_mma == MoeMmaPath::bf16_dequant);
+        SEPPIA_TEST_CHECK(p_no120a.precision.paths.dense_mma == DenseMmaPath::bf16_dequant);
     }
 
     {
@@ -165,6 +168,8 @@ int main() {
         SEPPIA_TEST_CHECK(p.precision.paths.gates_router == GatesRouterPath::non_coop);
         SEPPIA_TEST_CHECK(p.precision.paths.pdl == PdlMode::on);
         SEPPIA_TEST_CHECK(p.precision.paths.moe_mma == MoeMmaPath::block_scaled_120a);
+        SEPPIA_TEST_CHECK(p.precision.paths.dense_mma == DenseMmaPath::block_scaled_120a);
+        SEPPIA_TEST_CHECK(p.precision.paths.dense_m1 == DenseM1Path::auto_pick);
         SEPPIA_TEST_CHECK(is_supported(p.precision.paths, gb10));
 
         Overrides bad_cluster{};
@@ -226,6 +231,10 @@ int main() {
         Overrides bad_mma{};
         bad_mma.paths.moe_mma = MoeMmaPath::block_scaled_120a;
         SEPPIA_TEST_THROWS((void)pick(f4090, Preset::rtx_4090, bad_mma);, std::invalid_argument);
+
+        Overrides bad_dense_mma{};
+        bad_dense_mma.paths.dense_mma = DenseMmaPath::block_scaled_120a;
+        SEPPIA_TEST_THROWS((void)pick(f4090, Preset::rtx_4090, bad_dense_mma);, std::invalid_argument);
     }
 
     {

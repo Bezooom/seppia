@@ -1,5 +1,6 @@
 #include "nn/mlp.h"
 
+#include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
 #include "nn/nn_internal.h"
 
@@ -60,18 +61,30 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormSpec norm, Tensor<const __nv_bf
 
         Tensor<__nv_bfloat16> act_in{};
         if (split) {
-            auto gate_buf = c.alloc<__nv_bfloat16>(n, hidden);
-            {
-                auto up_scope = c.scope();
-                auto up_buf = c.alloc<__nv_bfloat16>(n, hidden);
-                mlp.fc1.forward(c, in, gate_buf);
-                mlp.up.forward(c, in, up_buf);
+            const gpu::Facts& facts = detail::resolve_facts(mlp.fc1.facts);
+            const gpu::Paths& paths = detail::resolve_paths(mlp.fc1.paths);
+            if (!mlp.fc1.has_bias() && !mlp.up.has_bias() &&
+                kernels::dense::supports_mx_mma_pair(mlp.fc1.w, mlp.up.w, n, facts, paths)) {
+                auto act_buf = c.alloc<__nv_bfloat16>(n, hidden);
                 if (!c.is_measuring()) {
-                    kernels::norm::swiglu_split(gate_buf.data, up_buf.data, gate_buf.data,
-                                                gate_buf.numel(), c.stream);
+                    kernels::dense::mx_mma_gate_up_bf16(in.data, n, mlp.fc1.w, mlp.up.w,
+                                                        act_buf.data, facts, paths, c.stream);
                 }
+                act_in = act_buf;
+            } else {
+                auto gate_buf = c.alloc<__nv_bfloat16>(n, hidden);
+                {
+                    auto up_scope = c.scope();
+                    auto up_buf = c.alloc<__nv_bfloat16>(n, hidden);
+                    mlp.fc1.forward(c, in, gate_buf);
+                    mlp.up.forward(c, in, up_buf);
+                    if (!c.is_measuring()) {
+                        kernels::norm::swiglu_split(gate_buf.data, up_buf.data, gate_buf.data,
+                                                    gate_buf.numel(), c.stream);
+                    }
+                }
+                act_in = gate_buf;
             }
-            act_in = gate_buf;
         } else if (mlp.act == Activation::swiglu) {
             auto act_buf = c.alloc<__nv_bfloat16>(n, hidden);
             {

@@ -274,6 +274,12 @@ bool supports_gemv(const weights::Dense& w, int rows) noexcept {
     if (w.format == weights::DenseFormat::exl3) {
         return exl3_supports_gemv(w, rows);
     }
+    if (w.format == weights::DenseFormat::mxfp8 ||
+        w.format == weights::DenseFormat::mxfp8_block32 ||
+        w.format == weights::DenseFormat::nvfp4 ||
+        w.format == weights::DenseFormat::fp8_block) {
+        return false;
+    }
     if (rows <= 0 || rows > k_max_decode_m) return false;
     if (!is_native_format(w.format)) return true;
     return w.cols == 256 || w.cols == 512 || w.cols == 2048 || w.cols == 2304 ||

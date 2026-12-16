@@ -35,7 +35,8 @@ struct Facts {
 };
 
 enum class AttnPath : uint8_t { atomic_reduce, cluster_reduce };
-enum class DenseM1Path : uint8_t { cuda_core, tensor_core };
+enum class DenseM1Path : uint8_t { auto_pick, cuda_core, tensor_core };
+enum class DenseMmaPath : uint8_t { bf16_dequant, block_scaled_120a };
 enum class MoeDownPath : uint8_t { fused_persistent, split_k };
 enum class MoeMmaPath : uint8_t { bf16_dequant, block_scaled_120a };
 enum class PrefillGemmPath : uint8_t { heuristic, pinned_algo };
@@ -47,7 +48,8 @@ enum class VisionFormat : uint8_t { auto_pick, bf16, fp8, int8, int4 };
 
 struct Paths {
     AttnPath attn = AttnPath::atomic_reduce;
-    DenseM1Path dense_m1 = DenseM1Path::cuda_core;
+    DenseM1Path dense_m1 = DenseM1Path::auto_pick;
+    DenseMmaPath dense_mma = DenseMmaPath::bf16_dequant;
     MoeDownPath moe_down_nvfp4 = MoeDownPath::split_k;
     MoeDownPath moe_down_mxfp8 = MoeDownPath::fused_persistent;
     MoeMmaPath moe_mma = MoeMmaPath::bf16_dequant;

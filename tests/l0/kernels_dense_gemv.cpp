@@ -1,5 +1,6 @@
 #include "l0_quant_helpers.h"
 
+#include "core/convert.h"
 #include "kernels/dense/dense.h"
 #include "kernels/dense/small_gemm.h"
 #include "models/inkling2/arch.h"
@@ -1665,6 +1666,244 @@ bool test_dequant_int8_rows(const GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
+bool test_mx_decode_and_block_formats(const GpuContext& ctx, Rng& rng) {
+    using F = weights::DenseFormat;
+    bool ok = true;
+    constexpr uint8_t k_e4m3_vals[16] = {
+        0x00u, 0x38u, 0x3Cu, 0x40u, 0x44u, 0x48u, 0x4Cu, 0x50u,
+        0x80u, 0xB8u, 0xBCu, 0xC0u, 0xC4u, 0xC8u, 0xCCu, 0xD0u,
+    };
+    auto e4m3_to_f64 = [](uint8_t u) -> double { return static_cast<double>(fp8_e4m3_to_f32(u)); };
+    auto make_block_mat = [&](F fmt, int rows, int cols, std::vector<uint8_t>& data_h,
+                              std::vector<uint8_t>& sc_u8_h, std::vector<float>& sc_f32_h,
+                              std::vector<double>& ref_w, float global_scale = 1.0f) {
+        ref_w.assign(sz(rows, cols), 0.0);
+        if (fmt == F::bf16) {
+            const auto vals = randn_bf16(rng, sz(rows, cols), 0.3);
+            const auto bf = to_bf16(vals);
+            data_h.resize(bf.size() * sizeof(uint16_t));
+            std::memcpy(data_h.data(), bf.data(), data_h.size());
+            for (std::size_t i = 0; i < vals.size(); ++i) ref_w[i] = static_cast<double>(vals[i]);
+            return;
+        }
+        if (fmt == F::nvfp4) {
+            constexpr double k_e2m1[16] = {0.0,  0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0,
+                                           -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0};
+            data_h.resize(sz(rows, cols / 2));
+            sc_u8_h.resize(sz(rows, cols / 16));
+            for (int r = 0; r < rows; ++r) {
+                for (int b = 0; b < cols / 16; ++b) {
+                    const uint8_t sb = static_cast<uint8_t>(0x30u + (rng.next() & 0x1Fu));
+                    sc_u8_h[sz(r, cols / 16) + sz(b)] = sb;
+                    const double s = static_cast<double>(fp8_e4m3_to_f32(sb)) * global_scale;
+                    for (int j = 0; j < 8; ++j) {
+                        const uint8_t lo = static_cast<uint8_t>(rng.next() & 0x0Fu);
+                        const uint8_t hi = static_cast<uint8_t>(rng.next() & 0x0Fu);
+                        data_h[sz(r, cols / 2) + sz(b * 8 + j)] = static_cast<uint8_t>(lo | (hi << 4));
+                        ref_w[sz(r, cols) + sz(b * 16 + 2 * j + 0)] = k_e2m1[lo] * s;
+                        ref_w[sz(r, cols) + sz(b * 16 + 2 * j + 1)] = k_e2m1[hi] * s;
+                    }
+                }
+            }
+            return;
+        }
+        data_h.resize(sz(rows, cols));
+        for (uint8_t& c : data_h) c = k_e4m3_vals[rng.next() & 15u];
+        if (fmt == F::mxfp8 || fmt == F::mxfp8_block32) {
+            const int sc_rows = (fmt == F::mxfp8_block32) ? ((rows + 31) / 32) : rows;
+            const int sc_cols = (cols + 31) / 32;
+            sc_u8_h.resize(sz(sc_rows, sc_cols));
+            for (uint8_t& s : sc_u8_h) s = static_cast<uint8_t>(122 + (rng.next() & 7u));
+            for (int r = 0; r < rows; ++r) {
+                const int sr = (fmt == F::mxfp8_block32) ? (r >> 5) : r;
+                for (int c = 0; c < cols; ++c) {
+                    const double sc = static_cast<double>(
+                        seppia::ue8m0_to_f32(sc_u8_h[sz(sr, sc_cols) + sz(c >> 5)]));
+                    ref_w[sz(r, cols) + sz(c)] = e4m3_to_f64(data_h[sz(r, cols) + sz(c)]) * sc;
+                }
+            }
+        } else {
+            const int sc_rows = (rows + 127) / 128;
+            const int sc_cols = (cols + 127) / 128;
+            sc_f32_h.resize(sz(sc_rows, sc_cols));
+            for (float& s : sc_f32_h) s = static_cast<float>(0.02 + 0.08 * ((rng.next() & 15u) / 15.0));
+            for (int r = 0; r < rows; ++r) {
+                for (int c = 0; c < cols; ++c) {
+                    const double sc = static_cast<double>(sc_f32_h[sz(r >> 7, sc_cols) + sz(c >> 7)]);
+                    ref_w[sz(r, cols) + sz(c)] = e4m3_to_f64(data_h[sz(r, cols) + sz(c)]) * sc;
+                }
+            }
+        }
+    };
+
+    // 1. dequant_rows exactness for all 4 new dense block formats on odd/partial-tile shapes.
+    struct DqCase { F fmt; int rows, cols; float gscale; };
+    for (const DqCase& tc : {DqCase{F::mxfp8, 33, 256, 1.0f},
+                             DqCase{F::mxfp8_block32, 33, 288, 1.0f},
+                             DqCase{F::fp8_block, 129, 160, 1.0f},
+                             DqCase{F::nvfp4, 33, 128, 0.25f}}) {
+        std::vector<uint8_t> d_h, s8_h;
+        std::vector<float> sf_h;
+        std::vector<double> ref_w;
+        make_block_mat(tc.fmt, tc.rows, tc.cols, d_h, s8_h, sf_h, ref_w, tc.gscale);
+        DeviceArray<uint8_t> d_w(d_h);
+        DeviceArray<uint8_t> d_s8(s8_h.empty() ? std::vector<uint8_t>{0u} : s8_h);
+        DeviceArray<float> d_sf(sf_h.empty() ? std::vector<float>{0.0f} : sf_h);
+        weights::Dense w{};
+        w.data = d_w.get();
+        w.scales = (tc.fmt == F::fp8_block) ? static_cast<const void*>(d_sf.get())
+                                            : static_cast<const void*>(d_s8.get());
+        w.rows = tc.rows;
+        w.cols = tc.cols;
+        w.format = tc.fmt;
+        w.global_scale = tc.gscale;
+        DeviceArray<uint16_t> d_out(sz(tc.rows, tc.cols));
+        dense::dequant_rows(w, d_out.get(), ctx.stream.get());
+        ctx.sync();
+        const auto got = bf16_download(d_out);
+        const double l2 = rel_l2(got, ref_w);
+        const bool pass = std::isfinite(l2) && l2 < 5e-3;
+        const auto fn = weights::name_of(tc.fmt);
+        std::printf("%s dequant_rows %.*s [%d,%d]: rel_l2=%.6f\n", pass ? "PASS" : "FAIL",
+                    static_cast<int>(fn.size()), fn.data(), tc.rows, tc.cols, l2);
+        ok &= pass;
+    }
+
+    // 2. mx_decode m16n8k16 parity across formats, m={1,3,8}, odd rows/cols, WPB=8==WPB=32, fused==sep, zero row.
+    struct MxCase { F fmt; int rows, cols; };
+    for (const MxCase& tc : {MxCase{F::mxfp8, 256, 512},
+                             MxCase{F::mxfp8, 33, 256},
+                             MxCase{F::mxfp8_block32, 33, 288},
+                             MxCase{F::mxfp8_block32, 256, 512},
+                             MxCase{F::fp8_block, 129, 160},
+                             MxCase{F::fp8_block, 256, 512},
+                             MxCase{F::bf16, 129, 272}}) {
+        std::vector<uint8_t> d_h, s8_h;
+        std::vector<float> sf_h;
+        std::vector<double> ref_w;
+        make_block_mat(tc.fmt, tc.rows, tc.cols, d_h, s8_h, sf_h, ref_w);
+        DeviceArray<uint8_t> d_w(d_h);
+        DeviceArray<uint8_t> d_s8(s8_h.empty() ? std::vector<uint8_t>{0u} : s8_h);
+        DeviceArray<float> d_sf(sf_h.empty() ? std::vector<float>{0.0f} : sf_h);
+        weights::Dense w{};
+        w.data = d_w.get();
+        w.scales = (tc.fmt == F::bf16) ? nullptr
+                                       : ((tc.fmt == F::fp8_block)
+                                              ? static_cast<const void*>(d_sf.get())
+                                              : static_cast<const void*>(d_s8.get()));
+        w.rows = tc.rows;
+        w.cols = tc.cols;
+        w.format = tc.fmt;
+        gpu::Paths paths = ctx.paths;
+        paths.dense_m1 = gpu::DenseM1Path::tensor_core;
+        for (int m : {1, 3, 8}) {
+            auto x = randn_bf16(rng, sz(m, tc.cols), 0.5);
+            if (m == 3) std::fill_n(&x[sz(1, tc.cols)], tc.cols, 0.0f);  // all-zero row check
+            DeviceArray<uint16_t> d_x(to_bf16(x));
+            DeviceArray<uint16_t> d_y8(sz(m, tc.rows)), d_y32(sz(m, tc.rows));
+            gpu::Facts f_wpb8 = ctx.facts;
+            f_wpb8.sms = 128;
+            gpu::Facts f_wpb32 = ctx.facts;
+            f_wpb32.sms = 1;
+            dense::mx_mma_bf16(d_x.get(), m, w, d_y8.get(), f_wpb8, paths, ctx.stream.get());
+            dense::mx_mma_bf16(d_x.get(), m, w, d_y32.get(), f_wpb32, paths, ctx.stream.get());
+            ctx.sync();
+            const auto raw8 = d_y8.download();
+            const auto raw32 = d_y32.download();
+            const bool bit_eq = (raw8 == raw32);
+            const auto got = bf16_download(d_y8);
+            std::vector<double> ref(sz(m, tc.rows), 0.0);
+            for (int mi = 0; mi < m; ++mi) {
+                for (int r = 0; r < tc.rows; ++r) {
+                    double acc = 0.0;
+                    for (int c = 0; c < tc.cols; ++c) {
+                        acc += static_cast<double>(x[sz(mi, tc.cols) + sz(c)]) *
+                               ref_w[sz(r, tc.cols) + sz(c)];
+                    }
+                    ref[sz(mi, tc.rows) + sz(r)] = acc;
+                }
+            }
+            bool zero_ok = true;
+            if (m == 3) {
+                for (int r = 0; r < tc.rows; ++r) {
+                    if (got[sz(1, tc.rows) + sz(r)] != 0.0f) zero_ok = false;
+                }
+            }
+            const double l2 = rel_l2(got, ref);
+            const bool pass = bit_eq && zero_ok && std::isfinite(l2) && l2 < 5e-3;
+            const auto fn = weights::name_of(tc.fmt);
+            std::printf("%s mx_decode %.*s [%d,%d] M=%d: rel_l2=%.6f wpb8==wpb32=%d zero=%d\n",
+                        pass ? "PASS" : "FAIL", static_cast<int>(fn.size()), fn.data(), tc.rows,
+                        tc.cols, m, l2, int(bit_eq), int(zero_ok));
+            ok &= pass;
+        }
+    }
+
+    // 3. Fused mx_mma_gate_up_bf16 vs two separate mx_mma_bf16 + swiglu_split (memcmp == 0).
+    for (F fmt : {F::mxfp8, F::mxfp8_block32, F::fp8_block, F::bf16}) {
+        constexpr int k_rows = 129, k_cols = 256, k_m = 4;
+        std::vector<uint8_t> dg_h, sg8_h, du_h, su8_h;
+        std::vector<float> sgf_h, suf_h;
+        std::vector<double> ref_g, ref_u;
+        make_block_mat(fmt, k_rows, k_cols, dg_h, sg8_h, sgf_h, ref_g);
+        make_block_mat(fmt, k_rows, k_cols, du_h, su8_h, suf_h, ref_u);
+        DeviceArray<uint8_t> d_wg(dg_h), d_wu(du_h);
+        DeviceArray<uint8_t> d_sg8(sg8_h.empty() ? std::vector<uint8_t>{0u} : sg8_h);
+        DeviceArray<uint8_t> d_su8(su8_h.empty() ? std::vector<uint8_t>{0u} : su8_h);
+        DeviceArray<float> d_sgf(sgf_h.empty() ? std::vector<float>{0.0f} : sgf_h);
+        DeviceArray<float> d_suf(suf_h.empty() ? std::vector<float>{0.0f} : suf_h);
+        weights::Dense wg{}, wu{};
+        wg.data = d_wg.get();
+        wg.scales = (fmt == F::bf16) ? nullptr
+                                     : ((fmt == F::fp8_block) ? static_cast<const void*>(d_sgf.get())
+                                                              : static_cast<const void*>(d_sg8.get()));
+        wg.rows = k_rows;
+        wg.cols = k_cols;
+        wg.format = fmt;
+        wu.data = d_wu.get();
+        wu.scales = (fmt == F::bf16) ? nullptr
+                                     : ((fmt == F::fp8_block) ? static_cast<const void*>(d_suf.get())
+                                                              : static_cast<const void*>(d_su8.get()));
+        wu.rows = k_rows;
+        wu.cols = k_cols;
+        wu.format = fmt;
+        gpu::Paths paths = ctx.paths;
+        paths.dense_m1 = gpu::DenseM1Path::tensor_core;
+        DeviceArray<uint16_t> d_x(to_bf16(randn_bf16(rng, sz(k_m, k_cols), 0.5)));
+        DeviceArray<uint16_t> d_g(sz(k_m, k_rows)), d_u(sz(k_m, k_rows)), d_fus(sz(k_m, k_rows));
+        dense::mx_mma_bf16(d_x.get(), k_m, wg, d_g.get(), ctx.facts, paths, ctx.stream.get());
+        dense::mx_mma_bf16(d_x.get(), k_m, wu, d_u.get(), ctx.facts, paths, ctx.stream.get());
+        dense::mx_mma_gate_up_bf16(d_x.get(), k_m, wg, wu, d_fus.get(), ctx.facts, paths,
+                                   ctx.stream.get());
+        ctx.sync();
+        const auto h_g = bf16_download(d_g);
+        const auto h_u = bf16_download(d_u);
+        const auto h_fus = d_fus.download();
+        std::vector<uint16_t> h_sep(h_fus.size());
+        for (std::size_t i = 0; i < h_fus.size(); ++i) {
+            const float gv = h_g[i];
+            const float uv = h_u[i];
+            h_sep[i] = f32_to_bf16((gv / (1.0f + std::exp(-gv))) * uv);
+        }
+        const bool bit_eq = (h_sep == h_fus);
+        const auto fn = weights::name_of(fmt);
+        std::printf("%s mx_decode gate_up %.*s [%d,%d] M=%d: fused==sep(%d)\n",
+                    bit_eq ? "PASS" : "FAIL", static_cast<int>(fn.size()), fn.data(), k_rows,
+                    k_cols, k_m, int(bit_eq));
+        ok &= bit_eq;
+    }
+
+    // 4. Non-sm120a fail-closed check for block_gemm_120a().
+    if (!ctx.facts.has_block_scaled_mma) {
+        weights::Dense dummy{};
+        dummy.rows = 128;
+        dummy.cols = 128;
+        dummy.format = F::mxfp8;
+        SEPPIA_TEST_CHECK(!dense::supports_block_gemm_120a(dummy, 32, ctx.facts, ctx.paths));
+    }
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1674,6 +1913,12 @@ int main() {
         GpuContext ctx;
         if (env_enabled("SEPPIA_GEMV_BENCH")) { run_dense_bench(ctx, false); return; }
         if (env_enabled("SEPPIA_S8TC_BENCH")) { run_dense_bench(ctx, true); return; }
+        if (env_enabled("SEPPIA_DENSE_MX_S8TC_ONLY")) {
+            Rng rng_only(20261201);
+            SEPPIA_TEST_CHECK(test_s8tc_16x32(ctx, rng_only));
+            SEPPIA_TEST_CHECK(test_mx_decode_and_block_formats(ctx, rng_only));
+            return;
+        }
 
         Rng rng(20261201);
         bool ok = true;
@@ -1774,6 +2019,7 @@ int main() {
         }
 
         ok &= test_s8tc_16x32(ctx, rng);
+        ok &= test_mx_decode_and_block_formats(ctx, rng);
         ok &= test_pack_bf16_to_q8_0(ctx, rng);
         ok &= test_w8a8_gemm(ctx, rng);
         ok &= test_dequant_int8_rows(ctx, rng);

@@ -61,11 +61,8 @@ __device__ __forceinline__ void mma_m16n8k32_e4m3_acc(float (&d)[4], const uint3
 #endif
 }
 
-// Positive E4M3 byte (0x00..0x7E) -> exact FP32 on INT32/FP32 pipes (zero HMUL2/HADD2/subnormals).
 __device__ __forceinline__ float e4m3_pos_to_f32(uint32_t u) {
-    const float norm = __uint_as_float((u << 20) + 0x3C000000u);
-    const float sub = __uint_as_float(0x3C800000u | (u << 20)) - __uint_as_float(0x3C800000u);
-    return u >= 8u ? norm : sub;
+    return fp8x::e4m3_pos_to_f32(u);
 }
 
 

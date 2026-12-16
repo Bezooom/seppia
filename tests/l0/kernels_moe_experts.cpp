@@ -2421,6 +2421,11 @@ int main() {
                    test_prefill_moe_nvfp4_120a(ctx, nv_rng);
         };
         if (env_enabled("SEPPIA_MOE_NVFP4_ONLY")) { SEPPIA_TEST_CHECK(run_nvfp4_suite()); return; }
+        if (env_enabled("SEPPIA_MOE_S8TC_ONLY")) {
+            Rng s8tc_rng(20261215);
+            SEPPIA_TEST_CHECK(test_moe_s8tc_suite(ctx, s8tc_rng));
+            return;
+        }
 
         Rng rng(1152);
         bool ok = run_nvfp4_suite();
