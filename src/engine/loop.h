@@ -74,11 +74,12 @@ class Loop {
         std::span<const int32_t> stop_ids,
         const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel = {},
         const std::function<void(int reused_tokens, int cache_created_tokens)>& on_prefill = {},
-        const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs = {});
+        const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs = {},
+        const std::function<void(int done, int total)>& on_prefill_progress = {});
 
     WarmStats warm_prefix(std::span<const int32_t> prefix, uint64_t tenant_ns = 0);
 
-    void clear_caches();
+    void clear_caches(tier::TierMask mask = tier::TierMask::all);
 
     LoopStats stats() const;
     const KvPool& kv_pool() const noexcept { return kv_pool_; }
@@ -101,6 +102,7 @@ class Loop {
         CancelToken cancel{};
         std::function<void(int, int)> on_prefill;
         std::function<void(std::span<const TokenLogprob>)> on_token_logprobs;
+        std::function<void(int, int)> on_prefill_progress;
 
         uint64_t resolved_seed = 0;
         uint64_t rng_counter = 0;
@@ -142,6 +144,7 @@ class Loop {
     struct ControlCmd {
         enum class Kind : uint8_t { clear_caches };
         Kind kind = Kind::clear_caches;
+        tier::TierMask mask = tier::TierMask::all;
         std::mutex mu;
         std::condition_variable cv;
         bool done = false;

@@ -9,12 +9,14 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <utility>
 
 namespace seppia {
 namespace {
 
 constexpr int k_default_auto_ctx_cap_tokens = 512000;
+constexpr int k_min_ctx_tokens = 16;
 constexpr int k_max_draft_tokens = 16;
 constexpr std::size_t k_max_vram_budget_bytes = std::size_t{1024} << 30;
 
@@ -133,8 +135,81 @@ std::size_t parse_vram_budget(std::string_view key, std::string_view spec) {
     return *bytes;
 }
 
+std::size_t parse_vram_reserve(std::string_view key, std::string_view spec) {
+    const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
+    if (lower.empty()) parse::fail(key, spec, "empty VRAM reserve");
+    if (lower == "0" || lower == "off" || lower == "none") return 0;
+    const bool is_mib = std::isdigit(static_cast<unsigned char>(lower.back())) != 0;
+    const std::optional<std::size_t> bytes = parse::try_bytes(is_mib ? lower + "mb" : lower);
+    if (!bytes.has_value() || *bytes > k_max_vram_budget_bytes) {
+        parse::fail(key, spec, "wanted MiB integer or size in [0, 1024gb]");
+    }
+    return *bytes;
+}
+
 std::optional<std::size_t> parse_moe_host(std::string_view key, std::string_view spec) {
     return parse_auto_off_mib_bytes(key, spec, "empty MoE host budget");
+}
+
+std::vector<int> parse_peer_gpus(std::string_view key, std::string_view spec) {
+    const std::string_view trimmed = parse::trim_ascii(spec);
+    if (trimmed.empty()) parse::fail(key, spec, "empty peer GPU list");
+    const std::string lower = parse::ascii_lower(trimmed);
+    if (lower == "none" || lower == "off") return {};
+    std::vector<int> out;
+    std::unordered_set<int> seen;
+    for (const std::string_view item : parse::split(trimmed, ',')) {
+        const std::string_view tok = parse::trim_ascii(item);
+        if (tok.empty()) parse::fail(key, spec, "empty entry in peer GPU list");
+        const int id = parse::number<int>(key, spec, tok);
+        if (id < 0) parse::fail(key, spec, "peer GPU index must be non-negative");
+        if (!seen.insert(id).second) parse::fail(key, spec, "duplicate peer GPU index");
+        out.push_back(id);
+    }
+    return out;
+}
+
+std::pair<int, std::size_t> parse_plan_reclaim(std::string_view key, std::string_view spec) {
+    const std::string_view trimmed = parse::trim_ascii(spec);
+    const std::size_t colon = trimmed.find(':');
+    if (colon == std::string_view::npos ||
+        trimmed.find(':', colon + 1) != std::string_view::npos) {
+        parse::fail(key, spec, "expected CARD:MIB (e.g. 0:2048)");
+    }
+    const int card = parse::number<int>(key, spec, parse::trim_ascii(trimmed.substr(0, colon)));
+    if (card < 0) parse::fail(key, spec, "card index must be non-negative");
+    const std::size_t bytes =
+        parse_vram_reserve(key, parse::trim_ascii(trimmed.substr(colon + 1)));
+    return {card, bytes};
+}
+
+void parse_vision_spec(std::string_view key, std::string_view spec,
+                       std::optional<gpu::VisionMode>& mode_out,
+                       std::optional<std::filesystem::path>& path_out) {
+    const std::string_view trimmed = parse::trim_ascii(spec);
+    const std::string lower = parse::ascii_lower(trimmed);
+    if (lower.empty()) parse::fail(key, spec, "empty vision specification");
+    if (lower == "auto") {
+        mode_out.reset();
+        return;
+    }
+    if (lower == "off" || lower == "0" || lower == "false" || lower == "no") {
+        mode_out = gpu::VisionMode::off;
+        return;
+    }
+    if (lower == "on" || lower == "1" || lower == "true" || lower == "yes" ||
+        lower == "resident") {
+        mode_out = gpu::VisionMode::resident;
+        return;
+    }
+    if (lower == "dynamic") {
+        mode_out = gpu::VisionMode::dynamic;
+        return;
+    }
+    path_out = os::path_from_utf8(trimmed);
+    if (!mode_out.has_value() || *mode_out == gpu::VisionMode::off) {
+        mode_out = gpu::VisionMode::resident;
+    }
 }
 
 PleIoPreference parse_ple_io(std::string_view key, std::string_view spec) {
@@ -194,22 +269,20 @@ std::pair<int, int> parse_control_layer_range(std::string_view key, std::string_
     return {start, end};
 }
 
-std::size_t effective_vram_budget(std::size_t requested_bytes, std::size_t free_bytes) noexcept {
-    if (free_bytes == 0) return requested_bytes;
-    const std::size_t usable = free_bytes > k_vram_margin_bytes ? free_bytes - k_vram_margin_bytes : 0;
-    return requested_bytes > 0 ? std::min(requested_bytes, usable) : usable;
-}
-
 Options options_from_env(Options base) {
     if (base.model_path.empty()) {
         const std::string model = first_non_empty_env("SEPPIA_MODEL", "SEPPIA_MODEL_PATH");
-        if (!model.empty()) base.model_path = model;
+        if (!model.empty()) base.model_path = os::path_from_utf8(model);
     }
     if (!base.vision_path.has_value()) {
-        if (const std::string v = env::str("SEPPIA_VISION_PATH"); !v.empty()) base.vision_path = v;
+        if (const std::string v = env::str("SEPPIA_VISION_PATH"); !v.empty()) {
+            base.vision_path = os::path_from_utf8(v);
+        }
     }
     if (!base.ple_path.has_value()) {
-        if (const std::string v = env::str("SEPPIA_PLE_PATH"); !v.empty()) base.ple_path = v;
+        if (const std::string v = env::str("SEPPIA_PLE_PATH"); !v.empty()) {
+            base.ple_path = os::path_from_utf8(v);
+        }
     }
     if (const std::string v = env::str("SEPPIA_PLE_IO"); !v.empty()) {
         base.ple_io = parse_ple_io("SEPPIA_PLE_IO", v);
@@ -248,13 +321,13 @@ Options options_from_env(Options base) {
         }
     }
     if (const std::string v = env::str("SEPPIA_DRAFTER_PATH"); !v.empty()) {
-        base.drafter.weights_path = v;
+        base.drafter.weights_path = os::path_from_utf8(v);
     }
     if (const std::string v = env::str("SEPPIA_DRAFT_SHORTLIST"); !v.empty()) {
-        base.drafter.shortlist_path = v;
+        base.drafter.shortlist_path = os::path_from_utf8(v);
     }
     if (const std::string v = env::str("SEPPIA_SUFFIX_CORPUS"); !v.empty()) {
-        base.drafter.suffix_corpus_path = v;
+        base.drafter.suffix_corpus_path = os::path_from_utf8(v);
     }
     if (const std::string v = env::str("SEPPIA_MIN_CONFIDENCE"); !v.empty()) {
         base.drafter.min_confidence = parse::number<float>("SEPPIA_MIN_CONFIDENCE", v, v);
@@ -282,14 +355,23 @@ Options options_from_env(Options base) {
         }
     }
     if (const std::string v = env::str("SEPPIA_VISION"); !v.empty()) {
-        if (parse::ascii_lower(v) == "auto") {
-            base.overrides.has_vision.reset();
+        const std::string lower = parse::ascii_lower(parse::trim_ascii(v));
+        if (lower == "auto") {
+            base.overrides.vision_mode.reset();
+        } else if (lower == "resident") {
+            base.overrides.vision_mode = gpu::VisionMode::resident;
+        } else if (lower == "dynamic") {
+            base.overrides.vision_mode = gpu::VisionMode::dynamic;
         } else {
-            base.overrides.has_vision = parse_env_bool("SEPPIA_VISION");
+            base.overrides.vision_mode =
+                parse_env_bool("SEPPIA_VISION") ? gpu::VisionMode::resident : gpu::VisionMode::off;
         }
     }
     if (const std::string v = env::str("SEPPIA_VRAM_BUDGET"); !v.empty()) {
         base.vram_budget_bytes = parse_vram_budget("SEPPIA_VRAM_BUDGET", v);
+    }
+    if (const std::string v = env::str("SEPPIA_VRAM_RESERVE_MIB"); !v.empty()) {
+        base.vram_reserve_bytes = parse_vram_reserve("SEPPIA_VRAM_RESERVE_MIB", v);
     }
     if (const std::string v = env::str("SEPPIA_MOE_HOST_MB"); !v.empty()) {
         base.moe_host_bytes = parse_moe_host("SEPPIA_MOE_HOST_MB", v);
@@ -302,13 +384,13 @@ Options options_from_env(Options base) {
         }
     }
     if (const std::string v = env::str("SEPPIA_QUANT_OVERRIDE_DIR"); !v.empty()) {
-        base.weight_overrides.quant_override_dir = v;
+        base.weight_overrides.quant_override_dir = os::path_from_utf8(v);
     }
     if (const std::string v = env::str("SEPPIA_ABLATE"); !v.empty()) {
-        base.edit.ablation_path = v;
+        base.edit.ablation_path = os::path_from_utf8(v);
     }
     if (const std::string v = env::str("SEPPIA_STEER"); !v.empty()) {
-        base.edit.steer_path = v;
+        base.edit.steer_path = os::path_from_utf8(v);
     }
     if (const std::string v = env::str("SEPPIA_STEER_SCALE"); !v.empty()) {
         base.edit.steer_scale = parse::number<float>("SEPPIA_STEER_SCALE", v, v);
@@ -332,7 +414,7 @@ Options options_from_env(Options base) {
         } else if (lo == "auto") {
             base.tier.disk_dir = os::home_dir() / ".cache" / "seppia" / "kv";
         } else {
-            base.tier.disk_dir = v;
+            base.tier.disk_dir = os::path_from_utf8(v);
         }
     }
     if (const std::string v = env::str("SEPPIA_KV_DISK_BUDGET"); !v.empty()) {
@@ -388,10 +470,45 @@ void validate_options(const Options& options) {
         options.cache_isolation != tier::CacheIsolation::off) {
         throw std::invalid_argument("cache_isolation must be global, tenant, or off");
     }
+    if (options.vram_reserve_bytes.has_value() &&
+        *options.vram_reserve_bytes > k_max_vram_budget_bytes) {
+        throw std::invalid_argument("vram_reserve_bytes exceeds maximum allowed bound");
+    }
+    std::unordered_set<int> peer_seen;
+    for (int pid : options.peer_gpu_ids) {
+        if (pid < 0) throw std::invalid_argument("peer_gpu_ids must be non-negative");
+        if (pid == options.device_index) {
+            throw std::invalid_argument("peer_gpu_ids must not include primary device_index");
+        }
+        if (!peer_seen.insert(pid).second) {
+            throw std::invalid_argument("peer_gpu_ids contains duplicate device id");
+        }
+    }
+    std::unordered_set<int> reclaim_seen;
+    for (const auto& [card, bytes] : options.plan_reclaim_bytes) {
+        if (card < 0) throw std::invalid_argument("plan_reclaim_bytes card index must be non-negative");
+        if (bytes > k_max_vram_budget_bytes) {
+            throw std::invalid_argument("plan_reclaim_bytes exceeds maximum allowed bound");
+        }
+        if (!reclaim_seen.insert(card).second) {
+            throw std::invalid_argument("plan_reclaim_bytes contains duplicate card index");
+        }
+    }
+    if (options.kv_pool_tokens.has_value() && *options.kv_pool_tokens < k_min_ctx_tokens) {
+        throw std::invalid_argument("kv_pool_tokens must be >= 16");
+    }
+    if (options.kv_pool_floor_tokens < 0) {
+        throw std::invalid_argument("kv_pool_floor_tokens must be non-negative");
+    }
+    if (options.kv_pool_tokens.has_value() &&
+        options.kv_pool_floor_tokens > *options.kv_pool_tokens) {
+        throw std::invalid_argument("kv_pool_floor_tokens must be <= kv_pool_tokens");
+    }
     if (options.overrides.ctx.has_value() && options.overrides.ctx->tokens <= 0) {
         throw std::invalid_argument("ctx tokens must be positive");
     }
-    if (options.overrides.prefill_chunk_tokens.has_value() && *options.overrides.prefill_chunk_tokens <= 0) {
+    if (options.overrides.prefill_chunk_tokens.has_value() &&
+        *options.overrides.prefill_chunk_tokens <= 0) {
         throw std::invalid_argument("prefill_chunk_tokens must be positive");
     }
     if (options.overrides.draft.has_value()) {
@@ -411,7 +528,8 @@ void validate_options(const Options& options) {
     if (options.tier.min_park_tokens < 0) {
         throw std::invalid_argument("tier.min_park_tokens must be non-negative");
     }
-    if (options.tier.host_mode == tier::HostMode::fixed_bytes && options.tier.host_budget_bytes == 0) {
+    if (options.tier.host_mode == tier::HostMode::fixed_bytes &&
+        options.tier.host_budget_bytes == 0) {
         throw std::invalid_argument("tier.host_budget_bytes must be positive for fixed_bytes mode");
     }
     if (options.tier.disk_budget_bytes.has_value() && *options.tier.disk_budget_bytes == 0) {
@@ -432,29 +550,29 @@ void validate_options(const Options& options) {
         options.edit.control_layer_start > options.edit.control_layer_end) {
         throw std::invalid_argument("edit.control_layer_start must be <= edit.control_layer_end");
     }
-    for (const auto& [path, scale] : options.loras) {
-        if (path.empty()) {
+    for (const LoraAdapterSpec& lora : options.loras) {
+        if (lora.path.empty()) {
             throw std::invalid_argument("loras path must be non-empty");
         }
-        if (!std::isfinite(scale)) {
+        if (!std::isfinite(lora.strength)) {
             throw std::invalid_argument("loras scale must be finite");
+        }
+    }
+    for (const std::filesystem::path& extra : options.extra_weights) {
+        if (extra.empty()) {
+            throw std::invalid_argument("extra_weights path must be non-empty");
+        }
+        std::error_code ec;
+        if (!std::filesystem::exists(extra, ec)) {
+            throw std::invalid_argument("extra_weights path does not exist: " +
+                                        os::path_utf8(extra));
         }
     }
 }
 
-ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts,
-                                std::size_t free_vram_bytes) {
+ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts) {
     validate_options(options);
-    const std::size_t budget = effective_vram_budget(options.vram_budget_bytes, free_vram_bytes);
-    const bool is_tight = budget > 0 && budget < k_full_residency_bytes;
-    gpu::Overrides overrides = options.overrides;
-    if (is_tight) {
-        if (!overrides.is_embed_host.has_value()) overrides.is_embed_host = true;
-        if (!overrides.kv.has_value() && gpu::is_supported(kv::Format::seal2, facts)) {
-            overrides.kv = kv::Format::seal2;
-        }
-    }
-    const gpu::Profile profile = gpu::pick(facts, options.preset, overrides);
+    const gpu::Profile profile = gpu::pick(facts, options.preset, options.overrides);
     if (options.drafter.suffix_corpus_path.has_value() && profile.drafter == draft::Kind::none) {
         throw std::invalid_argument(
             "--suffix-corpus needs a drafter: use --drafter auto|suffix|hybrid|dflash2, "
@@ -462,7 +580,33 @@ ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts,
     }
     const weights::Policy policy =
         weights::resolve(profile.precision.dense, profile.is_embed_host, options.weight_overrides);
-    return ResolvedOptions{options, profile, policy, budget, free_vram_bytes};
+    return ResolvedOptions{options, profile, policy};
+}
+
+gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_drafter) {
+    gpu::PlanRequest req{};
+    req.ctx = resolved.profile.ctx;
+    req.max_batch_slots =
+        resolved.options.max_batch_slots > 0 ? resolved.options.max_batch_slots : 64;
+    req.max_decode_m = has_drafter ? 8 : 1;
+    req.kv_format = resolved.profile.precision.kv;
+    req.is_kv_format_explicit = resolved.options.overrides.kv.has_value();
+    req.kv_grow = resolved.options.kv_grow;
+    req.kv_pool_tokens = resolved.options.kv_pool_tokens;
+    req.kv_pool_floor_tokens = resolved.options.kv_pool_floor_tokens;
+    req.kv_host_mode = resolved.options.tier.host_mode;
+    req.kv_host_budget_bytes = resolved.options.tier.host_budget_bytes;
+    if (resolved.options.vram_budget_bytes > 0) {
+        req.vram_budget_bytes = resolved.options.vram_budget_bytes;
+    }
+    req.vram_reserve_bytes = resolved.options.vram_reserve_bytes;
+    req.moe_host_bytes = resolved.options.moe_host_bytes;
+    req.is_embed_host = resolved.options.overrides.is_embed_host;
+    req.vision_mode = resolved.profile.vision_mode;
+    req.has_drafter = has_drafter;
+    req.peer_gpu_ids = resolved.options.peer_gpu_ids;
+    req.reclaim_bytes = resolved.options.plan_reclaim_bytes;
+    return req;
 }
 
 }  // namespace seppia

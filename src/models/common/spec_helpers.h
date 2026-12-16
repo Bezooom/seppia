@@ -42,13 +42,6 @@ inline kernels::head::SamplingParams to_sampling_params(const Sampling& s) noexc
     return p;
 }
 
-constexpr FinishReason finish_reason_of(bool cancel, bool stop, bool len) noexcept {
-    return cancel ? FinishReason::cancelled
-           : stop ? FinishReason::stop
-           : len  ? FinishReason::length
-                  : FinishReason::ctx_limit;
-}
-
 inline int clip_constrained_draft(TokenConstraint* constraint,
                                   std::span<const int32_t> draft_tokens) {
     if (constraint == nullptr || draft_tokens.empty()) return static_cast<int>(draft_tokens.size());
@@ -165,6 +158,7 @@ class SuffixHybridMixin : public Base {
         return inner_.requested_tap_layers();
     }
     int max_tokens() const noexcept override { return inner_.max_tokens(); }
+    std::size_t workspace_bytes() const noexcept override { return inner_.workspace_bytes(); }
     uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
     draft::Proposal proposal_buffers() const noexcept override { return inner_.proposal_buffers(); }
 

@@ -1,0 +1,576 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>seppia admin</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' shape-rendering='crispEdges'%3E%3Crect width='16' height='16' fill='%230d0b09'/%3E%3Cpath fill='%23f4efe7' d='M8 0h1v16H8zM10 0h1v16h-1zM12 0h4v16h-4z'/%3E%3C/svg%3E">
+<!--SEPPIA_I18N-->
+<style>
+:root{
+  --font-sans:ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  --font-mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+  --lamp-950:oklch(15% .006 60);--lamp-900:oklch(18.5% .007 60);--lamp-850:oklch(22.5% .008 60);
+  --smoke-700:oklch(33% .009 65);--smoke-600:oklch(45% .01 65);--smoke-500:oklch(60% .01 70);--smoke-400:oklch(70% .01 70);
+  --bone-100:oklch(95.5% .012 80);--cinnabar-400:oklch(70% .175 35);--cinnabar-500:oklch(64% .205 33);
+  --ok:#34d399;--warn:#f59e0b;--err:var(--cinnabar-400);
+  color-scheme:dark;
+}
+*{box-sizing:border-box;margin:0;padding:0;border:0 solid var(--smoke-700)}
+body{background:var(--lamp-950);color:var(--bone-100);font-family:var(--font-sans);font-size:13px;line-height:1.45;min-height:100vh}
+.mono{font-family:var(--font-mono);font-variant-numeric:tabular-nums}
+.muted{color:var(--smoke-400)}.faint{color:var(--smoke-500)}
+.hidden{display:none!important}
+header{position:sticky;top:0;z-index:20;display:flex;align-items:center;justify-content:space-between;gap:12px;height:50px;padding:0 16px;background:var(--lamp-950);border-bottom-width:1px}
+.row{display:flex;align-items:center;gap:8px}.wrap{flex-wrap:wrap}
+.badge{display:inline-flex;align-items:center;gap:6px;padding:2px 8px;border-radius:999px;border-width:1px;font-size:11px;background:var(--lamp-900)}
+.badge.ok{border-color:var(--ok);color:var(--ok)}.badge.warn{border-color:var(--warn);color:var(--warn)}.badge.err{border-color:var(--err);color:var(--err)}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--smoke-500)}.dot.ok{background:var(--ok)}.dot.warn{background:var(--warn)}.dot.err{background:var(--err)}
+button,select,input{font:inherit;color:inherit;background:var(--lamp-850);border-width:1px;border-radius:6px;padding:5px 10px}
+button{cursor:pointer;font-family:var(--font-mono);font-size:11.5px;transition:border-color .15s,background-color .15s}
+button:hover{border-color:var(--smoke-500);background:var(--lamp-900)}
+button.primary{background:var(--cinnabar-500);border-color:var(--cinnabar-500);color:var(--lamp-950);font-weight:600}
+button.danger{border-color:var(--err);color:var(--err)}
+button:disabled{opacity:.45;cursor:default}
+main{max-width:1440px;margin:0 auto;padding:14px;display:grid;gap:14px}
+.grid-4{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}
+.grid-2{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:12px}
+.card{background:var(--lamp-900);border-width:1px;border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:10px}
+.card-h{display:flex;align-items:center;justify-content:space-between;gap:8px;border-bottom-width:1px;padding-bottom:8px}
+.title{font-family:var(--font-mono);font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:var(--smoke-400)}
+.hero{font-size:26px;font-weight:600;line-height:1.1}
+.bar-row{display:grid;grid-template-columns:64px 1fr 110px;align-items:center;gap:8px;font-size:11.5px}
+.track{height:6px;background:var(--lamp-850);border-radius:999px;overflow:hidden}
+.fill{height:100%;width:0%;background:var(--bone-100);transition:width .25s}
+.fill.accent{background:var(--cinnabar-500)}.fill.warn{background:var(--warn)}
+.spark{width:100%;height:52px;display:block}
+.table-wrap{overflow:auto;max-height:290px}
+table{width:100%;border-collapse:collapse;font-size:11.5px}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--smoke-700);white-space:nowrap}
+th{position:sticky;top:0;background:var(--lamp-900);color:var(--smoke-400);font-family:var(--font-mono);font-size:10.5px;text-transform:uppercase}
+.logs{max-height:260px;overflow:auto;font-size:11px;display:flex;flex-direction:column;gap:3px}
+.log-line{display:flex;gap:8px;border-bottom:1px solid var(--lamp-850);padding:2px 0;word-break:break-word}
+.lvl-warn{color:var(--warn)}.lvl-error{color:var(--err);font-weight:600}
+.field-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px}
+.field label{display:block;font-size:11px;color:var(--smoke-400);margin-bottom:4px;font-family:var(--font-mono)}
+.field input{width:100%}
+.modal{position:fixed;inset:0;z-index:50;background:#000000b3;display:flex;align-items:center;justify-content:center;padding:16px}
+.modal-box{width:min(400px,100%);background:var(--lamp-900);border-width:1px;border-radius:12px;padding:18px;display:flex;flex-direction:column;gap:12px}
+#toast{position:fixed;right:16px;bottom:16px;z-index:60;background:var(--lamp-850);border-width:1px;border-radius:8px;padding:8px 12px;font-size:12px}
+</style>
+</head>
+<body>
+<header>
+  <div class="row">
+    <strong class="mono" style="font-size:14px">seppia</strong>
+    <span id="mode-badge" class="badge mono">admin</span>
+    <span id="conn-badge" class="badge mono"><span id="conn-dot" class="dot"></span><span id="conn-txt">connecting</span></span>
+    <span id="drain-badge" class="badge warn mono hidden" data-i18n="admin.draining">draining</span>
+    <span id="throttle-badge" class="badge err mono hidden">throttled</span>
+  </div>
+  <div class="row">
+    <select id="lang-sel" aria-label="Language" class="mono">
+      <option value="en">en</option><option value="zh-CN">zh-CN</option><option value="zh-TW">zh-TW</option>
+      <option value="ja">ja</option><option value="ko">ko</option><option value="fr">fr</option>
+      <option value="de">de</option><option value="es">es</option>
+    </select>
+    <button id="auth-btn" type="button" class="admin-only" data-i18n="admin.auth">Key</button>
+    <button id="drain-btn" type="button" class="admin-only" data-i18n="admin.drain">Drain</button>
+  </div>
+</header>
+
+<main>
+  <section class="grid-4">
+    <div class="card">
+      <div class="card-h"><span class="title" data-i18n="admin.throughput">Throughput</span><span id="m-model" class="mono muted">—</span></div>
+      <div class="row" style="justify-content:space-between;align-items:baseline">
+        <div><span id="m-tps" class="hero mono">0.0</span> <span class="mono muted">tok/s</span></div>
+        <span id="m-queue" class="mono muted">0 run · 0 wait</span>
+      </div>
+      <svg id="spark-tps" class="spark" viewBox="0 0 240 52" preserveAspectRatio="none"><polyline id="spark-tps-line" fill="none" stroke="oklch(64% .205 33)" stroke-width="2" points=""/></svg>
+      <div class="row mono faint" style="justify-content:space-between;font-size:11px">
+        <span id="m-ttft">TTFT —</span><span id="m-spec">spec —</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-h"><span class="title" data-i18n="admin.gpu">GPU &amp; Thermal</span><span id="m-gpu-name" class="mono muted">—</span></div>
+      <div class="bar-row mono"><span class="faint">VRAM</span><div class="track"><div id="b-vram" class="fill accent"></div></div><span id="v-vram" style="text-align:right">—</span></div>
+      <div class="bar-row mono"><span class="faint">GPU</span><div class="track"><div id="b-util" class="fill"></div></div><span id="v-util" style="text-align:right">—</span></div>
+      <div class="bar-row mono"><span class="faint">Power</span><div class="track"><div id="b-pwr" class="fill"></div></div><span id="v-pwr" style="text-align:right">—</span></div>
+      <div class="bar-row mono"><span class="faint">Temp</span><div class="track"><div id="b-tmp" class="fill"></div></div><span id="v-tmp" style="text-align:right">—</span></div>
+      <div class="mono faint" style="font-size:11px" id="m-ecc">ECC: —</div>
+    </div>
+
+    <div class="card">
+      <div class="card-h"><span class="title" data-i18n="admin.kv_cache">KV Cache (L1/L2/L3)</span><span id="m-kv-fmt" class="mono muted">—</span></div>
+      <div class="bar-row mono"><span class="faint">L1 VRAM</span><div class="track"><div id="b-kv1" class="fill accent"></div></div><span id="v-kv1" style="text-align:right">—</span></div>
+      <div class="bar-row mono"><span class="faint">L2 RAM</span><div class="track"><div id="b-kv2" class="fill"></div></div><span id="v-kv2" style="text-align:right">—</span></div>
+      <div class="bar-row mono"><span class="faint">L3 Disk</span><div class="track"><div id="b-kv3" class="fill"></div></div><span id="v-kv3" style="text-align:right">—</span></div>
+      <svg id="spark-kv" class="spark" viewBox="0 0 240 52" preserveAspectRatio="none"><polyline id="spark-kv-line" fill="none" stroke="oklch(95.5% .012 80)" stroke-width="2" points=""/></svg>
+      <div class="row wrap admin-only" style="gap:6px">
+        <button type="button" data-flush="l1_vram">Flush L1</button>
+        <button type="button" data-flush="l2_ram">Flush L2</button>
+        <button type="button" data-flush="l3_disk">Flush L3</button>
+        <button type="button" class="danger" data-flush="all">Flush All</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-h"><span class="title" data-i18n="admin.system">System &amp; Gates</span><span id="m-up" class="mono muted">—</span></div>
+      <div class="bar-row mono"><span class="faint">RAM</span><div class="track"><div id="b-ram" class="fill"></div></div><span id="v-ram" style="text-align:right">—</span></div>
+      <div class="bar-row mono"><span class="faint">CPU</span><div class="track"><div id="b-cpu" class="fill"></div></div><span id="v-cpu" style="text-align:right">—</span></div>
+      <div id="m-gates" class="mono muted" style="font-size:11px;line-height:1.6">—</div>
+    </div>
+  </section>
+
+  <section class="grid-2 admin-only">
+    <div class="card">
+      <div class="card-h"><span class="title" data-i18n="admin.models">Models &amp; LoRA</span><button id="refresh-models" type="button">Refresh</button></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>ID</th><th>State</th><th>Queue</th><th>Actions</th></tr></thead>
+          <tbody id="models-body"></tbody>
+        </table>
+      </div>
+      <div class="row wrap" style="margin-top:4px">
+        <input id="lora-id" placeholder="adapter id" class="mono" style="width:120px">
+        <input id="lora-path" placeholder="adapter path (under --lora-dir)" class="mono" style="flex:1;min-width:160px">
+        <input id="lora-str" type="number" step="0.1" value="1.0" class="mono" style="width:70px">
+        <button id="lora-load-btn" type="button" class="primary">Load LoRA</button>
+      </div>
+      <div id="lora-list" class="row wrap mono" style="font-size:11.5px"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-h"><span class="title" data-i18n="admin.limits">Runtime Limits</span><button id="limits-save" type="button" class="primary">Apply</button></div>
+      <div class="field-grid">
+        <div class="field"><label for="lim-queue">max_queue</label><input id="lim-queue" type="number" min="1" max="4096" class="mono"></div>
+        <div class="field"><label for="lim-conn">max_connections</label><input id="lim-conn" type="number" min="1" max="65536" class="mono"></div>
+        <div class="field"><label for="lim-batch">max_batch</label><input id="lim-batch" type="number" min="1" max="512" class="mono"></div>
+        <div class="field"><label for="lim-rpm">rpm_limit (0=off)</label><input id="lim-rpm" type="number" min="0" max="1000000" class="mono"></div>
+        <div class="field"><label for="lim-tpm">tpm_limit (0=off)</label><input id="lim-tpm" type="number" min="0" max="100000000" class="mono"></div>
+      </div>
+      <div class="card-h" style="margin-top:6px"><span class="title" data-i18n="admin.in_flight">In-Flight Requests</span><span id="inflight-cnt" class="mono faint">0</span></div>
+      <div class="table-wrap" style="max-height:160px">
+        <table>
+          <thead><tr><th>ID</th><th>Model</th><th>Prompt</th><th>Gen</th><th>Elapsed</th><th></th></tr></thead>
+          <tbody id="inflight-body"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section class="grid-2">
+    <div class="card">
+      <div class="card-h"><span class="title" data-i18n="admin.recent_requests">Recent Requests</span><span id="recent-cnt" class="mono faint">0</span></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>ID</th><th>Model</th><th>Prompt</th><th>Out</th><th>TTFT</th><th>tok/s</th><th>Finish</th></tr></thead>
+          <tbody id="recent-body"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card admin-only">
+      <div class="card-h">
+        <span class="title" data-i18n="admin.logs">Live Logs</span>
+        <div class="row">
+          <select id="log-lvl" class="mono"><option value="">ALL</option><option value="warn">WARN+</option><option value="error">ERROR</option></select>
+          <input id="log-filter" placeholder="trace_id / request_id / text" class="mono" style="width:190px">
+        </div>
+      </div>
+      <div id="logs-box" class="logs mono"></div>
+    </div>
+  </section>
+</main>
+
+<div id="auth-modal" class="modal hidden">
+  <div class="modal-box">
+    <div class="title" data-i18n="admin.auth_title">Admin Key Required</div>
+    <p class="muted" style="font-size:12px">Stored in sessionStorage only and sent via X-Admin-Key header.</p>
+    <input id="auth-input" type="password" autocomplete="off" spellcheck="false" placeholder="X-Admin-Key" class="mono">
+    <div id="auth-err" class="mono" style="color:var(--err);font-size:11.5px"></div>
+    <div class="row" style="justify-content:flex-end">
+      <button id="auth-submit" type="button" class="primary">Connect</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="mono hidden"></div>
+
+<script>
+(() => {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  const T = (k, fb) => {
+    let cur = window.__SEPPIA_I18N__?.pack;
+    for (const part of String(k).split('.')) {
+      if (cur && typeof cur === 'object' && part in cur) cur = cur[part];
+      else { cur = null; break; }
+    }
+    return typeof cur === 'string' ? cur : (fb ?? k);
+  };
+  for (const el of document.querySelectorAll('[data-i18n]')) el.textContent = T(el.dataset.i18n, el.textContent);
+
+  const isHud = Boolean(window.__SEPPIA_I18N__?.readOnly) || location.pathname.startsWith('/hud');
+  const KEY_SLOT = 'seppia.adminKey';
+  let adminKey = sessionStorage.getItem(KEY_SLOT) || '';
+  let draining = false;
+  let sseAbort = null;
+  let tpsHist = [];
+  let kvHist = [];
+  let logRows = [];
+
+  if (isHud) {
+    $('mode-badge').textContent = 'hud (read-only)';
+    for (const el of document.querySelectorAll('.admin-only')) el.classList.add('hidden');
+  }
+
+  const langSel = $('lang-sel');
+  if (window.__SEPPIA_I18N__?.locale) langSel.value = window.__SEPPIA_I18N__.locale;
+  langSel.addEventListener('change', () => {
+    const v = langSel.value;
+    document.cookie = 'seppia_lang=' + encodeURIComponent(v) + '; path=/; SameSite=Lax';
+    const u = new URL(location.href); u.searchParams.set('lang', v); location.href = u.toString();
+  });
+
+  function toast(msg, isErr) {
+    const t = $('toast');
+    t.textContent = msg;
+    t.style.borderColor = isErr ? 'var(--err)' : 'var(--ok)';
+    t.classList.remove('hidden');
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => t.classList.add('hidden'), 3200);
+  }
+
+  function apiHeaders(extra) {
+    const h = Object.assign({}, extra || {});
+    if (adminKey) h['X-Admin-Key'] = adminKey;
+    return h;
+  }
+
+  async function api(path, opts) {
+    const o = Object.assign({ cache: 'no-store' }, opts || {});
+    o.headers = apiHeaders(o.headers);
+    const r = await fetch(path, o);
+    if (r.status === 401 && !isHud) { showAuth('Unauthorized (401)'); throw new Error('unauthorized'); }
+    return r;
+  }
+
+  const fmtGb = (b) => b > 0 ? (b / 1073741824).toFixed(1) + 'G' : '0G';
+  function setBar(fillId, valId, pct, label) {
+    const p = Math.max(0, Math.min(100, Number(pct) || 0));
+    $(fillId).style.width = p.toFixed(1) + '%';
+    $(valId).textContent = label;
+  }
+  function drawSpark(id, arr, maxHint) {
+    if (!arr.length) return;
+    const mx = Math.max(maxHint || 1, ...arr);
+    const pts = arr.map((v, i) => `${(i * 240 / Math.max(1, arr.length - 1)).toFixed(1)},${(50 - (v / mx) * 46).toFixed(1)}`).join(' ');
+    $(id).setAttribute('points', pts);
+  }
+
+  function applyStats(s) {
+    if (!s) return;
+    $('m-model').textContent = s.model || '—';
+    const lr = s.last_request || {};
+    const tps = Number(lr.decode_tok_s || 0);
+    $('m-tps').textContent = tps.toFixed(1);
+    const q = s.queue || {};
+    $('m-queue').textContent = `${q.running || 0} run · ${q.waiting || 0} wait`;
+    $('m-ttft').textContent = lr.ttft_s > 0 ? `TTFT ${(lr.ttft_s * 1000).toFixed(0)}ms` : 'TTFT —';
+    $('m-spec').textContent = lr.spec_tokens_per_round > 0 ? `accept ${lr.spec_tokens_per_round.toFixed(2)}/rnd` : 'spec off';
+
+    const g = s.gpu || {};
+    $('m-gpu-name').textContent = g.name || '—';
+    const vu = Number(g.vram_used_bytes || 0), vt = Number(g.vram_total_bytes || 0);
+    setBar('b-vram', 'v-vram', vt > 0 ? (vu / vt) * 100 : 0, vt > 0 ? `${fmtGb(vu)}/${fmtGb(vt)}` : '—');
+    setBar('b-util', 'v-util', g.util_pct || 0, g.util_pct != null ? `${Math.round(g.util_pct)}%` : '—');
+    const pw = g.power_w, pl = g.power_limit_w;
+    setBar('b-pwr', 'v-pwr', pl > 0 ? (pw / pl) * 100 : 0, pw != null ? `${Math.round(pw)}/${Math.round(pl || 0)}W` : '—');
+    setBar('b-tmp', 'v-tmp', g.temp_c || 0, g.temp_c != null ? `${Math.round(g.temp_c)}°C` : '—');
+    $('m-ecc').textContent = `ECC corr:${g.ecc_corrected ?? 0} uncorr:${g.ecc_uncorrected ?? 0}`;
+    const th = g.throttle || {};
+    const thr = Boolean(th.thermal || th.power || th.sw_thermal);
+    $('throttle-badge').classList.toggle('hidden', !thr);
+
+    const kv = s.kv || {};
+    $('m-kv-fmt').textContent = kv.format || '—';
+    const ku = Number(kv.used_tokens || 0), km = Number(kv.max_tokens || 0);
+    const kpct = km > 0 ? (ku / km) * 100 : 0;
+    setBar('b-kv1', 'v-kv1', kpct, km > 0 ? `${ku}/${km}` : '—');
+    const pk = s.parking || {};
+    const h = pk.host || {}, d = pk.disk || {};
+    setBar('b-kv2', 'v-kv2', h.budget_bytes > 0 ? (h.used_bytes / h.budget_bytes) * 100 : 0, h.budget_bytes > 0 ? `${fmtGb(h.used_bytes)}/${fmtGb(h.budget_bytes)}` : 'off');
+    setBar('b-kv3', 'v-kv3', d.budget_bytes > 0 ? (d.used_bytes / d.budget_bytes) * 100 : 0, d.budget_bytes > 0 ? `${fmtGb(d.used_bytes)}/${fmtGb(d.budget_bytes)}` : 'off');
+
+    const sys = s.system || {};
+    const ru = Number(sys.ram_used_bytes || 0), rt = Number(sys.ram_total_bytes || 0);
+    setBar('b-ram', 'v-ram', rt > 0 ? (ru / rt) * 100 : 0, rt > 0 ? `${fmtGb(ru)}/${fmtGb(rt)}` : '—');
+    setBar('b-cpu', 'v-cpu', sys.cpu_pct || 0, sys.cpu_pct != null ? `${Math.round(sys.cpu_pct)}%` : '—');
+
+    const pg = s.perf_gates || {};
+    $('m-gates').textContent = `decode_graph=${pg.decode_graph ? 'ON' : 'OFF'} · spec_graph=${pg.spec_graph ? 'ON' : 'OFF'} · l2=${pg.l2_hints ? 'ON' : 'OFF'} · moe_mma=${pg.moe_mma ? 'ON' : 'OFF'}`;
+    if (s.uptime_s != null) $('m-up').textContent = `up ${Math.round(s.uptime_s)}s`;
+
+    tpsHist.push(tps); if (tpsHist.length > 120) tpsHist.shift();
+    kvHist.push(kpct); if (kvHist.length > 120) kvHist.shift();
+    drawSpark('spark-tps', tpsHist, 10);
+    drawSpark('spark-kv', kvHist, 100);
+  }
+
+  function renderInFlight(rows) {
+    const list = Array.isArray(rows) ? rows : [];
+    $('inflight-cnt').textContent = String(list.length);
+    const tb = $('inflight-body'); tb.textContent = '';
+    for (const r of list) {
+      const id = r.job_id || r.id || '';
+      const tr = document.createElement('tr');
+      tr.className = 'mono';
+      const cells = [id, r.model || '', String(r.prompt_tokens || 0), String(r.generated_tokens || 0), `${(Number(r.elapsed_s || 0)).toFixed(1)}s`];
+      for (const c of cells) { const td = document.createElement('td'); td.textContent = c; tr.appendChild(td); }
+      const act = document.createElement('td');
+      const btn = document.createElement('button');
+      btn.type = 'button'; btn.className = 'danger'; btn.textContent = 'Cancel';
+      btn.onclick = async () => {
+        const res = await api(`/admin/requests/${encodeURIComponent(id)}/cancel`, { method: 'POST' });
+        toast(res.ok ? `Cancelled ${id}` : `Cancel failed (${res.status})`, !res.ok);
+        refreshAdmin();
+      };
+      act.appendChild(btn); tr.appendChild(act); tb.appendChild(tr);
+    }
+  }
+
+  function renderRecent(rows) {
+    const list = Array.isArray(rows) ? rows : [];
+    $('recent-cnt').textContent = String(list.length);
+    const tb = $('recent-body'); tb.textContent = '';
+    for (const r of list.slice().reverse()) {
+      const tr = document.createElement('tr');
+      tr.className = 'mono';
+      const vals = [r.job_id || r.id || '', r.model || '', String(r.prompt_tokens || 0), String(r.generated_tokens ?? r.completion_tokens ?? 0),
+        r.ttft_s != null ? `${(r.ttft_s * 1000).toFixed(0)}ms` : '—',
+        r.decode_tok_s != null ? r.decode_tok_s.toFixed(1) : '—', r.finish || r.finish_reason || '—'];
+      for (const v of vals) { const td = document.createElement('td'); td.textContent = v; tr.appendChild(td); }
+      tb.appendChild(tr);
+    }
+  }
+
+  function renderLogs() {
+    const lvl = $('log-lvl').value;
+    const q = $('log-filter').value.trim().toLowerCase();
+    const rank = { trace: 0, debug: 1, info: 2, warn: 3, error: 4 };
+    const minR = lvl ? (rank[lvl] || 0) : 0;
+    const box = $('logs-box'); box.textContent = '';
+    for (const e of logRows) {
+      const l = String(e.level || 'info').toLowerCase();
+      if ((rank[l] ?? 2) < minR) continue;
+      const line = `${e.ts_utc || e.time || ''} ${l} ${e.request_id || ''} ${e.trace_id || ''} ${e.msg || ''}`;
+      if (q && !line.toLowerCase().includes(q)) continue;
+      const row = document.createElement('div');
+      row.className = 'log-line';
+      const s1 = document.createElement('span'); s1.className = 'faint'; s1.textContent = e.time || e.ts_utc || '';
+      const s2 = document.createElement('span'); s2.className = 'lvl-' + l; s2.textContent = l.toUpperCase();
+      const s3 = document.createElement('span'); s3.textContent = (e.trace_id ? `[${e.trace_id.slice(0, 8)}] ` : '') + (e.msg || '');
+      row.append(s1, s2, s3); box.appendChild(row);
+    }
+    box.scrollTop = box.scrollHeight;
+  }
+
+  async function refreshModels() {
+    const r = await api('/v1/models');
+    if (!r.ok) return;
+    const j = await r.json();
+    const tb = $('models-body'); tb.textContent = '';
+    for (const m of (j.data || [])) {
+      const tr = document.createElement('tr'); tr.className = 'mono';
+      const c1 = document.createElement('td'); c1.textContent = m.id;
+      const c2 = document.createElement('td'); c2.textContent = m.state || 'ready';
+      const c3 = document.createElement('td'); c3.textContent = `${m.running || 0}/${m.waiting || 0}`;
+      const c4 = document.createElement('td');
+      for (const op of ['load', 'unload', 'sleep', 'wake']) {
+        const b = document.createElement('button'); b.type = 'button'; b.textContent = op; b.style.marginRight = '4px';
+        b.onclick = async () => {
+          const res = await api(`/admin/models/${op}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: m.id }) });
+          toast(res.ok ? `${m.id}: ${op} ok` : `${op} failed (${res.status})`, !res.ok);
+          refreshModels();
+        };
+        c4.appendChild(b);
+      }
+      tr.append(c1, c2, c3, c4); tb.appendChild(tr);
+    }
+  }
+
+  function renderLoras(adapters) {
+    const box = $('lora-list'); box.textContent = '';
+    for (const a of (adapters || [])) {
+      const chip = document.createElement('span'); chip.className = 'badge';
+      chip.textContent = `${a.id} (${a.strength ?? 1.0}) `;
+      const xb = document.createElement('button'); xb.type = 'button'; xb.textContent = '×'; xb.style.padding = '0 5px';
+      xb.onclick = async () => {
+        const res = await api('/admin/lora/unload', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ adapter_id: a.id }) });
+        toast(res.ok ? `Unloaded ${a.id}` : `Failed (${res.status})`, !res.ok);
+        refreshAdmin();
+      };
+      chip.appendChild(xb); box.appendChild(chip);
+    }
+  }
+
+  async function refreshLimits() {
+    const r = await api('/admin/limits');
+    if (!r.ok) return;
+    const l = await r.json();
+    $('lim-queue').value = l.max_queue ?? '';
+    $('lim-conn').value = l.max_connections ?? '';
+    $('lim-batch').value = l.max_batch ?? '';
+    $('lim-rpm').value = l.rpm_limit ?? 0;
+    $('lim-tpm').value = l.tpm_limit ?? 0;
+  }
+
+  async function refreshAdmin() {
+    if (isHud) return;
+    try {
+      const [sr, hr, rr, lr] = await Promise.all([api('/v1/stats'), api('/v1/stats/history'), api('/admin/requests'), api('/v1/logs')]);
+      if (sr.ok) { const s = await sr.json(); applyStats(s); renderLoras(s.active_loras); }
+      if (hr.ok) { const h = await hr.json(); renderRecent(h.recent_requests); }
+      if (rr.ok) { const j = await rr.json(); renderInFlight(j.in_flight || j.requests); }
+      if (lr.ok) { const j = await lr.json(); logRows = j.logs || []; renderLogs(); }
+      await Promise.all([refreshModels(), refreshLimits()]);
+    } catch (_) {}
+  }
+
+  function setDrain(on) {
+    draining = on;
+    $('drain-badge').classList.toggle('hidden', !on);
+    $('drain-btn').textContent = on ? T('admin.resume', 'Resume') : T('admin.drain', 'Drain');
+  }
+
+  function setConn(state, text) {
+    $('conn-dot').className = 'dot ' + state;
+    $('conn-txt').textContent = text;
+  }
+
+  async function startAdminStream() {
+    if (sseAbort) sseAbort.abort();
+    sseAbort = new AbortController();
+    setConn('warn', 'connecting');
+    try {
+      const res = await fetch('/admin/events?n=60', { headers: apiHeaders(), signal: sseAbort.signal, cache: 'no-store' });
+      if (res.status === 401) { setConn('err', 'auth'); showAuth('Admin key required'); return; }
+      if (!res.ok || !res.body) throw new Error('HTTP ' + res.status);
+      setConn('ok', 'live');
+      const reader = res.body.getReader(), dec = new TextDecoder();
+      let buf = '';
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        for (let sep; (sep = buf.indexOf('\n\n')) !== -1;) {
+          const frame = buf.slice(0, sep); buf = buf.slice(sep + 2);
+          let ev = 'message', data = '';
+          for (const line of frame.split('\n')) {
+            if (line.startsWith('event:')) ev = line.slice(6).trim();
+            else if (line.startsWith('data:')) data += line.slice(5).trim();
+          }
+          if (!data) continue;
+          let obj; try { obj = JSON.parse(data); } catch (_) { continue; }
+          if (ev === 'stats') applyStats(obj);
+          else if (ev === 'request') refreshAdmin();
+          else if (ev === 'log') { logRows.push(obj); if (logRows.length > 512) logRows.shift(); renderLogs(); }
+          else if (ev === 'state') { if (obj.draining != null) setDrain(Boolean(obj.draining)); refreshModels(); }
+        }
+      }
+    } catch (e) {
+      if (e?.name === 'AbortError') return;
+      setConn('err', 'reconnecting');
+      setTimeout(startAdminStream, 2000);
+    }
+  }
+
+  function showAuth(msg) {
+    $('auth-err').textContent = msg || '';
+    $('auth-input').value = adminKey;
+    $('auth-modal').classList.remove('hidden');
+    $('auth-input').focus();
+  }
+
+  $('auth-btn').onclick = () => showAuth('');
+  $('auth-submit').onclick = async () => {
+    adminKey = $('auth-input').value.trim();
+    sessionStorage.setItem(KEY_SLOT, adminKey);
+    const r = await fetch('/admin/limits', { headers: apiHeaders(), cache: 'no-store' });
+    if (r.status === 401) { $('auth-err').textContent = 'Invalid admin key'; return; }
+    $('auth-modal').classList.add('hidden');
+    refreshAdmin(); startAdminStream();
+  };
+
+  $('drain-btn').onclick = async () => {
+    const path = draining ? '/admin/resume' : '/admin/drain';
+    const r = await api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ wait: false }) });
+    if (r.ok) { setDrain(!draining); toast(draining ? 'Draining' : 'Resumed'); }
+    else toast(`Failed (${r.status})`, true);
+  };
+
+  for (const btn of document.querySelectorAll('[data-flush]')) {
+    btn.onclick = async () => {
+      const tier = btn.dataset.flush;
+      const r = await api('/admin/cache/flush', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tier }) });
+      toast(r.ok ? `Flushed ${tier}` : `Flush failed (${r.status})`, !r.ok);
+    };
+  }
+
+  $('limits-save').onclick = async () => {
+    const body = {
+      max_queue: Number($('lim-queue').value),
+      max_connections: Number($('lim-conn').value),
+      max_batch: Number($('lim-batch').value),
+      rpm_limit: Number($('lim-rpm').value),
+      tpm_limit: Number($('lim-tpm').value),
+    };
+    const r = await api('/admin/limits', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    toast(r.ok ? 'Limits updated' : `Update failed (${r.status})`, !r.ok);
+    if (r.ok) refreshLimits();
+  };
+
+  $('lora-load-btn').onclick = async () => {
+    const adapter_id = $('lora-id').value.trim(), path = $('lora-path').value.trim(), strength = Number($('lora-str').value || 1.0);
+    if (!adapter_id || !path) { toast('adapter_id and path required', true); return; }
+    const r = await api('/admin/lora/load', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ adapter_id, path, strength }) });
+    toast(r.ok ? `Loaded LoRA ${adapter_id}` : `LoRA load failed (${r.status})`, !r.ok);
+    if (r.ok) refreshAdmin();
+  };
+
+  $('refresh-models').onclick = refreshModels;
+  $('log-lvl').onchange = renderLogs;
+  $('log-filter').oninput = renderLogs;
+
+  async function pollHud() {
+    try {
+      const [sr, hr] = await Promise.all([fetch('/v1/stats', { cache: 'no-store' }), fetch('/v1/stats/history?n=120', { cache: 'no-store' })]);
+      if (sr.ok) { applyStats(await sr.json()); setConn('ok', 'polling'); }
+      if (hr.ok) {
+        const h = await hr.json();
+        if (Array.isArray(h.samples)) {
+          tpsHist = h.samples.map((x) => Number(x.decode_tok_s || 0));
+          kvHist = h.samples.map((x) => Number(x.kv_util_pct || 0));
+          drawSpark('spark-tps', tpsHist, 10);
+          drawSpark('spark-kv', kvHist, 100);
+        }
+      }
+    } catch (_) { setConn('err', 'offline'); }
+  }
+
+  if (isHud) {
+    pollHud();
+    setInterval(() => { if (!document.hidden) pollHud(); }, 1000);
+  } else {
+    refreshAdmin();
+    startAdminStream();
+    setInterval(() => { if (!document.hidden) refreshAdmin(); }, 5000);
+  }
+})();
+</script>
+</body>
+</html>

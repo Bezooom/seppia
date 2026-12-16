@@ -2,11 +2,13 @@
 
 #include "core/log.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <format>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace seppia::perf {
 namespace {
@@ -45,12 +47,19 @@ std::string format_scoped_graph(bool seen, int replays, bool is_off,
 }
 
 void emit_formatted(const Summary& s, const std::string& summary_line, const std::string& warns) {
+    Sink cb;
     bool echo = true;
     {
         auto& sink_st = active_sink();
         std::lock_guard<std::mutex> lk(sink_st.mu);
-        if (sink_st.sink) sink_st.sink(s);
+        cb = sink_st.sink;
         echo = sink_st.echo.load(std::memory_order_acquire);
+    }
+    if (cb) cb(s);
+    if (log::format() == log::Format::json) {
+        if (echo) log::emit("perf", summary_line);
+        if (!warns.empty()) log::warn("[seppia:perf:warn] " + warns);
+        return;
     }
     if (echo) {
         write_stderr(summary_line);
@@ -62,6 +71,21 @@ void emit_formatted(const Summary& s, const std::string& summary_line, const std
     } else if (!warns.empty()) {
         log::warn("[seppia:perf:warn] " + warns);
     }
+}
+
+void add_capped_count(std::unordered_map<std::string, uint64_t>& counts, std::string_view tag,
+                      uint64_t delta) {
+    if (delta == 0) return;
+    const std::string key = tag.empty() ? std::string("unknown") : std::string(tag);
+    if (const auto it = counts.find(key); it != counts.end()) {
+        it->second += delta;
+        return;
+    }
+    if (counts.size() >= k_max_perf_note_tags) {
+        counts["other"] += delta;
+        return;
+    }
+    counts.emplace(key, delta);
 }
 
 }  // namespace
@@ -222,6 +246,23 @@ std::string GraphStats::format() const {
     return "ON";
 }
 
+void EnginePerf::record_fallback(std::string_view tag, uint64_t delta) {
+    std::lock_guard<std::mutex> lk(fallback_mu);
+    add_capped_count(fallback_counts, tag, delta);
+}
+
+std::vector<std::pair<std::string, uint64_t>> EnginePerf::snapshot_fallbacks() const {
+    std::vector<std::pair<std::string, uint64_t>> out;
+    {
+        std::lock_guard<std::mutex> lk(fallback_mu);
+        out.reserve(fallback_counts.size());
+        for (const auto& [tag, count] : fallback_counts) out.emplace_back(tag, count);
+    }
+    std::sort(out.begin(), out.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    return out;
+}
+
 State& state() {
     static State s;
     return s;
@@ -236,14 +277,13 @@ void State::reset() {
     moe_mma.reset();
     std::lock_guard<std::mutex> lk(notes_mu);
     notes.clear();
-    engine_notes.clear();
 }
 
 void State::reset_request() {
     decode_graph.reset_request();
     spec_graph.reset_request();
     std::lock_guard<std::mutex> lk(notes_mu);
-    notes.clear();
+    std::erase_if(notes, [](const auto& kv) { return !kv.second.persist; });
 }
 
 void State::note(const char* tag, const char* reason) {
@@ -252,22 +292,52 @@ void State::note(const char* tag, const char* reason) {
         return;
     }
     std::lock_guard<std::mutex> lk(notes_mu);
-    auto& entry = notes[tag ? tag : "unknown"];
-    ++entry.first;
-    if (entry.second.empty() && reason && *reason) entry.second = reason;
+    const std::string key = (tag && *tag) ? std::string(tag) : std::string("unknown");
+    auto it = notes.find(key);
+    if (it == notes.end() && notes.size() >= k_max_perf_note_tags) {
+        auto& other = notes["other"];
+        ++other.count;
+        if (other.reason.empty()) other.reason = "fallback tag cap reached";
+        return;
+    }
+    auto& entry = notes[key];
+    ++entry.count;
+    if (entry.reason.empty() && reason && *reason) entry.reason = reason;
 }
 
 void State::note_engine(const char* tag, const char* reason) {
     std::lock_guard<std::mutex> lk(notes_mu);
-    auto& entry = engine_notes[tag ? tag : "unknown"];
-    ++entry.first;
-    if (entry.second.empty() && reason && *reason) entry.second = reason;
+    const std::string key = (tag && *tag) ? std::string(tag) : std::string("unknown");
+    auto it = notes.find(key);
+    if (it == notes.end() && notes.size() >= k_max_perf_note_tags) {
+        auto& other = notes["other"];
+        ++other.count;
+        if (other.reason.empty()) other.reason = "fallback tag cap reached";
+        other.persist = true;
+        return;
+    }
+    auto& entry = notes[key];
+    ++entry.count;
+    if (entry.reason.empty() && reason && *reason) entry.reason = reason;
+    entry.persist = true;
+}
+
+std::vector<std::pair<std::string, uint64_t>> State::snapshot_notes() const {
+    std::vector<std::pair<std::string, uint64_t>> out;
+    {
+        std::lock_guard<std::mutex> lk(notes_mu);
+        out.reserve(notes.size());
+        for (const auto& [tag, info] : notes) out.emplace_back(tag, static_cast<uint64_t>(info.count));
+    }
+    std::sort(out.begin(), out.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    return out;
 }
 
 std::size_t State::engine_note_count(std::string_view tag) const {
     std::lock_guard<std::mutex> lk(notes_mu);
-    const auto it = engine_notes.find(std::string(tag));
-    return it == engine_notes.end() ? 0 : it->second.first;
+    const auto it = notes.find(std::string(tag));
+    return (it != notes.end() && it->second.persist) ? it->second.count : 0;
 }
 
 void set_sink(Sink sink) {
@@ -323,15 +393,18 @@ std::string State::format_warnings() const {
     }
     {
         std::lock_guard<std::mutex> lk(notes_mu);
-        for (const auto& [tag, info] : engine_notes) {
-            add_warn(std::format("{}(x{}: {})", tag, info.first,
-                                 info.second.empty() ? std::string_view("fallback")
-                                                     : std::string_view(info.second)));
+        std::vector<const std::pair<const std::string, NoteEntry>*> entries;
+        entries.reserve(notes.size());
+        for (const auto& kv : notes) {
+            entries.push_back(&kv);
         }
-        for (const auto& [tag, info] : notes) {
-            add_warn(std::format("{}(x{}: {})", tag, info.first,
-                                 info.second.empty() ? std::string_view("fallback")
-                                                     : std::string_view(info.second)));
+        std::sort(entries.begin(), entries.end(),
+                  [](const auto* a, const auto* b) { return a->first < b->first; });
+        for (const auto* kv : entries) {
+            const NoteEntry& info = kv->second;
+            add_warn(std::format("{}(x{}: {})", kv->first, info.count,
+                                 info.reason.empty() ? std::string_view("fallback")
+                                                     : std::string_view(info.reason)));
         }
     }
     return warns;
@@ -407,10 +480,18 @@ std::string format_warnings(const RequestScope& scope) {
     {
         const State& g = state();
         std::lock_guard<std::mutex> lk(g.notes_mu);
-        for (const auto& [tag, info] : g.engine_notes) {
-            add_warn(std::format("{}(x{}: {})", tag, info.first,
-                                 info.second.empty() ? std::string_view("fallback")
-                                                     : std::string_view(info.second)));
+        std::vector<const std::pair<const std::string, NoteEntry>*> entries;
+        entries.reserve(g.notes.size());
+        for (const auto& kv : g.notes) {
+            if (kv.second.persist) entries.push_back(&kv);
+        }
+        std::sort(entries.begin(), entries.end(),
+                  [](const auto* a, const auto* b) { return a->first < b->first; });
+        for (const auto* kv : entries) {
+            const NoteEntry& info = kv->second;
+            add_warn(std::format("{}(x{}: {})", kv->first, info.count,
+                                 info.reason.empty() ? std::string_view("fallback")
+                                                     : std::string_view(info.reason)));
         }
     }
     for (int i = 0; i < scope.note_count; ++i) {
@@ -426,6 +507,32 @@ std::string format_warnings(const RequestScope& scope) {
 }
 
 void emit(const RequestScope& scope, const Summary& s) {
+    if (scope.engine_perf != nullptr) {
+        for (int i = 0; i < scope.note_count; ++i) {
+            const NoteEntry& e = scope.notes[static_cast<std::size_t>(i)];
+            scope.engine_perf->record_fallback(e.tag, static_cast<uint64_t>(e.count));
+        }
+        if (scope.dropped_notes > 0) {
+            scope.engine_perf->record_fallback("other", static_cast<uint64_t>(scope.dropped_notes));
+        }
+    } else {
+        State& g = state();
+        std::lock_guard<std::mutex> lk(g.notes_mu);
+        for (int i = 0; i < scope.note_count; ++i) {
+            const NoteEntry& e = scope.notes[static_cast<std::size_t>(i)];
+            const std::string& key =
+                (!g.notes.contains(e.tag) && g.notes.size() >= k_max_perf_note_tags)
+                    ? std::string("other")
+                    : e.tag;
+            auto& dst = g.notes[key];
+            dst.count += e.count;
+            if (dst.reason.empty() && !e.reason.empty()) dst.reason = e.reason;
+        }
+        if (scope.dropped_notes > 0) {
+            auto& dst = g.notes["other"];
+            dst.count += static_cast<std::size_t>(scope.dropped_notes);
+        }
+    }
     emit_formatted(s, format_summary(scope, s), format_warnings(scope));
 }
 

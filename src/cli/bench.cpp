@@ -292,6 +292,7 @@ int bench(int argc, char** argv) {
             std::cerr << ap.usage() << "seppia bench: error: MODEL path is required\n";
             return 2;
         }
+        if (f.engine.gpu_plan) return run_gpu_plan_dry_run(options, !f.json_out.empty());
 
         const bool run_conc = !f.concurrency.empty() || f.par_test;
         std::filesystem::path resolved_dir;

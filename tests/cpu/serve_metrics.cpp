@@ -120,6 +120,7 @@ void test_probes_auth_admin_split_and_drain() {
     serve::ServerOptions opts;
     opts.model_id = "metrics-model";
     opts.api_key = "top-secret-key";
+    opts.admin_api_key = "admin-secret-key";
     opts.initially_ready = false;
     opts.separate_admin_listener = true;
     opts.admin_host = "127.0.0.1";
@@ -139,6 +140,7 @@ void test_probes_auth_admin_split_and_drain() {
     adm.set_read_timeout(5, 0);
     const httplib::Headers auth_bearer{{"Authorization", "Bearer top-secret-key"}};
     const httplib::Headers auth_xkey{{"x-api-key", "top-secret-key"}};
+    const httplib::Headers admin_auth{{"X-Admin-Key", "admin-secret-key"}};
 
     {
         const auto live = test::get_json(pub, "/livez", 200);
@@ -167,10 +169,11 @@ void test_probes_auth_admin_split_and_drain() {
     (void)test::post_raw(pub, "/sleep", "{}", 404, auth_bearer);
     (void)test::post_raw(pub, "/wake", "{}", 404, auth_bearer);
     (void)test::post_raw(pub, "/v1/models/load", "{}", 404, auth_bearer);
-    (void)test::post_raw(pub, "/v1/cache/clear", "{}", 404, auth_bearer);
+    (void)test::post_raw(pub, "/admin/cache/flush", "{}", 404, admin_auth);
 
     (void)test::get_raw(adm, "/metrics", 401);
-    (void)test::post_raw(adm, "/v1/cache/clear", "{}", 401);
+    (void)test::get_raw(adm, "/metrics", 401, auth_bearer);
+    (void)test::post_raw(adm, "/admin/cache/flush", "{}", 401);
     (void)test::post_raw(pub, "/v1/completions", R"({"model":"metrics-model","prompt":"hi"})", 401);
 
     const auto comp = test::post_json(
@@ -178,14 +181,15 @@ void test_probes_auth_admin_split_and_drain() {
         {{"model", "metrics-model"}, {"prompt", "PII_CANARY_TOKEN_999"}}, 200, auth_xkey);
     SEPPIA_TEST_EQ(comp.at("object").get<std::string>(), "text_completion");
 
-    const auto clr = test::post_json(adm, "/v1/cache/clear", Json::object(), 200, auth_bearer);
+    const auto clr = test::post_json(adm, "/admin/cache/flush", {{"tier", "l1_vram"}}, 200, admin_auth);
     SEPPIA_TEST_EQ(clr.at("status").get<std::string>(), "ok");
     SEPPIA_TEST_EQ(eng.clear_cache_count(), 1);
 
-    const auto prom = test::get_raw(adm, "/metrics", 200, auth_bearer);
+    const auto prom = test::get_raw(adm, "/metrics", 200, admin_auth);
     validate_prometheus_004(prom.body);
     SEPPIA_TEST_CHECK(prom.body.find("PII_CANARY_TOKEN_999") == std::string::npos);
     SEPPIA_TEST_CHECK(prom.body.find("seppia_tokens_prompt_total") != std::string::npos);
+    SEPPIA_TEST_CHECK(prom.body.find("tier=\"l1_vram\"") != std::string::npos);
 
     {
         std::lock_guard lk(gate_mu);

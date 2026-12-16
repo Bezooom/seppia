@@ -334,7 +334,8 @@ class DiskStore final : public Store {
         }
     }
 
-    void clear() override {
+    void clear(TierMask mask = TierMask::all) override {
+        if (!has_tier(mask, TierMask::l3_disk)) return;
         std::lock_guard lock(mu_);
         for (std::size_t i = slots_.size(); i > 0; --i) {
             discard_at_locked(i - 1);

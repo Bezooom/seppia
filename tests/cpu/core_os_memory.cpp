@@ -111,12 +111,21 @@ void test_copy_stream() {
 void test_pin_limit_policy() {
     {
         test::ScopedEnv env("SEPPIA_HOST_PIN_LIMIT_MB", nullptr);
+        test::ScopedEnv ram("SEPPIA_HOST_RAM_MB", nullptr);
         const std::size_t lim = os::host_pin_limit_bytes();
         SEPPIA_TEST_CHECK(lim > 0);
+        SEPPIA_TEST_EQ(lim, default_host_pin_limit_bytes(os::ram_total_bytes(), os::k_is_windows));
+        SEPPIA_TEST_CHECK(!os::has_host_pin_limit_override());
         SEPPIA_TEST_CHECK(os::within_pin_limit(lim));
         if (lim < std::numeric_limits<std::size_t>::max()) {
             SEPPIA_TEST_CHECK(!os::within_pin_limit(lim + 1));
         }
+    }
+    for (const char* ram_mb : {"2048", "16384"}) {
+        test::ScopedEnv env("SEPPIA_HOST_PIN_LIMIT_MB", nullptr);
+        test::ScopedEnv ram("SEPPIA_HOST_RAM_MB", ram_mb);
+        SEPPIA_TEST_EQ(os::host_pin_limit_bytes(),
+                       default_host_pin_limit_bytes(os::ram_total_bytes(), os::k_is_windows));
     }
     {
         test::ScopedEnv env("SEPPIA_HOST_PIN_LIMIT_MB", "0");

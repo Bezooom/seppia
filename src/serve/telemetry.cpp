@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <cstdint>
 #include <mutex>
@@ -17,6 +18,11 @@
 
 namespace seppia::serve::telemetry {
 namespace {
+
+constexpr int k_nvml_err_not_supported = 3;
+constexpr unsigned int k_nvml_ecc_corrected = 0;
+constexpr unsigned int k_nvml_ecc_uncorrected = 1;
+constexpr unsigned int k_nvml_volatile_ecc = 0;
 
 std::optional<double> sample_cpu_pct() noexcept {
     static std::mutex mu;
@@ -58,6 +64,10 @@ struct NvmlApi {
     int (*get_power_limit)(void*, unsigned int*) = nullptr;
     int (*get_temp)(void*, unsigned int, unsigned int*) = nullptr;
     int (*get_memory)(void*, NvmlMemory*) = nullptr;
+    int (*get_ecc)(void*, unsigned int, unsigned int, unsigned long long*) = nullptr;
+    int (*get_throttle)(void*, unsigned long long*) = nullptr;
+    mutable std::array<std::atomic<bool>, k_max_gpus> ecc_unsupported{};
+    mutable std::array<std::atomic<bool>, k_max_gpus> throttle_unsupported{};
     bool ready = false;
 };
 
@@ -72,12 +82,13 @@ void warn_nvml_unavailable() noexcept {
 }
 
 const NvmlApi& nvml_api() noexcept {
-    static const NvmlApi api = [] {
-        NvmlApi out{};
+    static const std::unique_ptr<NvmlApi> api = [] {
+        auto ptr = std::make_unique<NvmlApi>();
+        NvmlApi& out = *ptr;
         void* lib = os::open_library({"libnvidia-ml.so.1", "libnvidia-ml.so", "nvml.dll"});
         if (!lib) {
             warn_nvml_unavailable();
-            return out;
+            return ptr;
         }
         auto load = [&](auto& fn, const char* sym) {
             fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(os::library_symbol(lib, sym));
@@ -86,11 +97,11 @@ const NvmlApi& nvml_api() noexcept {
         int (*init)() = nullptr;
         if (!load(init, "nvmlInit_v2") && !load(init, "nvmlInit")) {
             warn_nvml_unavailable();
-            return out;
+            return ptr;
         }
         if (init() != 0) {
             warn_nvml_unavailable();
-            return out;
+            return ptr;
         }
 
         int (*by_index)(unsigned int, void**) = nullptr;
@@ -99,7 +110,7 @@ const NvmlApi& nvml_api() noexcept {
         if (!load(by_index, "nvmlDeviceGetHandleByIndex_v2") &&
             !load(by_index, "nvmlDeviceGetHandleByIndex")) {
             warn_nvml_unavailable();
-            return out;
+            return ptr;
         }
         (void)load(by_uuid, "nvmlDeviceGetHandleByUUID");
         if (!load(get_count, "nvmlDeviceGetCount_v2")) {
@@ -142,7 +153,7 @@ const NvmlApi& nvml_api() noexcept {
             }
         }
 
-        if (out.device_count == 0) return out;
+        if (out.device_count == 0) return ptr;
 
         (void)load(out.get_util, "nvmlDeviceGetUtilizationRates");
         (void)load(out.get_power, "nvmlDeviceGetPowerUsage");
@@ -151,10 +162,12 @@ const NvmlApi& nvml_api() noexcept {
         }
         (void)load(out.get_temp, "nvmlDeviceGetTemperature");
         (void)load(out.get_memory, "nvmlDeviceGetMemoryInfo");
+        (void)load(out.get_ecc, "nvmlDeviceGetTotalEccErrors");
+        (void)load(out.get_throttle, "nvmlDeviceGetCurrentClocksThrottleReasons");
         out.ready = true;
-        return out;
+        return ptr;
     }();
-    return api;
+    return *api;
 }
 
 SystemMetrics sample_system() {
@@ -172,6 +185,14 @@ SystemMetrics sample_system() {
 }
 
 }  // namespace
+
+void decode_throttle_mask(uint64_t mask, GpuMetrics& out) noexcept {
+    out.throttle_reasons_mask = mask;
+    out.throttle_power = (mask & 0x04ULL) != 0;
+    out.throttle_hw_slowdown = (mask & 0x08ULL) != 0;
+    out.throttle_sw_thermal = (mask & 0x20ULL) != 0;
+    out.throttle_thermal = (mask & 0x40ULL) != 0;
+}
 
 std::vector<VisibleDevice> parse_visible_devices(std::string_view env_value) {
     std::vector<VisibleDevice> out;
@@ -204,12 +225,16 @@ GpuMetrics sample_gpu(int device_index) noexcept {
     if (device_index < 0 || device_index >= k_max_gpus) return out;
     const NvmlApi& nvml = nvml_api();
     if (!nvml.ready || device_index >= nvml.device_count) return out;
-    void* dev = nvml.devices[static_cast<std::size_t>(device_index)];
+    const auto idx = static_cast<std::size_t>(device_index);
+    void* dev = nvml.devices[idx];
     if (!dev) return out;
 
     if (nvml.get_util) {
         NvmlUtilization u{};
-        if (nvml.get_util(dev, &u) == 0) out.util_pct = static_cast<int>(std::min(u.gpu, 100U));
+        if (nvml.get_util(dev, &u) == 0) {
+            out.util_pct = static_cast<int>(std::min(u.gpu, 100U));
+            out.mem_util_pct = static_cast<int>(std::min(u.memory, 100U));
+        }
     }
     if (nvml.get_power) {
         unsigned int mw = 0;
@@ -228,6 +253,27 @@ GpuMetrics sample_gpu(int device_index) noexcept {
         if (nvml.get_memory(dev, &mem) == 0) {
             out.vram_used_bytes = static_cast<uint64_t>(mem.used);
             out.vram_total_bytes = static_cast<uint64_t>(mem.total);
+        }
+    }
+    if (nvml.get_ecc && !nvml.ecc_unsupported[idx].load(std::memory_order_acquire)) {
+        unsigned long long corr = 0;
+        unsigned long long uncorr = 0;
+        const int rc_c = nvml.get_ecc(dev, k_nvml_ecc_corrected, k_nvml_volatile_ecc, &corr);
+        const int rc_u = nvml.get_ecc(dev, k_nvml_ecc_uncorrected, k_nvml_volatile_ecc, &uncorr);
+        if (rc_c == k_nvml_err_not_supported && rc_u == k_nvml_err_not_supported) {
+            nvml.ecc_unsupported[idx].store(true, std::memory_order_release);
+        } else {
+            if (rc_c == 0) out.ecc_corrected = static_cast<uint64_t>(corr);
+            if (rc_u == 0) out.ecc_uncorrected = static_cast<uint64_t>(uncorr);
+        }
+    }
+    if (nvml.get_throttle && !nvml.throttle_unsupported[idx].load(std::memory_order_acquire)) {
+        unsigned long long mask = 0;
+        const int rc = nvml.get_throttle(dev, &mask);
+        if (rc == 0) {
+            decode_throttle_mask(static_cast<uint64_t>(mask), out);
+        } else if (rc == k_nvml_err_not_supported) {
+            nvml.throttle_unsupported[idx].store(true, std::memory_order_release);
         }
     }
     return out;

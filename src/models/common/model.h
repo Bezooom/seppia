@@ -6,6 +6,7 @@
 #include "seppia/engine.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
+#include "seppia/memory_plan.h"
 #include "seppia/model_config.h"
 #include "seppia/types.h"
 #include "seppia/weights_policy.h"
@@ -20,6 +21,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -62,19 +64,20 @@ struct RuntimeConfig {
     PleIoPreference ple_io = PleIoPreference::auto_pick;
     std::optional<std::size_t> ple_cache_bytes;
     std::vector<std::pair<std::filesystem::path, float>> loras;
-    bool vision_disabled = false;
+    gpu::VisionMode vision_mode = gpu::VisionMode::resident;
     ModelConfig model = ModelConfig::inkling2_mini();
     gpu::Facts facts{};
     gpu::Profile profile{};
     weights::Policy policy{};
+    gpu::MemoryPlan memory_plan{};
     int max_ctx_tokens = 65536;
     int cap_ctx_tokens = 65536;
     bool use_cuda_graphs = true;
     bool use_pruned_unembed = true;
     bool kv_grow = true;
     bool enable_spec = false;
-    std::size_t vram_budget_bytes = 0;
-    std::optional<std::size_t> moe_host_bytes;
+    std::vector<std::filesystem::path> extra_weights;
+    bool verify_pack = false;
 };
 
 struct PrefillRequest {
@@ -100,6 +103,14 @@ struct PrefillResult {
     bool cancelled = false;
 };
 
+struct KvMemoryStats {
+    std::size_t committed_bytes = 0;
+    std::size_t reserved_bytes = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<KvMemoryStats> &&
+              !std::is_polymorphic_v<KvMemoryStats>);
+
 struct SpecStats {
     int generated_tokens = 0;
     int rounds = 0;
@@ -107,6 +118,15 @@ struct SpecStats {
     FinishReason finish = FinishReason::stop;
     bool drafter_synced = true;
 };
+
+constexpr FinishReason finish_reason_of(bool cancel, bool stop, bool len,
+                                        bool ctx = false) noexcept {
+    return stop   ? FinishReason::stop
+         : len    ? FinishReason::length
+         : ctx    ? FinishReason::ctx_limit
+         : cancel ? FinishReason::cancelled
+                  : FinishReason::ctx_limit;
+}
 
 class ModelRuntime {
   public:
@@ -204,6 +224,7 @@ class ModelRuntime {
     virtual bool sleep_to_ram(std::size_t /*ram_floor_bytes*/) { return false; }
     virtual bool wake_from_ram() { return false; }
     virtual void clear_caches() {}
+    virtual KvMemoryStats kv_memory_stats() const noexcept { return {}; }
 };
 
 inline uint64_t resolve_seed(std::optional<uint64_t> seed) {

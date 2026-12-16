@@ -4,7 +4,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <set>
+#include <stdexcept>
+#include <string_view>
 #include <vector>
 
 using namespace seppia;
@@ -314,11 +317,174 @@ void test_wide_fast_hit_and_miss() {
     SEPPIA_TEST_EQ(st.misses, 1ULL);
 }
 
+void test_fetch_scratch_zero_lru_and_overflow(bool fast) {
+    GpuContext ctx;
+    constexpr int k_e = 24;
+    constexpr int k_fetch = 8;
+    const std::size_t odd_stride = fast ? 1029u : 4099u;
+
+    std::array<cuda::MappedHost, cache::k_max_planes> host_planes;
+    std::array<cuda::DeviceBuffer, cache::k_max_planes> dev_planes;
+    for (int p = 0; p < cache::k_max_planes; ++p) {
+        auto m = cuda::try_map(k_e * odd_stride);
+        SEPPIA_TEST_CHECK(m.has_value());
+        host_planes[static_cast<std::size_t>(p)] = std::move(*m);
+        auto* hp = static_cast<uint8_t*>(host_planes[static_cast<std::size_t>(p)].data());
+        for (int e = 0; e < k_e; ++e) {
+            for (std::size_t b = 0; b < odd_stride; ++b) {
+                hp[static_cast<std::size_t>(e) * odd_stride + b] =
+                    static_cast<uint8_t>((pattern(e, b) + p * 19) & 0xFF);
+            }
+        }
+        dev_planes[static_cast<std::size_t>(p)] = cuda::DeviceBuffer(k_fetch * odd_stride);
+    }
+
+    cuda::DeviceBuffer tbl_mem(cache::bytes(k_e, 0, k_fetch));
+    cache::Table t = cache::bind(tbl_mem.data(), k_e, 0, k_fetch);
+    for (int p = 0; p < cache::k_max_planes; ++p) {
+        t.planes[p] = cache::Plane{
+            static_cast<const std::byte*>(host_planes[static_cast<std::size_t>(p)].device_ptr()),
+            static_cast<std::byte*>(dev_planes[static_cast<std::size_t>(p)].data()),
+            odd_stride,
+        };
+    }
+    t.plane_count = cache::k_max_planes;
+    cache::seed(t, ctx.stream.get());
+    ctx.sync();
+
+    {
+        const std::vector<int32_t> dup_in{5, 5, 5, 12, 12};
+        DeviceArray<int32_t> d_in(dup_in);
+        DeviceArray<int32_t> d_out(dup_in.size());
+        cache::remap(t, d_in.get(), static_cast<int>(dup_in.size()), d_out.get(), ctx.stream.get());
+        cache::fill(t, ctx.facts.sms, ctx.stream.get());
+        ctx.sync();
+
+        uint32_t ctl[3]{};
+        CUDA_CHECK(cudaMemcpy(ctl, t.ctl, sizeof(ctl), cudaMemcpyDeviceToHost));
+        SEPPIA_TEST_EQ(ctl[2], 2u);
+        const auto out = d_out.download();
+        SEPPIA_TEST_EQ(out[0], out[1]);
+        SEPPIA_TEST_EQ(out[1], out[2]);
+        SEPPIA_TEST_EQ(out[3], out[4]);
+        SEPPIA_TEST_CHECK(out[0] != out[3]);
+
+        for (int p = 0; p < cache::k_max_planes; ++p) {
+            std::vector<uint8_t> got(odd_stride, 0);
+            CUDA_CHECK(cudaMemcpy(
+                got.data(),
+                static_cast<const uint8_t*>(dev_planes[static_cast<std::size_t>(p)].data()) +
+                    static_cast<std::size_t>(out[0]) * odd_stride,
+                odd_stride, cudaMemcpyDeviceToHost));
+            const auto* ref =
+                static_cast<const uint8_t*>(host_planes[static_cast<std::size_t>(p)].data()) +
+                5 * odd_stride;
+            SEPPIA_TEST_CHECK(std::memcmp(got.data(), ref, odd_stride) == 0);
+        }
+
+        DeviceArray<int32_t> d_too_many(k_fetch + 1);
+        DeviceArray<int32_t> d_too_out(k_fetch + 1);
+        SEPPIA_TEST_THROWS(
+            cache::remap(t, d_too_many.get(), k_fetch + 1, d_too_out.get(), ctx.stream.get()),
+            std::runtime_error);
+    }
+
+    {
+        constexpr int k_lru = 2;
+        constexpr int k_total_phys = k_fetch + k_lru;
+        cuda::DeviceBuffer pool(k_total_phys * odd_stride);
+        cuda::DeviceBuffer tmem(cache::bytes(k_e, k_lru, k_fetch));
+        cache::Table mt = cache::bind(tmem.data(), k_e, k_lru, k_fetch);
+        mt.planes[0] = cache::Plane{static_cast<const std::byte*>(host_planes[0].device_ptr()),
+                                    static_cast<std::byte*>(pool.data()), odd_stride};
+        mt.plane_count = 1;
+        cache::seed(mt, ctx.stream.get());
+        ctx.sync();
+
+        const std::vector<int32_t> over_in{10, 11, 12, 13, 14, 15};
+        DeviceArray<int32_t> d_in(over_in);
+        DeviceArray<int32_t> d_out(over_in.size());
+        cache::remap(mt, d_in.get(), static_cast<int>(over_in.size()), d_out.get(), ctx.stream.get());
+        cache::fill(mt, ctx.facts.sms, ctx.stream.get());
+        ctx.sync();
+        const auto out = d_out.download();
+        for (std::size_t i = 0; i < over_in.size(); ++i) {
+            SEPPIA_TEST_CHECK(out[i] >= 0 && out[i] < k_total_phys);
+            std::vector<uint8_t> got(odd_stride, 0);
+            CUDA_CHECK(cudaMemcpy(
+                got.data(),
+                static_cast<const uint8_t*>(pool.data()) + static_cast<std::size_t>(out[i]) * odd_stride,
+                odd_stride, cudaMemcpyDeviceToHost));
+            const auto* ref = static_cast<const uint8_t*>(host_planes[0].data()) +
+                              static_cast<std::size_t>(over_in[i]) * odd_stride;
+            SEPPIA_TEST_CHECK(std::memcmp(got.data(), ref, odd_stride) == 0);
+        }
+
+        cache::resize(mt, 0, ctx.stream.get());
+        cache::remap(mt, d_in.get(), static_cast<int>(over_in.size()), d_out.get(), ctx.stream.get());
+        cache::fill(mt, ctx.facts.sms, ctx.stream.get());
+        ctx.sync();
+        for (int32_t s : d_out.download()) {
+            SEPPIA_TEST_CHECK(s >= 0 && s < k_fetch);
+        }
+        cache::resize(mt, k_lru, ctx.stream.get());
+        ctx.sync();
+        SEPPIA_TEST_EQ(mt.live_slots, k_lru);
+    }
+
+    {
+        constexpr int k_e2 = 160;
+        constexpr int k_s2 = 128;
+        const std::size_t s2_stride = fast ? 1024u : 4096u;
+        auto hw = cuda::try_map(k_e2 * s2_stride);
+        SEPPIA_TEST_CHECK(hw.has_value());
+        auto* hp = static_cast<uint8_t*>(hw->data());
+        for (int e = 0; e < k_e2; ++e) {
+            for (std::size_t b = 0; b < s2_stride; ++b) {
+                hp[static_cast<std::size_t>(e) * s2_stride + b] = pattern(e, b);
+            }
+        }
+        for (bool use_pdl : {false, true}) {
+            if (use_pdl && !ctx.facts.has_pdl) continue;
+            cuda::DeviceBuffer pool(k_s2 * s2_stride);
+            cuda::DeviceBuffer tmem(cache::bytes(k_e2, k_s2));
+            cache::Table pt = cache::bind(tmem.data(), k_e2, k_s2);
+            pt.planes[0] = cache::Plane{static_cast<const std::byte*>(hw->device_ptr()),
+                                        static_cast<std::byte*>(pool.data()), s2_stride};
+            pt.plane_count = 1;
+            cache::seed(pt, ctx.stream.get());
+            ctx.sync();
+
+            for (int n : {8, 32, 33, 64, 65, 128}) {
+                std::vector<int32_t> miss_wave(static_cast<std::size_t>(n));
+                for (int i = 0; i < n; ++i) miss_wave[static_cast<std::size_t>(i)] = (i == 0) ? 140 : (i % 16);
+                DeviceArray<int32_t> d_in(miss_wave);
+                DeviceArray<int32_t> d_out(static_cast<std::size_t>(n));
+                cache::remap(pt, d_in.get(), n, d_out.get(), ctx.stream.get(), use_pdl);
+                cache::fill(pt, ctx.facts.sms, ctx.stream.get(), use_pdl);
+                std::vector<int32_t> hit_wave(static_cast<std::size_t>(n), 140);
+                DeviceArray<int32_t> d_hit_in(hit_wave);
+                DeviceArray<int32_t> d_hit_out(static_cast<std::size_t>(n));
+                cache::remap(pt, d_hit_in.get(), n, d_hit_out.get(), ctx.stream.get(), use_pdl);
+                cache::fill(pt, ctx.facts.sms, ctx.stream.get(), use_pdl);
+                ctx.sync();
+                uint32_t ctl[3]{};
+                CUDA_CHECK(cudaMemcpy(ctl, pt.ctl, sizeof(ctl), cudaMemcpyDeviceToHost));
+                SEPPIA_TEST_EQ(ctl[2], 0u);
+            }
+        }
+    }
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool fast = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--fast") fast = true;
+    }
     if (skip_without_gpu()) return seppia::test::k_skip_code;
-    return seppia::test::run("kernels_moe_cache", [] {
+    return seppia::test::run("kernels_moe_cache", [fast] {
         Fixture fx;
         test_seed_and_hits(fx);
         test_lru_eviction(fx);
@@ -326,5 +492,6 @@ int main() {
         test_split_tiles_preserves_cache(fx);
         test_resize_shrink_and_regrow(fx);
         test_wide_fast_hit_and_miss();
+        test_fetch_scratch_zero_lru_and_overflow(fast);
     });
 }

@@ -1,0 +1,84 @@
+{
+  "schemaVersion": 39,
+  "title": "seppia Inference Observability",
+  "uid": "seppia-inference-r9",
+  "version": 1,
+  "refresh": "5s",
+  "tags": ["seppia", "llm", "cuda"],
+  "timezone": "browser",
+  "panels": [
+    {"id": 1, "type": "row", "title": "Golden Signals", "gridPos": {"x": 0, "y": 0, "w": 24, "h": 1}},
+    {"id": 2, "type": "timeseries", "title": "TTFT p50 / p95 / p99 (s)", "gridPos": {"x": 0, "y": 1, "w": 8, "h": 7}, "targets": [
+      {"refId": "A", "legendFormat": "p50", "expr": "histogram_quantile(0.50, sum(rate(seppia_ttft_seconds_bucket[5m])) by (le))"},
+      {"refId": "B", "legendFormat": "p95", "expr": "histogram_quantile(0.95, sum(rate(seppia_ttft_seconds_bucket[5m])) by (le))"},
+      {"refId": "C", "legendFormat": "p99", "expr": "histogram_quantile(0.99, sum(rate(seppia_ttft_seconds_bucket[5m])) by (le))"}
+    ]},
+    {"id": 3, "type": "timeseries", "title": "TPOT & ITL p95 (s)", "gridPos": {"x": 8, "y": 1, "w": 8, "h": 7}, "targets": [
+      {"refId": "A", "legendFormat": "TPOT p95", "expr": "histogram_quantile(0.95, sum(rate(seppia_tpot_seconds_bucket[5m])) by (le))"},
+      {"refId": "B", "legendFormat": "ITL p95", "expr": "histogram_quantile(0.95, sum(rate(seppia_itl_seconds_bucket[5m])) by (le))"}
+    ]},
+    {"id": 4, "type": "timeseries", "title": "Token Throughput (tok/s)", "gridPos": {"x": 16, "y": 1, "w": 8, "h": 7}, "targets": [
+      {"refId": "A", "legendFormat": "generated {{model}}", "expr": "rate(seppia_tokens_generated_total[1m])"},
+      {"refId": "B", "legendFormat": "prompt {{model}}", "expr": "rate(seppia_tokens_prompt_total[1m])"}
+    ]},
+    {"id": 10, "type": "row", "title": "KV Cache (L1 VRAM / L2 RAM / L3 Disk)", "gridPos": {"x": 0, "y": 8, "w": 24, "h": 1}},
+    {"id": 11, "type": "timeseries", "title": "KV Cache Usage Ratio by Tier", "gridPos": {"x": 0, "y": 9, "w": 8, "h": 7}, "targets": [
+      {"refId": "A", "legendFormat": "{{model}} {{tier}}", "expr": "seppia_kv_cache_usage_ratio"}
+    ]},
+    {"id": 12, "type": "timeseries", "title": "KV Cache Bytes vs Capacity", "gridPos": {"x": 8, "y": 9, "w": 8, "h": 7}, "targets": [
+      {"refId": "A", "legendFormat": "used {{model}} {{tier}}", "expr": "seppia_kv_cache_bytes"},
+      {"refId": "B", "legendFormat": "cap {{model}} {{tier}}", "expr": "seppia_kv_cache_capacity_bytes"}
+    ]},
+    {"id": 13, "type": "timeseries", "title": "Prefix Cache Hit Ratio", "gridPos": {"x": 16, "y": 9, "w": 8, "h": 7}, "targets": [
+      {"refId": "A", "legendFormat": "hit ratio {{model}}", "expr": "sum by (model) (rate(seppia_prefix_cache_hits_tokens_total[5m])) / clamp_min(sum by (model) (rate(seppia_prefix_cache_queries_tokens_total[5m])), 1)"}
+    ]},
+    {"id": 20, "type": "row", "title": "GPU & Thermal", "gridPos": {"x": 0, "y": 16, "w": 24, "h": 1}},
+    {"id": 21, "type": "timeseries", "title": "GPU VRAM & Utilization", "gridPos": {"x": 0, "y": 17, "w": 8, "h": 7}, "targets": [
+      {"refId": "A", "legendFormat": "vram used {{device}}", "expr": "seppia_gpu_vram_used_bytes / clamp_min(seppia_gpu_vram_total_bytes, 1)"},
+      {"refId": "B", "legendFormat": "sm util {{device}}", "expr": "seppia_gpu_sm_utilization_ratio"},
+      {"refId": "C", "legendFormat": "mem util {{device}}", "expr": "seppia_gpu_mem_utilization_ratio"}
+    ]},
+    {"id": 22, "type": "timeseries", "title": "GPU Power & Temperature", "gridPos": {"x": 8, "y": 17, "w": 8, "h": 7}, "targets": [
+      {"refId": "A", "legendFormat": "power W {{device}}", "expr": "seppia_gpu_power_watts"},
+      {"refId": "B", "legendFormat": "limit W {{device}}", "expr": "seppia_gpu_power_limit_watts"},
+      {"refId": "C", "legendFormat": "temp C {{device}}", "expr": "seppia_gpu_temp_celsius"}
+    ]},
+    {"id": 23, "type": "timeseries", "title": "GPU Throttle & ECC Errors", "gridPos": {"x": 16, "y": 17, "w": 8, "h": 7}, "targets": [
+      {"refId": "A", "legendFormat": "throttle {{device}} {{reason}}", "expr": "seppia_gpu_throttle_active"},
+      {"refId": "B", "legendFormat": "ecc {{device}} {{type}}", "expr": "seppia_gpu_ecc_errors_total"}
+    ]},
+    {"id": 30, "type": "row", "title": "Engine & Speculation", "gridPos": {"x": 0, "y": 24, "w": 24, "h": 1}},
+    {"id": 31, "type": "timeseries", "title": "Speculative Acceptance", "gridPos": {"x": 0, "y": 25, "w": 8, "h": 7}, "targets": [
+      {"refId": "A", "legendFormat": "accept/rnd {{model}}", "expr": "seppia_spec_accept_rate"},
+      {"refId": "B", "legendFormat": "accepted tok/s {{model}}", "expr": "rate(seppia_spec_accepted_tokens_total[5m])"},
+      {"refId": "C", "legendFormat": "draft tok/s {{model}}", "expr": "rate(seppia_spec_draft_tokens_total[5m])"}
+    ]},
+    {"id": 32, "type": "timeseries", "title": "Batch Size & Model State", "gridPos": {"x": 8, "y": 25, "w": 8, "h": 7}, "targets": [
+      {"refId": "A", "legendFormat": "batch cur {{model}}", "expr": "seppia_batch_size_current"},
+      {"refId": "B", "legendFormat": "batch max {{model}}", "expr": "seppia_batch_size_max"},
+      {"refId": "C", "legendFormat": "loaded {{model}} {{state}}", "expr": "seppia_model_loaded"}
+    ]},
+    {"id": 33, "type": "timeseries", "title": "Perf Fallback Notes & Preemptions", "gridPos": {"x": 16, "y": 25, "w": 8, "h": 7}, "targets": [
+      {"refId": "A", "legendFormat": "fallback {{tag}}", "expr": "increase(seppia_perf_fallback_notes_total[5m])"},
+      {"refId": "B", "legendFormat": "preemptions {{model}}", "expr": "increase(seppia_preemptions_total[5m])"}
+    ]},
+    {"id": 40, "type": "row", "title": "Queue, Latency & Errors", "gridPos": {"x": 0, "y": 32, "w": 24, "h": 1}},
+    {"id": 41, "type": "timeseries", "title": "Running & Waiting Requests", "gridPos": {"x": 0, "y": 33, "w": 8, "h": 7}, "targets": [
+      {"refId": "A", "legendFormat": "running {{model}}", "expr": "seppia_requests_running"},
+      {"refId": "B", "legendFormat": "waiting {{model}}", "expr": "seppia_requests_waiting"},
+      {"refId": "C", "legendFormat": "running peak {{model}}", "expr": "seppia_requests_running_peak"},
+      {"refId": "D", "legendFormat": "waiting peak {{model}}", "expr": "seppia_requests_waiting_peak"}
+    ]},
+    {"id": 42, "type": "timeseries", "title": "Queue Wait & E2E Latency p95 (s)", "gridPos": {"x": 8, "y": 33, "w": 8, "h": 7}, "targets": [
+      {"refId": "A", "legendFormat": "queue p95", "expr": "histogram_quantile(0.95, sum(rate(seppia_request_queue_time_seconds_bucket[5m])) by (le))"},
+      {"refId": "B", "legendFormat": "e2e p95", "expr": "histogram_quantile(0.95, sum(rate(seppia_e2e_request_latency_seconds_bucket[5m])) by (le))"}
+    ]},
+    {"id": 43, "type": "timeseries", "title": "Requests, Rejections, Cancels & Draining", "gridPos": {"x": 16, "y": 33, "w": 8, "h": 7}, "targets": [
+      {"refId": "A", "legendFormat": "completed {{model}} {{finish_reason}}", "expr": "rate(seppia_requests_total[5m])"},
+      {"refId": "B", "legendFormat": "rejected {{code}} {{reason}}", "expr": "rate(seppia_requests_rejected_total[5m])"},
+      {"refId": "C", "legendFormat": "cancelled {{model}} {{source}}", "expr": "rate(seppia_requests_cancelled_total[5m])"},
+      {"refId": "D", "legendFormat": "draining", "expr": "seppia_server_draining"},
+      {"refId": "E", "legendFormat": "limit {{name}}", "expr": "seppia_runtime_limit"}
+    ]}
+  ]
+}

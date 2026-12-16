@@ -328,17 +328,15 @@ ChatFormat load_from_gguf(const gguf::File& file, DialectArg&& dialect_arg) {
 template <class DialectArg>
 ChatFormat load_from_path(const std::filesystem::path& model_path, DialectArg&& dialect_arg) {
     const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
-    if (std::filesystem::is_regular_file(resolved)) {
-        const gguf::File file(resolved);
-        return ChatFormat::from_gguf(file, std::forward<DialectArg>(dialect_arg));
+    if (auto pg = checkpoint::open_primary_gguf(resolved)) {
+        return ChatFormat::from_gguf(*pg, std::forward<DialectArg>(dialect_arg));
     }
-    const auto jinja_path = resolved / "chat_template.jinja";
     std::string tmpl =
-        std::filesystem::exists(jinja_path) ? os::read_text(jinja_path) : std::string{};
+        checkpoint::read_optional_meta_text(resolved, "chat_template.jinja").value_or("");
     if (tmpl.empty()) {
-        const auto tok_cfg = resolved / "tokenizer_config.json";
-        if (std::filesystem::is_regular_file(tok_cfg)) {
-            const auto j = nlohmann::json::parse(os::read_text(tok_cfg));
+        if (const auto tok_cfg =
+                checkpoint::read_optional_meta_text(resolved, "tokenizer_config.json")) {
+            const auto j = nlohmann::json::parse(*tok_cfg);
             if (j.is_object() && j.contains("chat_template") && j["chat_template"].is_string()) {
                 tmpl = j["chat_template"].get<std::string>();
             }

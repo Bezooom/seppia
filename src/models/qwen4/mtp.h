@@ -119,6 +119,10 @@ class MtpDrafter final : public draft::Drafter {
     bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
 
     int max_ctx() const noexcept { return max_ctx_tokens_; }
+    std::size_t workspace_bytes() const noexcept override {
+        return kv_arena_.capacity_bytes() + fixed_arena_.capacity_bytes() +
+               scratch_arena_.capacity_bytes();
+    }
     bool has_pending_hc(int abs_pos) const noexcept { return abs_pos >= 0 && pending_hc_pos_ == abs_pos; }
     bool in_window(int abs_pos) const noexcept { return window_.contains(abs_pos); }
     void resize_ctx(int fitted_ctx_tokens);

@@ -2,15 +2,19 @@
 
 #include "core/cuda_check.h"
 #include "core/check.h"
+#include "core/memory.h"
 #include "core/perf.h"
+#include "core/stream.h"
 
 #include <cublasLt.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace seppia::kernels::blas {
@@ -28,16 +32,27 @@ void check(cublasStatus_t status, const char* what) {
     }
 }
 
-cublasLtHandle_t handle() {
-    struct SharedHandle {
-        cublasLtHandle_t value = nullptr;
-        SharedHandle() { check(cublasLtCreate(&value), "cublasLtCreate"); }
-        ~SharedHandle() {
-            if (value != nullptr) cublasLtDestroy(value);
+cublasLtHandle_t handle(int device_id) {
+    struct PerDeviceHandles {
+        std::mutex mu;
+        std::unordered_map<int, cublasLtHandle_t> map;
+        ~PerDeviceHandles() noexcept {
+            for (const auto& [dev, h] : map) {
+                if (h != nullptr) {
+                    cuda::NothrowDeviceGuard guard(dev);
+                    (void)cublasLtDestroy(h);
+                }
+            }
         }
     };
-    static const SharedHandle shared;
-    return shared.value;
+    static PerDeviceHandles handles;
+    std::lock_guard lock(handles.mu);
+    if (auto it = handles.map.find(device_id); it != handles.map.end()) return it->second;
+    cuda::DeviceGuard guard(device_id);
+    cublasLtHandle_t created = nullptr;
+    check(cublasLtCreate(&created), "cublasLtCreate");
+    handles.map.emplace(device_id, created);
+    return created;
 }
 
 struct Gemm {
@@ -263,11 +278,12 @@ bool pick_fp8_tile_candidate(const cublasLtMatmulHeuristicResult_t* picks, int f
     return false;
 }
 
-CachedAlgo select_algo(const Gemm& g, Descs& d, std::size_t ws_bytes, bool want_pinned,
+CachedAlgo select_algo(int device, const Gemm& g, Descs& d, std::size_t ws_bytes, bool want_pinned,
                        const Int8Pin& sm86_pin) {
     CachedAlgo entry{};
+    cublasLtHandle_t lt_handle = handle(device);
     if (want_pinned && g.ab_type == CUDA_R_16BF) {
-        if (try_pinned_algo(handle(), d, CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_16BF, CUDA_R_16BF,
+        if (try_pinned_algo(lt_handle, d, CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_16BF, CUDA_R_16BF,
                             CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_32x5, ws_bytes,
                             entry.algo)) {
             entry.found = true;
@@ -280,7 +296,7 @@ CachedAlgo select_algo(const Gemm& g, Descs& d, std::size_t ws_bytes, bool want_
             sm86_pin.valid ? sm86_pin.tile : static_cast<uint32_t>(CUBLASLT_MATMUL_TILE_128x128);
         const uint32_t stages =
             sm86_pin.valid ? sm86_pin.stages : static_cast<uint32_t>(CUBLASLT_MATMUL_STAGES_64x5);
-        if (try_pinned_algo(handle(), d, CUBLAS_COMPUTE_32I, CUDA_R_32I, CUDA_R_8I, CUDA_R_32I,
+        if (try_pinned_algo(lt_handle, d, CUBLAS_COMPUTE_32I, CUDA_R_32I, CUDA_R_8I, CUDA_R_32I,
                             tile, stages, ws_bytes, entry.algo)) {
             entry.found = true;
             entry.used_pinned = true;
@@ -306,7 +322,7 @@ CachedAlgo select_algo(const Gemm& g, Descs& d, std::size_t ws_bytes, bool want_
     int found = 0;
     auto query_heuristic = [&]() {
         found = 0;
-        const cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(handle(), d.op, d.w, d.x, d.y, d.y,
+        const cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(lt_handle, d.op, d.w, d.x, d.y, d.y,
                                                                  d.pref, req_count, picks, &found);
         return st == CUBLAS_STATUS_SUCCESS && found > 0;
     };
@@ -374,7 +390,7 @@ bool run_gemm(const Gemm& g, Stream stream) {
     if (it == algo_cache.end()) {
         Descs built;
         build_descs(g, built, ldw, ldx, ldy);
-        CachedAlgo entry = select_algo(g, built, ws_bytes, want_pinned, sm86_pin);
+        CachedAlgo entry = select_algo(device, g, built, ws_bytes, want_pinned, sm86_pin);
         if (entry.found) {
             if (built.pref != nullptr) {
                 cublasLtMatmulPreferenceDestroy(built.pref);
@@ -398,7 +414,7 @@ bool run_gemm(const Gemm& g, Stream stream) {
     const void* alpha_ptr = is_i32 ? static_cast<const void*>(&alpha_i) : &alpha_f;
     const void* beta_ptr = is_i32 ? static_cast<const void*>(&beta_i) : &beta_f;
 
-    check(cublasLtMatmul(handle(), entry.descs.op, alpha_ptr, g.w, entry.descs.w, g.x,
+    check(cublasLtMatmul(handle(device), entry.descs.op, alpha_ptr, g.w, entry.descs.w, g.x,
                          entry.descs.x, beta_ptr, g.y, entry.descs.y, g.y, entry.descs.y,
                          &entry.algo, g.workspace, ws_bytes, stream),
           "cublasLtMatmul");
@@ -406,6 +422,41 @@ bool run_gemm(const Gemm& g, Stream stream) {
 }
 
 }  // namespace
+
+void prewarm(int device_id, Stream stream) {
+    if (!cuda::has_driver()) throw std::runtime_error("blas::prewarm: NVIDIA CUDA driver not found");
+    int count = 0;
+    CUDA_CHECK(cudaGetDeviceCount(&count));
+    if (device_id < 0 || device_id >= count) {
+        throw std::invalid_argument("blas::prewarm: device_id " + std::to_string(device_id) +
+                                    " out of range [0, " + std::to_string(count) + ")");
+    }
+    static std::mutex prewarm_mu;
+    static std::unordered_set<int> prewarmed;
+    std::lock_guard lock(prewarm_mu);
+    if (prewarmed.contains(device_id)) return;
+
+    cuda::DeviceGuard guard(device_id);
+    cuda::OwnedStream local_stream;
+    Stream exec_stream = stream;
+    if (exec_stream == nullptr) {
+        local_stream = cuda::OwnedStream::create();
+        exec_stream = local_stream.get();
+    }
+    constexpr int k_dim = 16;
+    const std::size_t mat_bytes = static_cast<std::size_t>(k_dim) * k_dim * sizeof(uint16_t);
+    cuda::DeviceBuffer x(mat_bytes);
+    cuda::DeviceBuffer w(mat_bytes);
+    cuda::DeviceBuffer y(mat_bytes);
+    cuda::DeviceBuffer ws(std::size_t{1} << 20);
+    x.zero_async(exec_stream);
+    w.zero_async(exec_stream);
+    y.zero_async(exec_stream);
+    (void)try_bf16_gemm(x.data(), k_dim, w.data(), k_dim, y.data(), k_dim, false, k_dim, k_dim,
+                        k_dim, ws.data(), ws.bytes(), exec_stream);
+    cuda::sync_setup(exec_stream);
+    prewarmed.insert(device_id);
+}
 
 bool try_bf16_gemm(const void* x, int ldx, const void* w, int ldw, void* y, int ldy, bool y_f32,
                    int m, int n, int k, void* workspace, std::size_t workspace_bytes, Stream stream,

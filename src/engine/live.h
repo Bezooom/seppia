@@ -2,21 +2,20 @@
 
 #include "engine/options.h"
 #include "models/common/model.h"
-
-#include <cstddef>
-#include <optional>
+#include "models/common/registry.h"
+#include "seppia/memory_plan.h"
 
 namespace seppia {
 
 void register_builtin_models();
 
 models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const gpu::Facts& facts,
+                                          const gpu::MemoryPlan& memory_plan,
                                           bool allow_pruned_unembed, bool enable_spec);
 
-std::size_t free_vram_bytes();
-
-int fit_ctx_or_throw(const ResolvedOptions& resolved, std::size_t margin_bytes, const char* caller,
-                     const ModelConfig& model = ModelConfig::inkling2_mini(),
-                     std::optional<kv::Format> kv_override = std::nullopt);
+gpu::MemoryPlan plan_engine_memory(const Options& options, bool enable_spec,
+                                   ResolvedOptions* resolved_out = nullptr,
+                                   gpu::Facts* facts_out = nullptr,
+                                   models::DetectedModel* detected_out = nullptr);
 
 }  // namespace seppia

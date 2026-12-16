@@ -51,11 +51,12 @@ Inkling2Runtime::Inkling2Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     stream_ = cuda::OwnedStream::create();
     capture_stream_ = cuda::OwnedStream::create();
 
-    weights_ = load_weights(cfg_.model_path, cfg_.policy, stream_.get(), cfg_.loras);
+    weights_ = load_weights(cfg_.model_path, cfg_.policy, stream_.get(), cfg_.loras,
+                            cfg_.extra_weights, cfg_.verify_pack);
     resolved_policy_ = weights_->resolved_policy;
     model_hash_ = weights_->model_hash;
 
-    if (!cfg_.vision_disabled && (cfg_.profile.has_vision || cfg_.vision_path.has_value())) {
+    if (cfg_.vision_mode != gpu::VisionMode::off) {
         if (cfg_.vision_path.has_value()) {
             vision_ = std::make_unique<VisionEncoder>(*cfg_.vision_path, cfg_.facts,
                                                       cfg_.profile.precision.paths,

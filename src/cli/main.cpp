@@ -11,7 +11,7 @@ namespace {
 
 using Command = int (*)(int, char**);
 
-constexpr std::array<std::pair<std::string_view, Command>, 7> k_commands{{
+constexpr std::array<std::pair<std::string_view, Command>, 8> k_commands{{
     {"serve", seppia::cli::serve},
     {"bench", seppia::cli::bench},
     {"ppl", seppia::cli::ppl},
@@ -19,6 +19,7 @@ constexpr std::array<std::pair<std::string_view, Command>, 7> k_commands{{
     {"warmup", seppia::cli::warmup},
     {"suffix-build", seppia::cli::suffix_build},
     {"doctor", seppia::cli::doctor},
+    {"plan", seppia::cli::plan},
 }};
 
 }
@@ -43,6 +44,7 @@ int main(int argc, char** argv) {
                  "  bench         throughput and llm-serving-bench v3.3 benchmark\n"
                  "  ppl           exact teacher-forced cross-entropy NLL and perplexity\n"
                  "  validate      verify logits, greedy generation, and speculative invariance\n"
+                 "  plan          dry-run GPU/RAM/NVMe memory planner (headers only)\n"
                  "  doctor        check GPU, model sidecars, KV cache, and corpora\n\n"
                  "  -V, --version print the version\n\n"
                  "seppia <command> --help lists common options; --help-all lists every option.\n");

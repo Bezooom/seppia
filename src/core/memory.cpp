@@ -82,8 +82,7 @@ bool reserve_pin_quota(std::size_t span, std::string* error_out) {
 }  // namespace
 
 bool has_driver() noexcept {
-    static const bool present =
-        os::open_library({"nvcuda.dll", "libcuda.so.1", "libcuda.so"}) != nullptr;
+    static const bool present = os::open_cuda_driver_library() != nullptr;
     return present;
 }
 
@@ -223,6 +222,15 @@ bool PinnedHost::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t he
         pinned_base_ = data_ + start;
         pinned_bytes_ = span;
         is_pinned_ = true;
+        device_ptr_ = nullptr;
+        if (pinned_base_ == data_) {
+            void* dev = nullptr;
+            if (cudaHostGetDevicePointer(&dev, data_, 0) == cudaSuccess) {
+                device_ptr_ = dev;
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
         return true;
     }
     g_pinned_bytes.fetch_sub(span, std::memory_order_acq_rel);
@@ -241,6 +249,7 @@ void PinnedHost::unpin() noexcept {
         g_pinned_bytes.fetch_sub(pinned_bytes_, std::memory_order_acq_rel);
     }
     pinned_base_ = nullptr;
+    device_ptr_ = nullptr;
     pinned_bytes_ = 0;
     is_pinned_ = false;
 }
@@ -253,6 +262,7 @@ void* PinnedHost::device_ptr(std::string* error_out) const {
         if (error_out) *error_out = "cudaHostGetDevicePointer failed: buffer is not pinned";
         return nullptr;
     }
+    if (device_ptr_ != nullptr) return device_ptr_;
     void* dev = nullptr;
     const cudaError_t err = cudaHostGetDevicePointer(&dev, data_, 0);
     if (err != cudaSuccess) {
@@ -271,6 +281,7 @@ PinnedHost::~PinnedHost() noexcept { reset(); }
 PinnedHost::PinnedHost(PinnedHost&& other) noexcept
     : data_(std::exchange(other.data_, nullptr)),
       pinned_base_(std::exchange(other.pinned_base_, nullptr)),
+      device_ptr_(std::exchange(other.device_ptr_, nullptr)),
       bytes_(std::exchange(other.bytes_, 0)),
       mapped_bytes_(std::exchange(other.mapped_bytes_, 0)),
       pinned_bytes_(std::exchange(other.pinned_bytes_, 0)),
@@ -281,6 +292,7 @@ PinnedHost& PinnedHost::operator=(PinnedHost&& other) noexcept {
         reset();
         data_ = std::exchange(other.data_, nullptr);
         pinned_base_ = std::exchange(other.pinned_base_, nullptr);
+        device_ptr_ = std::exchange(other.device_ptr_, nullptr);
         bytes_ = std::exchange(other.bytes_, 0);
         mapped_bytes_ = std::exchange(other.mapped_bytes_, 0);
         pinned_bytes_ = std::exchange(other.pinned_bytes_, 0);

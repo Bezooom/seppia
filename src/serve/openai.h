@@ -136,7 +136,6 @@ Json legacy_chunk_json(std::string_view id, int64_t created, std::string_view mo
 Json legacy_usage_chunk_json(std::string_view id, int64_t created, std::string_view model_id,
                              int prompt_tokens, int completion_tokens, int cached_tokens = 0,
                              const std::optional<GenerateStats>& timings = std::nullopt);
-Json stats_json(const LiveStats& stats, const SchedulerStats& queue);
 
 std::string dump(const Json& value);
 

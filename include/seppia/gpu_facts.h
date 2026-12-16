@@ -45,6 +45,7 @@ enum class GatesRouterPath : uint8_t { coop_grid, non_coop, cluster_reduce };
 enum class L2HintMode : uint8_t { off, evict_first };
 enum class PdlMode : uint8_t { off, on };
 enum class VisionFormat : uint8_t { auto_pick, bf16, fp8, int8, int4 };
+enum class VisionMode : uint8_t { off, resident, dynamic };
 
 struct Paths {
     AttnPath attn = AttnPath::atomic_reduce;

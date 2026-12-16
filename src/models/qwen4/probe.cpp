@@ -1,5 +1,6 @@
 #include "models/qwen4/probe.h"
 
+#include "models/common/footprint_helpers.h"
 #include "models/common/probe_helpers.h"
 #include "models/qwen4/prompt_format.h"
 
@@ -90,6 +91,18 @@ void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) 
     finalize_standard_transformer(nullptr, cfg);
 }
 
+gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
+    const ModelConfig cfg = in.config.hidden > 0 ? in.config : default_config();
+    gpu::ModelFootprint fp = probe_standard_footprint(in.model_path, cfg, in.profile, in.loras,
+                                                      in.vision_path, in.ple_path);
+    fill_gqa_kv_footprints(cfg, fp, kv::Format::fp8, true);
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::k8v4)] = gpu::KvFormatFootprint{};
+    fp.kv_fallback[static_cast<std::size_t>(kv::Format::k8v4)] = kv::Format::fp8;
+    fp.has_slot_checkpoints = true;
+    fp.bytes_per_checkpoint = std::size_t{64} << 20;
+    return fp;
+}
+
 }
 
 const Family& family() noexcept {
@@ -101,6 +114,7 @@ const Family& family() noexcept {
         .parse_json = &parse_json,
         .parse_gguf = &parse_gguf,
         .chat_dialect = &chat_dialect,
+        .probe_footprint = &probe_qwen4_footprint,
     };
     return k_family;
 }

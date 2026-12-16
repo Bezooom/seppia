@@ -1,4 +1,3 @@
-#include "models/qwen4/placement.h"
 #include "models/qwen4/mtp.h"
 #include "models/qwen4/internal.h"
 
@@ -2319,243 +2318,16 @@ HcWeights load_hc(Loader& ld, std::string_view gguf_prefix, std::string_view hf_
     return hc;
 }
 
-std::size_t expert_tensor_bytes(const checkpoint::TensorInfo& t, int num_experts,
-                                int rows_per_exp, int cols) noexcept {
-    if (t.storage == weights::Storage::nvfp4_ggml) {
-        const std::size_t codes =
-            static_cast<std::size_t>(num_experts) * rows_per_exp * (cols / 2);
-        const std::size_t scales =
-            static_cast<std::size_t>(num_experts) * rows_per_exp * (cols / 16);
-        return math::align_up(codes, std::size_t{256}) + math::align_up(scales, std::size_t{256});
+gpu::LayerExpertPlan layer_expert_plan_for(const gpu::MemoryPlan& plan, int layer,
+                                           int experts) noexcept {
+    for (const gpu::LayerExpertPlan& lp : plan.expert_layers) {
+        if (lp.layer == layer) return lp;
     }
-    if (is_float_storage(t.storage) && t.storage != weights::Storage::bf16) {
-        return math::align_up(
-            static_cast<std::size_t>(num_experts) * rows_per_exp * cols * sizeof(uint16_t),
-            std::size_t{256});
-    }
-    return math::align_up(t.bytes, std::size_t{256});
+    return gpu::LayerExpertPlan{.layer = layer, .primary_vram_slots = experts};
 }
 
-struct ResidencyPlan {
-    moe_host::Plan plan{};
-    int floor_slots = 0;
-    bool elastic_full = false;
-};
-
-ResidencyPlan plan_moe_residency(const checkpoint::Bundle& bundle, bool is_gguf,
-                                 const std::string& hf_prefix, const RuntimeConfig& cfg,
-                                 const ModelConfig& model, const lora::Stack* lora_stack) {
-    const int num_layers = model.num_layers;
-    const int experts = model.experts;
-    const int inter = model.inter_size;
-    const int hidden = model.hidden;
-
-    std::vector<std::size_t> layer_expert_bytes(static_cast<std::size_t>(num_layers), 0);
-    for (int il = 0; il < num_layers; ++il) {
-        std::size_t b = 0;
-        if (is_gguf) {
-            const std::string pfx = "blk." + std::to_string(il) + ".";
-            if (const auto* m = bundle.find(pfx + "ffn_gate_up_exps.weight")) {
-                b += expert_tensor_bytes(*m, experts, 2 * inter, hidden);
-            } else {
-                const auto* wg = bundle.find(pfx + "ffn_gate_exps.weight");
-                const auto* wu = bundle.find(pfx + "ffn_up_exps.weight");
-                if (wg && wu) {
-                    if (is_uniform_separate_gate_up(*wg, *wu)) {
-                        b += math::align_up(wg->bytes + wu->bytes, std::size_t{256});
-                    } else {
-                        const auto fmt = mixed_gate_up_format(wg->storage, wu->storage);
-                        const std::size_t w13_bytes = static_cast<std::size_t>(experts) * 2u *
-                                                      mixed_half_bytes(fmt, inter, hidden);
-                        b += math::align_up(w13_bytes, std::size_t{256});
-                    }
-                }
-            }
-            if (const auto* w2 = bundle.find(pfx + "ffn_down_exps.weight")) {
-                b += expert_tensor_bytes(*w2, experts, hidden, inter);
-            }
-        } else {
-            const std::string pfx = hf_prefix + "layers." + std::to_string(il) + ".mlp.experts.";
-            if (const auto* tg0 = bundle.find(pfx + "0.gate_proj.trellis")) {
-                const auto* tu0 = bundle.find(pfx + "0.up_proj.trellis");
-                const auto* td0 = bundle.find(pfx + "0.down_proj.trellis");
-                const auto e_cnt = static_cast<std::size_t>(experts);
-                const std::size_t gu_tr = tg0->bytes + (tu0 ? tu0->bytes : tg0->bytes);
-                const std::size_t dn_tr = td0 ? td0->bytes : 0;
-                const std::size_t gu_suh =
-                    e_cnt * 2u * static_cast<std::size_t>(hidden) * sizeof(uint16_t);
-                const std::size_t gu_svh =
-                    e_cnt * 2u * static_cast<std::size_t>(inter) * sizeof(uint16_t);
-                const std::size_t dn_suh =
-                    e_cnt * static_cast<std::size_t>(inter) * sizeof(uint16_t);
-                const std::size_t dn_svh =
-                    e_cnt * static_cast<std::size_t>(hidden) * sizeof(uint16_t);
-                b += math::align_up(e_cnt * gu_tr, std::size_t{256}) +
-                     math::align_up(gu_suh, std::size_t{256}) +
-                     math::align_up(gu_svh, std::size_t{256}) +
-                     math::align_up(e_cnt * dn_tr, std::size_t{256}) +
-                     math::align_up(dn_suh, std::size_t{256}) +
-                     math::align_up(dn_svh, std::size_t{256});
-            } else if (bundle.contains(pfx + "0.gate_proj.weight") &&
-                       bundle.contains(pfx + "0.gate_proj.weight_scale_inv")) {
-                b += fp8_block_expert_planes(experts, inter, hidden).aligned_total_bytes();
-            } else if (model::has_modelopt_nvfp4_experts(bundle, pfx)) {
-                b += model::nvfp4_expert_planes(experts, inter, hidden).aligned_total_bytes();
-            } else {
-                if (const auto* w13 = bundle.find(pfx + "gate_up_proj")) {
-                    b += expert_tensor_bytes(*w13, experts, 2 * inter, hidden);
-                }
-                if (const auto* w2 = bundle.find(pfx + "down_proj")) {
-                    b += expert_tensor_bytes(*w2, experts, hidden, inter);
-                }
-            }
-        }
-        layer_expert_bytes[static_cast<std::size_t>(il)] = b;
-    }
-
-    const std::string mtp_gguf_pfx = "blk." + std::to_string(num_layers) + ".";
-    const bool is_exl3_ckpt =
-        !is_gguf &&
-        (has_exl3_module(bundle, hf_prefix + "layers.0.mlp.experts.0.gate_proj") ||
-         has_exl3_module(bundle, "lm_head") || has_exl3_module(bundle, hf_prefix + "lm_head"));
-    std::size_t non_expert_bytes = 0;
-    for (const std::string_view name : bundle.names()) {
-        if (name.find("per_layer_token_embd") != std::string_view::npos) continue;
-        if (name.find(".ple_embedding.") != std::string_view::npos) continue;
-        if (name.starts_with("mtp.") || name.starts_with("model.mtp.") ||
-            name.starts_with(mtp_gguf_pfx)) {
-            continue;
-        }
-        if (name.starts_with("model.visual.")) continue;
-        if (name.ends_with(".mcg") || name.ends_with(".mul1")) continue;
-        if (name.find("_exps.weight") != std::string_view::npos ||
-            name.find(".mlp.experts.") != std::string_view::npos) {
-            continue;
-        }
-        if (cfg.policy.is_embed_host &&
-            (name == "token_embd.weight" || name == hf_prefix + "embed_tokens.weight")) {
-            continue;
-        }
-        const checkpoint::TensorInfo* ti = bundle.find(name);
-        if (!ti) continue;
-        std::size_t b = ti->bytes;
-        const bool keep_hc_head_bf16 =
-            is_exl3_ckpt && name.find("hyper_connection_mixer.") != std::string_view::npos;
-        if (is_exl3_ckpt && cfg.profile.precision.exl3_dense == weights::Exl3DenseMode::q8_0 &&
-            name.ends_with(".trellis") && name != "lm_head.trellis" &&
-            name != hf_prefix + "lm_head.trellis") {
-            if (ti->shape.size() == 3 && ti->shape[0] > 0 && ti->shape[1] > 0) {
-                const std::size_t elems = static_cast<std::size_t>(ti->shape[0]) *
-                                          static_cast<std::size_t>(ti->shape[1]) * std::size_t{256};
-                b = (elems / 32u) * 34u;
-            } else {
-                b = (b * 2u * 34u + 31u) / 32u;
-            }
-        } else if (lora_stack != nullptr && !is_float_storage(ti->storage) &&
-                   lora::has_entries(*lora_stack, lora::Apply::fold, name)) {
-            std::size_t elems = ti->shape.empty() ? 0u : 1u;
-            for (const int64_t d : ti->shape) elems *= static_cast<std::size_t>(std::max<int64_t>(0, d));
-            if (elems > 0) b = math::align_up((elems / 32u) * 34u, std::size_t{256});
-        } else if (is_float_storage(ti->storage) && !keep_hc_head_bf16 &&
-                   !name.ends_with(".suh") && !name.ends_with(".svh") &&
-                   (cfg.profile.precision.dense == weights::DenseFormat::int8 ||
-                    cfg.profile.precision.dense == weights::DenseFormat::fp8)) {
-            b /= 2;
-        }
-        non_expert_bytes += math::align_up(b, std::size_t{256});
-    }
-
-    const kv::Format kv_fmt = resolve_kv_format(cfg.profile.precision.kv);
-    const std::size_t ckpt_win_est =
-        kv::is_sealed(kv_fmt)
-            ? static_cast<std::size_t>(model.effective_full_visits()) * 2u *
-                  kv::seal_win_visit_bytes(model)
-            : 0;
-    auto kv_est_bytes = [&](int ctx_tokens) noexcept {
-        return kv::total_bytes(kv_fmt, ctx_tokens, model) + kv::fixed_bytes(kv_fmt, model) +
-               qsa_index_bytes(ctx_tokens, model) + ckpt_win_est;
-    };
-    const bool kv_grow_active =
-        cfg.kv_grow && cuda::vmm_supported() && cfg.profile.ctx.tokens > k_kv_grow_init_tokens;
-    const int ctx_est = (kv_grow_active || cfg.profile.ctx.mode != gpu::CtxMode::fixed)
-                            ? std::min(cfg.profile.ctx.tokens, k_kv_grow_init_tokens)
-                            : cfg.profile.ctx.tokens;
-    const std::size_t resident_est =
-        moe_host::reserve_bytes(non_expert_bytes, kv_est_bytes(ctx_est), cfg.enable_spec);
-
-    const std::size_t pin_limit = os::host_pin_limit_bytes();
-    const std::size_t pinned_now = cuda::PinnedHost::total_pinned_bytes();
-    constexpr std::size_t k_pin_quota_reserve_bytes = std::size_t{256} << 20;
-    constexpr std::size_t k_ram_extra_headroom_bytes = std::size_t{512} << 20;
-    std::size_t pin_budget = std::numeric_limits<std::size_t>::max();
-    if (pin_limit != std::numeric_limits<std::size_t>::max()) {
-        const std::size_t rem = pin_limit > pinned_now ? pin_limit - pinned_now : 0;
-        pin_budget = rem > k_pin_quota_reserve_bytes ? rem - k_pin_quota_reserve_bytes : 0;
-    }
-    const os::HostMemInfo mem = os::host_mem_info();
-    if (mem.total_bytes > 0) {
-        const std::size_t avail = mem.effective_available_bytes();
-        const std::size_t headroom =
-            cuda::k_default_pin_headroom_bytes + k_ram_extra_headroom_bytes;
-        const std::size_t ram_budget = avail > headroom ? avail - headroom : 0;
-        pin_budget = std::min(pin_budget, ram_budget);
-    }
-
-    const int min_slots = std::min(experts, kernels::moe::k_max_decode_m * model.top_k);
-    moe_host::Plan p = moe_host::plan(layer_expert_bytes, experts, min_slots, resident_est,
-                                      cfg.vram_budget_bytes, cfg.moe_host_bytes, pin_budget);
-    if (p.infeasible) {
-        char limit_buf[32];
-        if (pin_limit == std::numeric_limits<std::size_t>::max()) {
-            std::snprintf(limit_buf, sizeof(limit_buf), "unlimited");
-        } else {
-            std::snprintf(limit_buf, sizeof(limit_buf), "%.1f MiB",
-                          static_cast<double>(pin_limit) / k_mib_bytes);
-        }
-        char msg[384];
-        std::snprintf(
-            msg, sizeof(msg),
-            "qwen4 load: MoE offload needs %.1f MiB freed from VRAM, but only %.1f MiB pinned "
-            "host RAM is available (pin limit %s, available RAM %.1f MiB); reduce --ctx, "
-            "use --quant kv=seal2, pick a smaller quant, or raise SEPPIA_HOST_PIN_LIMIT_MB",
-            static_cast<double>(p.target_bytes) / k_mib_bytes,
-            static_cast<double>(pin_budget) / k_mib_bytes, limit_buf,
-            static_cast<double>(mem.effective_available_bytes()) / k_mib_bytes);
-        SEPPIA_CHECK(false, msg);
-    }
-
-    bool elastic_full = false;
-    if (kv_grow_active && p.cache_layers == 0 && p.host_layers == 0 &&
-        !cfg.moe_host_bytes.has_value()) {
-        const std::size_t full_resident_est = moe_host::reserve_bytes(
-            non_expert_bytes, kv_est_bytes(cfg.profile.ctx.tokens), cfg.enable_spec);
-        const moe_host::Plan full_p =
-            moe_host::plan(layer_expert_bytes, experts, min_slots, full_resident_est,
-                           cfg.vram_budget_bytes, std::nullopt, pin_budget);
-        if (!full_p.infeasible && (full_p.cache_layers > 0 || full_p.host_layers > 0)) {
-            std::size_t total_expert_bytes = 0;
-            std::size_t moe_layers = 0;
-            for (const std::size_t b : layer_expert_bytes) {
-                total_expert_bytes += b;
-                if (b > 0) ++moe_layers;
-            }
-            constexpr std::size_t k_pin_headroom_bytes = std::size_t{4} << 30;
-            if (total_expert_bytes <= pin_budget && pin_limit > k_pin_headroom_bytes &&
-                total_expert_bytes <= pin_limit - k_pin_headroom_bytes) {
-                const std::size_t vmm_overhead_bytes =
-                    moe_layers * moe_host::k_vmm_plane_overhead_per_layer_bytes;
-                const moe_host::Plan elastic_p = moe_host::plan(
-                    layer_expert_bytes, experts, min_slots, resident_est + vmm_overhead_bytes,
-                    cfg.vram_budget_bytes, std::nullopt, pin_budget);
-                if (elastic_p.cache_layers == 0 && elastic_p.host_layers == 0) {
-                    elastic_full = true;
-                } else {
-                    p = elastic_p;
-                }
-            }
-        }
-    }
-    return ResidencyPlan{std::move(p), min_slots, elastic_full};
+bool is_layer_spilled(const gpu::LayerExpertPlan& lp, int experts) noexcept {
+    return lp.peer_vram_slots == 0 && lp.primary_vram_slots < experts;
 }
 
 std::size_t pinned_bytes(const std::vector<cuda::PinnedHost>& pool, const void* dev) noexcept {
@@ -2606,8 +2378,8 @@ void repack_moe_s8tc_weights(Weights& w, int experts, int inter, int hidden, Str
 
 constexpr std::size_t k_vmm_plane_min_bytes = std::size_t{2} << 20;
 
-std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int slots, int floor_slots,
-                        Stream stream) {
+std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int lru_slots,
+                        int fetch_scratch_slots, Stream stream) {
     namespace cache = kernels::moe::cache;
     weights::Expert& ex = lw.moe.experts;
     if (ex.w13_format == weights::ExpertFormat::exl3 ||
@@ -2629,25 +2401,24 @@ std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int slots, in
     for (std::size_t i = 0; i < src.size(); ++i) {
         if (src[i] != nullptr && (total[i] == 0 || total[i] % e != 0)) return 0;
     }
-    std::size_t vram = cache::bytes(experts, slots);
-    cache::Table t = cache::bind(w.heap.alloc(vram, 256), experts, slots);
+    const int total_slots = fetch_scratch_slots + lru_slots;
+    if (total_slots <= 0) return 0;
+    std::size_t vram = cache::bytes(experts, lru_slots, fetch_scratch_slots);
+    cache::Table t = cache::bind(w.heap.alloc(vram, 256), experts, lru_slots, fetch_scratch_slots);
     std::array<void*, cache::k_max_planes> dst{};
     std::size_t layer_slot_bytes = 0;
-    const int floor_clamped = std::min(floor_slots, slots);
     for (std::size_t i = 0; i < src.size(); ++i) {
         if (src[i] == nullptr) continue;
         const std::size_t stride = total[i] / e;
-        const std::size_t pool = static_cast<std::size_t>(slots) * stride;
+        const std::size_t pool = static_cast<std::size_t>(total_slots) * stride;
         if (cuda::vmm_supported() && pool >= k_vmm_plane_min_bytes) {
             MoeCachePlane mp{};
             mp.stride_bytes = stride;
+            mp.fetch_scratch_slots = fetch_scratch_slots;
             mp.heap.reserve(pool);
             const std::size_t gran = mp.heap.granularity_bytes();
-            mp.chunk_bytes = gran * 2;
-            const std::size_t floor_bytes =
-                math::align_up(static_cast<std::size_t>(floor_clamped) * stride, gran);
-            mp.heap.grow(floor_bytes);
-            mp.heap.grow(pool, mp.chunk_bytes);
+            mp.chunk_bytes = gran;
+            mp.heap.grow(pool, gran);
             dst[i] = mp.heap.base();
             vram += mp.heap.mapped_bytes();
             layer_slot_bytes += stride;
@@ -2671,34 +2442,38 @@ std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int slots, in
     return vram;
 }
 
-void build_caches(Weights& w, const ResidencyPlan& residency, int experts, Stream stream) {
-    const moe_host::Plan& plan = residency.plan;
+void build_caches(Weights& w, const gpu::MemoryPlan& mem_plan, int experts, Stream stream) {
     std::size_t vram = 0;
     int cached = 0;
-    int slots = 0;
+    int min_lru_slots = 0;
+    bool has_fetch_scratch = false;
     w.moe_cache_planes.reserve(w.layers.size() * 2);
     for (std::size_t il = 0; il < w.layers.size(); ++il) {
-        if (!plan.is_cached(static_cast<int>(il)) && !residency.elastic_full) continue;
-        const int layer_slots = residency.elastic_full ? experts : plan.slots[il];
-        const std::size_t b =
-            cache_layer(w, w.layers[il], experts, layer_slots, residency.floor_slots, stream);
+        const gpu::LayerExpertPlan lp =
+            layer_expert_plan_for(mem_plan, static_cast<int>(il), experts);
+        if (!is_layer_spilled(lp, experts)) continue;
+        if (lp.primary_vram_slots <= 0 && lp.fetch_scratch_slots <= 0) continue;
+        const std::size_t b = cache_layer(w, w.layers[il], experts, lp.primary_vram_slots,
+                                          lp.fetch_scratch_slots, stream);
         if (b == 0) {
             perf::state().note("moe_cache", "unsupported expert layout: layer stays zero-copy");
             continue;
         }
         vram += b;
-        slots = (slots == 0) ? layer_slots : std::min(slots, layer_slots);
+        min_lru_slots =
+            (cached == 0) ? lp.primary_vram_slots : std::min(min_lru_slots, lp.primary_vram_slots);
+        if (lp.fetch_scratch_slots > 0) has_fetch_scratch = true;
         ++cached;
     }
     cuda::sync_setup(stream);
     if (cached == 0) return;
-    w.moe_cache_max_slots = slots;
-    w.moe_cache_live_slots = slots;
-    w.moe_cache_floor_slots = std::min(residency.floor_slots, slots);
+    w.moe_cache_max_slots = min_lru_slots;
+    w.moe_cache_live_slots = min_lru_slots;
+    w.moe_cache_floor_slots = has_fetch_scratch ? 0 : std::min(1, min_lru_slots);
     char msg[224];
     std::snprintf(msg, sizeof(msg),
                   "qwen4: moe-cache %d/%d slots x %d layers (%.2f GiB VRAM), %.2f GiB pinned host",
-                  slots, experts, cached, static_cast<double>(vram) / k_gib_bytes,
+                  min_lru_slots, experts, cached, static_cast<double>(vram) / k_gib_bytes,
                   static_cast<double>(cuda::PinnedHost::total_pinned_bytes()) / k_gib_bytes);
     log::info(msg);
 }
@@ -2706,15 +2481,37 @@ void build_caches(Weights& w, const ResidencyPlan& residency, int experts, Strea
 struct CheckpointLoad {
     std::unique_ptr<Weights> weights;
     bool has_exl3 = false;
+    std::vector<std::array<uint8_t, 32>> pack_ids;
 };
+
+uint64_t hash_extra_files(uint64_t h, std::span<const std::filesystem::path> extras,
+                          std::span<const std::array<uint8_t, 32>> pack_ids) {
+    for (const auto& pid : pack_ids) {
+        h = math::fnv1a64(pid.data(), pid.size(), h);
+    }
+    for (const std::filesystem::path& p : extras) {
+        if (p.empty()) continue;
+        std::error_code ec;
+        h = math::fnv1a64(os::path_utf8(p), h);
+        const uint64_t sz = std::filesystem::file_size(p, ec);
+        const auto mtime = std::filesystem::last_write_time(p, ec);
+        h = math::hash_combine(h, sz);
+        h = math::hash_combine(h, static_cast<uint64_t>(mtime.time_since_epoch().count()));
+    }
+    return h;
+}
 
 CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConfig& model,
                                        Stream stream) {
-    std::vector<std::filesystem::path> extra;
+    std::vector<std::filesystem::path> extra = cfg.extra_weights;
     if (cfg.ple_path.has_value() && !cfg.ple_path->empty()) {
         extra.push_back(*cfg.ple_path);
     }
     checkpoint::Bundle bundle(cfg.model_path, extra);
+    if (cfg.verify_pack && !bundle.verify_all_packs()) {
+        throw std::runtime_error("qwen4 load: Pack v3 SHA-256 verification failed");
+    }
+    std::vector<std::array<uint8_t, 32>> pack_ids = bundle.pack_ids();
     cuda::Uploader uploader;
 
     auto w = std::make_unique<Weights>();
@@ -2908,20 +2705,19 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
     w->resolved_policy.embed = w->embed.format;
     w->resolved_policy.is_embed_host = cfg.policy.is_embed_host;
 
-    const ResidencyPlan residency =
-        plan_moe_residency(bundle, ld.is_gguf(), ld.hf_prefix(), cfg, model, lora_stack.get());
-    const moe_host::Plan& moe_plan = residency.plan;
-    w->moe_host_layers = moe_plan.host_layers;
-    w->moe_host_bytes = moe_plan.host_bytes;
-    const int backed_layers =
-        residency.elastic_full ? model.num_layers : (moe_plan.host_layers + moe_plan.cache_layers);
-    if (backed_layers > 0) {
-        w->moe_pinned.reserve(static_cast<std::size_t>(backed_layers) * 6);
+    int spilled_layers = 0;
+    for (int il = 0; il < model.num_layers; ++il) {
+        if (is_layer_spilled(layer_expert_plan_for(cfg.memory_plan, il, experts), experts)) {
+            ++spilled_layers;
+        }
     }
-    if (moe_plan.host_layers > 0) {
+    w->moe_host_layers = spilled_layers;
+    w->moe_host_bytes = cfg.memory_plan.expert_ram_bytes;
+    if (spilled_layers > 0) {
+        w->moe_pinned.reserve(static_cast<std::size_t>(spilled_layers) * 6);
         char msg[160];
-        std::snprintf(msg, sizeof(msg), "qwen4: moe-host %d/%d layers zero-copy in pinned host RAM",
-                      moe_plan.host_layers, model.num_layers);
+        std::snprintf(msg, sizeof(msg), "qwen4: moe-host %d/%d layers backed in pinned host RAM",
+                      spilled_layers, model.num_layers);
         log::info(msg);
     }
 
@@ -3144,10 +2940,10 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
             }
         }
 
+        const gpu::LayerExpertPlan layer_plan =
+            layer_expert_plan_for(cfg.memory_plan, il, experts);
         std::vector<cuda::PinnedHost>* host_pool =
-            (moe_plan.is_host(il) || moe_plan.is_cached(il) || residency.elastic_full)
-                ? &w->moe_pinned
-                : nullptr;
+            is_layer_spilled(layer_plan, experts) ? &w->moe_pinned : nullptr;
         if (ld.is_gguf()) {
             lw.moe.router_w = ld.bf16_matrix(gp + "ffn_gate_inp.weight", experts, hidden);
             lw.moe.experts = ld.experts_for_layer(il, experts, moe_inter, hidden, {}, host_pool);
@@ -3225,7 +3021,7 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
                       static_cast<double>(ld.mixed_gate_up_bytes()) / k_gib_bytes);
         log::info(msg);
     }
-    build_caches(*w, residency, experts, stream);
+    build_caches(*w, cfg.memory_plan, experts, stream);
     w->heap.trim();
     ld.release_scratch();
 
@@ -3254,7 +3050,7 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
         }
     }
 
-    return CheckpointLoad{std::move(w), has_exl3};
+    return CheckpointLoad{std::move(w), has_exl3, std::move(pack_ids)};
 }
 
 }  // namespace
@@ -3371,6 +3167,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     h = math::fnv1a64(&model, sizeof(model), h);
     const std::string path_s = os::path_utf8(cfg.model_path);
     h = math::fnv1a64(path_s, h);
+    h = hash_extra_files(h, cfg.extra_weights, loaded.pack_ids);
     h = lora::hash_files(h, cfg.loras);
     if (loaded.has_exl3) {
         h = math::hash_combine(h, static_cast<uint64_t>(cfg.profile.precision.exl3_dense));
@@ -3385,7 +3182,11 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
 std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const ModelConfig& model,
                                              Stream stream) {
     log::progress("load", "done=0 total=0 label=mtp drafter");
-    checkpoint::Bundle bundle(cfg.model_path);
+    checkpoint::Bundle bundle(cfg.model_path, cfg.extra_weights);
+    if (cfg.verify_pack && !bundle.verify_all_packs()) {
+        throw std::runtime_error("qwen4 mtp load: Pack v3 SHA-256 verification failed");
+    }
+    const std::vector<std::array<uint8_t, 32>> mtp_pack_ids = bundle.pack_ids();
     cuda::Uploader uploader;
 
     auto w = std::make_unique<MtpWeights>();
@@ -3504,6 +3305,7 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
     h = math::fnv1a64(&model, sizeof(model), h);
     const std::string path_s = os::path_utf8(cfg.model_path);
     h = math::fnv1a64(path_s, h);
+    h = hash_extra_files(h, cfg.extra_weights, mtp_pack_ids);
     h = math::fnv1a64(&mtp_idx, sizeof(mtp_idx), h);
     w->hash = h;
 

@@ -4,6 +4,7 @@
 #include "core/checkpoint.h"
 #include "core/gguf.h"
 #include "core/parse.h"
+#include "models/common/footprint_helpers.h"
 #include "models/common/probe_helpers.h"
 #include "models/inkling2/probe.h"
 #include "models/qwen4/probe.h"
@@ -68,8 +69,7 @@ void parse_json_config(const nlohmann::json& root, DetectedModel& out) {
     out.config = cfg;
 }
 
-void parse_gguf_config(const std::filesystem::path& gguf_path, DetectedModel& out) {
-    const gguf::File file(gguf_path);
+void parse_gguf_config(const gguf::File& file, DetectedModel& out) {
     const std::string arch(file.kv_string("general.architecture").value_or(""));
     out.arch_name = arch;
     const Family* fam = probe_family(arch);
@@ -178,18 +178,13 @@ DetectedModel detect_model(const std::filesystem::path& model_path) {
     }
 
     const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
-    if (checkpoint::is_gguf_file(resolved)) {
-        parse_gguf_config(resolved, out);
+    if (auto pg = checkpoint::open_primary_gguf(resolved)) {
+        parse_gguf_config(*pg, out);
         return out;
     }
 
-    const std::filesystem::path dir =
-        std::filesystem::is_directory(resolved) ? resolved : resolved.parent_path();
-    const std::filesystem::path cfg_path = dir / "config.json";
-    if (std::filesystem::is_regular_file(cfg_path)) {
-        std::ifstream f(cfg_path);
-        if (!f) throw std::runtime_error("models::detect_model: cannot open " + os::path_utf8(cfg_path));
-        nlohmann::json j = nlohmann::json::parse(f);
+    if (const auto cfg_text = checkpoint::read_optional_meta_text(resolved, "config.json")) {
+        nlohmann::json j = nlohmann::json::parse(*cfg_text);
         parse_json_config(j, out);
         return out;
     }
@@ -200,6 +195,17 @@ DetectedModel detect_model(const std::filesystem::path& model_path) {
         if (def->default_config != nullptr) out.config = def->default_config();
     }
     return out;
+}
+
+gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const FootprintProbeInput& in) {
+    FootprintProbeInput eff = in;
+    if (eff.config.hidden == 0) eff.config = detected.config;
+    if (const Family* fam = find_family(detected.family);
+        fam != nullptr && fam->probe_footprint != nullptr) {
+        return fam->probe_footprint(eff);
+    }
+    return probe_standard_footprint(eff.model_path, eff.config, eff.profile, eff.loras,
+                                    eff.vision_path, eff.ple_path);
 }
 
 text::ChatFormat load_chat_format(const std::filesystem::path& model_path) {

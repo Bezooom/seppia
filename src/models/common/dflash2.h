@@ -370,6 +370,7 @@ class DFlash2 final : public draft::Drafter {
     bool codebooks_on_host() const noexcept { return codebooks_on_host_; }
     std::size_t codebook_bytes() const noexcept { return codebook_bytes_; }
     std::size_t heap_bytes() const noexcept { return heap_.used_bytes(); }
+    std::size_t workspace_bytes() const noexcept override { return heap_.used_bytes(); }
     int length() const noexcept { return length_; }
 
     void commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int start_pos, Stream stream);

@@ -75,7 +75,8 @@ GenerateStats Loop::generate(
     std::span<const int32_t> stop_ids,
     const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
     const std::function<void(int reused_tokens, int cache_created_tokens)>& on_prefill,
-    const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs) {
+    const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs,
+    const std::function<void(int done, int total)>& on_prefill_progress) {
     plan::validate(prompt, max_new_tokens, sampling, runtime_.max_ctx_tokens(),
                    cfg_.prefill_chunk_tokens, runtime_.has_vision(), runtime_.vision_tile_px(),
                    runtime_.supports_logprobs());
@@ -100,6 +101,7 @@ GenerateStats Loop::generate(
     req->cancel = cancel;
     req->on_prefill = on_prefill;
     req->on_token_logprobs = on_token_logprobs;
+    req->on_prefill_progress = on_prefill_progress;
     req->resolved_seed = models::resolve_seed(sampling.seed);
     req->stats.prompt_tokens = static_cast<int>(req->prompt_ids.size());
     req->submitted_at = now();
@@ -137,9 +139,10 @@ WarmStats Loop::warm_prefix(std::span<const int32_t> prefix, uint64_t tenant_ns)
     return out;
 }
 
-void Loop::clear_caches() {
+void Loop::clear_caches(tier::TierMask mask) {
     auto cmd = std::make_shared<ControlCmd>();
     cmd->kind = ControlCmd::Kind::clear_caches;
+    cmd->mask = mask;
     {
         std::lock_guard lock(mu_);
         if (stopping_) return;
@@ -310,11 +313,20 @@ void Loop::handle_control_cmds() {
     }
     try {
         if (ops_.drain_stream) ops_.drain_stream();
-        kv_pool_.evict_cached_above(0);
-        cost_learner_.reset();
-        if (store_ != nullptr) store_->clear();
-        runtime_.reset_state();
-        if (drafter_ != nullptr) drafter_->reset(runtime_.stream());
+        if (tier::has_tier(cmd->mask, tier::TierMask::l1_vram)) {
+            kv_pool_.evict_cached_above(0);
+            cost_learner_.reset();
+            runtime_.reset_state();
+            runtime_.clear_caches();
+            if (drafter_ != nullptr) {
+                drafter_->reset(runtime_.stream());
+                drafter_->clear_caches();
+            }
+        }
+        if (store_ != nullptr && (tier::has_tier(cmd->mask, tier::TierMask::l2_ram) ||
+                                  tier::has_tier(cmd->mask, tier::TierMask::l3_disk))) {
+            store_->clear(cmd->mask);
+        }
     } catch (...) {
         cmd->error = std::current_exception();
     }
@@ -618,6 +630,13 @@ void Loop::step_prefill(ActiveReq& ar) {
     ar.seq_tokens = next_pos;
     used_ctx_tokens_.store(next_pos, std::memory_order_relaxed);
     seal_and_sync(ar);
+    if (ar.req->on_prefill_progress) {
+        const int total_to_prefill =
+            std::max(0, ar.target_prefill_tokens - ar.req->stats.reused_tokens);
+        const int done_prefill =
+            std::clamp(next_pos - ar.req->stats.reused_tokens, 0, total_to_prefill);
+        ar.req->on_prefill_progress(done_prefill, total_to_prefill);
+    }
 
     if (split_to_save > 0 && batch_spec_.checkpoint_slots > 0) {
         const auto ck = kv_pool_.attach_checkpoint(
@@ -764,6 +783,9 @@ void Loop::finish_active(std::size_t idx, FinishReason reason, bool allow_seal) 
     } else {
         ar->req->stats.prefill_s = std::chrono::duration<double>(t_end - ar->req->submitted_at).count();
         ar->req->stats.ttft_s = ar->req->stats.prefill_s;
+    }
+    if (reason == FinishReason::cancelled && ar->req->cancel.is_stop_sequence()) {
+        reason = FinishReason::stop;
     }
     ar->req->stats.finish = reason;
     {

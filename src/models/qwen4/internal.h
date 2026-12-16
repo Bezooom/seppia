@@ -63,6 +63,7 @@ struct MoeCachePlane {
     cuda::Heap heap;
     std::size_t stride_bytes = 0;
     std::size_t chunk_bytes = 0;
+    int fetch_scratch_slots = 0;
 };
 
 struct HcWeights {
@@ -515,6 +516,22 @@ class Qwen4Runtime final : public ModelRuntime {
                               const SpecRoundHook* hook = nullptr) override;
 
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
+    KvMemoryStats kv_memory_stats() const noexcept override {
+        KvMemoryStats out{};
+        if (!state_) return out;
+        for (int f = 0; f < state_->num_full; ++f) {
+            const auto fi = static_cast<std::size_t>(f);
+            out.committed_bytes += state_->kv_k_heaps[fi].mapped_bytes() +
+                                   state_->kv_v_heaps[fi].mapped_bytes() +
+                                   state_->kv_aux_heaps[fi].mapped_bytes() +
+                                   state_->qsa_pool_heaps[fi].mapped_bytes();
+            out.reserved_bytes += state_->kv_k_heaps[fi].reserved_bytes() +
+                                  state_->kv_v_heaps[fi].reserved_bytes() +
+                                  state_->kv_aux_heaps[fi].reserved_bytes() +
+                                  state_->qsa_pool_heaps[fi].reserved_bytes();
+        }
+        return out;
+    }
 
   private:
     friend class MtpDrafter;

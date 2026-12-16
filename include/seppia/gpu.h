@@ -48,6 +48,13 @@ inline constexpr auto k_vision_format_names =
         {"w4a8", VisionFormat::int4},
     });
 
+inline constexpr auto k_vision_mode_names =
+    std::to_array<std::pair<std::string_view, VisionMode>>({
+        {"off", VisionMode::off},
+        {"resident", VisionMode::resident},
+        {"dynamic", VisionMode::dynamic},
+    });
+
 enum class CtxMode : uint8_t {
     fixed,
     auto_fit,
@@ -96,7 +103,7 @@ struct Overrides {
     std::optional<int> prefill_chunk_tokens;
     std::optional<draft::Kind> drafter;
     std::optional<bool> is_embed_host;
-    std::optional<bool> has_vision;
+    std::optional<VisionMode> vision_mode;
     PathOverrides paths{};
 };
 
@@ -107,7 +114,7 @@ struct Profile {
     int prefill_chunk_tokens = 2048;
     draft::Kind drafter = draft::Kind::none;
     bool is_embed_host = false;
-    bool has_vision = true;
+    VisionMode vision_mode = VisionMode::resident;
 };
 
 Facts read(int device_index = 0);
@@ -124,15 +131,16 @@ std::string format_cuda_version(int version);
 std::string l2_hints_build_off_reason(int cuda_toolkit_version);
 std::string l2_hints_off_reason(const Facts& facts);
 std::string describe(const Precision& p);
-int fit_ctx(std::size_t free_vram_bytes, std::size_t margin_bytes, kv::Format kv,
-            int cap_tokens = 512000,
-            const ModelConfig& model = ModelConfig::inkling2_mini()) noexcept;
 
 constexpr std::string_view name_of(Preset preset) noexcept { return lookup_name(k_preset_names, preset); }
 constexpr std::optional<Preset> parse(std::string_view s) noexcept { return lookup_value(k_preset_names, s); }
 constexpr std::string_view name_of(VisionFormat fmt) noexcept { return lookup_name(k_vision_format_names, fmt); }
 constexpr std::optional<VisionFormat> parse_vision(std::string_view s) noexcept {
     return lookup_value(k_vision_format_names, s);
+}
+constexpr std::string_view name_of(VisionMode mode) noexcept { return lookup_name(k_vision_mode_names, mode); }
+constexpr std::optional<VisionMode> parse_vision_mode(std::string_view s) noexcept {
+    return lookup_value(k_vision_mode_names, s);
 }
 
 }  // namespace seppia::gpu

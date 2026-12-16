@@ -14,30 +14,27 @@
 #include <utility>
 
 namespace seppia::validate {
-namespace {
-
-constexpr std::size_t k_auto_fit_margin_bytes = std::size_t{512} << 20;
-
-}  // namespace
 
 LogitsSession::LogitsSession(const Options& options) {
     CUDA_CHECK(cudaSetDevice(options.device_index));
 
-    const gpu::Facts facts = gpu::read(options.device_index);
-    const ResolvedOptions resolved = resolve_options(options, facts, free_vram_bytes());
+    ResolvedOptions resolved{};
+    gpu::Facts facts{};
+    models::DetectedModel detected{};
+    const gpu::MemoryPlan plan = plan_engine_memory(options, false, &resolved, &facts, &detected);
+    if (!plan.is_feasible) {
+        throw std::runtime_error("validate::LogitsSession: " + plan.reject_reason);
+    }
 
 #ifdef NDEBUG
     (void)cudaDeviceSetLimit(cudaLimitStackSize, 0);
 #endif
 
-    register_builtin_models();
-    models::RuntimeConfig cfg = make_runtime_config(resolved, facts, false, false);
-    cfg.model = models::detect_model(cfg.model_path).config;
+    models::RuntimeConfig cfg = make_runtime_config(resolved, facts, plan, false, false);
+    cfg.model = detected.config;
     edit::Plan edit_plan = edit::load(resolved.options.edit, nullptr, cfg.model);
     runtime_ = models::open_model(cfg, std::move(edit_plan));
-    runtime_->finalize_ctx_and_graphs(fit_ctx_or_throw(
-        resolved, k_auto_fit_margin_bytes, "validate::LogitsSession", runtime_->config(),
-        runtime_->kv_format()));
+    runtime_->finalize_ctx_and_graphs(plan.fitted_ctx_tokens);
 }
 
 LogitsSession::~LogitsSession() noexcept {

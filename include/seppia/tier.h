@@ -82,6 +82,34 @@ struct ImageDigest {
 static_assert(std::is_trivially_copyable_v<ImageDigest>);
 static_assert(!std::is_polymorphic_v<ImageDigest>);
 
+enum class TierMask : uint8_t {
+    none = 0,
+    l1_vram = 1u << 0,
+    l2_ram = 1u << 1,
+    l3_disk = 1u << 2,
+    all = l1_vram | l2_ram | l3_disk,
+};
+
+constexpr TierMask operator|(TierMask a, TierMask b) noexcept {
+    return static_cast<TierMask>(static_cast<uint8_t>(a) | static_cast<uint8_t>(b));
+}
+
+constexpr TierMask operator&(TierMask a, TierMask b) noexcept {
+    return static_cast<TierMask>(static_cast<uint8_t>(a) & static_cast<uint8_t>(b));
+}
+
+constexpr bool has_tier(TierMask mask, TierMask bit) noexcept {
+    return (static_cast<uint8_t>(mask) & static_cast<uint8_t>(bit)) != 0;
+}
+
+constexpr std::optional<TierMask> parse_tier_mask(std::string_view name) noexcept {
+    if (name == "all") return TierMask::all;
+    if (name == "l1" || name == "l1_vram") return TierMask::l1_vram;
+    if (name == "l2" || name == "l2_ram") return TierMask::l2_ram;
+    if (name == "l3" || name == "l3_disk") return TierMask::l3_disk;
+    return std::nullopt;
+}
+
 struct Fingerprint {
     uint64_t model_hash = 0;
     uint64_t policy_hash = 0;
@@ -131,6 +159,7 @@ struct Stats {
 struct Settings {
     HostMode host_mode = HostMode::auto_size;
     std::size_t host_budget_bytes = 0;
+    std::optional<std::size_t> planned_host_budget_bytes;
     std::optional<std::filesystem::path> disk_dir;
     std::optional<std::size_t> disk_budget_bytes;
     int min_park_tokens = 256;
@@ -155,7 +184,7 @@ class Store {
     virtual bool restore_bytes(uint64_t id, std::span<std::byte> out_blob) = 0;
 
     virtual void remove(uint64_t id) = 0;
-    virtual void clear() = 0;
+    virtual void clear(TierMask mask = TierMask::all) = 0;
     virtual Stats stats() const = 0;
 };
 

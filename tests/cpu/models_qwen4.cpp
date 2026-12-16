@@ -6,6 +6,7 @@
 #include "models/qwen4/ple.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
+#include "seppia/memory_plan.h"
 #include "gguf_writer.h"
 #include "test_support.h"
 
@@ -233,8 +234,16 @@ void test_memory_math_and_profiles() {
     const gpu::Profile p3090 = gpu::pick(f3090, gpu::Preset::auto_pick, {}, cfg);
     SEPPIA_TEST_CHECK(p3090.precision.dense == weights::DenseFormat::int8);
 
-    const int fitted_4090 = gpu::fit_ctx(std::size_t{4} << 30, std::size_t{320} << 20,
-                                         kv::Format::seal2, 131072, cfg);
+    const std::size_t q4_seal2_fixed = kv::fixed_bytes(kv::Format::seal2, cfg) + q4::qsa_index_bytes(0, cfg);
+    const gpu::KvFormatFootprint q4_seal2{
+        .page_tokens = 16,
+        .bytes_per_page = (q4::kv_cache_bytes(kv::Format::seal2, 16, cfg) -
+                           kv::fixed_bytes(kv::Format::seal2, cfg)) +
+                          (q4::qsa_index_bytes(16, cfg) - q4::qsa_index_bytes(0, cfg)),
+        .fixed_bytes = q4_seal2_fixed,
+    };
+    const int fitted_4090 = gpu::largest_context(
+        (std::size_t{4} << 30) - (std::size_t{320} << 20), q4_seal2, 131072);
     SEPPIA_TEST_EQ(fitted_4090, 131072);
 }
 

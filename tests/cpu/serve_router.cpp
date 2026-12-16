@@ -112,10 +112,11 @@ void test_anti_thrash_cancel_timeout_and_lease_lifetime() {
     auto held = router.acquire("m-a");
     SEPPIA_TEST_CHECK(held.status.ok() && held.lease);
 
-    std::atomic<bool> cancel_flag{false};
+    std::atomic<uint8_t> cancel_flag{0};
     std::thread cancel_trigger([&] {
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
-        cancel_flag.store(true, std::memory_order_release);
+        cancel_flag.store(static_cast<uint8_t>(CancelReason::client_disconnect),
+                          std::memory_order_release);
     });
     auto cancelled_acq = router.acquire("m-b", CancelToken{&cancel_flag});
     cancel_trigger.join();
