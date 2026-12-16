@@ -17,7 +17,7 @@ seppia (single CLI binary: src/cli)
   │     │     ├── seppia_models_common_host                 [CUDA-free: dflash2_config, logprob_math, nvfp4_reorder, qcache, registry, suffix]
   │     │     │     ├── seppia_edit_host (src/edit/parse.cpp) [CUDA-free]
   │     │     │     ├── seppia_model_inkling2_host          [CUDA-free: name_map, probe, prompt_format]
-  │     │     │     │     └── seppia_lora_host (src/lora: keys, stack) [CUDA-free]
+  │     │     │     │     └── seppia_lora_host (src/lora: keys, stack, stack_parse) [CUDA-free]
   │     │     │     └── seppia_model_qwen4_host             [CUDA-free: placement, ple, probe, prompt_format]
   │     │     └── seppia_weights (src/weights)              [CUDA-free]
   │     ├── seppia_text (src/text)                          [CUDA-free]
@@ -84,7 +84,7 @@ seppia (single CLI binary: src/cli)
 | `layout.h`, `layout.cpp` | `seppia::layout` | `Slot`, `Placement`, `pack_slots()` greedy largest-first lifetime interval packer |
 | `log.h`, `log.cpp` | `seppia::log` | Atomic single-`fwrite` structured `<word> key=value` stderr logger + `spdlog` init |
 | `perf.h`, `perf.cpp` | `seppia::perf` | Zero-seam `[seppia:perf]` telemetry `Gate`/`Summary`/`State` (incl. `moe_mma` guard) + header-only NVTX3 `Range` |
-| `os.h`, `os/{fs,mem,proc,term}.cpp` | `seppia::os`, `seppia::env` | `MappedFile` (RAII `mmap` + direct/cached I/O), `DirectWriter`, `AsyncPrefaulter`, `open_file_write`/`sync_file`/`atomic_replace`, cgroup v1/v2 `HostMemInfo`, `env::{str,integer,integer_or,floating,floating_or,flag}` |
+| `os.h`, `os/direct_io_internal.h`, `os/{direct_io,fs,mapped,mem,proc,term}.cpp` | `seppia::os`, `seppia::env` | `MappedFile` (RAII `mmap` + direct/cached I/O), `DirectWriter` (`io_uring`/Win32 Overlapped), `AsyncPrefaulter`, `open_file_write`/`sync_file`/`atomic_replace`, cgroup v1/v2 `HostMemInfo`, `env::{str,integer,integer_or,floating,floating_or,flag}` |
 | `safetensors.h`, `safetensors.cpp` | `seppia::safetensors` | Zero-copy mmap `File` + sharded `Bundle` (`index.json`) with transparent `string_view` lookup |
 | `gguf.h`, `gguf.cpp` | `seppia::gguf` | Model-agnostic GGUF v3 zero-copy mmap `File` (13 KV types, alignment default 32, row-checked offsets, `ggml_type` 40 -> `nvfp4_ggml`) |
 | `checkpoint.h`, `checkpoint.cpp` | `seppia::checkpoint` | Unified `Bundle` over Safetensors or GGUF exposing `find()`, `require()`, `read_bytes()`, `read_f32()` |
@@ -108,7 +108,7 @@ seppia (single CLI binary: src/cli)
 | `src/gpu/{device.cpp,cluster_probe.cu}` | `seppia_gpu_cuda` [CUDA] | `seppia::gpu` | `gpu::read()` querying all `Facts` once at startup (exact `cc == 120` `SEPPIA_HAS_SM120A`, cluster size `>= 2`, CUDA 12.8 `SWITCH`) |
 | `src/tier/{budget.h,prefix.h,slab.{h,cpp},disk.{h,cpp}}` | `seppia_tier_host` [CPU] | `seppia::tier` | Auto host-RAM budget calculator (`budget.h`), `Slab` first-fit gap allocator, LRU eviction, prefix matching, and NVMe disk KV parking tier |
 | `src/tier/{host_ram.cpp,make.cpp}` | `seppia_tier_cuda` [CUDA `.cpp`] | `seppia::tier` | `HostRam` (2 MiB hugepage pinned slab + per-entry `cuda::Event` fence + optional `spill_tier`) & `tier::make()` |
-| `src/lora/{lora.h,keys.cpp,stack.cpp}` | `seppia_lora_host` [CPU] | `seppia::lora` | Model-agnostic LoRA/DoRA/Kronecker/LoHa adapter key parsing & multi-adapter stacking |
+| `src/lora/{lora.h,stack_types.h,keys.cpp,stack.cpp,stack_parse.cpp}` | `seppia_lora_host` [CPU] | `seppia::lora` | Model-agnostic LoRA/DoRA/Kronecker/LoHa adapter key parsing & multi-adapter stacking |
 | `src/lora/{fold.cu,lora_internal.cuh}` | `seppia_lora` [CUDA] | `seppia::lora` | GPU weight folding for dense and MoE LoRA adapters |
 | `src/edit/{edit.h,parse.cpp}` | `seppia_edit_host` [CPU] | `seppia::edit` | Activation ablation & steering Safetensors parser (`ParsedPlan`) |
 | `src/edit/upload.cpp` | `seppia_edit` [CUDA `.cpp`] | `seppia::edit` | Packs parsed ablation/steering vectors into a single 16B-aligned `cuda::DeviceBuffer` |
@@ -139,7 +139,7 @@ Every kernel header exposes a `Workspace` struct + CPU-callable `WorkspaceBytes 
 ### `src/text/`, `src/image/`, `src/engine/`, `src/serve/`, `src/cli/`, `web/`
 | Folder & Files | Library | Namespace | One-Line Job |
 |---|---|---|---|
-| `src/text/{unicode,pyjson,jinja,tokenizer,chat,grammar}.{h,cpp}` | `seppia_text` [CPU] | `seppia::text` | Transparent `string_view` BPE tokenizer (+ GGUF embedded loader), Jinja templates, O(1) incremental `StreamParser`, `pyjson`, XGrammar integration |
+| `src/text/{unicode,pyjson,jinja,tokenizer,chat,grammar}.{h,cpp}`, `chat_internal.h`, `chat_stream.cpp` | `seppia_text` [CPU] | `seppia::text` | Transparent `string_view` BPE tokenizer (+ GGUF embedded loader), Jinja templates, O(1) incremental `StreamParser`, `pyjson`, XGrammar integration |
 | `src/image/{image.h,image.cpp,resize.cpp,stb_image_impl.cpp}` | `seppia_image` [CPU] | `seppia::image` | PNG/JPEG/GIF/BMP/WebP decode (ARM64-safe `libwebp` config), fast RGB `memcpy`, alpha checkerboard, flat box-filter resize, content-hash token IDs |
 | `src/engine/{options,scheduler,session,fake}.{h,cpp}` | `seppia_engine_host` [CPU] | `seppia` | Single `Options` parser (only non-CLI `getenv` site), FIFO `Scheduler` (`CancelToken` cancellation), 4-tier prefix-reuse `Session`, `FakeEngine` |
 | `src/engine/{live.cpp,validate.h,validate.cpp}` | `seppia_engine_cuda` [CUDA `.cpp`] | `seppia` | Live GPU engine (`open_engine()`), `[seppia:perf]` emit, and `validate` logits driver |

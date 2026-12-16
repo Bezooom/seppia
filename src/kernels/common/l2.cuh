@@ -316,6 +316,18 @@ __device__ __forceinline__ void cp_async16(void* smem, const void* gmem, int src
 }
 
 template <Evict E>
+__device__ __forceinline__ void cp_async16_slice(void* smem, uint8_t* off_out,
+                                                 std::uintptr_t addr, int total_bytes, int vec_idx,
+                                                 uint64_t pol) {
+    const int slack = static_cast<int>(addr & 15u);
+    const auto* aligned = reinterpret_cast<const uint8_t*>(addr & ~std::uintptr_t(15u));
+    const int rem = slack + total_bytes - vec_idx * 16;
+    const int sz = (rem >= 16) ? 16 : (rem > 0 ? rem : 0);
+    cp_async16<E>(smem, aligned + vec_idx * 16, sz, pol);
+    if (off_out != nullptr && vec_idx == 0) *off_out = static_cast<uint8_t>(slack);
+}
+
+template <Evict E>
 __device__ __forceinline__ void st16(void* ptr, uint4 v, uint64_t pol) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     if constexpr (k_hinted<E>) {

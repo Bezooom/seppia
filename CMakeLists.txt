@@ -183,7 +183,9 @@ seppia_static_library(seppia_core_host
   src/core/layout.cpp
   src/core/load_plan.cpp
   src/core/log.cpp
+  src/core/os/direct_io.cpp
   src/core/os/fs.cpp
+  src/core/os/mapped.cpp
   src/core/os/mem.cpp
   src/core/os/proc.cpp
   src/core/os/term.cpp
@@ -219,13 +221,22 @@ seppia_static_library(seppia_tier_host
 )
 seppia_link(seppia_tier_host PUBLIC seppia_core_host)
 
-seppia_library(seppia_text src/text)
+seppia_static_library(seppia_text
+  src/text/chat.cpp
+  src/text/chat_stream.cpp
+  src/text/grammar.cpp
+  src/text/jinja.cpp
+  src/text/pyjson.cpp
+  src/text/tokenizer.cpp
+  src/text/unicode.cpp
+)
 seppia_link(seppia_text PUBLIC seppia_core_host nlohmann_json::nlohmann_json)
 seppia_link(seppia_text PRIVATE seppia_utf8proc seppia_jinja seppia_xgrammar)
 
 seppia_static_library(seppia_lora_host
   src/lora/keys.cpp
   src/lora/stack.cpp
+  src/lora/stack_parse.cpp
 )
 target_link_libraries(seppia_lora_host PUBLIC seppia_core_host)
 target_link_libraries(seppia_lora_host PRIVATE nlohmann_json::nlohmann_json)
@@ -338,13 +349,26 @@ if(SEPPIA_ENABLE_CUDA)
 
   seppia_static_library(seppia_kernels_dense
     src/kernels/dense/dequant.cu
+    src/kernels/dense/embed.cu
     src/kernels/dense/exl3_dense.cu
     src/kernels/dense/gates.cu
     src/kernels/dense/gemv.cu
+    src/kernels/dense/gemv_dp4a.cu
+    src/kernels/dense/gemv_gated_mix.cu
+    src/kernels/dense/gemv_native.cu
+    src/kernels/dense/gemv_q8_quant.cu
+    src/kernels/dense/gemv_silu.cu
+    src/kernels/dense/gemv_swiglu.cu
+    src/kernels/dense/gemv_topk.cu
     src/kernels/dense/mix.cu
+    src/kernels/dense/mix_fused_l2.cu
     src/kernels/dense/router.cu
     src/kernels/dense/rows.cu
     src/kernels/dense/s8tc.cu
+    src/kernels/dense/s8tc_fused.cu
+    src/kernels/dense/s8tc_repack.cu
+    src/kernels/dense/s8tc_topk_stage1.cu
+    src/kernels/dense/s8tc_topk_wide.cu
     src/kernels/dense/small_gemm.cu
     src/kernels/dense/w8a8_gemm.cu
   )
@@ -393,11 +417,17 @@ if(SEPPIA_ENABLE_CUDA)
     src/kernels/attn/decode_tc.cu
     src/kernels/attn/dispatch.cpp
     src/kernels/attn/gqa_decode.cu
+    src/kernels/attn/gqa_decode_tc.cu
+    src/kernels/attn/gqa_pack.cu
     src/kernels/attn/gqa_prefill.cu
+    src/kernels/attn/gqa_prefill_seal.cu
+    src/kernels/attn/gqa_prefill_sparse.cu
     src/kernels/attn/prefill.cu
     src/kernels/attn/prefill_lb.cu
     src/kernels/attn/prefill_seal.cu
-    src/kernels/attn/qsa_indexer.cu
+    src/kernels/attn/qsa_append.cu
+    src/kernels/attn/qsa_score.cu
+    src/kernels/attn/qsa_select.cu
     src/kernels/attn/seal_pack.cu
   )
   target_link_libraries(seppia_kernels_attn PUBLIC seppia_kernels_common seppia_core_cuda)
@@ -686,6 +716,7 @@ if(SEPPIA_BUILD_TESTS)
   set_tests_properties(
     concurrency
     core_load_plan_cpu
+    core_os_memory
     serve_stats_http
     serve_openai_spec
     serve_http_torture
