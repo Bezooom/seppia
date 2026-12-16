@@ -2,11 +2,13 @@
 
 #include "seppia/engine.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -34,15 +36,21 @@ struct JobBatch {
 class Job {
   public:
     Job(std::vector<int32_t>&& prompt_ids, int max_new_tokens, Sampling sampling,
-        std::vector<PromptImage>&& images = {}, int checkpoint_split = 0);
+        std::vector<PromptImage>&& images = {},
+        std::array<int, 4> checkpoint_splits = {0, 0, 0, 0}, int checkpoint_split_count = 0,
+        uint64_t tenant_ns = 0, std::string request_id = {}, std::string prefix_hash_hex = {});
 
     Job(const Job&) = delete;
     Job& operator=(const Job&) = delete;
 
     const std::string id;
+    const std::string request_id;
+    const std::string prefix_hash_hex;
     const std::vector<int32_t> prompt_ids;
     const std::vector<PromptImage> images;
-    const int checkpoint_split;
+    const std::array<int, 4> checkpoint_splits;
+    const int checkpoint_split_count;
+    const uint64_t tenant_ns;
     const int max_new_tokens;
     const Sampling sampling;
     const Clock::time_point submitted_at;
@@ -51,27 +59,38 @@ class Job {
     bool is_cancelled() const noexcept { return cancel_.load(std::memory_order_acquire); }
     CancelToken cancel_token() const noexcept { return CancelToken{&cancel_}; }
 
+    void set_wake_callback(std::function<void()> cb);
+
     std::optional<Clock::time_point> started_at() const;
     int reused_tokens() const noexcept { return reused_tokens_.load(std::memory_order_acquire); }
+    int cache_created_tokens() const noexcept {
+        return cache_created_tokens_.load(std::memory_order_acquire);
+    }
+    bool prefill_done() const noexcept { return prefill_done_.load(std::memory_order_acquire); }
     GenerateStats wait_stats() const;
+    std::optional<GenerateStats> try_stats() const;
     JobBatch take(Clock::duration timeout);
+    JobBatch try_take();
 
   private:
     friend class Scheduler;
 
     void mark_started();
-    void record_reused_tokens(int reused) noexcept {
-        reused_tokens_.store(reused > 0 ? reused : 0, std::memory_order_release);
-    }
+    void record_prefill(int reused, int created);
     void record_stats(const GenerateStats& stats);
     void push(std::span<const int32_t> tokens, std::span<TokenLogprob> logprobs = {});
     void fail(std::string message);
     void finish();
 
+    JobBatch drain_locked();
+
     std::atomic<bool> cancel_{false};
     std::atomic<int> reused_tokens_{0};
+    std::atomic<int> cache_created_tokens_{0};
+    std::atomic<bool> prefill_done_{false};
     mutable std::mutex mu_;
     mutable std::condition_variable cv_;
+    std::function<void()> wake_cb_;
     std::deque<int32_t> tokens_;
     std::deque<TokenLogprob> logprobs_;
     std::optional<std::string> failure_;
@@ -83,7 +102,7 @@ class Job {
 
 struct SchedulerStats {
     int waiting = 0;
-    bool running = false;
+    int running = 0;
     int max_queue = 0;
 };
 

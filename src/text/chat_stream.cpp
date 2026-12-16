@@ -16,11 +16,7 @@ namespace uni = unicode;
 namespace {
 
 constexpr std::string_view k_replacement = "\xEF\xBF\xBD";
-constexpr std::string_view k_function_open = "<function=";
 constexpr int k_think_tool_probe_tokens = 16;
-constexpr std::string_view k_function_close = "</function>";
-constexpr std::string_view k_param_open = "<parameter=";
-constexpr std::string_view k_param_close = "</parameter>";
 constexpr std::size_t k_max_pending_utf8_bytes = 64;
 constexpr std::size_t k_max_header_tokens = 1024;
 
@@ -302,7 +298,8 @@ std::vector<Delta> StreamParser::feed(int32_t tok) {
 
 bool StreamParser::probe_think_tool(int32_t tok, std::vector<Delta>& out) {
     const detail::FormatData& fmt = *fmt_;
-    if (fmt.tokenizer.is_special(tok) || fmt.stop_ids.contains(tok) ||
+    const TagToolSpec& ts = fmt.dialect.tag_tools;
+    if (!ts.active() || fmt.tokenizer.is_special(tok) || fmt.stop_ids.contains(tok) ||
         fmt.content_kind.contains(tok)) {
         release_think_tool(out);
         return false;
@@ -312,13 +309,13 @@ bool StreamParser::probe_think_tool(int32_t tok, std::vector<Delta>& out) {
     think_tool_hold_ += detok_push(tok);
     const std::string_view after =
         py_lstrip(std::string_view(think_tool_hold_).substr(think_tool_tag_len_));
-    if (after.size() < k_function_open.size()) {
-        if (!k_function_open.starts_with(after) || think_tool_tokens_ > k_think_tool_probe_tokens) {
+    if (after.size() < ts.invoke_open.size()) {
+        if (!ts.invoke_open.starts_with(after) || think_tool_tokens_ > k_think_tool_probe_tokens) {
             release_think_tool(out);
         }
         return true;
     }
-    if (!after.starts_with(k_function_open)) {
+    if (!after.starts_with(ts.invoke_open)) {
         release_think_tool(out);
         return true;
     }
@@ -709,13 +706,15 @@ void StreamParser::push_xml(std::string_view text, std::vector<Delta>& out) {
 bool StreamParser::step_xml(std::vector<Delta>& out) {
     const std::string_view tool_open = fmt_->tool_open_tag();
     const std::string_view tool_close = fmt_->tool_close_tag();
+    const TagToolSpec& ts = fmt_->dialect.tag_tools;
     XmlState& x = xml_;
     using Phase = XmlState::Phase;
     if (x.phase == Phase::raw || x.phase == Phase::value) {
         const bool raw = x.phase == Phase::raw;
         std::size_t end = std::string::npos;
         std::string_view tag;
-        for (const std::string_view t : {tool_close, k_param_close, k_function_close, k_param_open}) {
+        for (const std::string_view t : {tool_close, ts.param_close, ts.invoke_close, ts.param_open}) {
+            if (t.empty()) continue;
             const std::size_t at = x.buf.find(t, x.scanned);
             if (at < end) {
                 end = at;
@@ -724,7 +723,7 @@ bool StreamParser::step_xml(std::vector<Delta>& out) {
             if (raw) break;
         }
         if (end == std::string::npos) {
-            const std::size_t max_tag = std::max(k_param_close.size(), tool_close.size());
+            const std::size_t max_tag = std::max(ts.param_close.size(), tool_close.size());
             x.scanned = x.buf.size() - std::min(x.buf.size(), max_tag);
             return false;
         }
@@ -733,7 +732,7 @@ bool StreamParser::step_xml(std::vector<Delta>& out) {
             return false;
         }
         emit_param(unwrap_newlines(std::string_view(x.buf).substr(0, end)), out);
-        x.buf.erase(0, end + (tag == k_param_close ? tag.size() : 0));
+        x.buf.erase(0, end + (tag == ts.param_close ? tag.size() : 0));
         x.phase = Phase::function;
         return true;
     }
@@ -752,17 +751,17 @@ bool StreamParser::step_xml(std::vector<Delta>& out) {
             x.buf.erase(0, tool_open.size());
             return true;
         }
-        if (x.buf.starts_with(k_function_open)) {
-            const std::size_t gt = x.buf.find('>', k_function_open.size());
-            if (gt == std::string::npos) return false;
+        if (ts.active() && x.buf.starts_with(ts.invoke_open)) {
+            const std::size_t close_pos = x.buf.find(ts.invoke_name_close, ts.invoke_open.size());
+            if (close_pos == std::string::npos) return false;
             open_function(parse::trim_ascii(std::string_view(x.buf).substr(
-                              k_function_open.size(), gt - k_function_open.size())),
+                              ts.invoke_open.size(), close_pos - ts.invoke_open.size())),
                           out);
-            x.buf.erase(0, gt + 1);
+            x.buf.erase(0, close_pos + ts.invoke_name_close.size());
             x.phase = Phase::function;
             return true;
         }
-        if (is_partial(x.buf, k_function_open) || is_partial(x.buf, tool_close) ||
+        if ((ts.active() && is_partial(x.buf, ts.invoke_open)) || is_partial(x.buf, tool_close) ||
             is_partial(x.buf, tool_open)) {
             return false;
         }
@@ -774,24 +773,35 @@ bool StreamParser::step_xml(std::vector<Delta>& out) {
         erase_to_tag(x.buf);
         return !x.buf.empty();
     }
-    if (x.buf.starts_with(k_param_open)) {
-        const std::size_t gt = x.buf.find('>', k_param_open.size());
-        if (gt == std::string::npos) return false;
-        x.key = parse::trim_ascii(
-            std::string_view(x.buf).substr(k_param_open.size(), gt - k_param_open.size()));
-        x.buf.erase(0, gt + 1);
+    if (ts.active() && x.buf.starts_with(ts.param_open)) {
+        const std::size_t close_pos = x.buf.find(ts.param_name_close, ts.param_open.size());
+        if (close_pos == std::string::npos) return false;
+        std::string_view header =
+            std::string_view(x.buf).substr(ts.param_open.size(), close_pos - ts.param_open.size());
+        x.param_is_string.reset();
+        if (!ts.param_string_true_attr.empty() && header.ends_with(ts.param_string_true_attr)) {
+            header.remove_suffix(ts.param_string_true_attr.size());
+            x.param_is_string = true;
+        } else if (!ts.param_string_false_attr.empty() &&
+                   header.ends_with(ts.param_string_false_attr)) {
+            header.remove_suffix(ts.param_string_false_attr.size());
+            x.param_is_string = false;
+        }
+        x.key = std::string(parse::trim_ascii(header));
+        x.buf.erase(0, close_pos + ts.param_name_close.size());
         x.phase = Phase::value;
         x.scanned = 0;
         return true;
     }
-    if (x.buf.starts_with(k_function_close) || x.buf.starts_with(k_function_open)) {
-        if (x.buf.starts_with(k_function_close)) x.buf.erase(0, k_function_close.size());
+    if (ts.active() && (x.buf.starts_with(ts.invoke_close) || x.buf.starts_with(ts.invoke_open))) {
+        if (x.buf.starts_with(ts.invoke_close)) x.buf.erase(0, ts.invoke_close.size());
         close_function(out);
         x.phase = Phase::open;
         return true;
     }
-    if (is_partial(x.buf, k_param_open) || is_partial(x.buf, k_function_close) ||
-        is_partial(x.buf, k_function_open) || is_partial(x.buf, tool_close)) {
+    if ((ts.active() && (is_partial(x.buf, ts.param_open) || is_partial(x.buf, ts.invoke_close) ||
+                         is_partial(x.buf, ts.invoke_open))) ||
+        is_partial(x.buf, tool_close)) {
         return false;
     }
     erase_to_tag(x.buf);
@@ -811,10 +821,11 @@ void StreamParser::leave_xml(std::size_t close_at, std::vector<Delta>& out) {
 
 void StreamParser::close_xml(std::vector<Delta>& out) {
     XmlState& x = xml_;
+    const TagToolSpec& ts = fmt_->dialect.tag_tools;
     using Phase = XmlState::Phase;
     if (x.phase == Phase::value) {
         std::string_view value = x.buf;
-        value.remove_suffix(partial_tag_suffix(value, k_param_close));
+        if (!ts.param_close.empty()) value.remove_suffix(partial_tag_suffix(value, ts.param_close));
         emit_param(unwrap_newlines(value), out);
         close_function(out);
     } else if (x.phase == Phase::function) {
@@ -843,9 +854,14 @@ void StreamParser::emit_param(std::string_view value, std::vector<Delta>& out) {
     std::string args = xml_.any_param ? "," : "{";
     args += py::json_dumps(Json(xml_.key));
     args += ":";
-    args += coerce_param(tools_, *tool_->name, xml_.key, value);
+    if (xml_.param_is_string.has_value() && *xml_.param_is_string) {
+        args += py::json_dumps(Json(std::string(value)));
+    } else {
+        args += coerce_param(tools_, *tool_->name, xml_.key, value);
+    }
     emit_tool_args(*tool_, args, out);
     xml_.any_param = true;
+    xml_.param_is_string.reset();
 }
 
 void StreamParser::close_function(std::vector<Delta>& out) {

@@ -196,7 +196,8 @@ std::string derive_model_id(std::string_view family, edit::Kind edit_kind) {
 
 class LiveEngine final : public Engine {
   public:
-    explicit LiveEngine(const Options& options) : device_index_(options.device_index) {
+    explicit LiveEngine(const Options& options) {
+        Engine::device_index_ = options.device_index;
         const auto t_start = std::chrono::steady_clock::now();
         CUDA_CHECK(cudaSetDevice(device_index_));
 
@@ -385,6 +386,71 @@ class LiveEngine final : public Engine {
     bool supports_logprobs() const noexcept override { return runtime_->supports_logprobs(); }
     int vision_tile_px() const noexcept override { return runtime_->vision_tile_px(); }
 
+    std::size_t resident_vram_bytes() const noexcept override {
+        std::lock_guard lock(stats_mu_);
+        return parked_ ? 0 : cached_stats_.vram_used_bytes;
+    }
+
+    bool is_parked() const noexcept override {
+        std::lock_guard lock(stats_mu_);
+        return parked_;
+    }
+
+    bool sleep_to_ram(std::size_t ram_floor_bytes) override {
+        {
+            std::lock_guard lock(stats_mu_);
+            if (parked_) return true;
+        }
+        CUDA_CHECK(cudaSetDevice(device_index_));
+        if (runtime_) cuda::drain_teardown(runtime_->stream());
+        if (session_) session_->forget_state();
+        if (!runtime_ || !runtime_->sleep_to_ram(ram_floor_bytes)) {
+            perf::state().note("ram_park_unsupported",
+                               "model runtime does not support VMM RAM parking");
+            return false;
+        }
+        if (drafter_ && !drafter_->sleep_to_ram(ram_floor_bytes)) {
+            (void)runtime_->wake_from_ram();
+            perf::state().note("ram_park_unsupported",
+                               "drafter does not support VMM RAM parking");
+            return false;
+        }
+        {
+            std::lock_guard lock(stats_mu_);
+            parked_ = true;
+        }
+        refresh_vram_cache();
+        return true;
+    }
+
+    bool wake_from_ram() override {
+        {
+            std::lock_guard lock(stats_mu_);
+            if (!parked_) return true;
+        }
+        CUDA_CHECK(cudaSetDevice(device_index_));
+        if (!runtime_ || !runtime_->wake_from_ram()) return false;
+        if (drafter_ && !drafter_->wake_from_ram()) {
+            (void)runtime_->sleep_to_ram(0);
+            return false;
+        }
+        {
+            std::lock_guard lock(stats_mu_);
+            parked_ = false;
+        }
+        refresh_vram_cache();
+        return true;
+    }
+
+    void clear_caches() override {
+        CUDA_CHECK(cudaSetDevice(device_index_));
+        if (runtime_) cuda::drain_teardown(runtime_->stream());
+        if (session_) session_->clear_caches();
+        if (runtime_) runtime_->clear_caches();
+        if (drafter_) drafter_->clear_caches();
+        refresh_vram_cache();
+    }
+
     LiveStats live_stats() const override {
         LiveStats out;
         {
@@ -399,7 +465,8 @@ class LiveEngine final : public Engine {
                            std::span<const int32_t> stop_ids,
                            const std::function<bool(std::span<const int32_t>)>& on_tokens,
                            CancelToken cancel,
-                           const std::function<void(int)>& on_prefill,
+                           const std::function<void(int reused_tokens, int cache_created_tokens)>&
+                               on_prefill,
                            const std::function<void(std::span<const TokenLogprob>)>&
                                on_token_logprobs) override {
         if (prompt.ids.empty()) {
@@ -410,7 +477,7 @@ class LiveEngine final : public Engine {
         }
         validate_prompt_images(prompt, runtime_->has_vision(), runtime_->vision_tile_px());
         CUDA_CHECK(cudaSetDevice(device_index_));
-        perf::state().reset_request();
+        perf::RequestScope perf_scope(&engine_perf_);
 
         const int prompt_tokens = static_cast<int>(prompt.ids.size());
         const int max_ctx = runtime_->max_ctx_tokens();
@@ -453,8 +520,9 @@ class LiveEngine final : public Engine {
             const Session::PrefillOutcome pre = session_->prepare_and_prefill(prompt, cancel);
             stats.reuse = pre.reuse;
             stats.reused_tokens = pre.reused_tokens;
-            if (on_prefill) {
-                on_prefill(pre.cancelled ? 0 : pre.reused_tokens);
+            stats.cache_created_tokens = pre.cache_created_tokens;
+            if (on_prefill && !pre.cancelled) {
+                on_prefill(pre.reused_tokens, pre.cache_created_tokens);
             }
 
             if (pre.cancelled) {
@@ -463,7 +531,7 @@ class LiveEngine final : public Engine {
                 stats.finish = FinishReason::cancelled;
                 cuda::drain_teardown(runtime_->stream());
                 session_->forget_state();
-                finalize_request_metrics(stats);
+                finalize_request_metrics(perf_scope, stats);
                 return stats;
             }
 
@@ -472,7 +540,7 @@ class LiveEngine final : public Engine {
                 stats.prefill_s = seconds_since(t_req);
                 stats.ttft_s = stats.prefill_s;
                 stats.finish = hit_ctx_cap ? FinishReason::ctx_limit : FinishReason::length;
-                finalize_request_metrics(stats);
+                finalize_request_metrics(perf_scope, stats);
                 return stats;
             }
 
@@ -521,7 +589,7 @@ class LiveEngine final : public Engine {
                 drafter_ == nullptr || (use_spec && dec.drafter_synced) || materialized == 0;
             session_->note_decoded(std::span<const int32_t>(generated.data(), materialized),
                                    drafter_synced);
-            finalize_request_metrics(stats);
+            finalize_request_metrics(perf_scope, stats);
             return stats;
         } catch (...) {
             cuda::drain_teardown(runtime_->stream());
@@ -579,7 +647,7 @@ class LiveEngine final : public Engine {
         if (store_) cached_stats_.parking = store_->stats();
     }
 
-    void finalize_request_metrics(const GenerateStats& stats) {
+    void finalize_request_metrics(const perf::RequestScope& perf_scope, const GenerateStats& stats) {
         refresh_vram_cache();
         std::size_t vram_used_bytes = 0;
         std::size_t vram_total_bytes = 0;
@@ -589,7 +657,7 @@ class LiveEngine final : public Engine {
             vram_used_bytes = cached_stats_.vram_used_bytes;
             vram_total_bytes = cached_stats_.vram_total_bytes;
         }
-        perf::state().emit(perf::Summary{
+        perf::emit(perf_scope, perf::Summary{
             .kv_format = kv::name_of(kv_format_),
             .reuse_mode = name_of(stats.reuse),
             .prompt_tokens = stats.prompt_tokens,
@@ -605,10 +673,10 @@ class LiveEngine final : public Engine {
         });
     }
 
-    int device_index_ = 0;
     std::string model_id_;
     kv::Format kv_format_ = kv::Format::int8;
     tier::Fingerprint fingerprint_{};
+    perf::EnginePerf engine_perf_{};
     std::unique_ptr<models::ModelRuntime> runtime_;
     std::unique_ptr<draft::Drafter> drafter_;
     std::unique_ptr<tier::Store> store_;
@@ -616,6 +684,7 @@ class LiveEngine final : public Engine {
 
     mutable std::mutex stats_mu_;
     LiveStats cached_stats_{};
+    bool parked_ = false;
 };
 
 }  // namespace

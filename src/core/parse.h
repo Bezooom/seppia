@@ -53,6 +53,10 @@ inline bool starts_with_icase(std::string_view text, std::string_view prefix) no
     return true;
 }
 
+inline bool iequals_ascii(std::string_view a, std::string_view b) noexcept {
+    return a.size() == b.size() && starts_with_icase(a, b);
+}
+
 inline std::vector<std::string_view> split(std::string_view text, char delim = ',') {
     std::vector<std::string_view> out;
     std::size_t pos = 0;

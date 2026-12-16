@@ -1106,6 +1106,34 @@ void test_ple_io_and_cache_cli_and_env() {
     SEPPIA_TEST_THROWS((void)parse_engine_args({"seppia", "model", "--ple-cache", "invalid"}), std::invalid_argument);
 }
 
+void test_serve_cli_flags_and_listen_parse() {
+    const auto [h1, p1] = cli::parse_listen_addr("127.0.0.1:8003");
+    SEPPIA_TEST_EQ(h1, std::string("127.0.0.1"));
+    SEPPIA_TEST_EQ(p1, 8003);
+
+    const auto [h2, p2] = cli::parse_listen_addr("[::1]:9000");
+    SEPPIA_TEST_EQ(h2, std::string("::1"));
+    SEPPIA_TEST_EQ(p2, 9000);
+
+    SEPPIA_TEST_THROWS((void)cli::parse_listen_addr("bad-no-port"), std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)cli::parse_listen_addr("127.0.0.1:99999"), std::invalid_argument);
+
+    cli::ServeFlags sf;
+    cli::ArgParser ap("seppia serve", "test serve");
+    cli::add_flags(ap, sf);
+    parse_argv_with(ap, {"seppia", "model-a", "--listen", "0.0.0.0:8080", "--admin-port", "9090",
+                         "--max-loaded-models", "2", "--model-cache", "4gb", "--queue-timeout-s",
+                         "15", "--drain-timeout-s", "10", "--max-connections", "1024", "--zdr"});
+    SEPPIA_TEST_EQ(sf.listen, std::string("0.0.0.0:8080"));
+    SEPPIA_TEST_EQ(sf.admin_port, 9090);
+    SEPPIA_TEST_EQ(sf.max_loaded_models, 2);
+    SEPPIA_TEST_EQ(sf.model_cache, std::string("4gb"));
+    SEPPIA_TEST_EQ(sf.queue_timeout_s, 15.0);
+    SEPPIA_TEST_EQ(sf.drain_timeout_s, 10.0);
+    SEPPIA_TEST_EQ(sf.max_connections, 1024);
+    SEPPIA_TEST_CHECK(sf.zdr);
+}
+
 }  // namespace
 
 int main() {
@@ -1123,5 +1151,6 @@ int main() {
         test_cli_flag_fixes_and_subcommands();
         test_control_vector_cli_and_env();
         test_ple_io_and_cache_cli_and_env();
+        test_serve_cli_flags_and_listen_parse();
     });
 }

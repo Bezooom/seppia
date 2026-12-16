@@ -1,3 +1,4 @@
+#include "core/os.h"
 #include "engine/fake.h"
 #include "serve/http.h"
 #include "inkling2_chat_fixture.h"
@@ -93,9 +94,9 @@ class ControlledEngine final : public Engine {
         const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
         std::span<const int32_t> stop_ids,
         const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
-        const std::function<void(int)>& on_prefill,
+        const std::function<void(int, int)>& on_prefill,
         const std::function<void(std::span<const TokenLogprob>)>&) override {
-        if (on_prefill) on_prefill(0);
+        if (on_prefill) on_prefill(0, 0);
         return fn_(prompt, max_new_tokens, sampling, stop_ids, on_tokens, cancel);
     }
 
@@ -218,7 +219,8 @@ void test_torture_abrupt_sse_disconnects() {
     serve::ServerOptions opts;
     opts.max_queue = 16;
     opts.model_id = "torture-sse";
-    serve::Server server(engine, fmt, opts);
+    auto router = test::make_single_model_router(engine, fmt, opts);
+    serve::Server server(*router, opts);
     SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
     server.start();
 
@@ -313,7 +315,8 @@ void test_torture_stop_with_active_sse_and_queued_jobs() {
     serve::ServerOptions opts;
     opts.max_queue = 4;
     opts.model_id = "torture-stop";
-    serve::Server server(engine, fmt, opts);
+    auto router = test::make_single_model_router(engine, fmt, opts);
+    serve::Server server(*router, opts);
     SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
     server.start();
 
@@ -419,7 +422,8 @@ void test_torture_concurrent_backpressure_and_mixed_endpoints() {
     serve::ServerOptions opts;
     opts.max_queue = 2;
     opts.model_id = "torture-bp";
-    serve::Server server(engine, fmt, opts);
+    auto router = test::make_single_model_router(engine, fmt, opts);
+    serve::Server server(*router, opts);
     SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
     server.start();
 
@@ -543,7 +547,7 @@ void test_configure_socket_sets_tcp_nodelay() {
                    0);
     SEPPIA_TEST_EQ(nodelay, 0);
 
-    serve::configure_socket(static_cast<std::intptr_t>(sock.fd));
+    os::set_tcp_options(static_cast<os::SocketHandle>(sock.fd));
 
     nodelay = 0;
     len = static_cast<socklen_t>(sizeof(nodelay));

@@ -2,19 +2,27 @@
 
 #include "engine/scheduler.h"
 #include "seppia/engine.h"
+#include "serve/async_server.h"
+#include "serve/metrics.h"
 #include "serve/openai.h"
 #include "serve/protocol.h"
+#include "serve/router.h"
 #include "text/chat.h"
-#include "text/grammar.h"
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <span>
 #include <string>
-
-namespace httplib {
-struct Request;
-struct Response;
-}  // namespace httplib
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
 
 namespace seppia::serve {
 
@@ -31,42 +39,72 @@ struct ServerOptions {
     std::string thinking_loop_note{text::k_default_thinking_loop_note};
     std::string api_key;
     std::string cors_origin = "*";
+    bool zdr = false;
+    bool initially_ready = true;
+    std::string admin_host = "127.0.0.1";
+    int admin_port = 0;
+    bool separate_admin_listener = false;
+    AsyncServerOptions http{};
 };
 
 int effective_thinking_budget(int max_new_tokens, std::optional<int> explicit_budget,
                               int reserve_tokens) noexcept;
 
+uint64_t siphash24(uint64_t k0, uint64_t k1, std::span<const uint8_t> data) noexcept;
+uint64_t derive_tenant_ns(std::string_view cache_ns_header,
+                          std::string_view presented_api_key) noexcept;
+std::string compute_prefix_hash_hex(std::string_view model_id, uint64_t tenant_ns,
+                                    std::span<const int32_t> prompt_ids);
+std::string resolve_request_id(std::string_view incoming, bool& invalid_crlf);
+
 class ChatService {
   public:
-    ChatService(Engine& engine, const text::ChatFormat& fmt, ServerOptions options = {});
+    ChatService(ModelRouter& router, Metrics& metrics, ServerOptions options = {});
     ~ChatService();
 
     ChatService(const ChatService&) = delete;
     ChatService& operator=(const ChatService&) = delete;
 
-    const std::string& model_id() const noexcept { return model_id_; }
-    int max_model_len() const noexcept { return max_model_len_; }
+    const std::string& model_id() const noexcept { return default_model_id_; }
+    int max_model_len() const noexcept;
+    bool is_zdr() const noexcept { return zdr_; }
 
-    Json model_card() const;
-    Json health_json() const;
+    Json model_card(const ModelSnapshot& snap) const;
+    Json models_list_json() const;
+    std::optional<Json> model_card_by_id(std::string_view id) const;
+    Json health_json(bool is_ready, bool is_draining) const;
     Json live_stats_json() const;
 
-    void handle_completions(const httplib::Request& req, httplib::Response& res);
-    void handle_messages(const httplib::Request& req, httplib::Response& res);
-    void handle_count_tokens(const httplib::Request& req, httplib::Response& res);
-    void handle_responses(const httplib::Request& req, httplib::Response& res);
-    void close();
+    void handle_protocol(HttpRequest req, AsyncResponseHandle handle, ApiProtocol protocol,
+                         std::string req_id,
+                         std::vector<std::pair<std::string, std::string>> base_headers,
+                         std::string_view presented_api_key);
+    void handle_count_tokens(HttpRequest req, AsyncResponseHandle handle,
+                             std::vector<std::pair<std::string, std::string>> base_headers);
+
+    void wait_drained(double timeout_s) noexcept;
+    int active_requests() const noexcept { return active_requests_.load(std::memory_order_acquire); }
+    void close() noexcept;
 
   private:
-    void handle_protocol(const httplib::Request& req, httplib::Response& res,
-                         ApiProtocol protocol);
-    void complete(const httplib::Request& req, httplib::Response& res, ChatRequest request,
-                  ApiProtocol protocol);
+    struct ActiveGuard;
+    struct SwapPool;
 
-    Engine& engine_;
-    const text::ChatFormat& fmt_;
-    const std::string model_id_;
-    const int max_model_len_;
+    void execute_protocol(HttpRequest req, AsyncResponseHandle handle, ApiProtocol protocol,
+                          std::string req_id,
+                          std::vector<std::pair<std::string, std::string>> base_headers,
+                          std::string_view presented_api_key, Json body, std::string target_model,
+                          std::shared_ptr<ActiveGuard> active_guard);
+    void complete_with_lease(ModelLease lease, ChatRequest request, ApiProtocol protocol,
+                             AsyncResponseHandle handle, std::string req_id,
+                             std::string prefix_hash, uint64_t tenant_ns,
+                             std::vector<std::pair<std::string, std::string>> base_headers,
+                             std::shared_ptr<ActiveGuard> active_guard);
+
+    ModelRouter& router_;
+    Metrics& metrics_;
+    const std::string default_model_id_;
+    const int max_model_len_override_;
     const Sampling sampling_defaults_;
     const ImageOptions image_options_;
     const bool structured_outputs_;
@@ -74,11 +112,15 @@ class ChatService {
     const int thinking_loop_ngram_tokens_;
     const std::string thinking_close_note_;
     const std::string thinking_loop_note_;
-    const int64_t created_;
-    text::GrammarEngine grammar_;
-    Scheduler scheduler_;
+    const bool zdr_;
+
+    std::atomic<int> active_requests_{0};
+    mutable std::mutex drain_mu_;
+    std::condition_variable drain_cv_;
+    std::unique_ptr<SwapPool> swap_pool_;
 };
 
-void send_json(httplib::Response& res, int status, const Json& body);
+HttpResponse make_json_response(int status, const Json& body,
+                                std::vector<std::pair<std::string, std::string>> headers = {});
 
 }  // namespace seppia::serve

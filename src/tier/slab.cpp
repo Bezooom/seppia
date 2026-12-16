@@ -74,7 +74,8 @@ std::optional<SlabAllocation> Slab::alloc(Entry& entry, std::size_t payload_byte
     for (std::size_t i = slots_.size(); i > 0; --i) {
         const std::size_t idx = i - 1;
         if (slots_[idx].id == protected_id) continue;
-        if (is_superseded_by(slots_[idx].meta->entry.tokens, entry.tokens)) {
+        if (is_superseded_by(slots_[idx].meta->entry.tokens, entry.tokens,
+                             slots_[idx].meta->entry.tenant_ns, entry.tenant_ns)) {
             SlabEvicted ev = erase_at(idx, true);
             if (evicted_out) evicted_out->push_back(std::move(ev));
         }
@@ -138,8 +139,8 @@ std::vector<SlabEvicted> Slab::clear() {
 }
 
 std::optional<PrefixMatch> Slab::find_prefix(std::span<const int32_t> prompt,
-                                             int min_tokens) const {
-    return find_longest_prefix(slots_, prompt, min_tokens, Location::host_ram, true);
+                                             int min_tokens, uint64_t tenant_ns) const {
+    return find_longest_prefix(slots_, prompt, min_tokens, Location::host_ram, true, tenant_ns);
 }
 
 std::optional<SlabAllocation> Slab::lookup(uint64_t id) const {

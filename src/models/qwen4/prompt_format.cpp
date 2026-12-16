@@ -240,6 +240,16 @@ const text::ChatDialect& chat_dialect() noexcept {
         .image_placeholder = k_image_pad,
         .fallback_image_placeholder_id = k_image_placeholder_token_id,
         .fallback_template = k_qwen4_default_template,
+        .tag_tools = {
+            .invoke_open = "<function=",
+            .invoke_name_close = ">",
+            .invoke_close = "</function>",
+            .param_open = "<parameter=",
+            .param_name_close = ">",
+            .param_close = "</parameter>",
+            .param_string_true_attr = {},
+            .param_string_false_attr = {},
+        },
     };
     return k_dialect;
 }

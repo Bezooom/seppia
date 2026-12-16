@@ -407,7 +407,7 @@ void test_unremovable_snapshot_does_not_hide_shorter_prefix() {
 void test_layout_v3_metadata_and_corruption() {
     seppia::test::TempDir tmp("tier_disk_v3");
     Fingerprint fp{};
-    SEPPIA_TEST_EQ(fp.layout_version, uint32_t{3});
+    SEPPIA_TEST_EQ(fp.layout_version, uint32_t{4});
     fp.model_hash = 0x1122334455667788ULL;
     fp.policy_hash = 0x2233445566778899ULL;
     fp.kv_format = kv::Format::seal2;
@@ -519,6 +519,37 @@ void test_protected_id_survives_park() {
     SEPPIA_TEST_CHECK(store2->meta(*o_id) != nullptr);
 }
 
+void test_tenant_ns_isolation_and_v3_persistence() {
+    test::TempDir tmp("disk_tenant_ns");
+    const auto fp = make_fp();
+    const auto b1 = make_blob(128, 11);
+    const auto b2 = make_blob(128, 22);
+    {
+        auto store = disk::open(tmp.path(), 1024, fp);
+        Entry e1 = make_entry({1, 2, 3, 4});
+        e1.tenant_ns = 1001;
+        Entry e2 = make_entry({1, 2, 3, 4});
+        e2.tenant_ns = 2002;
+        const auto id1 = disk::put(*store, e1, b1);
+        const auto id2 = disk::put(*store, e2, b2);
+        SEPPIA_TEST_CHECK(id1.has_value() && id2.has_value() && *id1 != *id2);
+        SEPPIA_TEST_CHECK(!store->find_prefix(std::vector<int32_t>{1, 2, 3, 4, 5}, 2, 0).has_value());
+        const auto m1 = store->find_prefix(std::vector<int32_t>{1, 2, 3, 4, 5}, 2, 1001);
+        const auto m2 = store->find_prefix(std::vector<int32_t>{1, 2, 3, 4, 5}, 2, 2002);
+        SEPPIA_TEST_CHECK(m1.has_value() && m1->id == *id1);
+        SEPPIA_TEST_CHECK(m2.has_value() && m2->id == *id2);
+    }
+    {
+        auto reopened = disk::open(tmp.path(), 1024, fp);
+        const auto m1 = reopened->find_prefix(std::vector<int32_t>{1, 2, 3, 4, 5}, 2, 1001);
+        const auto m2 = reopened->find_prefix(std::vector<int32_t>{1, 2, 3, 4, 5}, 2, 2002);
+        SEPPIA_TEST_CHECK(m1.has_value() && m2.has_value());
+        SEPPIA_TEST_CHECK(!reopened->find_prefix(std::vector<int32_t>{1, 2, 3, 4, 5}, 2, 9999).has_value());
+        expect_blob(*reopened, m1->id, b1);
+        expect_blob(*reopened, m2->id, b2);
+    }
+}
+
 }
 
 int main() {
@@ -534,5 +565,6 @@ int main() {
         test_unremovable_snapshot_does_not_hide_shorter_prefix();
         test_layout_v3_metadata_and_corruption();
         test_protected_id_survives_park();
+        test_tenant_ns_isolation_and_v3_persistence();
     });
 }
