@@ -181,6 +181,17 @@ void test_ram_park_and_watchdog() {
     opts.park_monitor_interval_ms = 20;
     opts.mem_avail_fn = [&]() noexcept { return fake_avail_bytes.load(std::memory_order_acquire); };
 
+    if (!os::supports_vmm_ram_parking()) {
+        SEPPIA_TEST_THROWS(
+            serve::ModelRouter(
+                {make_spec("p-a", {0}), make_spec("p-b", {0})}, opts,
+                [&](const serve::ModelSpec& spec) {
+                    return make_fake_loaded(spec, fmt, std::size_t{512} << 20);
+                }),
+            std::invalid_argument);
+        return;
+    }
+
     serve::ModelRouter router(
         {make_spec("p-a", {0}), make_spec("p-b", {0})}, opts,
         [&](const serve::ModelSpec& spec) {
