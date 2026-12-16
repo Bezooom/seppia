@@ -107,7 +107,7 @@ void verify_vmm_heap_residency(const GpuContext& ctx) {
 
         std::vector<cuda::VmmChunk> bad_chunks;
         bad_chunks.emplace_back();
-        SEPPIA_TEST_THROWS(heap_b.attach_tail_chunks(std::move(bad_chunks)), std::runtime_error);
+        SEPPIA_TEST_THROWS(heap_b.attach_tail_chunks(std::move(bad_chunks)), std::invalid_argument);
         SEPPIA_TEST_EQ(heap_b.mapped_bytes(), g);
 
         heap_a.release();

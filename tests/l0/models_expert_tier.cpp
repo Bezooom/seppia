@@ -54,8 +54,7 @@ void write_nvme_backing(const std::filesystem::path& path, int num_layers, int e
     SEPPIA_TEST_CHECK(out.good());
 }
 
-void test_expert_tier_lifecycle(bool fast) {
-    GpuContext ctx;
+void run_expert_tier_lifecycle(GpuContext& ctx, bool fast) {
     const int num_layers = 2;
     const int experts = 16;
     const std::size_t stride_bytes = fast ? 4096u : 16384u;
@@ -66,7 +65,6 @@ void test_expert_tier_lifecycle(bool fast) {
     write_nvme_backing(nvme_path, num_layers, experts, stride_bytes, k_unaligned_slice_off);
     const os::MappedFile mf(nvme_path);
 
-    VramScope vram;
     {
         perf::state().reset();
         int graph_clears = 0;
@@ -206,6 +204,41 @@ void test_expert_tier_lifecycle(bool fast) {
         ctx.sync();
         SEPPIA_TEST_CHECK(r1.status == model::GraphReplay::captured);
         gcache.clear();
+
+        const ExpertSwapJob uva_job{.layer = 0, .plane = 0, .promote_expert = 14,
+                                    .demote_expert = 0, .dst_slot = 5};
+        SEPPIA_TEST_CHECK(uva_tier.begin_async_swap(uva_job, ctx.stream.get()));
+        SEPPIA_TEST_CHECK(uva_tier.step_async_swap(ctx.stream.get()) == SwapState::demote_copy);
+        SEPPIA_TEST_CHECK(uva_tier.step_async_swap(ctx.stream.get()) == SwapState::promote_copy);
+        SEPPIA_TEST_CHECK(uva_tier.step_async_swap(ctx.stream.get()) == SwapState::finalize);
+        SEPPIA_TEST_CHECK(uva_tier.step_async_swap(ctx.stream.get()) == SwapState::idle);
+        ctx.sync();
+        std::vector<uint8_t> uva_got(stride_bytes, 0);
+        CUDA_CHECK(cudaMemcpy(uva_got.data(), uva_tier.table(0).planes[0].dst + 5 * stride_bytes,
+                              stride_bytes, cudaMemcpyDeviceToHost));
+        for (std::size_t b = 0; b < stride_bytes; ++b) {
+            SEPPIA_TEST_EQ(uva_got[b], expert_byte(0, 14, b));
+        }
+    }
+
+    {
+        std::vector<ExpertLayerDesc> unbacked_descs(1);
+        unbacked_descs[0].layer = 0;
+        unbacked_descs[0].experts = experts;
+        unbacked_descs[0].fetch_scratch_slots = 4;
+        unbacked_descs[0].lru_slots = 4;
+        unbacked_descs[0].plane_count = 1;
+        unbacked_descs[0].planes[0].stride_bytes = stride_bytes;
+
+        ExpertTier unbacked_tier;
+        unbacked_tier.init(0, unbacked_descs, 0, 0x3333ULL, ctx.stream.get());
+        const ExpertSwapJob bad_job{.layer = 0, .plane = 0, .promote_expert = 11,
+                                    .demote_expert = 0, .dst_slot = 4};
+        SEPPIA_TEST_CHECK(unbacked_tier.begin_async_swap(bad_job, ctx.stream.get()));
+        SEPPIA_TEST_CHECK(unbacked_tier.step_async_swap(ctx.stream.get()) == SwapState::demote_copy);
+        SEPPIA_TEST_THROWS((void)unbacked_tier.step_async_swap(ctx.stream.get()),
+                           std::runtime_error);
+        SEPPIA_TEST_CHECK(unbacked_tier.policy().swap_state() == SwapState::idle);
     }
 
     int dev_count = 0;
@@ -243,6 +276,13 @@ void test_expert_tier_lifecycle(bool fast) {
     }
 
     ctx.sync();
+}
+
+void test_expert_tier_lifecycle(bool fast) {
+    GpuContext ctx;
+    run_expert_tier_lifecycle(ctx, fast);
+    VramScope vram;
+    run_expert_tier_lifecycle(ctx, fast);
     vram.check_clean("models_expert_tier");
 }
 

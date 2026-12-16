@@ -135,7 +135,19 @@ class ExpertTier {
         int plane_count = 0;
     };
 
+    enum class PlaneSourceKind : uint8_t {
+        none,
+        external_host,
+        nvme_file,
+        ram_pinned,
+        ram_pageable,
+        peer_vram,
+    };
+
     void ensure_nvme_staging(std::size_t min_bytes);
+    const std::byte* stage_nvme_expert(const PlaneRuntime& pr, int expert_id);
+    PlaneSourceKind select_promote_source(const LayerRuntime& lr, const PlaneRuntime& pr,
+                                          int expert_id) const noexcept;
     void drain_streams_noexcept(Stream compute_stream) noexcept;
     void sync_layer_live_slots(LayerRuntime& lr, int next_live, Stream compute_stream);
 
@@ -153,6 +165,7 @@ class ExpertTier {
     cuda::PinnedHost nvme_stage_pinned_;
     std::vector<std::byte> nvme_stage_fallback_;
     std::size_t nvme_stage_align_bytes_ = 4096;
+    bool nvme_stage_in_flight_ = false;
 
     std::vector<LayerRuntime> layers_;
     std::optional<ExpertSwapJob> active_swap_;

@@ -30,6 +30,7 @@ void ExpertTier::init(int primary_device_id, std::span<const ExpertLayerDesc> la
     on_clear_graphs_ = std::move(on_clear_graphs);
     supports_in_graph_fill_ = true;
     non_p2p_noted_ = false;
+    nvme_stage_in_flight_ = false;
 
     cuda::DeviceGuard primary_guard(primary_device_id_);
     copy_stream_ = cuda::OwnedStream::create();
@@ -204,22 +205,15 @@ void ExpertTier::ensure_nvme_staging(std::size_t min_bytes) {
     }
 }
 
-void ExpertTier::fetch_nvme_expert_to_slot(std::size_t layer_index, int plane_index, int expert_id,
-                                           int phys_slot, Stream compute_stream) {
-    SEPPIA_CHECK(layer_index < layers_.size(), "ExpertTier::fetch_nvme: layer out of range");
-    LayerRuntime& lr = layers_[layer_index];
-    SEPPIA_CHECK(plane_index >= 0 && plane_index < lr.plane_count,
-                 "ExpertTier::fetch_nvme: plane out of range");
-    SEPPIA_CHECK(expert_id >= 0 && expert_id < lr.experts,
-                 "ExpertTier::fetch_nvme: expert_id out of range");
-    SEPPIA_CHECK(phys_slot >= 0 && phys_slot < lr.fetch_scratch_slots + lr.max_lru_slots,
-                 "ExpertTier::fetch_nvme: phys_slot out of range");
-
-    PlaneRuntime& pr = lr.planes[static_cast<std::size_t>(plane_index)];
+const std::byte* ExpertTier::stage_nvme_expert(const PlaneRuntime& pr, int expert_id) {
     SEPPIA_CHECK(pr.nvme_file != nullptr && pr.stride_bytes > 0,
-                 "ExpertTier::fetch_nvme: plane has no NVMe file");
-
-    const std::size_t align = std::max(pr.nvme_file->direct_align_bytes(), k_nvme_align_fallback_bytes);
+                 "ExpertTier::stage_nvme_expert: plane has no NVMe file");
+    if (nvme_stage_in_flight_) {
+        cuda::sync_stage(copy_done_ev_);
+        nvme_stage_in_flight_ = false;
+    }
+    const std::size_t align =
+        std::max(pr.nvme_file->direct_align_bytes(), k_nvme_align_fallback_bytes);
     nvme_stage_align_bytes_ = align;
     const std::size_t raw_off =
         pr.nvme_offset_bytes + static_cast<std::size_t>(expert_id) * pr.stride_bytes;
@@ -232,14 +226,50 @@ void ExpertTier::fetch_nvme_expert_to_slot(std::size_t layer_index, int plane_in
         nvme_stage_pinned_ ? nvme_stage_pinned_.data() : nvme_stage_fallback_.data();
     const os::DirectReadOp op{aligned_off, stage_base, aligned_len};
     pr.nvme_file->read_direct_batch(std::span<const os::DirectReadOp>(&op, 1));
+    return stage_base + lead;
+}
+
+ExpertTier::PlaneSourceKind ExpertTier::select_promote_source(const LayerRuntime& lr,
+                                                              const PlaneRuntime& pr,
+                                                              int expert_id) const noexcept {
+    if (expert_id < 0 || expert_id >= lr.experts || pr.stride_bytes == 0) {
+        return PlaneSourceKind::none;
+    }
+    const std::size_t end_bytes = static_cast<std::size_t>(expert_id + 1) * pr.stride_bytes;
+    if (pr.external_host_src != nullptr) return PlaneSourceKind::external_host;
+    if (pr.nvme_file != nullptr) return PlaneSourceKind::nvme_file;
+    if (pr.ram_pinned && end_bytes <= pr.ram_pinned.bytes()) return PlaneSourceKind::ram_pinned;
+    if (!pr.ram_pageable.empty() && end_bytes <= pr.ram_pageable.size()) {
+        return PlaneSourceKind::ram_pageable;
+    }
+    if (pr.peer_buf && pr.peer_device_id >= 0 && expert_id < lr.peer_vram_slots) {
+        return PlaneSourceKind::peer_vram;
+    }
+    return PlaneSourceKind::none;
+}
+
+void ExpertTier::fetch_nvme_expert_to_slot(std::size_t layer_index, int plane_index, int expert_id,
+                                           int phys_slot, Stream compute_stream) {
+    SEPPIA_CHECK(layer_index < layers_.size(), "ExpertTier::fetch_nvme: layer out of range");
+    LayerRuntime& lr = layers_[layer_index];
+    SEPPIA_CHECK(plane_index >= 0 && plane_index < lr.plane_count,
+                 "ExpertTier::fetch_nvme: plane out of range");
+    SEPPIA_CHECK(expert_id >= 0 && expert_id < lr.experts,
+                 "ExpertTier::fetch_nvme: expert_id out of range");
+    SEPPIA_CHECK(phys_slot >= 0 && phys_slot < lr.fetch_scratch_slots + lr.max_lru_slots,
+                 "ExpertTier::fetch_nvme: phys_slot out of range");
+
+    PlaneRuntime& pr = lr.planes[static_cast<std::size_t>(plane_index)];
+    const std::byte* staged = stage_nvme_expert(pr, expert_id);
 
     cuda::DeviceGuard guard(primary_device_id_);
     compute_done_ev_.record(compute_stream);
     compute_done_ev_.wait(copy_stream_.get());
     std::byte* dst = pr.gpu_dst_base() + static_cast<std::size_t>(phys_slot) * pr.stride_bytes;
-    const cuda::DmaCopy copy{dst, stage_base + lead, pr.stride_bytes};
+    const cuda::DmaCopy copy{dst, staged, pr.stride_bytes};
     dma_batch_.copy_async(std::span<const cuda::DmaCopy>(&copy, 1), copy_stream_.get());
     copy_done_ev_.record(copy_stream_.get());
+    nvme_stage_in_flight_ = true;
     copy_done_ev_.wait(compute_stream);
 }
 
@@ -274,6 +304,7 @@ bool ExpertTier::begin_async_swap(const ExpertSwapJob& job, Stream compute_strea
     if (job.layer < 0 || static_cast<std::size_t>(job.layer) >= layers_.size()) return false;
     const LayerRuntime& lr = layers_[static_cast<std::size_t>(job.layer)];
     if (job.plane < 0 || job.plane >= lr.plane_count) return false;
+    if (job.promote_expert < 0 || job.promote_expert >= lr.experts) return false;
     if (job.dst_slot < 0 || job.dst_slot >= lr.fetch_scratch_slots + lr.live_lru_slots) return false;
     if (!policy_.try_begin_swap()) return false;
 
@@ -304,19 +335,55 @@ SwapState ExpertTier::step_async_swap(Stream compute_stream) {
             if (!policy_.advance_swap(SwapState::demote_copy, SwapState::promote_copy)) {
                 return policy_.swap_state();
             }
-            const std::byte* src = nullptr;
-            if (pr.ram_pinned) {
-                src = pr.ram_pinned.data() + static_cast<std::size_t>(job.promote_expert) * pr.stride_bytes;
-            } else if (!pr.ram_pageable.empty()) {
-                src = pr.ram_pageable.data() + static_cast<std::size_t>(job.promote_expert) * pr.stride_bytes;
-            } else if (pr.external_host_src != nullptr) {
-                src = pr.external_host_src + static_cast<std::size_t>(job.promote_expert) * pr.stride_bytes;
+            SEPPIA_CHECK(pr.swap_stage_dev && pr.stride_bytes > 0,
+                         "ExpertTier::step_async_swap: plane missing swap staging buffer");
+            const std::size_t expert_off =
+                static_cast<std::size_t>(job.promote_expert) * pr.stride_bytes;
+            const PlaneSourceKind src_kind = select_promote_source(lr, pr, job.promote_expert);
+            SEPPIA_CHECK(src_kind != PlaneSourceKind::none,
+                         "ExpertTier::step_async_swap: no backing source for promote_expert");
+            switch (src_kind) {
+                case PlaneSourceKind::external_host: {
+                    const cuda::DmaCopy copy{pr.swap_stage_dev.data(),
+                                             pr.external_host_src + expert_off, pr.stride_bytes};
+                    dma_batch_.copy_async(std::span<const cuda::DmaCopy>(&copy, 1),
+                                          copy_stream_.get());
+                    break;
+                }
+                case PlaneSourceKind::nvme_file: {
+                    const std::byte* staged = stage_nvme_expert(pr, job.promote_expert);
+                    const cuda::DmaCopy copy{pr.swap_stage_dev.data(), staged, pr.stride_bytes};
+                    dma_batch_.copy_async(std::span<const cuda::DmaCopy>(&copy, 1),
+                                          copy_stream_.get());
+                    nvme_stage_in_flight_ = true;
+                    break;
+                }
+                case PlaneSourceKind::ram_pinned: {
+                    const cuda::DmaCopy copy{pr.swap_stage_dev.data(),
+                                             pr.ram_pinned.data() + expert_off, pr.stride_bytes};
+                    dma_batch_.copy_async(std::span<const cuda::DmaCopy>(&copy, 1),
+                                          copy_stream_.get());
+                    break;
+                }
+                case PlaneSourceKind::ram_pageable: {
+                    const cuda::DmaCopy copy{pr.swap_stage_dev.data(),
+                                             pr.ram_pageable.data() + expert_off, pr.stride_bytes};
+                    dma_batch_.copy_async(std::span<const cuda::DmaCopy>(&copy, 1),
+                                          copy_stream_.get());
+                    break;
+                }
+                case PlaneSourceKind::peer_vram: {
+                    const std::byte* peer_src =
+                        static_cast<const std::byte*>(pr.peer_buf.data()) + expert_off;
+                    CUDA_CHECK(cudaMemcpyPeerAsync(pr.swap_stage_dev.data(), primary_device_id_,
+                                                   peer_src, pr.peer_device_id, pr.stride_bytes,
+                                                   copy_stream_.get()));
+                    break;
+                }
+                case PlaneSourceKind::none:
+                    break;
             }
-            if (src != nullptr && pr.swap_stage_dev && pr.stride_bytes > 0) {
-                const cuda::DmaCopy copy{pr.swap_stage_dev.data(), src, pr.stride_bytes};
-                dma_batch_.copy_async(std::span<const cuda::DmaCopy>(&copy, 1), copy_stream_.get());
-                copy_done_ev_.record(copy_stream_.get());
-            }
+            copy_done_ev_.record(copy_stream_.get());
             return SwapState::promote_copy;
         }
         if (st == SwapState::promote_copy) {
@@ -326,14 +393,14 @@ SwapState ExpertTier::step_async_swap(Stream compute_stream) {
             return SwapState::finalize;
         }
         if (st == SwapState::finalize) {
-            if (pr.swap_stage_dev && pr.gpu_dst_base() != nullptr && pr.stride_bytes > 0) {
-                copy_done_ev_.wait(compute_stream);
-                std::byte* dst =
-                    pr.gpu_dst_base() + static_cast<std::size_t>(job.dst_slot) * pr.stride_bytes;
-                const cuda::DmaCopy commit_copy{dst, pr.swap_stage_dev.data(), pr.stride_bytes};
-                dma_batch_.copy_async(std::span<const cuda::DmaCopy>(&commit_copy, 1), compute_stream);
-                compute_done_ev_.record(compute_stream);
-            }
+            SEPPIA_CHECK(pr.swap_stage_dev && pr.gpu_dst_base() != nullptr && pr.stride_bytes > 0,
+                         "ExpertTier::step_async_swap: plane missing destination pool");
+            copy_done_ev_.wait(compute_stream);
+            std::byte* dst =
+                pr.gpu_dst_base() + static_cast<std::size_t>(job.dst_slot) * pr.stride_bytes;
+            const cuda::DmaCopy commit_copy{dst, pr.swap_stage_dev.data(), pr.stride_bytes};
+            dma_batch_.copy_async(std::span<const cuda::DmaCopy>(&commit_copy, 1), compute_stream);
+            compute_done_ev_.record(compute_stream);
             active_swap_.reset();
             policy_.unwind_swap();
             return SwapState::idle;
@@ -374,6 +441,7 @@ LentVmmBatch ExpertTier::release_vmm_chunks(std::size_t max_detach_bytes, Stream
     cuda::DeviceGuard guard(primary_device_id_);
     if (compute_stream != nullptr) cuda::sync_setup(compute_stream);
     if (copy_stream_) cuda::sync_setup(copy_stream_.get());
+    nvme_stage_in_flight_ = false;
     active_swap_.reset();
     if (on_clear_graphs_) on_clear_graphs_();
 
@@ -440,6 +508,7 @@ void ExpertTier::reclaim_vmm_chunks(LentVmmBatch&& batch, Stream compute_stream)
     cuda::DeviceGuard guard(primary_device_id_);
     if (compute_stream != nullptr) cuda::sync_setup(compute_stream);
     if (copy_stream_) cuda::sync_setup(copy_stream_.get());
+    nvme_stage_in_flight_ = false;
 
     std::vector<bool> touched(layers_.size(), false);
     for (LentVmmBatch::Entry& entry : batch.entries) {
@@ -482,6 +551,7 @@ bool ExpertTier::set_cache_slots(int target_live_slots, Stream compute_stream) {
     cuda::DeviceGuard guard(primary_device_id_);
     if (compute_stream != nullptr) cuda::sync_setup(compute_stream);
     if (copy_stream_) cuda::sync_setup(copy_stream_.get());
+    nvme_stage_in_flight_ = false;
     active_swap_.reset();
     policy_.unwind_swap();
 
@@ -525,6 +595,7 @@ void ExpertTier::drain_streams_noexcept(Stream compute_stream) noexcept {
     cuda::NothrowDeviceGuard guard(primary_device_id_);
     if (compute_stream != nullptr) cuda::drain_teardown(compute_stream);
     if (copy_stream_) cuda::drain_teardown(copy_stream_.get());
+    nvme_stage_in_flight_ = false;
 }
 
 void ExpertTier::release() noexcept {

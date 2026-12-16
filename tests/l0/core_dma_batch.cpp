@@ -179,6 +179,20 @@ void test_dma_batch_and_pinned_freshness() {
             std::vector<uint8_t> got(k_slot_bytes, 0);
             CUDA_CHECK(cudaMemcpy(got.data(), d_dst.data(), k_slot_bytes, cudaMemcpyDeviceToHost));
             SEPPIA_TEST_CHECK(got == pageable);
+
+            const std::array<cuda::DmaCopy, 2> zero_only{
+                cuda::DmaCopy{nullptr, nullptr, 0},
+                cuda::DmaCopy{d_dst.data(), nullptr, 0},
+            };
+            batch.copy_async(zero_only, ctx.stream.get());
+            ctx.sync();
+
+            const cuda::DmaCopy bad_dst{nullptr, pageable.data(), 16};
+            const cuda::DmaCopy bad_src{d_dst.data(), nullptr, 16};
+            SEPPIA_TEST_THROWS(batch.copy_async(std::span(&bad_dst, 1), ctx.stream.get()),
+                               std::invalid_argument);
+            SEPPIA_TEST_THROWS(batch.copy_async(std::span(&bad_src, 1), ctx.stream.get()),
+                               std::invalid_argument);
         }
 
         {

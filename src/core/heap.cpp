@@ -363,7 +363,7 @@ void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes) {
     const std::size_t remain = aligned_target - mapped_bytes_;
     const std::size_t step =
         chunk_bytes > 0 ? math::align_up(std::min(chunk_bytes, remain), granularity_bytes_)
-                        : remain;
+                        : granularity_bytes_;
     const std::size_t prev_chunks = handles_.size();
     const std::size_t extra_chunks = math::ceil_div(remain, step);
     handles_.reserve(prev_chunks + extra_chunks);
@@ -436,16 +436,16 @@ std::vector<VmmChunk> Heap::detach_tail_chunks(std::size_t min_keep_bytes,
     const DriverApi& cu = driver();
     std::vector<VmmChunk> detached;
     detached.reserve(handles_.size() - keep_chunks);
-    std::size_t cursor = rem_mapped;
-    for (std::size_t i = keep_chunks; i < handles_.size(); ++i) {
-        const std::size_t cb = chunk_bytes_[i];
-        check_driver(cu.mem_unmap(CUdeviceptr(base_ + cursor), cb), "cuMemUnmap");
-        detached.emplace_back(handles_[i], cb, device_);
-        cursor += cb;
+    while (handles_.size() > keep_chunks) {
+        const std::size_t cb = chunk_bytes_.back();
+        const std::size_t chunk_off = mapped_bytes_ - cb;
+        check_driver(cu.mem_unmap(CUdeviceptr(base_ + chunk_off), cb), "cuMemUnmap");
+        detached.emplace_back(handles_.back(), cb, device_);
+        handles_.pop_back();
+        chunk_bytes_.pop_back();
+        mapped_bytes_ = chunk_off;
     }
-    handles_.resize(keep_chunks);
-    chunk_bytes_.resize(keep_chunks);
-    mapped_bytes_ = rem_mapped;
+    std::reverse(detached.begin(), detached.end());
     return detached;
 }
 
@@ -608,7 +608,7 @@ void* Heap::bump_alloc(std::size_t bytes, std::size_t align_bytes, bool commit, 
     const std::size_t offset = aligned - base_;
     if (bytes > reserved_bytes_ || offset > reserved_bytes_ - bytes) throw std::bad_alloc();
     const std::size_t end = offset + bytes;
-    if (commit) grow(end);
+    if (commit && end > mapped_bytes_) grow(end, end - mapped_bytes_);
     used_bytes_ = end;
     return reinterpret_cast<void*>(base_ + offset);
 }

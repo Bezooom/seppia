@@ -374,7 +374,7 @@ void test_heap_fallback_slab_alloc() {
     SEPPIA_TEST_CHECK(moved_chunk.handle == 0);
     std::vector<cuda::VmmChunk> bad_chunks;
     bad_chunks.push_back(std::move(moved_chunk));
-    SEPPIA_TEST_THROWS(assigned.attach_tail_chunks(std::move(bad_chunks)), std::runtime_error);
+    SEPPIA_TEST_THROWS(assigned.attach_tail_chunks(std::move(bad_chunks)), std::logic_error);
 
     void* reused = assigned.alloc(4096, 256);
     SEPPIA_TEST_CHECK(reused != nullptr);
