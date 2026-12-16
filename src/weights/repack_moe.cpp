@@ -36,21 +36,7 @@ void repack_strips_host(uint8_t* base, int experts, int rows, int cols) {
             TileT tile{};
             const std::size_t sb_off = static_cast<std::size_t>(sb) * k_blk_bytes;
             for (int lane = 0; lane < 32; ++lane) {
-                const int gid = lane >> 2;
-                const int gth = lane & 3;
-                const uint8_t* b0 = strip_buf.data() + static_cast<std::size_t>(gid) * row_bytes + sb_off;
-                const uint8_t* b1 =
-                    strip_buf.data() + static_cast<std::size_t>(gid + 8) * row_bytes + sb_off;
-                for (int g = 0; g < 4; ++g) {
-                    const kernels::S8tcU32x2 q0 = kernels::s8tc_pack_ql<k_fmt>(b0, b1, 2 * g, gth);
-                    const kernels::S8tcU32x2 q1 =
-                        kernels::s8tc_pack_ql<k_fmt>(b0, b1, 2 * g + 1, gth);
-                    tile.ql[g][lane] = kernels::S8tcU32x4{q0.x, q0.y, q1.x, q1.y};
-                }
-            }
-            for (int r = 0; r < kernels::k_moe_s8tc_tile_rows; ++r) {
-                const uint8_t* br = strip_buf.data() + static_cast<std::size_t>(r) * row_bytes + sb_off;
-                tile.hdr[r] = kernels::s8tc_pack_hdr<k_fmt>(br);
+                kernels::s8tc_repack_lane<k_fmt>(strip_buf.data(), row_bytes, sb_off, lane, &tile);
             }
             std::memcpy(strip_ptr + static_cast<std::size_t>(sb) * sizeof(TileT), &tile,
                         sizeof(TileT));

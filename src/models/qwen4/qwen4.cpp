@@ -271,8 +271,10 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     ps.decode_graph.hit(graphs_enabled_, "disabled by config", false);
     const bool l2_on = paths.l2_hints == gpu::L2HintMode::evict_first;
     ps.l2_hints.hit(l2_on, l2_on ? std::string{} : gpu::l2_hints_off_reason(cfg_.facts), false);
-    ps.prefill_gemm_pin.hit(paths.prefill_gemm == gpu::PrefillGemmPath::pinned_algo,
-                            "heuristic cuBLASLt", false);
+    if (cfg_.facts.cc() < 120) {
+        ps.prefill_gemm_pin.hit(paths.prefill_gemm == gpu::PrefillGemmPath::pinned_algo,
+                                "heuristic cuBLASLt", false);
+    }
     const bool has_s8tc_moe = std::any_of(
         weights_->layers.begin(), weights_->layers.end(), [](const LayerWeights& lw) noexcept {
             return lw.moe.experts.w13_layout == weights::ExpertLayout::s8tc_16x256 ||

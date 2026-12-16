@@ -61,19 +61,30 @@ struct CodedTensor {
     int cols = 0;
     int group_elems = 0;
     weights::DenseFormat format = weights::DenseFormat::bf16;
+    uint8_t exl3_bits = 0;
+    uint8_t exl3_codebook = 0;
+    uint8_t exl3_flags = 0;
+    weights::DenseLayout layout = weights::DenseLayout::row_major;
+    const std::int32_t* strip_map = nullptr;
+    int map_strips = 0;
+    float global_scale = 1.0f;
 
     constexpr bool empty() const noexcept { return rows <= 0 || cols <= 0; }
     constexpr bool has_data() const noexcept { return codes != nullptr; }
     constexpr weights::Dense view() const noexcept {
-        return {codes, scales, zeros, row_map, rows, cols, group_elems, format};
+        return {codes, scales, zeros, row_map, rows, cols, group_elems, format,
+                exl3_bits, exl3_codebook, exl3_flags, layout, strip_map, map_strips, global_scale};
     }
     static constexpr CodedTensor from(const weights::Dense& dense) noexcept {
         return {dense.data, dense.scales, dense.zeros, dense.row_map, dense.rows, dense.cols,
-                dense.group_elems, dense.format};
+                dense.group_elems, dense.format, dense.exl3_bits, dense.exl3_codebook,
+                dense.exl3_flags, dense.layout, dense.strip_map, dense.map_strips,
+                dense.global_scale};
     }
 };
 
 static_assert(std::is_trivially_copyable_v<CodedTensor>);
 static_assert(!std::is_polymorphic_v<CodedTensor>);
+static_assert(sizeof(CodedTensor) == sizeof(weights::Dense));
 
 }

@@ -719,7 +719,7 @@ class Loader {
             const bool is_nvfp4 = (w13.storage == weights::Storage::u8 &&
                                    w13_sc.storage == weights::Storage::fp8_e4m3);
             const bool is_mxfp8 = (w13.storage == weights::Storage::fp8_e4m3 &&
-                                   w13_sc.storage == weights::Storage::u8);
+                                   weights::is_e8m0_scale_storage(w13_sc.storage));
             SEPPIA_CHECK(is_nvfp4 || is_mxfp8, "weights: unsupported safetensors expert format");
             const weights::ExpertFormat fmt =
                 is_nvfp4 ? weights::ExpertFormat::nvfp4 : weights::ExpertFormat::mxfp8;

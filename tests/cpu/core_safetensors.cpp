@@ -1,8 +1,10 @@
 #include "core/checkpoint.h"
 #include "core/convert.h"
+#include "core/log.h"
 #include "core/safetensors.h"
 #include "test_support.h"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -135,6 +137,128 @@ void test_bounds_and_corruption() {
     SEPPIA_TEST_THROWS(safetensors::File{mismatch}, std::runtime_error);
 }
 
+void test_fp8_e8m0_e5m2_roundtrip_and_sharded() {
+    test::TempDir tmp("seppia_st_fp8_scales");
+    std::vector<uint8_t> all256(256);
+    for (int i = 0; i < 256; ++i) all256[static_cast<std::size_t>(i)] = static_cast<uint8_t>(i);
+
+    const std::vector<safetensors::WriteTensor> shard0 = {
+        {"w.scale_e8m0", weights::Storage::fp8_e8m0, {16, 16}, as_bytes(all256.data(), all256.size())},
+        {"w.e4m3", weights::Storage::fp8_e4m3, {256}, as_bytes(all256.data(), all256.size())},
+    };
+    const std::vector<safetensors::WriteTensor> shard1 = {
+        {"w.e5m2", weights::Storage::fp8_e5m2, {256}, as_bytes(all256.data(), all256.size())},
+    };
+
+    const auto single_path = tmp.child("single.safetensors");
+    std::vector<safetensors::WriteTensor> combined = shard0;
+    combined.push_back(shard1[0]);
+    safetensors::write_file(single_path, combined);
+
+    {
+        safetensors::File sf(single_path);
+        const auto* te = sf.find("w.scale_e8m0");
+        SEPPIA_TEST_CHECK(te != nullptr && te->storage == weights::Storage::fp8_e8m0);
+        const auto* t5 = sf.find("w.e5m2");
+        SEPPIA_TEST_CHECK(t5 != nullptr && t5->storage == weights::Storage::fp8_e5m2);
+
+        const auto e8_f32 = sf.read_f32("w.scale_e8m0");
+        SEPPIA_TEST_EQ(e8_f32.size(), std::size_t{256});
+        SEPPIA_TEST_EQ(std::bit_cast<uint32_t>(e8_f32[0x00]), uint32_t{0x00400000u});
+        SEPPIA_TEST_EQ(e8_f32[0x7F], 1.0f);
+        SEPPIA_TEST_EQ(e8_f32[0x80], 2.0f);
+        SEPPIA_TEST_CHECK(std::isnan(e8_f32[0xFF]));
+
+        const auto e5_f32 = sf.read_f32("w.e5m2");
+        SEPPIA_TEST_EQ(e5_f32.size(), std::size_t{256});
+        SEPPIA_TEST_EQ(e5_f32[0x00], 0.0f);
+        SEPPIA_TEST_EQ(e5_f32[0x3C], 1.0f);
+        SEPPIA_TEST_EQ(e5_f32[0x7B], 57344.0f);
+        SEPPIA_TEST_CHECK(std::isinf(e5_f32[0x7C]) && e5_f32[0x7C] > 0.0f);
+        SEPPIA_TEST_CHECK(std::isinf(e5_f32[0xFC]) && e5_f32[0xFC] < 0.0f);
+        SEPPIA_TEST_CHECK(std::isnan(e5_f32[0x7D]));
+        SEPPIA_TEST_CHECK(std::isnan(e5_f32[0x7F]));
+        SEPPIA_TEST_NEAR(e5_f32[0x01], std::ldexp(1.0f, -16), 1e-12);
+        SEPPIA_TEST_NEAR(e5_f32[0x03], 1.5f * std::ldexp(1.0f, -15), 1e-12);
+
+        checkpoint::Bundle ckpt_single(single_path);
+        const auto* ce = ckpt_single.find("w.scale_e8m0");
+        SEPPIA_TEST_CHECK(ce != nullptr && ce->storage == weights::Storage::fp8_e8m0);
+        const auto* c5 = ckpt_single.find("w.e5m2");
+        SEPPIA_TEST_CHECK(c5 != nullptr && c5->storage == weights::Storage::fp8_e5m2);
+    }
+
+    test::TempDir shard_dir("seppia_st_fp8_shards");
+    safetensors::write_file(shard_dir.child("s1.safetensors"), shard0);
+    safetensors::write_file(shard_dir.child("s2.safetensors"), shard1);
+    {
+        std::ofstream idx(shard_dir.child("model.safetensors.index.json"));
+        idx << R"({"metadata":{},"weight_map":{
+            "w.scale_e8m0":"s1.safetensors",
+            "w.e4m3":"s1.safetensors",
+            "w.e5m2":"s2.safetensors"
+        }})";
+    }
+    checkpoint::Bundle ckpt(shard_dir.path());
+    SEPPIA_TEST_EQ(ckpt.size(), std::size_t{3});
+    SEPPIA_TEST_CHECK(ckpt.find("w.scale_e8m0") != nullptr);
+    SEPPIA_TEST_EQ(ckpt.find("w.scale_e8m0")->storage, weights::Storage::fp8_e8m0);
+    SEPPIA_TEST_CHECK(ckpt.find("w.e5m2") != nullptr);
+    SEPPIA_TEST_EQ(ckpt.find("w.e5m2")->storage, weights::Storage::fp8_e5m2);
+    SEPPIA_TEST_EQ(ckpt.read_f32("w.scale_e8m0")[0x7F], 1.0f);
+    SEPPIA_TEST_EQ(ckpt.read_f32("w.e5m2")[0x3C], 1.0f);
+
+    SEPPIA_TEST_THROWS((void)safetensors::dtype_name_of(weights::Storage::q4_k),
+                       std::invalid_argument);
+    for (std::string_view name :
+         {"F32", "F16", "BF16", "F8_E4M3", "F8_E5M2", "F8_E8M0", "U8", "I8", "I16", "I32", "I64"}) {
+        const auto st = safetensors::parse_dtype(name);
+        SEPPIA_TEST_CHECK(st.has_value());
+        SEPPIA_TEST_EQ(safetensors::dtype_name_of(*st), name);
+    }
+}
+
+void test_unrecognized_dtype_warns_not_silent() {
+    test::TempDir tmp("seppia_st_warn_dtype");
+    const auto file_path = tmp.child("mixed.safetensors");
+    {
+        const std::string hdr =
+            R"({"ok_e8m0":{"dtype":"F8_E8M0","shape":[2],"data_offsets":[0,2]},)"
+            R"("flag_a":{"dtype":"BOOL","shape":[2],"data_offsets":[2,4]},)"
+            R"("flag_b":{"dtype":"BOOL","shape":[1],"data_offsets":[4,5]},)"
+            R"("dbl":{"dtype":"F64","shape":[1],"data_offsets":[5,13]}})";
+        const uint64_t len = hdr.size();
+        std::ofstream out(file_path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(&len), 8);
+        out.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+        const uint8_t payload[13]{0x7Fu, 0x80u, 1u, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        out.write(reinterpret_cast<const char*>(payload), sizeof(payload));
+    }
+    log::clear_recent();
+    checkpoint::Bundle ckpt(file_path);
+    SEPPIA_TEST_EQ(ckpt.size(), std::size_t{1});
+    SEPPIA_TEST_CHECK(ckpt.find("ok_e8m0") != nullptr);
+    SEPPIA_TEST_CHECK(ckpt.find("flag_a") == nullptr);
+    SEPPIA_TEST_CHECK(ckpt.find("dbl") == nullptr);
+
+    const auto entries = log::recent();
+    int bool_warns = 0;
+    int f64_warns = 0;
+    for (const log::Entry& e : entries) {
+        if (e.level != "warn") continue;
+        if (e.message.find("BOOL") != std::string::npos &&
+            e.message.find("2 tensor(s)") != std::string::npos) {
+            ++bool_warns;
+        }
+        if (e.message.find("F64") != std::string::npos &&
+            e.message.find("1 tensor(s)") != std::string::npos) {
+            ++f64_warns;
+        }
+    }
+    SEPPIA_TEST_EQ(bool_warns, 1);
+    SEPPIA_TEST_EQ(f64_warns, 1);
+}
+
 }  // namespace
 
 int main() {
@@ -142,5 +266,7 @@ int main() {
         test_single_file_and_dtypes();
         test_sharded_bundle();
         test_bounds_and_corruption();
+        test_fp8_e8m0_e5m2_roundtrip_and_sharded();
+        test_unrecognized_dtype_warns_not_silent();
     });
 }

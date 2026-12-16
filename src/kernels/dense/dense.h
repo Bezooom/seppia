@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <type_traits>
 
 namespace seppia::kernels::dense {
@@ -69,6 +70,28 @@ void small_gemm_bf16(const void* x_bf16, int m, int cols, const weights::Dense& 
                      void* ws, std::size_t ws_bytes, bool x_q8_ready, const gpu::Facts& facts,
                      const gpu::Paths& paths, Stream stream);
 
+bool supports_mx_mma(const weights::Dense& w, int m, const gpu::Facts& facts,
+                     const gpu::Paths& paths) noexcept;
+
+bool supports_mx_mma_pair(const weights::Dense& w_gate, const weights::Dense& w_up, int m,
+                          const gpu::Facts& facts, const gpu::Paths& paths) noexcept;
+
+void mx_mma_bf16(const void* x_bf16, int m, const weights::Dense& w, void* out_bf16,
+                 const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+
+void mx_mma_gate_up_bf16(const void* x_bf16, int m, const weights::Dense& w_gate,
+                         const weights::Dense& w_up, void* out_bf16, const gpu::Facts& facts,
+                         const gpu::Paths& paths, Stream stream);
+
+bool supports_block_gemm_120a(const weights::Dense& w, int m, const gpu::Facts& facts,
+                              const gpu::Paths& paths) noexcept;
+
+std::size_t block_gemm_120a_scratch_bytes(const weights::Dense& w, int m) noexcept;
+
+void block_gemm_120a(const void* x_bf16, int m, const weights::Dense& w, void* out_bf16, void* ws,
+                     std::size_t ws_bytes, const gpu::Facts& facts, const gpu::Paths& paths,
+                     Stream stream);
+
 struct Q8Scratch {
     int32_t* qs = nullptr;
     float* ds = nullptr;
@@ -80,7 +103,7 @@ constexpr bool is_native_format(weights::DenseFormat fmt) noexcept {
 }
 
 constexpr bool q8_1_needs_sum(weights::DenseFormat fmt) noexcept {
-    return fmt == weights::DenseFormat::q4_k || fmt == weights::DenseFormat::q5_k;
+    return weights::dense_spec(fmt).needs_q8_sum;
 }
 
 struct SiluQ8Spec {
@@ -195,44 +218,25 @@ void split_q8_0(const void* src_raw, std::size_t num_blocks, void* dst_qs, void*
 void pack_bf16_to_q8_0(const void* src_bf16, int rows, int cols, void* dst_raw, Stream stream);
 
 constexpr bool s8tc_supports_format(weights::DenseFormat fmt) noexcept {
-    switch (fmt) {
-        case weights::DenseFormat::q4_0:
-        case weights::DenseFormat::q5_0:
-        case weights::DenseFormat::q8_0:
-        case weights::DenseFormat::q4_k:
-        case weights::DenseFormat::q5_k:
-        case weights::DenseFormat::q6_k:
-        case weights::DenseFormat::iq4_nl:
-        case weights::DenseFormat::iq4_xs:
-            return true;
-        default:
-            return false;
-    }
+    return weights::dense_spec(fmt).s8tc_tile_bytes > 0;
 }
 
 constexpr std::size_t s8tc_tile_bytes(weights::DenseFormat fmt) noexcept {
-    switch (fmt) {
-        case weights::DenseFormat::q4_0: return 288;
-        case weights::DenseFormat::q5_0: return 352;
-        case weights::DenseFormat::q8_0: return 544;
-        case weights::DenseFormat::q4_k: return 320;
-        case weights::DenseFormat::q5_k: return 384;
-        case weights::DenseFormat::q6_k: return 448;
-        case weights::DenseFormat::iq4_nl: return 288;
-        case weights::DenseFormat::iq4_xs: return 320;
-        default: return 0;
-    }
+    return weights::dense_spec(fmt).s8tc_tile_bytes;
 }
 
 constexpr std::size_t s8tc_matrix_bytes(weights::DenseFormat fmt, int rows, int cols) noexcept {
-    const std::size_t tb = s8tc_tile_bytes(fmt);
-    if (tb == 0 || rows <= 0 || cols <= 0 || (cols % 32) != 0) return 0;
-    if ((fmt == weights::DenseFormat::q4_k || fmt == weights::DenseFormat::q5_k ||
-         fmt == weights::DenseFormat::q6_k || fmt == weights::DenseFormat::iq4_xs) &&
-        (cols % 256) != 0) {
+    const weights::FormatSpec spec = weights::dense_spec(fmt);
+    if (spec.s8tc_tile_bytes == 0 || rows <= 0 || cols <= 0 || (cols % 32) != 0 ||
+        (cols % spec.qk) != 0) {
         return 0;
     }
-    return static_cast<std::size_t>((rows + 15) / 16) * static_cast<std::size_t>(cols / 32) * tb;
+    const std::size_t row_tiles = static_cast<std::size_t>((rows + 15) / 16);
+    const std::size_t col_tiles = static_cast<std::size_t>(cols / 32);
+    if (row_tiles > (std::numeric_limits<std::size_t>::max() / spec.s8tc_tile_bytes) / col_tiles) {
+        return 0;
+    }
+    return row_tiles * col_tiles * spec.s8tc_tile_bytes;
 }
 
 void repack_to_s8tc(const void* src_raw, weights::DenseFormat fmt, int rows, int cols,
