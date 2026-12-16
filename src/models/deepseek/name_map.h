@@ -45,6 +45,7 @@ struct LayerTensorMap {
     TensorSlot wo_b;
     TensorSlot attn_sink;
 
+    TensorSlot compress_kv;
     TensorSlot compress_gate;
     TensorSlot compress_norm;
     TensorSlot indexer_wq;
@@ -63,14 +64,22 @@ struct LayerTensorMap {
     std::string experts_w13_packed;
     std::string experts_w13_scale;
     std::string experts_w13_factor;
+    std::string experts_w1_packed;
+    std::string experts_w1_scale;
+    std::string experts_w1_factor;
+    std::string experts_w3_packed;
+    std::string experts_w3_scale;
+    std::string experts_w3_factor;
     std::string experts_w2_packed;
     std::string experts_w2_scale;
     std::string experts_w2_factor;
 
     TensorSlot engram_wkv;
+    TensorSlot engram_gate;
     TensorSlot engram_q_norm;
     TensorSlot engram_k_norm;
     std::vector<std::string> engram_table_shards;
+    bool engram_table_is_concat = false;
 };
 
 struct MtpTensorMap {
@@ -95,7 +104,12 @@ CheckpointStyle detect_checkpoint_style(const checkpoint::Bundle& bundle) noexce
 GlobalTensorMap resolve_global_tensors(const checkpoint::Bundle& bundle);
 
 LayerTensorMap resolve_layer_tensors(const checkpoint::Bundle& bundle, int layer,
-                                     bool is_kv_source, bool is_engram);
+                                     bool is_kv_source, bool is_index_source, bool is_engram);
+
+inline LayerTensorMap resolve_layer_tensors(const checkpoint::Bundle& bundle, int layer,
+                                            bool is_kv_source, bool is_engram) {
+    return resolve_layer_tensors(bundle, layer, is_kv_source, is_kv_source, is_engram);
+}
 
 MtpTensorMap resolve_mtp_tensors(const checkpoint::Bundle& bundle, int mtp_idx,
                                  int num_backbone_layers);

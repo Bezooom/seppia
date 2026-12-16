@@ -1,6 +1,7 @@
 #include "models/deepseek/engram_host.h"
 
 #include "core/check.h"
+#include "models/common/weight_helpers.h"
 #include "text/unicode.h"
 
 #include <algorithm>
@@ -229,6 +230,92 @@ EngramParams EngramParams::build(const EngramHashConfig& cfg,
     return p;
 }
 
+EngramParams EngramParams::from_bundle(const EngramHashConfig& cfg,
+                                       const checkpoint::Bundle& bundle,
+                                       std::span<const std::string> vocab_pieces) {
+    const gguf::File* gf = bundle.gguf();
+    if (gf == nullptr) {
+        return build(cfg, vocab_pieces);
+    }
+
+    std::span<const std::string> pieces = vocab_pieces;
+    if (pieces.empty()) {
+        if (const auto* toks = gf->kv_string_array("tokenizer.ggml.tokens");
+            toks != nullptr && !toks->empty()) {
+            pieces = std::span<const std::string>(toks->data(), toks->size());
+        }
+    }
+
+    const std::string arch(gf->kv_string("general.architecture").value_or("deepseek41"));
+    const std::string pfx = arch + ".";
+    EngramHashConfig eff = cfg;
+    if (const auto v = gf->kv_i64(pfx + "engram.pad_token_id"); v.has_value()) {
+        eff.pad_token_id = static_cast<int32_t>(*v);
+    }
+    if (const auto v = gf->kv_u64(pfx + "engram.vocab_size"); v.has_value() && *v > 0) {
+        eff.vocab_base = static_cast<int>(*v);
+    }
+    if (const auto v = gf->kv_u64(pfx + "ple.ngram_size"); v.has_value() && *v >= 2) {
+        eff.max_ngram_size = static_cast<int>(*v);
+    }
+    if (const auto v = gf->kv_u64(pfx + "ple.heads_per_ngram"); v.has_value() && *v > 0) {
+        eff.heads_per_ngram = static_cast<int>(*v);
+    }
+    if (const auto v = gf->kv_u64(pfx + "embedding_length_per_layer_input");
+        v.has_value() && *v > 0) {
+        eff.head_dim = static_cast<int>(*v);
+    }
+
+    EngramParams p = build(eff, pieces);
+    const int ord = std::max(0, eff.layer_ordinal);
+
+    if (const auto* tok_map = gf->kv_i32_array(pfx + "engram.token_map");
+        tok_map != nullptr && !tok_map->empty()) {
+        const std::size_t n = std::min(p.compressed_vocab.size(), tok_map->size());
+        int32_t max_id = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            p.compressed_vocab[i] = (*tok_map)[i];
+            if ((*tok_map)[i] > max_id) max_id = (*tok_map)[i];
+        }
+        p.compressed_vocab_size = max_id + 1;
+        if (const auto cv = gf->kv_u64(pfx + "engram.compressed_vocab_size");
+            cv.has_value() && *cv > 0) {
+            p.compressed_vocab_size = static_cast<int32_t>(*cv);
+        }
+        const int pad_idx =
+            (eff.pad_token_id >= 0 && eff.pad_token_id < static_cast<int>(p.compressed_vocab.size()))
+                ? eff.pad_token_id
+                : 0;
+        p.compressed_pad_id = p.compressed_vocab[static_cast<std::size_t>(pad_idx)];
+        p.multipliers = compute_engram_multipliers(eff.layer_id, p.compressed_vocab_size);
+    }
+
+    const auto mults = model::gguf_u64_array(*gf, pfx + "ple.layer_multipliers");
+    const std::size_t m_base = static_cast<std::size_t>(ord) * static_cast<std::size_t>(eff.max_ngram_size);
+    if (mults.size() >= m_base + static_cast<std::size_t>(eff.max_ngram_size)) {
+        for (int i = 0; i < eff.max_ngram_size; ++i) {
+            p.multipliers[static_cast<std::size_t>(i)] = mults[m_base + static_cast<std::size_t>(i)];
+        }
+    }
+
+    const auto offs = model::gguf_u64_array(*gf, pfx + "ple.head_offsets");
+    const auto vocs = model::gguf_u64_array(*gf, pfx + "ple.head_vocab_sizes");
+    const std::size_t h_base = static_cast<std::size_t>(ord) * static_cast<std::size_t>(p.total_heads);
+    if (offs.size() >= h_base + static_cast<std::size_t>(p.total_heads) &&
+        vocs.size() >= h_base + static_cast<std::size_t>(p.total_heads)) {
+        uint64_t max_end = 0;
+        for (int h = 0; h < p.total_heads; ++h) {
+            const uint64_t o = offs[h_base + static_cast<std::size_t>(h)];
+            const uint64_t pr = vocs[h_base + static_cast<std::size_t>(h)];
+            p.head_offsets[static_cast<std::size_t>(h)] = o;
+            p.head_primes[static_cast<std::size_t>(h)] = pr;
+            max_end = std::max(max_end, o + pr);
+        }
+        p.total_rows = max_end;
+    }
+    return p;
+}
+
 void hash_engram_tokens(const EngramParams& params, std::span<const int32_t> tokens,
                         std::span<const int32_t> prev_tokens,
                         std::span<uint64_t> out_rows) noexcept {
@@ -292,6 +379,8 @@ std::size_t engram_storage_row_bytes(weights::Storage storage, int head_dim) {
         case weights::Storage::f16:
             return d * 2u;
         case weights::Storage::fp8_e8m0:
+        case weights::Storage::i8:
+        case weights::Storage::u8:
             return d + d / 32u;
         case weights::Storage::mxfp4:
             return (d / 32u) * 17u;
@@ -323,13 +412,15 @@ bool EngramHostTable::load_from_shards(const EngramParams& params, const checkpo
         if (ti->shape.size() < 2) {
             throw std::runtime_error("deepseek::EngramHostTable: invalid shard rank for " + name);
         }
-        const uint64_t rows = static_cast<uint64_t>(ti->shape[0]);
         if (first) {
             storage_ = ti->storage;
             const std::size_t rb = engram_storage_row_bytes(storage_, params_.cfg.head_dim);
             table_.set_row_bytes(rb);
             first = false;
         }
+        const uint64_t rows = (ti->source_container == weights::Container::gguf)
+                                  ? static_cast<uint64_t>(ti->shape[1])
+                                  : static_cast<uint64_t>(ti->shape[0]);
         if (ti->bytes < rows * table_.row_bytes()) {
             throw std::runtime_error("deepseek::EngramHostTable: truncated shard " + name);
         }

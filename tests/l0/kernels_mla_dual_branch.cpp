@@ -462,6 +462,223 @@ void test_sparse_indexer_edges_and_graphs(GpuContext& ctx, bool fast) {
         ctx.sync();
         SEPPIA_TEST_CHECK(graph_out.download() == eager);
     }
+
+    {
+        const int m_clen = 512;
+        const int m_bsz = 8;
+        const int m_blocks = m_clen / m_bsz;
+        const int m_cand_blks = 12;
+        const int m_topk = 64;
+        DeviceArray<uint8_t> cand_mask(static_cast<std::size_t>(m_blocks));
+        DeviceArray<int32_t> l20_idx(static_cast<std::size_t>(m_topk));
+        DeviceArray<int32_t> l24_idx(static_cast<std::size_t>(m_topk));
+        attn::sparse_indexer::SelectArgs s20{};
+        s20.iq_bf16 = iq_dev.get();
+        s20.iw_f32 = iw_dev.get();
+        s20.ik_cache = ik_dev.get();
+        s20.scratch_scores = scores_ws.get();
+        s20.out_indices = l20_idx.get();
+        s20.out_candidate_block_mask = cand_mask.get();
+        s20.candidate_mask_stride = m_blocks;
+        s20.candidate_block_size = m_bsz;
+        s20.candidate_topk_blocks = m_cand_blks;
+        s20.tokens = 1;
+        s20.pos_base = m_clen * 2;
+        s20.compress_len = m_clen;
+        s20.compress_ratio = 2;
+        s20.top_k = m_topk;
+        s20.scratch_stride = max_comp;
+        s20.mode = attn::sparse_indexer::IndexMode::level1;
+        attn::sparse_indexer::score_and_select(s20, ctx.stream.get());
+
+        attn::sparse_indexer::SelectArgs s24 = s20;
+        s24.out_indices = l24_idx.get();
+        s24.out_candidate_block_mask = nullptr;
+        s24.candidate_block_mask = cand_mask.get();
+        attn::sparse_indexer::score_and_select(s24, ctx.stream.get());
+        ctx.sync();
+
+        const auto h_mask = cand_mask.download();
+        int ones = 0;
+        for (uint8_t b : h_mask) ones += (b != 0u ? 1 : 0);
+        SEPPIA_TEST_EQ(ones, m_cand_blks);
+        SEPPIA_TEST_EQ(h_mask[static_cast<std::size_t>(m_blocks - 1)], static_cast<uint8_t>(1u));
+
+        const auto h_l24 = l24_idx.download();
+        int valid = 0;
+        for (int32_t r : h_l24) {
+            SEPPIA_TEST_CHECK(r >= 0 && r < m_clen);
+            SEPPIA_TEST_EQ(h_mask[static_cast<std::size_t>(r / m_bsz)], static_cast<uint8_t>(1u));
+            ++valid;
+        }
+        SEPPIA_TEST_EQ(valid, m_topk);
+    }
+}
+
+void test_dual_branch_prefill_parity_and_scored_compress(GpuContext& ctx, bool fast) {
+    Rng rng(5005ULL);
+    const int head_dim = 512;
+
+    {
+        const int n_tok = 5;
+        std::vector<uint16_t> kv_bf(static_cast<std::size_t>(n_tok) * head_dim);
+        std::vector<uint16_t> sc_bf(static_cast<std::size_t>(n_tok) * head_dim);
+        std::vector<float> norm_w(static_cast<std::size_t>(head_dim), 1.0f);
+        for (std::size_t i = 0; i < kv_bf.size(); ++i) {
+            kv_bf[i] = f32_to_bf16(static_cast<float>(rng.normal() * 0.5));
+            sc_bf[i] = f32_to_bf16(static_cast<float>(rng.normal() * 0.7));
+        }
+        for (int d = 0; d < head_dim; ++d) norm_w[static_cast<std::size_t>(d)] = 0.8f + 0.001f * d;
+
+        DeviceArray<uint16_t> kv_dev(kv_bf);
+        DeviceArray<uint16_t> sc_dev(sc_bf);
+        DeviceArray<float> nw_dev(norm_w);
+        DeviceArray<float> st_kv(static_cast<std::size_t>(head_dim));
+        DeviceArray<float> st_sc(static_cast<std::size_t>(head_dim));
+        DeviceArray<int32_t> st_val(1);
+        DeviceArray<float> vh_kv(static_cast<std::size_t>(n_tok) * head_dim);
+        DeviceArray<float> vh_sc(static_cast<std::size_t>(n_tok) * head_dim);
+        DeviceArray<uint16_t> out_bf(static_cast<std::size_t>(n_tok) * head_dim);
+        DeviceArray<int32_t> out_cnt(1);
+        CUDA_CHECK(cudaMemsetAsync(st_val.get(), 0, sizeof(int32_t), ctx.stream.get()));
+
+        attn::mla::CompressState cst{};
+        cst.state_kv = st_kv.get();
+        cst.state_score = st_sc.get();
+        cst.state_valid = st_val.get();
+        cst.dim = head_dim;
+        cst.verify_hist_kv = vh_kv.get();
+        cst.verify_hist_score = vh_sc.get();
+        cst.verify_hist_cap = n_tok;
+
+        attn::mla::compress_pool_scored(kv_dev.get(), sc_dev.get(), n_tok, 2, nw_dev.get(), 1e-6f,
+                                        cst, out_bf.get(), out_cnt.get(), ctx.stream.get());
+        ctx.sync();
+
+        SEPPIA_TEST_EQ(out_cnt.download()[0], 2);
+        SEPPIA_TEST_EQ(st_val.download()[0], 1);
+        const auto got_out = out_bf.download();
+        const auto got_vh_kv = vh_kv.download();
+        for (int p = 0; p < 2; ++p) {
+            std::vector<double> pooled(static_cast<std::size_t>(head_dim), 0.0);
+            double sum_sq = 0.0;
+            for (int d = 0; d < head_dim; ++d) {
+                const double a = bf16_to_f32(kv_bf[static_cast<std::size_t>((2 * p) * head_dim + d)]);
+                const double b = bf16_to_f32(kv_bf[static_cast<std::size_t>((2 * p + 1) * head_dim + d)]);
+                const double sa = bf16_to_f32(sc_bf[static_cast<std::size_t>((2 * p) * head_dim + d)]);
+                const double sb = bf16_to_f32(sc_bf[static_cast<std::size_t>((2 * p + 1) * head_dim + d)]);
+                const double mx = std::max(sa, sb);
+                const double ea = std::exp(sa - mx);
+                const double eb = std::exp(sb - mx);
+                const double v = (ea * a + eb * b) / (ea + eb);
+                pooled[static_cast<std::size_t>(d)] = v;
+                sum_sq += v * v;
+            }
+            const double inv_rms = 1.0 / std::sqrt(sum_sq / static_cast<double>(head_dim) + 1e-6);
+            for (int d = 0; d < head_dim; ++d) {
+                const double ref = pooled[static_cast<std::size_t>(d)] * inv_rms *
+                                   static_cast<double>(norm_w[static_cast<std::size_t>(d)]);
+                const double got = bf16_to_f32(got_out[static_cast<std::size_t>(p * head_dim + d)]);
+                SEPPIA_TEST_CHECK(std::abs(got - ref) < 0.03);
+            }
+        }
+        for (int d = 0; d < head_dim; ++d) {
+            const float ref_t2 = bf16_to_f32(kv_bf[static_cast<std::size_t>(2 * head_dim + d)]);
+            SEPPIA_TEST_CHECK(std::abs(got_vh_kv[static_cast<std::size_t>(2 * head_dim + d)] - ref_t2) <
+                              1e-5f);
+        }
+    }
+
+    const int q_heads = 16;
+    const int ring_slots = 136;
+    const int comp_rows = 96;
+    const int pos_base = 120;
+    const std::vector<int> batches = fast ? std::vector<int>{17} : std::vector<int>{17, 32, 65};
+
+    std::vector<uint16_t> win_lat(static_cast<std::size_t>(ring_slots) * head_dim);
+    std::vector<uint16_t> comp_lat(static_cast<std::size_t>(comp_rows) * head_dim);
+    std::vector<float> sink(static_cast<std::size_t>(q_heads), 0.15f);
+    for (auto& v : win_lat) v = f32_to_bf16(static_cast<float>(rng.normal() * 0.25));
+    for (auto& v : comp_lat) v = f32_to_bf16(static_cast<float>(rng.normal() * 0.25));
+
+    DeviceArray<uint16_t> win_lat_dev(win_lat);
+    DeviceArray<uint16_t> comp_lat_dev(comp_lat);
+    DeviceArray<float> sink_dev(sink);
+    DeviceArray<uint8_t> win_fp8(static_cast<std::size_t>(ring_slots) * 528u);
+    DeviceArray<uint8_t> comp_fp4(static_cast<std::size_t>(comp_rows) * 288u);
+    DeviceArray<uint8_t> win_fp16(static_cast<std::size_t>(ring_slots) * 1024u);
+    DeviceArray<uint8_t> comp_fp16(static_cast<std::size_t>(comp_rows) * 1024u);
+    attn::mla::pack_window_fp8(win_lat_dev.get(), ring_slots, 0, ring_slots, win_fp8.get(),
+                               ctx.stream.get());
+    attn::mla::pack_compressed_fp4(comp_lat_dev.get(), comp_rows, 0, comp_fp4.get(), nullptr, 64,
+                                   ctx.stream.get());
+    attn::mla::pack_window_fp16(win_lat_dev.get(), ring_slots, 0, ring_slots, win_fp16.get(),
+                                ctx.stream.get());
+    attn::mla::pack_compressed_fp16(comp_lat_dev.get(), comp_rows, 0, comp_fp16.get(), nullptr, 64,
+                                    ctx.stream.get());
+
+    for (int batch : batches) {
+        std::vector<uint16_t> q_bf(static_cast<std::size_t>(batch) * q_heads * head_dim);
+        for (auto& v : q_bf) v = f32_to_bf16(static_cast<float>(rng.normal() * 0.25));
+        DeviceArray<uint16_t> q_dev(q_bf);
+        DeviceArray<uint16_t> out_dec(q_bf.size());
+        DeviceArray<uint16_t> out_pre(q_bf.size());
+
+        const int max_sel = 32;
+        std::vector<int32_t> sel_h(static_cast<std::size_t>(batch) * max_sel, -1);
+        for (int b = 0; b < batch; ++b) {
+            const int vc = std::min(comp_rows, (pos_base + b + 1) / 2);
+            int cur = 0;
+            for (int r = (b % 3); r < vc && cur < max_sel; r += 2) {
+                sel_h[static_cast<std::size_t>(b) * max_sel + cur++] = r;
+            }
+        }
+        DeviceArray<int32_t> sel_dev(sel_h);
+
+        for (int mode = 0; mode < 3; ++mode) {
+            attn::mla::DualBranchArgs da{};
+            da.q_bf16 = q_dev.get();
+            da.window_cache = (mode == 2) ? win_fp16.get() : win_fp8.get();
+            da.compressed_cache = (mode == 2) ? comp_fp16.get() : comp_fp4.get();
+            da.selected_indices = (mode == 1) ? sel_dev.get() : nullptr;
+            da.attn_sink = sink_dev.get();
+            da.batch = batch;
+            da.q_heads = q_heads;
+            da.head_dim = head_dim;
+            da.rope_dim = 64;
+            da.window_size = 128;
+            da.ring_slots = ring_slots;
+            da.max_selected = max_sel;
+            da.compress_ratio = 2;
+            da.pos_base = pos_base;
+            da.compress_len = comp_rows;
+            da.apply_inverse_rope = true;
+            da.rope = attn::mla::RopeSpec{.theta = 160000.0f, .rotary_dim = 64};
+            da.kv_format = (mode == 2) ? attn::mla::LatentKvFormat::fp16
+                                       : attn::mla::LatentKvFormat::fp8_fp4;
+            da.precision = attn::mla::PrecisionMode::fp16_tc;
+
+            da.out_bf16 = out_dec.get();
+            attn::mla::dual_branch_decode(da, ctx.stream.get());
+            da.out_bf16 = out_pre.get();
+            attn::mla::dual_branch_prefill(da, ctx.stream.get());
+            ctx.sync();
+
+            const auto h_dec = out_dec.download();
+            const auto h_pre = out_pre.download();
+            double err2 = 0.0;
+            double ref2 = 0.0;
+            for (std::size_t i = 0; i < h_dec.size(); ++i) {
+                const double a = bf16_to_f32(h_dec[i]);
+                const double b = bf16_to_f32(h_pre[i]);
+                SEPPIA_TEST_CHECK(std::isfinite(a) && std::isfinite(b));
+                err2 += (a - b) * (a - b);
+                ref2 += a * a;
+            }
+            const double rel = std::sqrt(err2 / std::max(ref2, 1e-12));
+            SEPPIA_TEST_CHECK(rel < 1e-3);
+        }
+    }
 }
 
 }  // namespace
@@ -478,6 +695,7 @@ int main(int argc, char** argv) {
     test_interleaved_rope_and_indexer_pitfall(ctx);
     test_dual_branch_and_grouped_proj(ctx, fast);
     test_sparse_indexer_edges_and_graphs(ctx, fast);
+    test_dual_branch_prefill_parity_and_scored_compress(ctx, fast);
     vram.check_clean("kernels_mla_dual_branch");
     std::printf("[PASS] kernels_mla_dual_branch\n");
     return 0;

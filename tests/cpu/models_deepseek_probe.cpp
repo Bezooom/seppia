@@ -1,6 +1,7 @@
 #include "core/os.h"
 #include "image/image.h"
 #include "models/common/registry.h"
+#include "models/common/weight_helpers.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/name_map.h"
 #include "models/deepseek/probe.h"
@@ -245,6 +246,146 @@ void test_tokenizer_split_and_dsml_chat() {
     SEPPIA_TEST_EQ(d.fallback_image_placeholder_id, 129264);
 }
 
+void test_v41_schedule_gguf_aliases_quant_and_suffix_bounds() {
+    const Schedule def = Schedule::default_schedule(40);
+    for (int l : {2, 8, 14, 20}) {
+        SEPPIA_TEST_CHECK(def.is_kv_source(l));
+        SEPPIA_TEST_CHECK(def.is_index_source(l));
+    }
+    for (int l : {24, 28, 32, 36}) {
+        SEPPIA_TEST_CHECK(!def.is_kv_source(l));
+        SEPPIA_TEST_CHECK(def.is_index_source(l));
+        SEPPIA_TEST_EQ(def.index_source_of(l), l);
+        SEPPIA_TEST_EQ(def.kv_source_of(l), 20);
+    }
+    SEPPIA_TEST_EQ(def.index_source_of(25), 24);
+    SEPPIA_TEST_EQ(def.index_source_of(39), 36);
+    SEPPIA_TEST_EQ(k_candidate_topk_blocks, 2048);
+
+    TempDir td_names("v41_gguf_names");
+    auto write_st_names = [&](const fs::path& p, const std::vector<std::string>& names) {
+        nlohmann::json hdr = nlohmann::json::object();
+        std::size_t off = 0;
+        for (const auto& n : names) {
+            hdr[n] = {{"dtype", "F32"}, {"shape", {1}}, {"data_offsets", {off, off + 4}}};
+            off += 4;
+        }
+        const std::string hstr = hdr.dump();
+        const uint64_t hlen = static_cast<uint64_t>(hstr.size());
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(&hlen), 8);
+        out.write(hstr.data(), static_cast<std::streamsize>(hstr.size()));
+        const std::vector<char> zeros(off, 0);
+        out.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+    };
+    std::vector<std::string> gguf_names = {
+        "blk.2.hc_attn_fn.weight",
+        "blk.2.hc_attn_base.weight",
+        "blk.2.hc_ffn_fn.weight",
+        "blk.2.hc_ffn_base.weight",
+        "blk.2.attn_norm.weight",
+        "blk.2.ffn_norm.weight",
+        "blk.2.attn_q_a.weight",
+        "blk.2.attn_q_a_norm.weight",
+        "blk.2.attn_q_b.weight",
+        "blk.2.attn_kv.weight",
+        "blk.2.attn_kv_a_norm.weight",
+        "blk.2.attn_output_a.weight",
+        "blk.2.attn_output_b.weight",
+        "blk.2.attn_compressor_kv.weight",
+        "blk.2.attn_compressor_gate.weight",
+        "blk.2.attn_compressor_norm.weight",
+        "blk.2.indexer.attn_q_b.weight",
+        "blk.2.indexer.attn_k.weight",
+        "blk.2.indexer.proj.weight",
+        "blk.2.indexer.k_norm.weight",
+        "blk.2.ffn_gate_inp.weight",
+        "blk.2.exp_probs_b.bias",
+        "blk.2.ffn_gate_exps.weight",
+        "blk.2.ffn_up_exps.weight",
+        "blk.2.ffn_down_exps.weight",
+        "blk.24.indexer.attn_q_b.weight",
+        "blk.24.indexer.proj.weight",
+        "blk.1.engram_kv.weight",
+        "blk.1.engram_gate.weight",
+        "per_layer_token_embd.weight",
+    };
+    write_st_names(td_names.path / "split.safetensors", gguf_names);
+    const checkpoint::Bundle b_split(td_names.path / "split.safetensors");
+    const LayerTensorMap l2 = resolve_layer_tensors(b_split, 2, true, true, false);
+    SEPPIA_TEST_EQ(l2.hc_attn_fn.weight, "blk.2.hc_attn_fn.weight");
+    SEPPIA_TEST_EQ(l2.hc_attn_bias.weight, "blk.2.hc_attn_base.weight");
+    SEPPIA_TEST_EQ(l2.wkv_a.weight, "blk.2.attn_kv.weight");
+    SEPPIA_TEST_EQ(l2.wo_a.weight, "blk.2.attn_output_a.weight");
+    SEPPIA_TEST_EQ(l2.wo_b.weight, "blk.2.attn_output_b.weight");
+    SEPPIA_TEST_EQ(l2.compress_kv.weight, "blk.2.attn_compressor_kv.weight");
+    SEPPIA_TEST_EQ(l2.compress_gate.weight, "blk.2.attn_compressor_gate.weight");
+    SEPPIA_TEST_EQ(l2.compress_norm.weight, "blk.2.attn_compressor_norm.weight");
+    SEPPIA_TEST_EQ(l2.indexer_wq.weight, "blk.2.indexer.attn_q_b.weight");
+    SEPPIA_TEST_EQ(l2.indexer_wk.weight, "blk.2.indexer.attn_k.weight");
+    SEPPIA_TEST_EQ(l2.indexer_w_proj.weight, "blk.2.indexer.proj.weight");
+    SEPPIA_TEST_EQ(l2.router_bias.weight, "blk.2.exp_probs_b.bias");
+    SEPPIA_TEST_EQ(l2.experts_w1_packed, "blk.2.ffn_gate_exps.weight");
+    SEPPIA_TEST_EQ(l2.experts_w3_packed, "blk.2.ffn_up_exps.weight");
+    SEPPIA_TEST_CHECK(l2.experts_w13_packed.empty());
+
+    const LayerTensorMap l24 = resolve_layer_tensors(b_split, 24, false, true, false);
+    SEPPIA_TEST_EQ(l24.indexer_wq.weight, "blk.24.indexer.attn_q_b.weight");
+    SEPPIA_TEST_EQ(l24.indexer_w_proj.weight, "blk.24.indexer.proj.weight");
+
+    const LayerTensorMap l1 = resolve_layer_tensors(b_split, 1, false, false, true);
+    SEPPIA_TEST_EQ(l1.engram_wkv.weight, "blk.1.engram_kv.weight");
+    SEPPIA_TEST_EQ(l1.engram_gate.weight, "blk.1.engram_gate.weight");
+    SEPPIA_TEST_EQ(l1.engram_table_shards.size(), 1u);
+    SEPPIA_TEST_EQ(l1.engram_table_shards[0], "per_layer_token_embd.weight");
+    SEPPIA_TEST_CHECK(l1.engram_table_is_concat);
+
+    gguf_names.push_back("blk.2.ffn_gate_up_exps.weight");
+    write_st_names(td_names.path / "fused.safetensors", gguf_names);
+    const checkpoint::Bundle b_fused(td_names.path / "fused.safetensors");
+    const LayerTensorMap l2_fused = resolve_layer_tensors(b_fused, 2, true, true, false);
+    SEPPIA_TEST_EQ(l2_fused.experts_w13_packed, "blk.2.ffn_gate_up_exps.weight");
+
+    SEPPIA_TEST_EQ(model::storage_to_dense(weights::Storage::iq1_s), weights::DenseFormat::iq1_s);
+    SEPPIA_TEST_EQ(model::storage_to_dense(weights::Storage::iq2_xxs), weights::DenseFormat::iq2_xxs);
+    SEPPIA_TEST_EQ(model::storage_to_dense(weights::Storage::q6_k), weights::DenseFormat::q6_k);
+    SEPPIA_TEST_EQ(model::storage_to_expert(weights::Storage::iq1_s), weights::ExpertFormat::iq1_s);
+    SEPPIA_TEST_EQ(model::storage_to_expert(weights::Storage::iq2_xxs),
+                   weights::ExpertFormat::iq2_xxs);
+    SEPPIA_TEST_EQ(model::storage_to_expert(weights::Storage::iq2_xs), weights::ExpertFormat::iq2_xs);
+    SEPPIA_TEST_EQ(model::storage_to_expert(weights::Storage::iq3_s), weights::ExpertFormat::iq3_s);
+    SEPPIA_TEST_EQ(model::storage_to_expert(weights::Storage::mxfp4), weights::ExpertFormat::mxfp4);
+    SEPPIA_TEST_EQ(model::storage_to_expert(weights::Storage::q4_k), weights::ExpertFormat::q4_k);
+
+    const auto b20 = compute_decoder_suffix_bounds(4096, 20, 40, 20, 128, 1);
+    SEPPIA_TEST_EQ(b20.full_start, 0);
+    SEPPIA_TEST_EQ(b20.full_rows, 4096);
+    SEPPIA_TEST_EQ(b20.warm_rows, 0);
+
+    const auto b39 = compute_decoder_suffix_bounds(4096, 39, 40, 20, 128, 1);
+    SEPPIA_TEST_EQ(b39.full_start, 4095);
+    SEPPIA_TEST_EQ(b39.full_rows, 1);
+    SEPPIA_TEST_EQ(b39.warm_start, 3968);
+    SEPPIA_TEST_EQ(b39.warm_rows, 127);
+
+    const auto b38 = compute_decoder_suffix_bounds(4096, 38, 40, 20, 128, 1);
+    SEPPIA_TEST_EQ(b38.full_start, 3968);
+    SEPPIA_TEST_EQ(b38.full_rows, 128);
+    SEPPIA_TEST_EQ(b38.warm_start, 3841);
+    SEPPIA_TEST_EQ(b38.warm_rows, 127);
+
+    const auto b21 = compute_decoder_suffix_bounds(4096, 21, 40, 20, 128, 1);
+    SEPPIA_TEST_EQ(b21.full_rows, 1 + 18 * 127);
+    SEPPIA_TEST_EQ(b21.full_start, 4096 - b21.full_rows);
+    SEPPIA_TEST_EQ(b21.warm_rows, 127);
+
+    const auto b_short = compute_decoder_suffix_bounds(100, 39, 40, 20, 128, 1);
+    SEPPIA_TEST_EQ(b_short.full_start, 99);
+    SEPPIA_TEST_EQ(b_short.full_rows, 1);
+    SEPPIA_TEST_EQ(b_short.warm_start, 0);
+    SEPPIA_TEST_EQ(b_short.warm_rows, 99);
+}
+
 }  // namespace
 
 int main() {
@@ -253,5 +394,6 @@ int main() {
     test_vision_grid_spec();
     test_mxfp4_repack_oracle();
     test_tokenizer_split_and_dsml_chat();
+    test_v41_schedule_gguf_aliases_quant_and_suffix_bounds();
     return 0;
 }

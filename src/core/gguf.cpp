@@ -305,8 +305,13 @@ void File::parse_header_and_tensors() {
         tensors_.push_back(std::move(info));
     }
 
-    data_offset_ = math::align_up(static_cast<uint64_t>(cur.pos), static_cast<uint64_t>(alignment_));
-    if (data_offset_ > slice_bytes_) {
+    const uint64_t aligned =
+        math::align_up(static_cast<uint64_t>(cur.pos), static_cast<uint64_t>(alignment_));
+    if (aligned <= slice_bytes_) {
+        data_offset_ = aligned;
+    } else if (tensors_.empty()) {
+        data_offset_ = static_cast<uint64_t>(cur.pos);
+    } else {
         fail(file_path, "aligned tensor data offset exceeds file size");
     }
 

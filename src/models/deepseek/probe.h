@@ -39,10 +39,43 @@ struct Schedule {
     int index_source_of(int layer) const noexcept;
     int compress_ratio_of(int layer) const noexcept;
     bool is_kv_source(int layer) const noexcept;
+    bool is_index_source(int layer) const noexcept;
     bool is_engram_layer(int layer) const noexcept;
     int kv_source_slot(int layer) const noexcept;
     int kv_bytes_per_token(bool fp16) const noexcept;
 };
+
+struct DecoderSuffixBounds {
+    int full_start = 0;
+    int full_rows = 0;
+    int warm_start = 0;
+    int warm_rows = 0;
+};
+
+constexpr DecoderSuffixBounds compute_decoder_suffix_bounds(int total_tokens, int layer,
+                                                            int num_layers,
+                                                            int last_kv_source_layer,
+                                                            int window_size,
+                                                            int final_rows = 1) noexcept {
+    DecoderSuffixBounds b{};
+    if (total_tokens <= 0) return b;
+    if (layer <= last_kv_source_layer || layer >= num_layers) {
+        b.full_start = 0;
+        b.full_rows = total_tokens;
+        return b;
+    }
+    const int step = window_size > 1 ? (window_size - 1) : 0;
+    const int layers_after = (num_layers - 1) > layer ? ((num_layers - 1) - layer) : 0;
+    const int64_t need = static_cast<int64_t>(final_rows > 1 ? final_rows : 1) +
+                         static_cast<int64_t>(layers_after) * static_cast<int64_t>(step);
+    b.full_rows = static_cast<int>(need < static_cast<int64_t>(total_tokens)
+                                       ? need
+                                       : static_cast<int64_t>(total_tokens));
+    b.full_start = total_tokens - b.full_rows;
+    b.warm_start = (b.full_start > step) ? (b.full_start - step) : 0;
+    b.warm_rows = b.full_start - b.warm_start;
+    return b;
+}
 
 const Family& family() noexcept;
 

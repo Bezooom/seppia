@@ -41,6 +41,9 @@ struct CompressState {
     float* state_score = nullptr;
     int32_t* state_valid = nullptr;
     int dim = k_latent_dim;
+    float* verify_hist_kv = nullptr;
+    float* verify_hist_score = nullptr;
+    int verify_hist_cap = 0;
 };
 static_assert(std::is_trivially_copyable_v<CompressState>);
 static_assert(!std::is_polymorphic_v<CompressState>);
@@ -107,6 +110,10 @@ void pack_compressed_fp16(const void* latent_bf16, int count, int dst_offset, vo
 void compress_pool(const void* latent_bf16, int count, int ratio, const float* gate_w_f32,
                    const float* norm_w_f32, float rms_eps, CompressState state, void* out_bf16,
                    int32_t* out_count_dev, Stream stream);
+
+void compress_pool_scored(const void* kv_bf16, const void* scores_bf16, int count, int ratio,
+                          const float* norm_w_f32, float rms_eps, CompressState state,
+                          void* out_bf16, int32_t* out_count_dev, Stream stream);
 
 void compress_window(const void* latent_bf16, int count, int ratio, const float* gate_w_f32,
                      const float* norm_w_f32, float rms_eps, CompressState state,

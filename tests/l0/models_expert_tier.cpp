@@ -278,11 +278,75 @@ void run_expert_tier_lifecycle(GpuContext& ctx, bool fast) {
     ctx.sync();
 }
 
+void run_coalesced_split_nvme_and_lru(GpuContext& ctx, bool fast) {
+    const int experts = 16;
+    const std::size_t half_stride = fast ? 2048u : 4096u;
+    const std::size_t full_stride = half_stride * 2u;
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / "seppia_expert_tier_split_nvme";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir);
+    const std::filesystem::path gate_path = dir / "gate.bin";
+    const std::filesystem::path up_path = dir / "up.bin";
+    write_nvme_backing(gate_path, 1, experts, half_stride, 4096u);
+    write_nvme_backing(up_path, 1, experts, half_stride, 4096u);
+    const os::MappedFile gate_file(gate_path);
+    const os::MappedFile up_file(up_path);
+
+    std::vector<ExpertLayerDesc> descs(1);
+    descs[0].layer = 0;
+    descs[0].experts = experts;
+    descs[0].fetch_scratch_slots = 4;
+    descs[0].lru_slots = 4;
+    descs[0].ram_slots = 4;
+    descs[0].nvme_slots = experts - 8;
+    descs[0].plane_count = 1;
+    descs[0].planes[0].stride_bytes = full_stride;
+    descs[0].planes[0].nvme_file = &gate_file;
+    descs[0].planes[0].nvme_offset_bytes = 4096u;
+    descs[0].planes[0].nvme_file_hi = &up_file;
+    descs[0].planes[0].nvme_offset_hi_bytes = 4096u;
+
+    ExpertTier tier;
+    tier.init(0, descs, std::size_t{4} * full_stride, 0x3333ULL, ctx.stream.get());
+    SEPPIA_TEST_CHECK(!tier.supports_in_graph_fill());
+
+    const std::array<int32_t, 4> ram_seed = {0, 1, 2, 3};
+    tier.seed_ram_from_nvme(0, ram_seed);
+
+    const std::array<int32_t, 4> lru_seed = {10, 11, 2, 3};
+    tier.seed_lru_experts(0, lru_seed, ctx.stream.get());
+
+    const std::array<int32_t, 6> req = {11, 14, 1, 15, 10, 7};
+    std::array<int32_t, 6> slots{};
+    tier.resolve_and_fetch_nvme(0, req, slots, ctx.stream.get());
+    ctx.sync();
+
+    std::vector<uint8_t> got(full_stride, 0u);
+    const auto* base = static_cast<const std::byte*>(tier.plane_gpu_base(0, 0));
+    SEPPIA_TEST_CHECK(base != nullptr);
+    for (std::size_t i = 0; i < req.size(); ++i) {
+        SEPPIA_TEST_CHECK(slots[i] >= 0 && slots[i] < 8);
+        CUDA_CHECK(cudaMemcpy(got.data(), base + static_cast<std::size_t>(slots[i]) * full_stride,
+                              full_stride, cudaMemcpyDeviceToHost));
+        for (std::size_t b = 0; b < half_stride; ++b) {
+            SEPPIA_TEST_EQ(got[b], expert_byte(0, req[i], b));
+            SEPPIA_TEST_EQ(got[half_stride + b], expert_byte(0, req[i], b));
+        }
+    }
+
+    tier.release();
+    std::filesystem::remove_all(dir, ec);
+}
+
 void test_expert_tier_lifecycle(bool fast) {
     GpuContext ctx;
     run_expert_tier_lifecycle(ctx, fast);
+    run_coalesced_split_nvme_and_lru(ctx, fast);
     VramScope vram;
     run_expert_tier_lifecycle(ctx, fast);
+    run_coalesced_split_nvme_and_lru(ctx, fast);
     vram.check_clean("models_expert_tier");
 }
 

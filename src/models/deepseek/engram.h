@@ -88,4 +88,12 @@ void execute_engram_layer_bf16(const EngramHostTable& host_table, const EngramGp
                                void* blas_ws, std::size_t blas_ws_bytes, const gpu::Facts& facts,
                                const gpu::Paths& paths, Stream stream);
 
+void execute_engram_layer_preuploaded_bf16(const EngramHostTable& host_table,
+                                           const EngramGpuWeights& weights, const void* raw_dev,
+                                           int n_tok, const uint8_t* image_mask_dev, void* x_bf16,
+                                           void* embed_bf16_ws, void* kv_proj_bf16_ws,
+                                           void* blas_ws, std::size_t blas_ws_bytes,
+                                           const gpu::Facts& facts, const gpu::Paths& paths,
+                                           Stream stream);
+
 }  // namespace seppia::models::deepseek

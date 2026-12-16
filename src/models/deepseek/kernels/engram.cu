@@ -306,6 +306,8 @@ void dequant_rows(const void* raw_dev, int tokens, int total_heads, int head_dim
                 static_cast<const __nv_bfloat16*>(raw_dev), total_rows, head_dim, dst);
             break;
         case weights::Storage::fp8_e8m0:
+        case weights::Storage::i8:
+        case weights::Storage::u8:
             dequant_engram_fp8_e8m0_kernel<<<grid, 256, 0, stream>>>(
                 static_cast<const uint8_t*>(raw_dev), total_rows, head_dim, dst);
             break;

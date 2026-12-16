@@ -1,7 +1,10 @@
 #pragma once
 
+#include "core/checkpoint.h"
 #include "core/memory.h"
+#include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
+#include "models/common/expert_tier.h"
 #include "models/common/model.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/engram.h"
@@ -39,6 +42,8 @@ struct LayerWeights {
     weights::Dense wo_b{};
     const float* attn_sink = nullptr;
 
+    weights::Dense compress_kv{};
+    weights::Dense compress_gate_mat{};
     const float* compress_gate = nullptr;
     const float* compress_norm = nullptr;
     weights::Dense indexer_wq{};
@@ -55,6 +60,10 @@ struct LayerWeights {
     weights::Dense shared_down{};
     weights::Expert experts{};
     kernels::moe::ExpertLora expert_lora{};
+    bool experts_offloaded = false;
+    bool experts_in_graph_cache = false;
+    int expert_tier_index = -1;
+    kernels::moe::cache::Table moe_cache{};
 
     bool has_engram = false;
     EngramGpuWeights engram_gpu{};
@@ -69,8 +78,14 @@ struct LoadedWeights {
     weights::Dense lm_head{};
     std::vector<LayerWeights> layers;
     std::vector<cuda::DeviceBuffer> gpu_bufs;
+    std::vector<cuda::PinnedHost> host_pinned_bufs;
+    std::unique_ptr<checkpoint::Bundle> backing_bundle;
+    std::unique_ptr<ExpertTier> expert_tier;
     std::vector<std::vector<std::byte>> sleep_backup;
+    std::vector<const void*> sleep_old_ptrs;
     bool sleeping = false;
+    bool has_offloaded_experts = false;
+    bool supports_in_graph_experts = true;
     uint64_t active_lora_hash = 0;
 
     void sleep_to_ram(Stream stream);

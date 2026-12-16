@@ -90,8 +90,11 @@ class DeepSeekRuntime final : public ModelRuntime {
     KvMemoryStats kv_memory_stats() const noexcept override;
 
   private:
-    const float* run_step_impl(int m, bool allow_graph);
-    GraphKey make_graph_key(int m, bool record_taps) const noexcept;
+    const float* run_step_impl(int m, bool allow_graph, bool record_verify_history = false);
+    PrefillResult prefill_layer_major(const PrefillRequest& req,
+                                      const std::vector<cuda::DeviceBuffer>& img_embs);
+    GraphKey make_graph_key(int m, bool record_taps, int island = -1) const noexcept;
+    void reserve_state_engram_stages();
 
     RuntimeConfig cfg_{};
     edit::Plan edit_plan_{};

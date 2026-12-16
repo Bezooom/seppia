@@ -116,6 +116,7 @@ struct HostTablePrefetchJob {
     int slot = 0;
     const HostTable* table = nullptr;
     std::vector<int32_t> row_ids;
+    std::vector<uint64_t> row_ids_u64;
     std::byte* host_dst = nullptr;
     std::function<void()> before_gather;
     std::function<void()> after_gather;

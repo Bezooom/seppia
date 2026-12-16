@@ -256,6 +256,23 @@ compress_ratio2_update_tail_kernel(const __nv_bfloat16* __restrict__ src, int co
                                    const float* __restrict__ gate_w, CompressState state) {
     __shared__ float sm[8];
     const int tid = static_cast<int>(threadIdx.x);
+    if (state.verify_hist_kv != nullptr && state.verify_hist_score != nullptr &&
+        count <= state.verify_hist_cap) {
+        const float g0 = gate_w ? __ldg(gate_w + tid * 2) : 0.0f;
+        const float g1 = gate_w ? __ldg(gate_w + tid * 2 + 1) : 0.0f;
+        for (int i = 0; i < count; ++i) {
+            const __nv_bfloat16* xr = src + static_cast<std::size_t>(i) * k_latent_dim;
+            const float a0 = __bfloat162float(xr[tid * 2]);
+            const float a1 = __bfloat162float(xr[tid * 2 + 1]);
+            const float sc = block_sum_256(a0 * g0 + a1 * g1, sm);
+            float* hk = state.verify_hist_kv + static_cast<std::size_t>(i) * k_latent_dim;
+            hk[tid * 2] = a0;
+            hk[tid * 2 + 1] = a1;
+            if (tid == 0) {
+                state.verify_hist_score[static_cast<std::size_t>(i) * k_latent_dim] = sc;
+            }
+        }
+    }
     const int prev_valid = (state.state_valid != nullptr) ? __ldg(state.state_valid) : 0;
     const int total = prev_valid + count;
     const int has_tail = total & 1;
@@ -272,6 +289,102 @@ compress_ratio2_update_tail_kernel(const __nv_bfloat16* __restrict__ src, int co
             *state.state_score = sc;
             *state.state_valid = 1;
         }
+    } else if (tid == 0 && state.state_valid != nullptr) {
+        *state.state_valid = 0;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+compress_ratio2_scored_pool_kernel(const __nv_bfloat16* __restrict__ kv_src,
+                                   const __nv_bfloat16* __restrict__ sc_src, int count,
+                                   const float* __restrict__ norm_w, float rms_eps,
+                                   CompressState state, __nv_bfloat16* __restrict__ out,
+                                   int32_t* __restrict__ out_count_dev) {
+    __shared__ float sm[8];
+    __shared__ float row_f32[k_latent_dim];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int prev_valid = (state.state_valid != nullptr) ? __ldg(state.state_valid) : 0;
+    const int total = prev_valid + count;
+    const int n_pairs = total >> 1;
+    const int pair = static_cast<int>(blockIdx.x);
+
+    if (pair < n_pairs) {
+        const int idx0 = pair * 2;
+        const int idx1 = idx0 + 1;
+        float a0, a1, sa0, sa1;
+        if (idx0 == 0 && prev_valid != 0) {
+            a0 = state.state_kv[tid * 2];
+            a1 = state.state_kv[tid * 2 + 1];
+            sa0 = state.state_score[tid * 2];
+            sa1 = state.state_score[tid * 2 + 1];
+        } else {
+            const int src_i = idx0 - prev_valid;
+            const __nv_bfloat16* kr = kv_src + static_cast<std::size_t>(src_i) * k_latent_dim;
+            const __nv_bfloat16* sr = sc_src + static_cast<std::size_t>(src_i) * k_latent_dim;
+            a0 = __bfloat162float(kr[tid * 2]);
+            a1 = __bfloat162float(kr[tid * 2 + 1]);
+            sa0 = __bfloat162float(sr[tid * 2]);
+            sa1 = __bfloat162float(sr[tid * 2 + 1]);
+        }
+        const int src_j = idx1 - prev_valid;
+        const __nv_bfloat16* kr1 = kv_src + static_cast<std::size_t>(src_j) * k_latent_dim;
+        const __nv_bfloat16* sr1 = sc_src + static_cast<std::size_t>(src_j) * k_latent_dim;
+        const float b0 = __bfloat162float(kr1[tid * 2]);
+        const float b1 = __bfloat162float(kr1[tid * 2 + 1]);
+        const float sb0 = __bfloat162float(sr1[tid * 2]);
+        const float sb1 = __bfloat162float(sr1[tid * 2 + 1]);
+
+        const float m0 = fmaxf(sa0, sb0);
+        const float ea0 = expf(sa0 - m0);
+        const float eb0 = expf(sb0 - m0);
+        row_f32[tid * 2] = (ea0 * a0 + eb0 * b0) / (ea0 + eb0);
+
+        const float m1 = fmaxf(sa1, sb1);
+        const float ea1 = expf(sa1 - m1);
+        const float eb1 = expf(sb1 - m1);
+        row_f32[tid * 2 + 1] = (ea1 * a1 + eb1 * b1) / (ea1 + eb1);
+        __syncthreads();
+
+        if (norm_w != nullptr) {
+            apply_rms_norm_256(row_f32, norm_w, rms_eps, sm);
+        }
+        __nv_bfloat16* dst = out + static_cast<std::size_t>(pair) * k_latent_dim;
+        dst[tid * 2] = __float2bfloat16_rn(row_f32[tid * 2]);
+        dst[tid * 2 + 1] = __float2bfloat16_rn(row_f32[tid * 2 + 1]);
+    }
+    if (pair == 0 && tid == 0 && out_count_dev != nullptr) {
+        *out_count_dev = n_pairs;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+compress_ratio2_scored_tail_kernel(const __nv_bfloat16* __restrict__ kv_src,
+                                   const __nv_bfloat16* __restrict__ sc_src, int count,
+                                   CompressState state) {
+    const int tid = static_cast<int>(threadIdx.x);
+    if (state.verify_hist_kv != nullptr && state.verify_hist_score != nullptr &&
+        count <= state.verify_hist_cap) {
+        for (int i = 0; i < count; ++i) {
+            const __nv_bfloat16* kr = kv_src + static_cast<std::size_t>(i) * k_latent_dim;
+            const __nv_bfloat16* sr = sc_src + static_cast<std::size_t>(i) * k_latent_dim;
+            float* hk = state.verify_hist_kv + static_cast<std::size_t>(i) * k_latent_dim;
+            float* hs = state.verify_hist_score + static_cast<std::size_t>(i) * k_latent_dim;
+            hk[tid * 2] = __bfloat162float(kr[tid * 2]);
+            hk[tid * 2 + 1] = __bfloat162float(kr[tid * 2 + 1]);
+            hs[tid * 2] = __bfloat162float(sr[tid * 2]);
+            hs[tid * 2 + 1] = __bfloat162float(sr[tid * 2 + 1]);
+        }
+    }
+    const int prev_valid = (state.state_valid != nullptr) ? __ldg(state.state_valid) : 0;
+    const int total = prev_valid + count;
+    if ((total & 1) != 0) {
+        const __nv_bfloat16* kr = kv_src + static_cast<std::size_t>(count - 1) * k_latent_dim;
+        const __nv_bfloat16* sr = sc_src + static_cast<std::size_t>(count - 1) * k_latent_dim;
+        state.state_kv[tid * 2] = __bfloat162float(kr[tid * 2]);
+        state.state_kv[tid * 2 + 1] = __bfloat162float(kr[tid * 2 + 1]);
+        state.state_score[tid * 2] = __bfloat162float(sr[tid * 2]);
+        state.state_score[tid * 2 + 1] = __bfloat162float(sr[tid * 2 + 1]);
+        if (tid == 0) *state.state_valid = 1;
     } else if (tid == 0 && state.state_valid != nullptr) {
         *state.state_valid = 0;
     }
@@ -486,6 +599,43 @@ void compress_pool(const void* latent_bf16, int count, int ratio, const float* g
         state, static_cast<__nv_bfloat16*>(out_bf16), out_count_dev);
     compress_ratio2_update_tail_kernel<<<1, 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(latent_bf16), count, gate_w_f32, state);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void compress_pool_scored(const void* kv_bf16, const void* scores_bf16, int count, int ratio,
+                          const float* norm_w_f32, float rms_eps, CompressState state,
+                          void* out_bf16, int32_t* out_count_dev, Stream stream) {
+    SEPPIA_CHECK(count >= 0, "mla::compress_pool_scored: negative count");
+    SEPPIA_CHECK(ratio == 1 || ratio == 2, "mla::compress_pool_scored: ratio must be 1 or 2");
+    if (count == 0) {
+        if (out_count_dev != nullptr) {
+            CUDA_CHECK(cudaMemsetAsync(out_count_dev, 0, sizeof(int32_t), stream));
+        }
+        return;
+    }
+    SEPPIA_CHECK(kv_bf16 != nullptr && out_bf16 != nullptr,
+                 "mla::compress_pool_scored: null pointer");
+    if (ratio == 1) {
+        compress_ratio1_kernel<<<static_cast<unsigned>(count), 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(kv_bf16), count, norm_w_f32, rms_eps,
+            static_cast<__nv_bfloat16*>(out_bf16));
+        if (out_count_dev != nullptr) {
+            CUDA_CHECK(cudaMemcpyAsync(out_count_dev, &count, sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, stream));
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    SEPPIA_CHECK(scores_bf16 != nullptr && state.state_kv != nullptr &&
+                     state.state_score != nullptr && state.state_valid != nullptr,
+                 "mla::compress_pool_scored: ratio=2 requires scores and CompressState");
+    const unsigned max_pairs = static_cast<unsigned>((count + 1) / 2);
+    compress_ratio2_scored_pool_kernel<<<max_pairs, 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(kv_bf16), static_cast<const __nv_bfloat16*>(scores_bf16),
+        count, norm_w_f32, rms_eps, state, static_cast<__nv_bfloat16*>(out_bf16), out_count_dev);
+    compress_ratio2_scored_tail_kernel<<<1, 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(kv_bf16), static_cast<const __nv_bfloat16*>(scores_bf16),
+        count, state);
     CUDA_CHECK(cudaGetLastError());
 }
 

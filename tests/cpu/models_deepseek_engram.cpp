@@ -177,11 +177,63 @@ void test_direct_vs_ram_and_mt_concurrency() {
     fs::remove(tmp, ec);
 }
 
+void test_engram_storage_formats_and_async_u64_prefetch() {
+    SEPPIA_TEST_EQ(engram_storage_row_bytes(weights::Storage::fp8_e8m0, 256), std::size_t{264});
+    SEPPIA_TEST_EQ(engram_storage_row_bytes(weights::Storage::i8, 256), std::size_t{264});
+    SEPPIA_TEST_EQ(engram_storage_row_bytes(weights::Storage::u8, 256), std::size_t{264});
+    SEPPIA_TEST_EQ(engram_storage_row_bytes(weights::Storage::iq4_nl, 256), std::size_t{144});
+    SEPPIA_TEST_EQ(engram_storage_row_bytes(weights::Storage::bf16, 256), std::size_t{512});
+
+    constexpr uint64_t k_rows = 512;
+    constexpr std::size_t k_rb = 264;
+    std::vector<std::byte> raw(static_cast<std::size_t>(k_rows) * k_rb);
+    for (uint64_t r = 0; r < k_rows; ++r) {
+        for (std::size_t b = 0; b < k_rb; ++b) {
+            raw[static_cast<std::size_t>(r) * k_rb + b] =
+                static_cast<std::byte>((r * 53u + b * 7u) & 0xFFu);
+        }
+    }
+    HostTable tbl;
+    tbl.set_memory_view(raw.data(), k_rows, k_rb);
+
+    HostTablePrefetchWorker worker;
+    std::vector<std::byte> dst0(4u * k_rb);
+    std::vector<std::byte> dst1(4u * k_rb);
+    std::vector<std::byte> ref0(4u * k_rb);
+    std::vector<std::byte> ref1(4u * k_rb);
+
+    const std::vector<uint64_t> ids0 = {0, 17, 255, 511};
+    const std::vector<uint64_t> ids1 = {3, 64, 128, 300};
+    tbl.gather_rows_u64(ids0, ref0.data());
+    tbl.gather_rows_u64(ids1, ref1.data());
+
+    HostTablePrefetchJob j0{};
+    j0.slot = 0;
+    j0.table = &tbl;
+    j0.row_ids_u64 = ids0;
+    j0.host_dst = dst0.data();
+
+    HostTablePrefetchJob j1{};
+    j1.slot = 1;
+    j1.table = &tbl;
+    j1.row_ids_u64 = ids1;
+    j1.host_dst = dst1.data();
+
+    worker.submit(std::move(j0));
+    worker.submit(std::move(j1));
+    worker.wait_slot(0);
+    worker.wait_slot(1);
+    SEPPIA_TEST_EQ(std::memcmp(dst0.data(), ref0.data(), ref0.size()), 0);
+    SEPPIA_TEST_EQ(std::memcmp(dst1.data(), ref1.data(), ref1.size()), 0);
+    worker.shutdown();
+}
+
 }  // namespace
 
 int main() {
     test_normalize_and_primes();
     test_dead_image_isolation_and_incremental_parity();
     test_direct_vs_ram_and_mt_concurrency();
+    test_engram_storage_formats_and_async_u64_prefetch();
     return 0;
 }

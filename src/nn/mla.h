@@ -27,6 +27,8 @@ struct DualLatentCacheView {
     int page_tokens = kernels::attn::mla::k_default_page_tokens;
     int compress_len = 0;
     const std::int32_t* compress_len_dev = nullptr;
+    const std::int32_t* post_compress_len_dev = nullptr;
+    const std::int64_t* comp_pos_i64_dev = nullptr;
     int compress_ratio = 2;
     kernels::attn::mla::LatentKvFormat kv_format = kernels::attn::mla::LatentKvFormat::fp8_fp4;
 };
@@ -39,6 +41,8 @@ struct DualLatentAttention {
     weights::Dense wkv_a{};
     weights::Dense wo_a{};
     weights::Dense wo_b{};
+    weights::Dense compress_kv_w{};
+    weights::Dense compress_gate_w_mat{};
     const float* q_norm_w = nullptr;
     const float* kv_norm_w = nullptr;
     const float* compress_gate_w = nullptr;
@@ -64,7 +68,7 @@ struct DualLatentAttention {
     int indexer_head_dim = kernels::attn::sparse_indexer::k_indexer_head_dim;
     int indexer_topk = 512;
     int candidate_block_size = 8;
-    int candidate_topk_blocks = 64;
+    int candidate_topk_blocks = 2048;
     float rms_eps = 1e-6f;
     bool is_kv_source = true;
     bool is_index_source = true;
@@ -76,7 +80,11 @@ struct DualLatentAttention {
                  Tensor<__nv_bfloat16> out,
                  const std::int32_t* external_selected_indices = nullptr,
                  std::int32_t* out_selected_indices = nullptr,
-                 bool update_cache = true) const;
+                 bool update_cache = true,
+                 const std::uint8_t* candidate_block_mask = nullptr,
+                 std::uint8_t* out_candidate_block_mask = nullptr,
+                 int candidate_mask_stride = 0,
+                 const std::int64_t* pos_i64_dev = nullptr) const;
 };
 static_assert(std::is_trivially_copyable_v<DualLatentAttention>);
 static_assert(!std::is_polymorphic_v<DualLatentAttention>);

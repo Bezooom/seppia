@@ -797,8 +797,12 @@ void HostTablePrefetchWorker::run_loop() noexcept {
         if (!skip_for_err) {
             try {
                 if (item.job.before_gather) item.job.before_gather();
-                if (item.job.table != nullptr && !item.job.row_ids.empty()) {
-                    item.job.table->gather_rows_raw(item.job.row_ids, item.job.host_dst);
+                if (item.job.table != nullptr) {
+                    if (!item.job.row_ids_u64.empty()) {
+                        item.job.table->gather_rows_u64(item.job.row_ids_u64, item.job.host_dst);
+                    } else if (!item.job.row_ids.empty()) {
+                        item.job.table->gather_rows_raw(item.job.row_ids, item.job.host_dst);
+                    }
                 }
                 if (item.job.after_gather) item.job.after_gather();
             } catch (...) {

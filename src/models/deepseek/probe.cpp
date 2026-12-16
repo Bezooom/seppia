@@ -67,14 +67,43 @@ void validate_schedule(const Schedule& s, int num_layers) {
     }
 }
 
+std::vector<int> expand_source_layer_list(std::span<const int> raw, int num_layers) {
+    if (static_cast<int>(raw.size()) == num_layers) {
+        return std::vector<int>(raw.begin(), raw.end());
+    }
+    std::vector<bool> is_src(static_cast<std::size_t>(num_layers), false);
+    for (int id : raw) {
+        if (id >= 0 && id < num_layers) is_src[static_cast<std::size_t>(id)] = true;
+    }
+    std::vector<int> out(static_cast<std::size_t>(num_layers), -1);
+    int cur = -1;
+    for (int l = 0; l < num_layers; ++l) {
+        if (is_src[static_cast<std::size_t>(l)]) cur = l;
+        out[static_cast<std::size_t>(l)] = cur;
+    }
+    return out;
+}
+
+std::vector<int> read_gguf_i32_arr(const gguf::File& file, std::string_view pfx,
+                                   std::string_view suffix) {
+    std::vector<int> out;
+    const auto arr = gguf_u64_arr(file, pfx, suffix);
+    out.reserve(arr.size());
+    for (uint64_t v : arr) out.push_back(static_cast<int>(static_cast<int64_t>(v)));
+    return out;
+}
+
 void parse_schedule_json(const nlohmann::json& root, const nlohmann::json& text, int num_layers,
                          Schedule& s) {
     s = Schedule::default_schedule(num_layers);
     if (text.contains("compress_ratios")) {
-        s.compress_ratios = json_int_array(text, "compress_ratios");
+        auto cr = json_int_array(text, "compress_ratios");
+        if (static_cast<int>(cr.size()) > num_layers) cr.resize(static_cast<std::size_t>(num_layers));
+        s.compress_ratios = std::move(cr);
     }
     if (text.contains("kv_source_layer_ids")) {
-        s.kv_source_layer_ids = json_int_array(text, "kv_source_layer_ids");
+        const auto raw = json_int_array(text, "kv_source_layer_ids");
+        s.kv_source_layer_ids = expand_source_layer_list(raw, num_layers);
     } else if (text.contains("compress_ratios")) {
         s.kv_source_layer_ids.assign(static_cast<std::size_t>(num_layers), -1);
         int last_src = -1;
@@ -87,7 +116,9 @@ void parse_schedule_json(const nlohmann::json& root, const nlohmann::json& text,
         }
     }
     if (text.contains("index_source_layer_ids")) {
-        s.index_source_layer_ids = json_int_array(text, "index_source_layer_ids");
+        const auto raw = json_int_array(text, "index_source_layer_ids");
+        s.index_source_layer_ids = expand_source_layer_list(raw, num_layers);
+    } else if (!text.contains("kv_source_layer_ids") && !text.contains("compress_ratios")) {
     } else {
         s.index_source_layer_ids = s.kv_source_layer_ids;
     }
@@ -125,13 +156,17 @@ void parse_schedule_json(const nlohmann::json& root, const nlohmann::json& text,
 void parse_schedule_gguf(const gguf::File& file, std::string_view pfx, int num_layers,
                          Schedule& s) {
     s = Schedule::default_schedule(num_layers);
-    if (const auto arr = gguf_u64_arr(file, pfx, "attention.compress_ratios"); !arr.empty()) {
-        s.compress_ratios.clear();
-        for (uint64_t v : arr) s.compress_ratios.push_back(static_cast<int>(v));
+    auto cr = read_gguf_i32_arr(file, pfx, "attention.compress_ratios");
+    if (cr.empty()) cr = read_gguf_i32_arr(file, pfx, "compress_ratios");
+    if (!cr.empty()) {
+        if (static_cast<int>(cr.size()) > num_layers) cr.resize(static_cast<std::size_t>(num_layers));
+        s.compress_ratios = std::move(cr);
     }
-    if (const auto arr = gguf_u64_arr(file, pfx, "attention.kv_source_layers"); !arr.empty()) {
-        s.kv_source_layer_ids.clear();
-        for (uint64_t v : arr) s.kv_source_layer_ids.push_back(static_cast<int>(static_cast<int64_t>(v)));
+
+    auto kv_raw = read_gguf_i32_arr(file, pfx, "attention.kv_source_layers");
+    if (kv_raw.empty()) kv_raw = read_gguf_i32_arr(file, pfx, "kv_source_layer_ids");
+    if (!kv_raw.empty()) {
+        s.kv_source_layer_ids = expand_source_layer_list(kv_raw, num_layers);
     } else if (!s.compress_ratios.empty() &&
                static_cast<int>(s.compress_ratios.size()) == num_layers) {
         s.kv_source_layer_ids.assign(static_cast<std::size_t>(num_layers), -1);
@@ -141,19 +176,31 @@ void parse_schedule_gguf(const gguf::File& file, std::string_view pfx, int num_l
             s.kv_source_layer_ids[static_cast<std::size_t>(l)] = last_src;
         }
     }
-    if (const auto arr = gguf_u64_arr(file, pfx, "attention.index_source_layers"); !arr.empty()) {
-        s.index_source_layer_ids.clear();
-        for (uint64_t v : arr) s.index_source_layer_ids.push_back(static_cast<int>(static_cast<int64_t>(v)));
-    } else {
+
+    auto idx_raw = read_gguf_i32_arr(file, pfx, "attention.indexer.source_layers");
+    if (idx_raw.empty()) idx_raw = read_gguf_i32_arr(file, pfx, "attention.index_source_layers");
+    if (idx_raw.empty()) idx_raw = read_gguf_i32_arr(file, pfx, "index_source_layer_ids");
+    if (!idx_raw.empty()) {
+        s.index_source_layer_ids = expand_source_layer_list(idx_raw, num_layers);
+    } else if (!kv_raw.empty()) {
         s.index_source_layer_ids = s.kv_source_layer_ids;
     }
-    if (const auto arr = gguf_u64_arr(file, pfx, "engram.layers"); !arr.empty()) {
-        s.engram_layer_ids.clear();
-        for (uint64_t v : arr) s.engram_layer_ids.push_back(static_cast<int>(v));
+
+    auto eng_raw = read_gguf_i32_arr(file, pfx, "ple.layers");
+    if (eng_raw.empty()) eng_raw = read_gguf_i32_arr(file, pfx, "engram.layers");
+    if (eng_raw.empty()) eng_raw = read_gguf_i32_arr(file, pfx, "engram.layer_ids");
+    if (!eng_raw.empty()) {
+        s.engram_layer_ids = std::move(eng_raw);
     }
-    s.mtp_layers = gguf_int(file, pfx, "nextn_predict_layers", s.mtp_layers);
-    s.mtp_experts = gguf_int(file, pfx, "mtp.expert_count", s.mtp_experts);
-    s.mtp_top_k = gguf_int(file, pfx, "mtp.expert_used_count", s.mtp_top_k);
+
+    const auto dspark_targets = read_gguf_i32_arr(file, pfx, "dspark.target_layers");
+    const int default_mtp =
+        !dspark_targets.empty() ? static_cast<int>(dspark_targets.size()) : s.mtp_layers;
+    s.mtp_layers = gguf_int(file, pfx, "nextn_predict_layers", default_mtp);
+    s.mtp_experts = gguf_int(file, pfx, "dspark.expert_count",
+                             gguf_int(file, pfx, "mtp.expert_count", s.mtp_experts));
+    s.mtp_top_k = gguf_int(file, pfx, "dspark.expert_used_count",
+                           gguf_int(file, pfx, "mtp.expert_used_count", s.mtp_top_k));
     validate_schedule(s, num_layers);
 }
 
@@ -191,6 +238,7 @@ void parse_json(const JsonProbeView& view, ModelConfig& cfg) {
         json_int(text, "candidate_block_size", cfg.candidate_block_size);
     cfg.candidate_topk_blocks =
         json_int(text, "candidate_topk_blocks", cfg.candidate_topk_blocks);
+    cfg.ple_vocab_base = json_int(text, "engram_vocab_base", cfg.ple_vocab_base);
 
     if (auto it = text.find("rope_scaling"); it != text.end() && it->is_object()) {
         cfg.yarn_factor = json_float(*it, "factor", cfg.yarn_factor);
@@ -226,30 +274,62 @@ void parse_json(const JsonProbeView& view, ModelConfig& cfg) {
 }
 
 void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) {
-    const int nextn = gguf_int(file, pfx, "nextn_predict_layers", cfg.num_nextn_predict_layers);
+    const auto dspark_targets = read_gguf_i32_arr(file, pfx, "dspark.target_layers");
+    const int default_nextn =
+        !dspark_targets.empty() ? static_cast<int>(dspark_targets.size()) : cfg.num_nextn_predict_layers;
+    const int nextn = gguf_int(file, pfx, "nextn_predict_layers", default_nextn);
     cfg.num_nextn_predict_layers = nextn;
     cfg.has_mtp = nextn > 0;
-    cfg.head_dim = gguf_int(file, pfx, "attention.kv_lora_rank", cfg.head_dim);
+    cfg.head_dim = gguf_int(file, pfx, "attention.kv_lora_rank",
+                            gguf_int(file, pfx, "attention.key_length", cfg.head_dim));
     cfg.rotary_dim = gguf_int(file, pfx, "rope.dimension_count", cfg.rotary_dim);
     cfg.q_lora_rank = gguf_int(file, pfx, "attention.q_lora_rank", cfg.q_lora_rank);
-    cfg.o_lora_rank = gguf_int(file, pfx, "attention.o_lora_rank", cfg.o_lora_rank);
-    cfg.o_groups = gguf_int(file, pfx, "attention.o_groups", cfg.o_groups);
+    cfg.o_lora_rank = gguf_int(file, pfx, "attention.output_lora_rank",
+                               gguf_int(file, pfx, "attention.o_lora_rank", cfg.o_lora_rank));
+    cfg.o_groups = gguf_int(file, pfx, "attention.output_group_count",
+                            gguf_int(file, pfx, "attention.o_groups", cfg.o_groups));
     cfg.shared_inter_size =
-        gguf_int(file, pfx, "expert_shared_feed_forward_length", cfg.shared_inter_size);
+        gguf_int(file, pfx, "expert_shared_feed_forward_length",
+                 gguf_int(file, pfx, "expert_feed_forward_length", cfg.shared_inter_size));
     cfg.hc_count = gguf_int(file, pfx, "hyper_connection.count", cfg.hc_count);
     SEPPIA_CHECK(cfg.hc_count == k_hc_count, "deepseek::probe: hc_count must be 4");
-    cfg.hc_sinkhorn_iters = gguf_int(file, pfx, "hyper_connection.sinkhorn_iters",
-                                     cfg.hc_sinkhorn_iters);
+    cfg.hc_sinkhorn_iters = gguf_int(
+        file, pfx, "hyper_connection.sinkhorn_iterations",
+        gguf_int(file, pfx, "hyper_connection.sinkhorn_iters", cfg.hc_sinkhorn_iters));
+    cfg.hc_eps = gguf_float(file, pfx, "hyper_connection.epsilon", cfg.hc_eps);
     cfg.routed_scaling_factor =
         gguf_float(file, pfx, "expert_weights_scale", cfg.routed_scaling_factor);
     cfg.swiglu_limit = gguf_float(file, pfx, "feed_forward_limit", cfg.swiglu_limit);
+    if (const gguf::Array* cl = file.kv_array(std::string(pfx) + "swiglu_clamp_exp"); cl != nullptr) {
+        if (const auto* vf = std::get_if<std::vector<float>>(&cl->data); vf != nullptr && !vf->empty()) {
+            cfg.swiglu_limit = (*vf)[0];
+        }
+    }
     cfg.indexer_q_heads = gguf_int(file, pfx, "attention.indexer.head_count", cfg.indexer_q_heads);
     cfg.indexer_head_dim =
         gguf_int(file, pfx, "attention.indexer.key_length", cfg.indexer_head_dim);
     cfg.indexer_budget = gguf_int(file, pfx, "attention.indexer.top_k", cfg.indexer_budget);
-    cfg.yarn_rope_theta = gguf_float(file, pfx, "rope.freq_base_long", cfg.yarn_rope_theta);
+    cfg.candidate_block_size =
+        gguf_int(file, pfx, "attention.indexer.candidate_block_size",
+                 gguf_int(file, pfx, "candidate_block_size", cfg.candidate_block_size));
+    cfg.candidate_topk_blocks =
+        gguf_int(file, pfx, "attention.indexer.candidate_top_k_blocks",
+                 gguf_int(file, pfx, "candidate_topk_blocks", cfg.candidate_topk_blocks));
+    cfg.yarn_rope_theta =
+        gguf_float(file, pfx, "attention.compress_rope_freq_base",
+                   gguf_float(file, pfx, "rope.freq_base_long", cfg.yarn_rope_theta));
     cfg.yarn_factor = gguf_float(file, pfx, "rope.scaling.factor", cfg.yarn_factor);
+    cfg.yarn_beta_fast = gguf_float(file, pfx, "rope.scaling.yarn_beta_fast", cfg.yarn_beta_fast);
+    cfg.yarn_beta_slow = gguf_float(file, pfx, "rope.scaling.yarn_beta_slow", cfg.yarn_beta_slow);
     cfg.orig_max_pos = gguf_int(file, pfx, "rope.scaling.original_context_length", cfg.orig_max_pos);
+    cfg.ple_ngram_size = gguf_int(file, pfx, "ple.ngram_size", cfg.ple_ngram_size);
+    cfg.ple_heads_per_ngram = gguf_int(file, pfx, "ple.heads_per_ngram", cfg.ple_heads_per_ngram);
+    const int ple_hdim =
+        gguf_int(file, pfx, "embedding_length_per_layer_input", k_engram_head_dim);
+    if (cfg.ple_ngram_size >= 2 && cfg.ple_heads_per_ngram > 0 && ple_hdim > 0) {
+        cfg.ple_embed_dim = (cfg.ple_ngram_size - 1) * cfg.ple_heads_per_ngram * ple_hdim;
+    }
+    cfg.ple_vocab_base = gguf_int(file, pfx, "engram.vocab_size", cfg.ple_vocab_base);
     cfg.kv_heads = 1;
     cfg.rope_kind = RopeKind::interleaved;
     cfg.router_score = RouterScore::softplus_sqrt;
@@ -282,11 +362,17 @@ Schedule Schedule::default_schedule(int num_layers) {
         s.compress_ratios[8] = 2;
         s.compress_ratios[14] = 2;
         s.compress_ratios[20] = 1;
-        int cur = -1;
+        int cur_kv = -1;
+        int cur_idx = -1;
         for (int l = 0; l < num_layers; ++l) {
-            if (s.compress_ratios[static_cast<std::size_t>(l)] > 0) cur = l;
-            s.kv_source_layer_ids[static_cast<std::size_t>(l)] = cur;
-            s.index_source_layer_ids[static_cast<std::size_t>(l)] = cur;
+            if (s.compress_ratios[static_cast<std::size_t>(l)] > 0) {
+                cur_kv = l;
+                cur_idx = l;
+            } else if (l >= 24 && ((l - 20) % 4 == 0)) {
+                cur_idx = l;
+            }
+            s.kv_source_layer_ids[static_cast<std::size_t>(l)] = cur_kv;
+            s.index_source_layer_ids[static_cast<std::size_t>(l)] = cur_idx;
         }
         s.engram_layer_ids = {1, 14};
     } else {
@@ -360,6 +446,10 @@ bool Schedule::is_kv_source(int layer) const noexcept {
     return compress_ratio_of(layer) > 0 && kv_source_of(layer) == layer;
 }
 
+bool Schedule::is_index_source(int layer) const noexcept {
+    return layer >= 0 && index_source_of(layer) == layer;
+}
+
 bool Schedule::is_engram_layer(int layer) const noexcept {
     return std::find(engram_layer_ids.begin(), engram_layer_ids.end(), layer) !=
            engram_layer_ids.end();
@@ -392,6 +482,25 @@ int Schedule::kv_bytes_per_token(bool fp16) const noexcept {
 gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
     gpu::ModelFootprint fp = probe_standard_footprint(
         in.model_path, in.config, in.profile, in.loras, in.vision_path, in.ple_path);
+    if (!in.model_path.empty()) {
+        std::vector<std::filesystem::path> extras;
+        if (in.ple_path.has_value() && !in.ple_path->empty()) extras.push_back(*in.ple_path);
+        const checkpoint::Bundle bundle(in.model_path, extras);
+        std::size_t host_table_bytes = 0;
+        for (const std::string_view name : bundle.names()) {
+            if (name.find("engram_embd") != std::string_view::npos ||
+                name.find("engram_table") != std::string_view::npos ||
+                name.find("engram.table") != std::string_view::npos) {
+                if (const checkpoint::TensorInfo* ti = bundle.find(name); ti != nullptr) {
+                    const std::size_t b = storage_tensor_bytes(*ti, in.profile.precision.dense);
+                    host_table_bytes += ti->bytes;
+                    fp.static_dense_bytes =
+                        fp.static_dense_bytes > b ? (fp.static_dense_bytes - b) : 0;
+                }
+            }
+        }
+        fp.aux_mmap_bytes += host_table_bytes;
+    }
     const Schedule sched = Schedule::from_model_path(in.model_path, in.config);
     const std::size_t bpt_fp8 = static_cast<std::size_t>(sched.kv_bytes_per_token(false));
     const std::size_t bpt_fp16 = static_cast<std::size_t>(sched.kv_bytes_per_token(true));

@@ -246,6 +246,21 @@ void test_default_alignment_and_rejections() {
         SEPPIA_TEST_EQ(gf.alignment(), std::size_t{32});
         SEPPIA_TEST_EQ(gf.data_offset(), uint64_t{32});
     }
+
+    {
+        test::GgufWriter w;
+        w.raw("GGUF", 4);
+        w.pod<uint32_t>(3);
+        w.pod<uint64_t>(0);
+        w.pod<uint64_t>(1);
+        w.kv_str("general.architecture", "deepseek41");
+        const auto p = tmp.child("metadata_only_unpadded.gguf");
+        w.write_to(p);
+        gguf::File gf(p);
+        SEPPIA_TEST_EQ(gf.tensors().size(), std::size_t{0});
+        SEPPIA_TEST_EQ(gf.kv_string("general.architecture").value_or(""), "deepseek41");
+        SEPPIA_TEST_EQ(gf.data_offset(), static_cast<uint64_t>(w.buf.size()));
+    }
 }
 
 

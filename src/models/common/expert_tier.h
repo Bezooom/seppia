@@ -25,6 +25,13 @@ struct ExpertPlaneDesc {
     const std::byte* host_src = nullptr;
     const os::MappedFile* nvme_file = nullptr;
     std::size_t nvme_offset_bytes = 0;
+    const os::MappedFile* nvme_file_hi = nullptr;
+    std::size_t nvme_offset_hi_bytes = 0;
+};
+
+struct ExpertFetchItem {
+    int expert_id = 0;
+    int phys_slot = 0;
 };
 
 struct ExpertLayerDesc {
@@ -85,6 +92,14 @@ class ExpertTier {
 
     void fetch_nvme_expert_to_slot(std::size_t layer_index, int plane_index, int expert_id,
                                    int phys_slot, Stream compute_stream);
+    void fetch_nvme_experts_batch(std::size_t layer_index, std::span<const ExpertFetchItem> items,
+                                  Stream compute_stream);
+    void resolve_and_fetch_nvme(std::size_t layer_index, std::span<const int32_t> expert_ids,
+                                std::span<int32_t> out_slots, Stream compute_stream);
+    void seed_lru_experts(std::size_t layer_index, std::span<const int32_t> preferred_experts,
+                          Stream compute_stream);
+    void seed_ram_from_nvme(std::size_t layer_index, std::span<const int32_t> ram_experts);
+    void* plane_gpu_base(std::size_t layer_index, int plane_index) const noexcept;
     void fetch_peer_expert_to_slot(std::size_t layer_index, int plane_index, int expert_id,
                                    int phys_slot, Stream compute_stream);
 
@@ -110,6 +125,8 @@ class ExpertTier {
         const std::byte* external_host_src = nullptr;
         const os::MappedFile* nvme_file = nullptr;
         std::size_t nvme_offset_bytes = 0;
+        const os::MappedFile* nvme_file_hi = nullptr;
+        std::size_t nvme_offset_hi_bytes = 0;
         int peer_device_id = -1;
         bool supports_p2p = false;
 
@@ -133,6 +150,11 @@ class ExpertTier {
         kernels::moe::cache::Table table{};
         std::array<PlaneRuntime, kernels::moe::cache::k_max_planes> planes{};
         int plane_count = 0;
+        std::vector<int32_t> host_expert_to_slot;
+        std::vector<int32_t> host_slot_to_expert;
+        std::vector<uint64_t> host_slot_stamp;
+        uint64_t host_lru_clock = 0;
+        std::vector<int32_t> ram_expert_to_slot;
     };
 
     enum class PlaneSourceKind : uint8_t {

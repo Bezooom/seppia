@@ -43,6 +43,9 @@ struct SelectArgs {
     const int32_t* block_table = nullptr;
     float* scratch_scores = nullptr;
     int32_t* out_indices = nullptr;
+    const uint8_t* candidate_block_mask = nullptr;
+    uint8_t* out_candidate_block_mask = nullptr;
+    int candidate_mask_stride = 0;
     int tokens = 1;
     int heads = k_indexer_heads;
     int head_dim = k_indexer_head_dim;
@@ -54,7 +57,7 @@ struct SelectArgs {
     int top_k = 512;
     int page_tokens = mla::k_default_page_tokens;
     int candidate_block_size = 8;
-    int candidate_topk_blocks = 64;
+    int candidate_topk_blocks = 2048;
     int scratch_stride = 0;
     float weight_scale = 1.0f / 64.0f;
     IndexMode mode = IndexMode::full;

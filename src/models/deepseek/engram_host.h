@@ -40,6 +40,9 @@ struct EngramParams {
 
     static EngramParams build(const EngramHashConfig& cfg,
                               std::span<const std::string> vocab_pieces = {});
+
+    static EngramParams from_bundle(const EngramHashConfig& cfg, const checkpoint::Bundle& bundle,
+                                    std::span<const std::string> vocab_pieces = {});
 };
 
 std::vector<uint64_t> compute_engram_primes(int vocab_base, int count);
@@ -62,7 +65,7 @@ class EngramHostTable {
     EngramHostTable& operator=(EngramHostTable&&) noexcept = default;
 
     bool load_from_shards(const EngramParams& params, const checkpoint::Bundle& bundle,
-                          std::span<const std::string> shard_names, bool auto_prefault = true);
+                          std::span<const std::string> shard_names, bool auto_prefault = false);
 
     void bind_memory_view(const EngramParams& params, const std::byte* data, uint64_t row_count,
                           weights::Storage storage);

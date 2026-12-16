@@ -27,6 +27,8 @@ using mla::detail::pair_inv_freq;
 using mla::detail::quant_e2m1_nibble;
 using mla::detail::ue8m0_to_f32;
 
+constexpr int k_keys_per_warp = 8;
+
 __global__ void __launch_bounds__(64)
 pack_k_mxfp4_kernel(const __nv_bfloat16* __restrict__ k_unrot, int count, int dst_offset,
                     const int32_t* __restrict__ dst_offset_dev, int compress_ratio,
@@ -95,13 +97,16 @@ __device__ __forceinline__ uint32_t safe_score_key(float s) {
     return float_order_key(s + 0.0f);
 }
 
+template <bool Masked, mla::LatentKvFormat KvFmt>
 __global__ void __launch_bounds__(256)
-score_rows_kernel(const __nv_bfloat16* __restrict__ iq, const float* __restrict__ iw,
-                  const uint8_t* __restrict__ ik_cache, const int32_t* __restrict__ block_table,
-                  int tokens, int heads, int compress_len, const int32_t* __restrict__ compress_len_dev,
-                  int pos_base, const int32_t* __restrict__ pos_dev, int compress_ratio, int top_k,
-                  int page_tokens, int scratch_stride, float weight_scale,
-                  mla::LatentKvFormat kv_format, float* __restrict__ scores_out) {
+score_rows_tiled_kernel(const __nv_bfloat16* __restrict__ iq, const float* __restrict__ iw,
+                        const uint8_t* __restrict__ ik_cache, const int32_t* __restrict__ block_table,
+                        int tokens, int heads, int compress_len,
+                        const int32_t* __restrict__ compress_len_dev, int pos_base,
+                        const int32_t* __restrict__ pos_dev, int compress_ratio, int top_k,
+                        int page_tokens, int scratch_stride, float weight_scale,
+                        int candidate_block_size, const uint8_t* __restrict__ candidate_block_mask,
+                        int candidate_mask_stride, float* __restrict__ scores_out) {
     const int tok = static_cast<int>(blockIdx.y);
     if (tok >= tokens) return;
     const int clen = (compress_len_dev != nullptr) ? __ldg(compress_len_dev) : compress_len;
@@ -112,57 +117,111 @@ score_rows_kernel(const __nv_bfloat16* __restrict__ iq, const float* __restrict_
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int row = static_cast<int>(blockIdx.x) * 8 + warp;
-    if (row >= clen) return;
+    const int row_base = (static_cast<int>(blockIdx.x) * 8 + warp) * k_keys_per_warp;
+    if (row_base >= clen) return;
 
     float* out_row = scores_out + static_cast<std::size_t>(tok) * scratch_stride;
-    if (row >= valid_len) {
-        if (lane == 0) out_row[row] = -CUDART_INF_F;
+    if (row_base >= valid_len) {
+        if (lane < k_keys_per_warp && row_base + lane < clen) {
+            out_row[row_base + lane] = -CUDART_INF_F;
+        }
         return;
     }
 
-    const std::size_t rbytes = (kv_format == mla::LatentKvFormat::fp16)
-                                   ? static_cast<std::size_t>(k_indexer_row_fp16_bytes)
-                                   : static_cast<std::size_t>(k_indexer_row_mxfp4_bytes);
-    const uint8_t* kptr = ik_cache + paged_row_offset(row, rbytes, block_table, page_tokens);
-    float kv[4];
-    if (kv_format == mla::LatentKvFormat::fp16) {
-        const auto* kh = reinterpret_cast<const __half2*>(kptr);
-        const float2 a = __half22float2(__ldg(kh + lane * 2));
-        const float2 b = __half22float2(__ldg(kh + lane * 2 + 1));
-        kv[0] = a.x;
-        kv[1] = a.y;
-        kv[2] = b.x;
-        kv[3] = b.y;
-    } else {
-        const int blk = lane >> 3;
-        const float sc = ue8m0_to_f32(__ldg(kptr + 64 + blk));
-        const uint8_t b0 = __ldg(kptr + lane * 2);
-        const uint8_t b1 = __ldg(kptr + lane * 2 + 1);
-        kv[0] = dequant_e2m1_nibble(b0 & 0xFu) * sc;
-        kv[1] = dequant_e2m1_nibble(b0 >> 4) * sc;
-        kv[2] = dequant_e2m1_nibble(b1 & 0xFu) * sc;
-        kv[3] = dequant_e2m1_nibble(b1 >> 4) * sc;
-    }
-
-    const __nv_bfloat16* qbase =
-        iq + static_cast<std::size_t>(tok) * heads * k_indexer_head_dim;
-    const float* wbase = iw + static_cast<std::size_t>(tok) * heads;
-
-    float total = 0.0f;
-    for (int h = 0; h < heads; ++h) {
-        const __nv_bfloat16* qh = qbase + static_cast<std::size_t>(h) * k_indexer_head_dim;
-        float dot = __bfloat162float(qh[lane * 4 + 0]) * kv[0] +
-                    __bfloat162float(qh[lane * 4 + 1]) * kv[1] +
-                    __bfloat162float(qh[lane * 4 + 2]) * kv[2] +
-                    __bfloat162float(qh[lane * 4 + 3]) * kv[3];
-        dot = warp_reduce_sum(dot);
-        if (lane == 0) {
-            total = fmaf(fmaxf(dot, 0.0f), __ldg(wbase + h) * weight_scale, total);
+    uint8_t active_mask = 0u;
+#pragma unroll
+    for (int k = 0; k < k_keys_per_warp; ++k) {
+        const int r = row_base + k;
+        if (r < valid_len) {
+            bool keep = true;
+            if constexpr (Masked) {
+                const int blk = r / candidate_block_size;
+                if (blk < candidate_mask_stride) {
+                    keep = (__ldg(candidate_block_mask +
+                                  static_cast<std::size_t>(tok) * candidate_mask_stride + blk) != 0u);
+                }
+            }
+            if (keep) active_mask |= static_cast<uint8_t>(1u << k);
         }
     }
+
+    if (active_mask == 0u) {
+        if (lane < k_keys_per_warp && row_base + lane < clen) {
+            out_row[row_base + lane] = -CUDART_INF_F;
+        }
+        return;
+    }
+
+    constexpr std::size_t k_rbytes = (KvFmt == mla::LatentKvFormat::fp16)
+                                         ? static_cast<std::size_t>(k_indexer_row_fp16_bytes)
+                                         : static_cast<std::size_t>(k_indexer_row_mxfp4_bytes);
+    float kv0[k_keys_per_warp];
+    float kv1[k_keys_per_warp];
+    float kv2[k_keys_per_warp];
+    float kv3[k_keys_per_warp];
+    float total[k_keys_per_warp];
+
+#pragma unroll
+    for (int k = 0; k < k_keys_per_warp; ++k) {
+        total[k] = 0.0f;
+        if ((active_mask & (1u << k)) != 0u) {
+            const int r = row_base + k;
+            const uint8_t* kptr = ik_cache + paged_row_offset(r, k_rbytes, block_table, page_tokens);
+            if constexpr (KvFmt == mla::LatentKvFormat::fp16) {
+                const auto* kh = reinterpret_cast<const __half2*>(kptr);
+                const float2 a = __half22float2(__ldg(kh + lane * 2));
+                const float2 b = __half22float2(__ldg(kh + lane * 2 + 1));
+                kv0[k] = a.x;
+                kv1[k] = a.y;
+                kv2[k] = b.x;
+                kv3[k] = b.y;
+            } else {
+                const int blk = lane >> 3;
+                const float sc = ue8m0_to_f32(__ldg(kptr + 64 + blk));
+                const uint8_t b0 = __ldg(kptr + lane * 2);
+                const uint8_t b1 = __ldg(kptr + lane * 2 + 1);
+                kv0[k] = dequant_e2m1_nibble(b0 & 0xFu) * sc;
+                kv1[k] = dequant_e2m1_nibble(b0 >> 4) * sc;
+                kv2[k] = dequant_e2m1_nibble(b1 & 0xFu) * sc;
+                kv3[k] = dequant_e2m1_nibble(b1 >> 4) * sc;
+            }
+        } else {
+            kv0[k] = 0.0f;
+            kv1[k] = 0.0f;
+            kv2[k] = 0.0f;
+            kv3[k] = 0.0f;
+        }
+    }
+
+    const __nv_bfloat16* qbase = iq + static_cast<std::size_t>(tok) * heads * k_indexer_head_dim;
+    const float* wbase = iw + static_cast<std::size_t>(tok) * heads;
+
+    for (int h = 0; h < heads; ++h) {
+        const __nv_bfloat16* qh = qbase + static_cast<std::size_t>(h) * k_indexer_head_dim;
+        const float q0 = __bfloat162float(__ldg(qh + lane * 4 + 0));
+        const float q1 = __bfloat162float(__ldg(qh + lane * 4 + 1));
+        const float q2 = __bfloat162float(__ldg(qh + lane * 4 + 2));
+        const float q3 = __bfloat162float(__ldg(qh + lane * 4 + 3));
+        const float wh = __ldg(wbase + h) * weight_scale;
+
+#pragma unroll
+        for (int k = 0; k < k_keys_per_warp; ++k) {
+            float dot = fmaf(q0, kv0[k], fmaf(q1, kv1[k], fmaf(q2, kv2[k], q3 * kv3[k])));
+            dot = warp_reduce_sum(dot);
+            if (lane == 0) {
+                total[k] = fmaf(fmaxf(dot, 0.0f), wh, total[k]);
+            }
+        }
+    }
+
     if (lane == 0) {
-        out_row[row] = total;
+#pragma unroll
+        for (int k = 0; k < k_keys_per_warp; ++k) {
+            const int r = row_base + k;
+            if (r < clen) {
+                out_row[r] = ((active_mask & (1u << k)) != 0u) ? total[k] : -CUDART_INF_F;
+            }
+        }
     }
 }
 
@@ -207,28 +266,116 @@ __device__ __forceinline__ void block_sort_asc_i32(int32_t* arr, int n) {
     }
 }
 
+__device__ __forceinline__ uint32_t block_max_key(const float* __restrict__ srow, int b, int bsz,
+                                                  int valid_len, int newest_blk) {
+    if (b == newest_blk) return 0xFFFFFFFFu;
+    const int r0 = b * bsz;
+    const int r1 = min(r0 + bsz, valid_len);
+    uint32_t best = 0u;
+    for (int r = r0; r < r1; ++r) {
+        const uint32_t k = safe_score_key(__ldg(srow + r));
+        if (k > best) best = k;
+    }
+    return best;
+}
+
+__device__ __forceinline__ void emit_candidate_block_mask(
+    const float* __restrict__ srow, int valid_len, int bsz, int candidate_topk_blocks,
+    uint8_t* __restrict__ mask_row, int mask_stride, int (&sm_sum)[8], int& s_out_cnt) {
+    if (mask_row == nullptr || mask_stride <= 0) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int n_blocks = (valid_len > 0 && bsz > 0) ? ((valid_len + bsz - 1) / bsz) : 0;
+    const int lim = min(n_blocks, mask_stride);
+
+    for (int b = lim + tid; b < mask_stride; b += 256) mask_row[b] = 0u;
+    if (lim <= 0) return;
+    if (lim <= candidate_topk_blocks) {
+        for (int b = tid; b < lim; b += 256) mask_row[b] = 1u;
+        __syncthreads();
+        return;
+    }
+
+    const int newest_blk = (valid_len - 1) / bsz;
+    uint32_t lo = 0u;
+    for (int bit = 31; bit >= 0; --bit) {
+        const uint32_t mid = lo | (1u << bit);
+        int local_ge = 0;
+        for (int b = tid; b < lim; b += 256) {
+            if (block_max_key(srow, b, bsz, valid_len, newest_blk) >= mid) ++local_ge;
+        }
+        if (block_sum_i32_256(local_ge, sm_sum) >= candidate_topk_blocks) {
+            lo = mid;
+        }
+    }
+    const uint32_t thresh = lo;
+
+    if (tid == 0) s_out_cnt = 0;
+    __syncthreads();
+    for (int b = tid; b < lim; b += 256) {
+        const bool gt = (block_max_key(srow, b, bsz, valid_len, newest_blk) > thresh);
+        mask_row[b] = gt ? 1u : 0u;
+        if (gt) atomicAdd(&s_out_cnt, 1);
+    }
+    __syncthreads();
+
+    int have = s_out_cnt;
+    if (have < candidate_topk_blocks) {
+        int rem = candidate_topk_blocks - have;
+        for (int base = 0; base < lim && rem > 0; base += 256) {
+            const int b = base + tid;
+            const bool eq =
+                (b < lim) && (block_max_key(srow, b, bsz, valid_len, newest_blk) == thresh);
+            const uint32_t warp_m = __ballot_sync(0xFFFFFFFFu, eq);
+            const int warp = tid >> 5;
+            const int lane = tid & 31;
+            if (lane == 0) sm_sum[warp] = __popc(warp_m);
+            __syncthreads();
+            int warp_off = 0;
+            for (int w = 0; w < warp; ++w) warp_off += sm_sum[w];
+            const int rank = warp_off + __popc(warp_m & ((1u << lane) - 1u));
+            if (eq && rank < rem) {
+                mask_row[b] = 1u;
+            }
+            int chunk_eq = 0;
+            for (int w = 0; w < 8; ++w) chunk_eq += sm_sum[w];
+            const int take = min(rem, chunk_eq);
+            have += take;
+            rem -= take;
+            __syncthreads();
+        }
+    }
+}
+
 __global__ void __launch_bounds__(256)
 select_topk_radix_kernel(const float* __restrict__ scores, int tokens, int compress_len,
                          const int32_t* __restrict__ compress_len_dev, int pos_base,
                          const int32_t* __restrict__ pos_dev, int compress_ratio, int top_k,
                          int scratch_stride, int candidate_block_size, int candidate_topk_blocks,
-                         IndexMode mode, int32_t* __restrict__ out_indices) {
+                         IndexMode mode, int32_t* __restrict__ out_indices,
+                         uint8_t* __restrict__ out_candidate_block_mask,
+                         int candidate_mask_stride) {
     __shared__ int sm_sum[8];
     __shared__ int s_out_cnt;
     __shared__ int32_t s_sel[512];
-    __shared__ int32_t s_blks[256];
+    __shared__ int32_t s_blks[512];
 
     const int tok = static_cast<int>(blockIdx.x);
     if (tok >= tokens) return;
     const int tid = static_cast<int>(threadIdx.x);
     const int clen = (compress_len_dev != nullptr) ? __ldg(compress_len_dev) : compress_len;
     const int pos = (pos_dev != nullptr) ? __ldg(pos_dev + tok) : (pos_base + tok);
-    const int valid_len =
-        (clen > 0) ? min(clen, (pos + 1) / compress_ratio) : 0;
+    const int valid_len = (clen > 0) ? min(clen, (pos + 1) / compress_ratio) : 0;
     int32_t* dst = out_indices + static_cast<std::size_t>(tok) * top_k;
+    uint8_t* mask_row =
+        (out_candidate_block_mask != nullptr && candidate_mask_stride > 0)
+            ? (out_candidate_block_mask + static_cast<std::size_t>(tok) * candidate_mask_stride)
+            : nullptr;
 
     if (valid_len <= 0) {
         for (int i = tid; i < top_k; i += 256) dst[i] = -1;
+        if (mask_row != nullptr) {
+            for (int b = tid; b < candidate_mask_stride; b += 256) mask_row[b] = 0u;
+        }
         return;
     }
 
@@ -236,10 +383,23 @@ select_topk_radix_kernel(const float* __restrict__ scores, int tokens, int compr
         for (int i = tid; i < top_k; i += 256) {
             dst[i] = (i < valid_len) ? i : -1;
         }
+        if (mask_row != nullptr) {
+            const int bsz = max(1, candidate_block_size);
+            const int n_blocks = (valid_len + bsz - 1) / bsz;
+            for (int b = tid; b < candidate_mask_stride; b += 256) {
+                mask_row[b] = (b < n_blocks) ? 1u : 0u;
+            }
+        }
         return;
     }
 
     const float* srow = scores + static_cast<std::size_t>(tok) * scratch_stride;
+    if (mask_row != nullptr) {
+        emit_candidate_block_mask(srow, valid_len, max(1, candidate_block_size),
+                                  max(1, candidate_topk_blocks), mask_row, candidate_mask_stride,
+                                  sm_sum, s_out_cnt);
+    }
+
     const bool block_mode = (mode == IndexMode::level2 && candidate_block_size > 1);
 
     if (!block_mode) {
@@ -307,26 +467,14 @@ select_topk_radix_kernel(const float* __restrict__ scores, int tokens, int compr
     const int tail_rows = valid_len - newest_blk * bsz;
     const bool partial_tail = (tail_rows > 0 && tail_rows < bsz);
     const int base_blocks = min(candidate_topk_blocks, max(1, (top_k + bsz - 1) / bsz));
-    const int max_blocks = min(n_blocks, min(256, base_blocks + (partial_tail ? 1 : 0)));
-
-    auto block_key = [&](int b) -> uint32_t {
-        if (b == newest_blk) return 0xFFFFFFFFu;
-        const int r0 = b * bsz;
-        const int r1 = min(r0 + bsz, valid_len);
-        uint32_t best = 0u;
-        for (int r = r0; r < r1; ++r) {
-            const uint32_t k = safe_score_key(__ldg(srow + r));
-            if (k > best) best = k;
-        }
-        return best;
-    };
+    const int max_blocks = min(n_blocks, min(512, base_blocks + (partial_tail ? 1 : 0)));
 
     uint32_t lo = 0u;
     for (int bit = 31; bit >= 0; --bit) {
         const uint32_t mid = lo | (1u << bit);
         int local_ge = 0;
         for (int b = tid; b < n_blocks; b += 256) {
-            if (block_key(b) >= mid) ++local_ge;
+            if (block_max_key(srow, b, bsz, valid_len, newest_blk) >= mid) ++local_ge;
         }
         if (block_sum_i32_256(local_ge, sm_sum) >= max_blocks) {
             lo = mid;
@@ -337,7 +485,7 @@ select_topk_radix_kernel(const float* __restrict__ scores, int tokens, int compr
     if (tid == 0) s_out_cnt = 0;
     __syncthreads();
     for (int b = tid; b < n_blocks; b += 256) {
-        if (block_key(b) > thresh) {
+        if (block_max_key(srow, b, bsz, valid_len, newest_blk) > thresh) {
             const int slot = atomicAdd(&s_out_cnt, 1);
             if (slot < max_blocks) s_blks[slot] = b;
         }
@@ -349,7 +497,8 @@ select_topk_radix_kernel(const float* __restrict__ scores, int tokens, int compr
         int rem = max_blocks - have_b;
         for (int base = 0; base < n_blocks && rem > 0; base += 256) {
             const int b = base + tid;
-            const bool eq = (b < n_blocks) && (block_key(b) == thresh);
+            const bool eq =
+                (b < n_blocks) && (block_max_key(srow, b, bsz, valid_len, newest_blk) == thresh);
             const uint32_t warp_m = __ballot_sync(0xFFFFFFFFu, eq);
             const int warp = tid >> 5;
             const int lane = tid & 31;
@@ -433,21 +582,58 @@ void score_and_select(const SelectArgs& args, Stream stream) {
                      "sparse_indexer::score_and_select: null scoring buffer");
         SEPPIA_CHECK(stride >= args.compress_len,
                      "sparse_indexer::score_and_select: scratch_stride < compress_len");
-        const dim3 grid(static_cast<unsigned>((args.compress_len + 7) / 8),
-                        static_cast<unsigned>(args.tokens));
-        score_rows_kernel<<<grid, 256, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(args.iq_bf16), args.iw_f32,
-            static_cast<const uint8_t*>(args.ik_cache), args.block_table, args.tokens, args.heads,
-            args.compress_len, args.compress_len_dev, args.pos_base, args.pos_dev,
-            args.compress_ratio, args.top_k, args.page_tokens, stride, args.weight_scale,
-            args.kv_format, args.scratch_scores);
+        constexpr int k_rows_per_cta = 8 * k_keys_per_warp;
+        const dim3 grid(
+            static_cast<unsigned>((args.compress_len + k_rows_per_cta - 1) / k_rows_per_cta),
+            static_cast<unsigned>(args.tokens));
+        const bool masked = (args.candidate_block_mask != nullptr &&
+                             args.candidate_mask_stride > 0 && args.candidate_block_size > 0);
+        const int bsz = std::max(1, args.candidate_block_size);
+        if (masked) {
+            if (args.kv_format == mla::LatentKvFormat::fp16) {
+                score_rows_tiled_kernel<true, mla::LatentKvFormat::fp16><<<grid, 256, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(args.iq_bf16), args.iw_f32,
+                    static_cast<const uint8_t*>(args.ik_cache), args.block_table, args.tokens,
+                    args.heads, args.compress_len, args.compress_len_dev, args.pos_base,
+                    args.pos_dev, args.compress_ratio, args.top_k, args.page_tokens, stride,
+                    args.weight_scale, bsz, args.candidate_block_mask, args.candidate_mask_stride,
+                    args.scratch_scores);
+            } else {
+                score_rows_tiled_kernel<true, mla::LatentKvFormat::fp8_fp4>
+                    <<<grid, 256, 0, stream>>>(
+                        static_cast<const __nv_bfloat16*>(args.iq_bf16), args.iw_f32,
+                        static_cast<const uint8_t*>(args.ik_cache), args.block_table, args.tokens,
+                        args.heads, args.compress_len, args.compress_len_dev, args.pos_base,
+                        args.pos_dev, args.compress_ratio, args.top_k, args.page_tokens, stride,
+                        args.weight_scale, bsz, args.candidate_block_mask,
+                        args.candidate_mask_stride, args.scratch_scores);
+            }
+        } else {
+            if (args.kv_format == mla::LatentKvFormat::fp16) {
+                score_rows_tiled_kernel<false, mla::LatentKvFormat::fp16><<<grid, 256, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(args.iq_bf16), args.iw_f32,
+                    static_cast<const uint8_t*>(args.ik_cache), args.block_table, args.tokens,
+                    args.heads, args.compress_len, args.compress_len_dev, args.pos_base,
+                    args.pos_dev, args.compress_ratio, args.top_k, args.page_tokens, stride,
+                    args.weight_scale, bsz, nullptr, 0, args.scratch_scores);
+            } else {
+                score_rows_tiled_kernel<false, mla::LatentKvFormat::fp8_fp4>
+                    <<<grid, 256, 0, stream>>>(
+                        static_cast<const __nv_bfloat16*>(args.iq_bf16), args.iw_f32,
+                        static_cast<const uint8_t*>(args.ik_cache), args.block_table, args.tokens,
+                        args.heads, args.compress_len, args.compress_len_dev, args.pos_base,
+                        args.pos_dev, args.compress_ratio, args.top_k, args.page_tokens, stride,
+                        args.weight_scale, bsz, nullptr, 0, args.scratch_scores);
+            }
+        }
         CUDA_CHECK(cudaGetLastError());
     }
 
     select_topk_radix_kernel<<<static_cast<unsigned>(args.tokens), 256, 0, stream>>>(
         args.scratch_scores, args.tokens, args.compress_len, args.compress_len_dev, args.pos_base,
         args.pos_dev, args.compress_ratio, args.top_k, stride, args.candidate_block_size,
-        args.candidate_topk_blocks, args.mode, args.out_indices);
+        args.candidate_topk_blocks, args.mode, args.out_indices, args.out_candidate_block_mask,
+        args.candidate_mask_stride);
     CUDA_CHECK(cudaGetLastError());
 }
 
