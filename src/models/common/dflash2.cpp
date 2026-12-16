@@ -1,5 +1,6 @@
 #include "models/common/dflash2.h"
 
+#include "seppia/vram.h"
 #include "core/cuda_check.h"
 #include "core/memory.h"
 #include "core/uploader.h"
@@ -1232,13 +1233,11 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         plan_codebook_layout(cfg_.vocab_size, cfg_.selector_rank, codebook_fmt);
     codebook_bytes_ = cb_layout.total_bytes;
 
-    std::size_t free_vram_bytes = 0;
-    std::size_t total_vram_bytes = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_vram_bytes, &total_vram_bytes));
+    const std::size_t avail_vram_bytes = vram::usable_bytes(-1, 0, 0);
     const std::size_t dflash_base_bytes =
         estimate_non_codebook_vram_bytes(cfg_, weight_format_, kv_ring_bytes_, scratch_bytes_);
     const bool want_host_codebooks = should_use_host_codebooks(
-        settings.host_codebooks, free_vram_bytes, settings.vram_reserve_bytes, dflash_base_bytes,
+        settings.host_codebooks, avail_vram_bytes, settings.vram_reserve_bytes, dflash_base_bytes,
         cb_layout.total_bytes);
     const bool is_auto_host_fallback = !settings.host_codebooks.has_value() && want_host_codebooks;
 

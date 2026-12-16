@@ -12,6 +12,7 @@
 #include "models/common/registry.h"
 #include "models/qwen4/kernels.h"
 #include "nn/moe.h"
+#include "seppia/vram.h"
 
 #include <cuda_runtime.h>
 
@@ -159,7 +160,9 @@ bool Weights::set_moe_cache_slots(int target_slots, Stream stream) {
         }
         cuda::sync_setup(stream);
         for (MoeCachePlane& mp : moe_cache_planes) {
-            mp.heap.shrink(static_cast<std::size_t>(target_slots) * mp.stride_bytes);
+            const std::size_t keep_slots =
+                static_cast<std::size_t>(mp.fetch_scratch_slots + target_slots);
+            mp.heap.shrink(keep_slots * mp.stride_bytes);
         }
         moe_cache_live_slots = target_slots;
     } else {
@@ -167,13 +170,16 @@ bool Weights::set_moe_cache_slots(int target_slots, Stream stream) {
         try {
             for (; grown < moe_cache_planes.size(); ++grown) {
                 MoeCachePlane& mp = moe_cache_planes[grown];
-                mp.heap.grow(static_cast<std::size_t>(target_slots) * mp.stride_bytes,
-                             mp.chunk_bytes);
+                const std::size_t total_slots =
+                    static_cast<std::size_t>(mp.fetch_scratch_slots + target_slots);
+                mp.heap.grow(total_slots * mp.stride_bytes, mp.chunk_bytes);
             }
         } catch (...) {
             for (std::size_t i = 0; i < grown; ++i) {
                 MoeCachePlane& mp = moe_cache_planes[i];
-                mp.heap.shrink(static_cast<std::size_t>(moe_cache_live_slots) * mp.stride_bytes);
+                const std::size_t prev_slots =
+                    static_cast<std::size_t>(mp.fetch_scratch_slots + moe_cache_live_slots);
+                mp.heap.shrink(prev_slots * mp.stride_bytes);
             }
             return false;
         }
@@ -250,7 +256,7 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
                       model_.ple_layer_idx < model_.num_layers &&
                       weights_->layers[static_cast<std::size_t>(model_.ple_layer_idx)].ple.valid();
 
-    if (!cfg_.vision_disabled) {
+    if (cfg_.vision_mode != gpu::VisionMode::off) {
         std::optional<std::filesystem::path> vpath = cfg_.vision_path;
         if (!vpath.has_value()) vpath = find_vision_weights(cfg_.model_path);
         if (vpath.has_value()) {
@@ -1066,12 +1072,10 @@ void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
     }
     if (!is_initial && need_bytes > 0 && weights_->moe_cache_slot_bytes > 0 &&
         weights_->moe_cache_live_slots > weights_->moe_cache_floor_slots) {
-        std::size_t free_bytes = 0;
-        std::size_t total_bytes = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-        while (free_bytes < need_bytes + k_kv_grow_headroom_bytes &&
+        std::size_t usable_vram = vram::usable_bytes(-1, 0, 0);
+        while (usable_vram < need_bytes + k_kv_grow_headroom_bytes &&
                weights_->moe_cache_live_slots > weights_->moe_cache_floor_slots) {
-            const std::size_t deficit = (need_bytes + k_kv_grow_headroom_bytes) - free_bytes;
+            const std::size_t deficit = (need_bytes + k_kv_grow_headroom_bytes) - usable_vram;
             const int drop = std::max(
                 1, static_cast<int>(math::ceil_div(deficit, weights_->moe_cache_slot_bytes)));
             const int next_slots = std::max(weights_->moe_cache_floor_slots,
@@ -1079,7 +1083,7 @@ void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
             if (weights_->set_moe_cache_slots(next_slots, stream_.get())) {
                 clear_all_graphs();
             }
-            CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+            usable_vram = vram::usable_bytes(-1, 0, 0);
         }
     }
     const KvLayoutBytes step =
@@ -1123,17 +1127,16 @@ void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
         weights_->moe_cache_live_slots >= weights_->moe_cache_max_slots) {
         return;
     }
-    std::size_t free_bytes = 0;
-    std::size_t total_bytes = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+    const std::size_t usable_vram = vram::usable_bytes(-1, 0, 0);
     const std::size_t avail =
-        free_bytes > k_kv_grow_headroom_bytes ? free_bytes - k_kv_grow_headroom_bytes : 0;
+        usable_vram > k_kv_grow_headroom_bytes ? usable_vram - k_kv_grow_headroom_bytes : 0;
     int next_slots = weights_->moe_cache_max_slots;
     while (next_slots > weights_->moe_cache_live_slots) {
         std::size_t regrow_bytes = 0;
         for (const MoeCachePlane& mp : weights_->moe_cache_planes) {
-            regrow_bytes +=
-                heap_grow_delta(mp.heap, static_cast<std::size_t>(next_slots) * mp.stride_bytes);
+            const std::size_t target_slots =
+                static_cast<std::size_t>(mp.fetch_scratch_slots + next_slots);
+            regrow_bytes += heap_grow_delta(mp.heap, target_slots * mp.stride_bytes);
         }
         if (regrow_bytes <= avail) break;
         --next_slots;

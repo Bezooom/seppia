@@ -1642,9 +1642,10 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             if (fork_shared) state_->fork_event.record(main_stream);
             kernels::dense::router(rcall, cfg_.facts, cfg_.profile.precision.paths, c.stream);
             if (cache.active()) {
+                const bool use_pdl = cfg_.profile.precision.paths.pdl == gpu::PdlMode::on;
                 kernels::moe::cache::remap(cache, top_idx.data, tokens * shape.top_k,
-                                           slot_idx.data, c.stream);
-                kernels::moe::cache::fill(cache, cfg_.facts.sms, c.stream);
+                                           slot_idx.data, c.stream, use_pdl);
+                kernels::moe::cache::fill(cache, cfg_.facts.sms, c.stream, use_pdl);
             }
 
             const int32_t* const exec_idx = cache.active() ? slot_idx.data : top_idx.data;

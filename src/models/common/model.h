@@ -5,6 +5,7 @@
 #include "seppia/engine.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
+#include "seppia/memory_plan.h"
 #include "seppia/model_config.h"
 #include "seppia/types.h"
 #include "seppia/weights_policy.h"
@@ -61,19 +62,18 @@ struct RuntimeConfig {
     PleIoPreference ple_io = PleIoPreference::auto_pick;
     std::optional<std::size_t> ple_cache_bytes;
     std::vector<std::pair<std::filesystem::path, float>> loras;
-    bool vision_disabled = false;
+    gpu::VisionMode vision_mode = gpu::VisionMode::resident;
     ModelConfig model = ModelConfig::inkling2_mini();
     gpu::Facts facts{};
     gpu::Profile profile{};
     weights::Policy policy{};
+    gpu::MemoryPlan memory_plan{};
     int max_ctx_tokens = 65536;
     int cap_ctx_tokens = 65536;
     bool use_cuda_graphs = true;
     bool use_pruned_unembed = true;
     bool kv_grow = true;
     bool enable_spec = false;
-    std::size_t vram_budget_bytes = 0;
-    std::optional<std::size_t> moe_host_bytes;
 };
 
 struct PrefillRequest {

@@ -482,10 +482,10 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
               &f.drafter_path);
     ap.option("--suffix-corpus", "PATH", "Tier-2 suffix corpus from 'seppia suffix-build' (.bin)",
               &f.suffix_corpus);
-    ap.toggle("--vision", "auto|on|off|PATH",
-              "vision tower; PATH selects an mmproj-*.gguf sidecar or Safetensors dir",
+    ap.toggle("--vision", "auto|on|off|resident|dynamic|PATH",
+              "vision tower mode or mmproj-*.gguf / Safetensors path",
               &f.vision, "on", [](std::string_view v) {
-                  if (one_of(v, {"auto", "on", "off"})) return true;
+                  if (one_of(v, {"auto", "on", "off", "resident", "dynamic"})) return true;
                   std::error_code ec;
                   const std::filesystem::path p = os::path_from_utf8(v);
                   return parse::ascii_lower(v).ends_with(".gguf") ||
@@ -505,6 +505,8 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.option("--vram-budget", "SIZE|auto",
               "VRAM cap, e.g. 8gb, 12gb, 16gb (auto: free VRAM); MoE experts spill to pinned host RAM",
               &f.vram_budget);
+    ap.flag("--gpu-plan", "print dry-run GPU/RAM memory plan and exit without loading weights",
+            &f.gpu_plan);
     ap.option("--kv-disk", "off|auto|DIR",
               "NVMe KV parking (auto: $SEPPIA_KV_DISK_DIR or ~/.cache/seppia/kv)", &f.kv_disk);
     ap.alias("--kv-disk-dir", "--kv-disk");
@@ -520,6 +522,15 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.advanced_option("--moe-host-mb", "MiB|SIZE|auto|off",
                        "MoE expert bytes kept in pinned host RAM (auto: fit --vram-budget)",
                        &f.moe_host_mb);
+    ap.advanced_option("--vram-reserve-mib", "N|SIZE",
+                       "explicit VRAM safety floor override in MiB (or SEPPIA_VRAM_RESERVE_MIB)",
+                       &f.vram_reserve_mib);
+    ap.advanced_option("--peer-gpus", "LIST",
+                       "comma-separated peer GPU indices for Tier-1 expert offload (e.g. 1,2)",
+                       &f.peer_gpus);
+    ap.advanced_option("--plan-reclaim-mib", "CARD:MIB",
+                       "expected reclaimable VRAM per GPU for dry-run planning (repeatable)",
+                       &f.plan_reclaim_mib);
     ap.advanced_option("--min-confidence", "F",
                        "minimum draft token probability threshold [0, 1] (0 disables adaptive cutoff)",
                        &f.min_confidence);
@@ -638,14 +649,7 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
         else parse::fail("--kv-grow", f.kv_grow, "expected on or off");
     }
     if (ap.given("--vision")) {
-        const std::string v = parse::ascii_lower(f.vision);
-        if (v == "on") opt.overrides.has_vision = true;
-        else if (v == "off") opt.overrides.has_vision = false;
-        else if (v == "auto") opt.overrides.has_vision.reset();
-        else {
-            opt.vision_path = f.vision;
-            opt.overrides.has_vision = true;
-        }
+        parse_vision_spec("--vision", f.vision, opt.overrides.vision_mode, opt.vision_path);
     }
     if (ap.given("--ple-path")) opt.ple_path = f.ple_path;
     if (ap.given("--ple-io")) opt.ple_io = parse_ple_io("--ple-io", f.ple_io);
@@ -692,7 +696,17 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
     }
     if (ap.given("--kv-host-budget")) parse_host_budget(f.kv_host_budget, opt.tier);
     if (ap.given("--vram-budget")) opt.vram_budget_bytes = parse_vram_budget("--vram-budget", f.vram_budget);
+    if (ap.given("--vram-reserve-mib")) {
+        opt.vram_reserve_bytes = parse_vram_reserve("--vram-reserve-mib", f.vram_reserve_mib);
+    }
     if (ap.given("--moe-host-mb")) opt.moe_host_bytes = parse_moe_host("--moe-host-mb", f.moe_host_mb);
+    if (ap.given("--peer-gpus")) opt.peer_gpu_ids = parse_peer_gpus("--peer-gpus", f.peer_gpus);
+    if (ap.given("--plan-reclaim-mib")) {
+        opt.plan_reclaim_bytes.clear();
+        for (const std::string& raw : f.plan_reclaim_mib) {
+            opt.plan_reclaim_bytes.push_back(parse_plan_reclaim("--plan-reclaim-mib", raw));
+        }
+    }
     bool kv_disk_disabled = false;
     if (ap.given("--kv-disk")) {
         const std::string v = parse::ascii_lower(f.kv_disk);

@@ -272,11 +272,26 @@ int main() {
             perf::state().reset();
             tier::Settings auto_cfg{};
             auto_cfg.host_mode = tier::HostMode::auto_size;
+            auto_cfg.planned_host_budget_bytes = std::size_t{4} << 20;
             auto store = tier::make(auto_cfg, fp, std::size_t{1} << 20);
             SEPPIA_TEST_CHECK(store == nullptr);
-            SEPPIA_TEST_EQ(test::perf_note_count("tier_host_disabled"), std::size_t{1});
-            SEPPIA_TEST_CHECK(test::perf_note_reason("tier_host_disabled").find("exceeds available host RAM") !=
-                              std::string::npos);
+            SEPPIA_TEST_EQ(test::perf_engine_note_count("tier_host_disabled"), std::size_t{1});
+            SEPPIA_TEST_CHECK(
+                test::perf_engine_note_reason("tier_host_disabled").find("exceeds available host RAM") !=
+                std::string::npos);
+        }
+
+        {
+            perf::state().reset();
+            tier::Settings zero_cfg{};
+            zero_cfg.host_mode = tier::HostMode::auto_size;
+            zero_cfg.planned_host_budget_bytes = 0;
+            zero_cfg.disk_dir = dir;
+            zero_cfg.disk_budget_bytes = std::size_t{64} << 20;
+            auto store = tier::make(zero_cfg, fp, k_total_bytes);
+            SEPPIA_TEST_CHECK(store != nullptr);
+            SEPPIA_TEST_CHECK(!store->stats().host.has_value());
+            SEPPIA_TEST_EQ(test::perf_engine_note_count("tier_host_disabled"), std::size_t{1});
         }
     });
 }

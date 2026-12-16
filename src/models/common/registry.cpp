@@ -4,6 +4,7 @@
 #include "core/checkpoint.h"
 #include "core/gguf.h"
 #include "core/parse.h"
+#include "models/common/footprint_helpers.h"
 #include "models/common/probe_helpers.h"
 #include "models/inkling2/probe.h"
 #include "models/qwen4/probe.h"
@@ -200,6 +201,17 @@ DetectedModel detect_model(const std::filesystem::path& model_path) {
         if (def->default_config != nullptr) out.config = def->default_config();
     }
     return out;
+}
+
+gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const FootprintProbeInput& in) {
+    FootprintProbeInput eff = in;
+    if (eff.config.hidden == 0) eff.config = detected.config;
+    if (const Family* fam = find_family(detected.family);
+        fam != nullptr && fam->probe_footprint != nullptr) {
+        return fam->probe_footprint(eff);
+    }
+    return probe_standard_footprint(eff.model_path, eff.config, eff.profile, eff.loras,
+                                    eff.vision_path, eff.ple_path);
 }
 
 text::ChatFormat load_chat_format(const std::filesystem::path& model_path) {

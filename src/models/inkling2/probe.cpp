@@ -1,5 +1,6 @@
 #include "models/inkling2/probe.h"
 
+#include "models/common/footprint_helpers.h"
 #include "models/common/probe_helpers.h"
 #include "models/inkling2/arch.h"
 #include "models/inkling2/name_map.h"
@@ -168,6 +169,16 @@ void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) 
     cfg.rope_kind = RopeKind::alibi_rel;
 }
 
+gpu::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
+    const ModelConfig cfg = in.config.hidden > 0 ? in.config : default_config();
+    gpu::ModelFootprint fp = probe_standard_footprint(in.model_path, cfg, in.profile, in.loras,
+                                                      in.vision_path, in.ple_path);
+    fill_gqa_kv_footprints(cfg, fp, kv::Format::k8v4, true);
+    fp.has_slot_checkpoints = true;
+    fp.bytes_per_checkpoint = std::size_t{32} << 20;
+    return fp;
+}
+
 }  // namespace
 
 void validate_gguf_metadata(const gguf::File& file) {
@@ -187,6 +198,7 @@ const Family& family() noexcept {
         .parse_json = &parse_json,
         .parse_gguf = &parse_gguf,
         .chat_dialect = &chat_dialect,
+        .probe_footprint = &probe_inkling2_footprint,
     };
     return k_family;
 }

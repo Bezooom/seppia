@@ -1,4 +1,5 @@
 #include "core/memory.h"
+#include "seppia/vram.h"
 #include "tier/budget.h"
 #include "tier/disk.h"
 #include "tier/slab.h"
@@ -27,14 +28,19 @@ void test_auto_host_budget_and_retry() {
     constexpr std::size_t k_pinned_bytes = std::size_t{2898176} * k_page_bytes;
     constexpr std::size_t k_one_full_bytes = std::size_t{2850} << 20;
 
-    const std::size_t auto_budget_bytes = auto_host_bytes(AutoHostInputs{
-        .ram_total_bytes = k_win_total_bytes,
-        .ram_available_bytes = std::size_t{20} << 30,
-        .pin_limit_bytes = k_win_half_bytes,
-        .pinned_bytes = k_pinned_bytes,
-        .full_snapshot_bytes = k_one_full_bytes,
-        .page_bytes = k_page_bytes,
-    });
+    const seppia::HostMemInfo win_mem{
+        k_win_total_bytes,
+        std::size_t{20} << 30,
+        std::size_t{20} << 30,
+        0,
+    };
+    const std::size_t pin_cap_bytes = seppia::vram::probe_host_budget(
+        win_mem, k_pinned_bytes, k_win_half_bytes, std::size_t{2} << 30, false, true, false);
+    const std::size_t auto_budget_bytes =
+        align_down_pages(std::min(pin_cap_bytes, std::max(k_one_full_bytes * 2,
+                                                          std::min(k_win_total_bytes / 4,
+                                                                   std::size_t{32} << 30))),
+                         k_page_bytes);
     SEPPIA_TEST_EQ(auto_budget_bytes % k_page_bytes, std::size_t{0});
     SEPPIA_TEST_CHECK(auto_budget_bytes < k_win_half_bytes - k_pinned_bytes);
     SEPPIA_TEST_CHECK(seppia::cuda::detail::fits_pin_quota(auto_budget_bytes, k_pinned_bytes,

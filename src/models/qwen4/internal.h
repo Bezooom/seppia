@@ -63,6 +63,7 @@ struct MoeCachePlane {
     cuda::Heap heap;
     std::size_t stride_bytes = 0;
     std::size_t chunk_bytes = 0;
+    int fetch_scratch_slots = 0;
 };
 
 struct HcWeights {

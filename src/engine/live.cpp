@@ -4,18 +4,21 @@
 #include "core/heap.h"
 #include "core/log.h"
 #include "core/math.h"
+#include "core/memory.h"
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/perf.h"
 #include "core/stream.h"
-#include "engine/session.h"
 #include "engine/options.h"
+#include "engine/session.h"
 #include "image/image.h"
+#include "kernels/blas/blas.h"
 #include "models/common/dflash2.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
 #include "models/inkling2/inkling2.h"
 #include "models/qwen4/qwen4.h"
+#include "seppia/memory_plan.h"
 
 #include <cuda_runtime.h>
 
@@ -45,6 +48,7 @@ void register_builtin_models() {
 }
 
 models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const gpu::Facts& facts,
+                                          const gpu::MemoryPlan& memory_plan,
                                           bool allow_pruned_unembed, bool enable_spec) {
     models::RuntimeConfig cfg{};
     cfg.model_path = resolved.options.model_path;
@@ -53,14 +57,19 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
     cfg.ple_io = resolved.options.ple_io;
     cfg.ple_cache_bytes = resolved.options.ple_cache_bytes;
     cfg.loras = resolved.options.loras;
-    cfg.vision_disabled = resolved.options.overrides.has_vision.has_value() &&
-                          !*resolved.options.overrides.has_vision;
+    cfg.vision_mode = memory_plan.vision_mode;
     cfg.model = ModelConfig{};
     cfg.facts = facts;
     cfg.profile = resolved.profile;
+    cfg.profile.precision.kv = memory_plan.resolved_kv_format;
+    cfg.profile.is_embed_host = memory_plan.is_embed_host;
+    cfg.profile.vision_mode = memory_plan.vision_mode;
     cfg.policy = resolved.weight_policy;
-    cfg.max_ctx_tokens = resolved.profile.ctx.tokens;
-    cfg.cap_ctx_tokens = resolved.profile.ctx.tokens;
+    cfg.memory_plan = memory_plan;
+    const int ctx_tokens =
+        memory_plan.fitted_ctx_tokens > 0 ? memory_plan.fitted_ctx_tokens : resolved.profile.ctx.tokens;
+    cfg.max_ctx_tokens = ctx_tokens;
+    cfg.cap_ctx_tokens = ctx_tokens;
     cfg.use_cuda_graphs = resolved.options.use_cuda_graphs;
     cfg.use_pruned_unembed = allow_pruned_unembed;
     cfg.kv_grow = resolved.options.kv_grow;
@@ -75,40 +84,63 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
                            "cuda: VMM unavailable on device; disabled --kv-grow");
     }
     cfg.enable_spec = enable_spec;
-    cfg.vram_budget_bytes = resolved.vram_budget_bytes;
-    cfg.moe_host_bytes = resolved.options.moe_host_bytes;
     return cfg;
 }
 
-std::size_t free_vram_bytes() {
-    std::size_t free_bytes = 0;
-    std::size_t total_bytes = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-    return free_bytes;
-}
+gpu::MemoryPlan plan_engine_memory(const Options& options, bool enable_spec,
+                                   ResolvedOptions* resolved_out, gpu::Facts* facts_out,
+                                   models::DetectedModel* detected_out) {
+    validate_options(options);
+    kernels::blas::prewarm(options.device_index);
 
-int fit_ctx_or_throw(const ResolvedOptions& resolved, std::size_t margin_bytes, const char* caller,
-                     const ModelConfig& model, std::optional<kv::Format> kv_override) {
-    const gpu::Profile& profile = resolved.profile;
-    if (profile.ctx.mode != gpu::CtxMode::auto_fit) return profile.ctx.tokens;
-    std::size_t free_bytes = free_vram_bytes();
-    if (resolved.options.vram_budget_bytes > 0 && resolved.free_vram_bytes >= free_bytes) {
-        const std::size_t used = resolved.free_vram_bytes - free_bytes;
-        const std::size_t left = resolved.vram_budget_bytes > used ? resolved.vram_budget_bytes - used : 0;
-        free_bytes = std::min(free_bytes, left + margin_bytes);
+    std::vector<gpu::DeviceSnapshot> devices;
+    devices.reserve(1 + options.peer_gpu_ids.size());
+    devices.push_back(gpu::snapshot_device(options.device_index, options.device_index, true));
+    for (int pid : options.peer_gpu_ids) {
+        devices.push_back(gpu::snapshot_device(pid, options.device_index, false));
     }
-    const kv::Format kv_fmt = kv_override.value_or(profile.precision.kv);
-    const int fitted = gpu::fit_ctx(free_bytes, margin_bytes, kv_fmt, profile.ctx.tokens, model);
-    if (fitted < 16) {
-        throw std::runtime_error(std::string(caller) +
-                                 ": insufficient free VRAM to fit minimum context");
-    }
-    return fitted;
+    const gpu::HostSnapshot host{
+        .mem = os::host_mem_info(),
+        .pinned_bytes = cuda::PinnedHost::total_pinned_bytes(),
+        .pin_limit_bytes = os::host_pin_limit_bytes(),
+        .pin_headroom_bytes = os::host_pin_headroom_bytes(),
+        .page_bytes = os::page_size_bytes(),
+        .has_pin_limit_override = os::has_host_pin_limit_override(),
+        .is_windows = os::k_is_windows,
+    };
+
+    ResolvedOptions resolved = resolve_options(options, devices[0].facts);
+    register_builtin_models();
+    const models::DetectedModel detected = models::detect_model(options.model_path);
+    const bool wants_drafter = enable_spec && resolved.profile.drafter != draft::Kind::none;
+
+    const models::FootprintProbeInput probe_in{
+        .model_path = options.model_path,
+        .vision_path = options.vision_path,
+        .ple_path = options.ple_path,
+        .loras = options.loras,
+        .config = detected.config,
+        .profile = resolved.profile,
+        .has_drafter = wants_drafter,
+    };
+    const gpu::ModelFootprint footprint = models::probe_footprint(detected, probe_in);
+    gpu::PlanRequest req = build_plan_request(resolved, wants_drafter);
+    if (req.kv_grow && !cuda::vmm_supported(options.device_index)) req.kv_grow = false;
+
+    const gpu::MemoryPlan plan = gpu::plan_memory(devices, host, footprint, req);
+    resolved.profile.is_embed_host = plan.is_embed_host;
+    resolved.profile.vision_mode = plan.vision_mode;
+    resolved.profile.precision.kv = plan.resolved_kv_format;
+    resolved.weight_policy =
+        weights::resolve(resolved.profile.precision.dense, plan.is_embed_host, options.weight_overrides);
+
+    if (resolved_out != nullptr) *resolved_out = std::move(resolved);
+    if (facts_out != nullptr) *facts_out = devices[0].facts;
+    if (detected_out != nullptr) *detected_out = detected;
+    return plan;
 }
 
 namespace {
-
-constexpr std::size_t k_auto_fit_margin_bytes = std::size_t{320} << 20;
 
 double seconds_since(std::chrono::steady_clock::time_point t0) noexcept {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -168,18 +200,27 @@ class LiveEngine final : public Engine {
         const auto t_start = std::chrono::steady_clock::now();
         CUDA_CHECK(cudaSetDevice(device_index_));
 
-        const gpu::Facts facts = gpu::read(device_index_);
-        const ResolvedOptions resolved = resolve_options(options, facts, free_vram_bytes());
+        ResolvedOptions resolved{};
+        gpu::Facts facts{};
+        models::DetectedModel detected{};
+        const gpu::MemoryPlan plan =
+            plan_engine_memory(options, true, &resolved, &facts, &detected);
+        if (!plan.is_feasible) {
+            throw std::runtime_error("open_engine: " + plan.reject_reason);
+        }
+        if (plan.is_embed_host && !options.overrides.is_embed_host.has_value()) {
+            perf::state().note_engine("auto_embed_host",
+                                      "embeddings placed on pinned host RAM by memory planner");
+        }
 
 #ifdef NDEBUG
         (void)cudaDeviceSetLimit(cudaLimitStackSize, 0);
 #endif
 
-        register_builtin_models();
         models::RuntimeConfig cfg = make_runtime_config(
-            resolved, facts, resolved.options.use_pruned_unembed,
+            resolved, facts, plan, resolved.options.use_pruned_unembed,
             resolved.profile.drafter != draft::Kind::none);
-        cfg.model = models::detect_model(cfg.model_path).config;
+        cfg.model = detected.config;
         edit::Plan edit_plan = edit::load(resolved.options.edit, nullptr, cfg.model);
         runtime_ = models::open_model(cfg, std::move(edit_plan));
 
@@ -239,24 +280,14 @@ class LiveEngine final : public Engine {
             has_native_mtp &&
             (drafter_kind == draft::Kind::mtp || drafter_kind == draft::Kind::dspark ||
              (drafter_kind == draft::Kind::hybrid && !has_dflash2_path));
-        const std::size_t fit_margin_bytes =
-            k_auto_fit_margin_bytes + runtime_->finalize_reserve_bytes();
-        const int draft_ctx =
-            fit_ctx_or_throw(resolved, fit_margin_bytes, "open_engine", runtime_->config(),
-                             runtime_->kv_format());
+        const int draft_ctx = plan.fitted_ctx_tokens;
         std::size_t draft_reserve_bytes = runtime_->finalize_reserve_bytes();
-        if (resolved.profile.ctx.mode == gpu::CtxMode::fixed) {
+        if (!plan.cards.empty()) {
+            draft_reserve_bytes += plan.cards[0].vram_floor_bytes;
+        }
+        if (!resolved.options.kv_grow) {
             draft_reserve_bytes +=
                 kv::total_bytes(runtime_->kv_format(), draft_ctx, runtime_->config());
-        }
-        if (resolved.options.vram_budget_bytes > 0) {
-            const std::size_t free_now = free_vram_bytes();
-            if (resolved.free_vram_bytes >= free_now) {
-                const std::size_t used = resolved.free_vram_bytes - free_now;
-                const std::size_t left =
-                    resolved.vram_budget_bytes > used ? resolved.vram_budget_bytes - used : 0;
-                if (free_now > left) draft_reserve_bytes += (free_now - left);
-            }
         }
         draft_settings.vram_reserve_bytes = draft_reserve_bytes;
         if (drafter_kind != draft::Kind::none) {
@@ -273,12 +304,7 @@ class LiveEngine final : public Engine {
         runtime_->bind_drafter(drafter_.get());
 
         log::progress("load", "done=0 total=0 label=warmup");
-        const int fitted_ctx =
-            drafter_ ? std::min(draft_ctx,
-                                fit_ctx_or_throw(resolved, fit_margin_bytes, "open_engine",
-                                                 runtime_->config(), runtime_->kv_format()))
-                     : draft_ctx;
-        runtime_->finalize_ctx_and_graphs(fitted_ctx);
+        runtime_->finalize_ctx_and_graphs(plan.fitted_ctx_tokens);
 
         const weights::Policy& resolved_policy = runtime_->resolved_policy();
         gpu::Precision precision = resolved.profile.precision;
@@ -286,10 +312,6 @@ class LiveEngine final : public Engine {
         if (!resolved_policy.w2_expert.empty()) precision.w2_expert = resolved_policy.w2_expert[0];
         if (!resolved_policy.wproj.empty()) precision.dense = resolved_policy.wproj[0];
         precision.kv = runtime_->kv_format();
-        if (resolved.options.overrides.kv == kv::Format::k8v4 &&
-            precision.kv == kv::Format::fp8) {
-            perf::state().note("kv_k8v4_to_fp8", "kv=k8v4 unsupported by model; using fp8");
-        }
         kv_format_ = precision.kv;
 
         tier::Fingerprint fp{};
@@ -309,7 +331,11 @@ class LiveEngine final : public Engine {
         const std::size_t full_snapshot_bytes =
             runtime_->checkpoint_bytes() + runtime_->full_rows_bytes(runtime_->max_ctx_tokens()) +
             drafter_ckpt_bytes;
-        store_ = tier::make(resolved.options.tier, fp, full_snapshot_bytes);
+        tier::Settings tier_settings = resolved.options.tier;
+        if (tier_settings.host_mode == tier::HostMode::auto_size) {
+            tier_settings.planned_host_budget_bytes = plan.host_kv_budget_bytes;
+        }
+        store_ = tier::make(tier_settings, fp, full_snapshot_bytes);
         session_ = std::make_unique<Session>(*runtime_, drafter_.get(), store_.get(),
                                              resolved.options.tier.min_park_tokens);
 

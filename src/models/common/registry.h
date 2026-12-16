@@ -1,5 +1,6 @@
 #pragma once
 
+#include "seppia/memory_plan.h"
 #include "models/common/model.h"
 
 #include <filesystem>
@@ -21,6 +22,16 @@ namespace seppia::models {
 
 struct JsonProbeView;
 
+struct FootprintProbeInput {
+    std::filesystem::path model_path;
+    std::optional<std::filesystem::path> vision_path;
+    std::optional<std::filesystem::path> ple_path;
+    std::vector<std::pair<std::filesystem::path, float>> loras;
+    ModelConfig config{};
+    gpu::Profile profile{};
+    bool has_drafter = false;
+};
+
 using RuntimeFactory = std::unique_ptr<ModelRuntime> (*)(const RuntimeConfig&, edit::Plan);
 
 struct Family {
@@ -31,6 +42,7 @@ struct Family {
     void (*parse_json)(const JsonProbeView& view, ModelConfig& cfg) = nullptr;
     void (*parse_gguf)(const gguf::File& file, std::string_view prefix, ModelConfig& cfg) = nullptr;
     const text::ChatDialect& (*chat_dialect)() noexcept = nullptr;
+    gpu::ModelFootprint (*probe_footprint)(const FootprintProbeInput& in) = nullptr;
 };
 
 static_assert(std::is_trivially_copyable_v<Family>);
@@ -42,6 +54,7 @@ const Family* probe_family(std::string_view arch_name) noexcept;
 
 ArchFamily classify_arch(std::string_view name) noexcept;
 DetectedModel detect_model(const std::filesystem::path& model_path);
+gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const FootprintProbeInput& in);
 text::ChatFormat load_chat_format(const std::filesystem::path& model_path);
 
 void register_factory(ArchFamily family, RuntimeFactory factory);

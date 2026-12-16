@@ -5,6 +5,7 @@
 #include "core/convert.h"
 #include "core/math.h"
 #include "core/perf.h"
+#include "seppia/vram.h"
 
 #include <cuda_runtime.h>
 
@@ -44,13 +45,13 @@ std::byte* WeightStorage::alloc_host(std::size_t bytes, const char* note_reason,
 }
 
 bool WeightStorage::try_promote_resident(Stream stream, std::size_t headroom_bytes) {
-    std::size_t free_bytes = 0;
-    std::size_t total_vram = 0;
-    if (cudaMemGetInfo(&free_bytes, &total_vram) != cudaSuccess) {
-        (void)cudaGetLastError();
+    std::size_t usable_vram = 0;
+    try {
+        usable_vram = vram::usable_bytes(-1, 0, 0);
+    } catch (...) {
         return false;
     }
-    if (free_bytes <= total_bytes + headroom_bytes) {
+    if (usable_vram <= total_bytes + headroom_bytes) {
         return false;
     }
     cuda::DeviceBuffer dev(total_bytes);

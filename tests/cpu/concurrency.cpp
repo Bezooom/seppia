@@ -1251,6 +1251,84 @@ void test_os_direct_io_and_stream_parser_concurrent_stress() {
     SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
 }
 
+void test_perf_engine_notes_and_nvml_load_stress() {
+    constexpr int k_threads = 16;
+    perf::State ps{};
+    perf::set_console_echo(false);
+    log::set_console_echo(false);
+
+    {
+        StartGate gate(k_threads);
+        std::atomic<int> failures{0};
+        std::vector<std::thread> workers;
+        workers.reserve(k_threads);
+        for (int t = 0; t < k_threads; ++t) {
+            workers.emplace_back([&, t] {
+                gate.arrive_and_wait();
+                try {
+                    constexpr std::array<const char*, 4> k_eng_tags{
+                        "engine_tag_0", "engine_tag_1", "engine_tag_2", "engine_tag_3"};
+                    constexpr std::array<const char*, 4> k_req_tags{
+                        "req_tag_0", "req_tag_1", "req_tag_2", "req_tag_3"};
+                    for (int i = 0; i < 128; ++i) {
+                        if ((t & 3) == 0) {
+                            ps.note_engine(k_eng_tags[static_cast<std::size_t>(i & 3)],
+                                           "engine_reason");
+                        } else if ((t & 3) == 1) {
+                            ps.note(k_req_tags[static_cast<std::size_t>(i & 3)], "req_reason");
+                        } else if ((t & 3) == 2) {
+                            if ((i & 7) == 0) ps.reset_request();
+                            (void)ps.format_warnings();
+                        } else {
+                            perf::Summary sum{};
+                            sum.kv_format = "fp8";
+                            sum.reuse_mode = "none";
+                            ps.emit(sum);
+                        }
+                        (void)os::load_nvml_library();
+                    }
+                } catch (...) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+        join_all(workers);
+        SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
+        SEPPIA_TEST_CHECK(ps.format_warnings().find("engine_tag_0") != std::string::npos);
+    }
+
+    {
+        StartGate gate(k_threads);
+        std::atomic<int> failures{0};
+        std::vector<std::thread> workers;
+        workers.reserve(k_threads);
+        for (int t = 0; t < k_threads; ++t) {
+            workers.emplace_back([&, t] {
+                gate.arrive_and_wait();
+                try {
+                    for (int i = 0; i < 64; ++i) {
+                        if (t == 0 && (i & 7) == 0) {
+                            ps.reset();
+                        } else {
+                            ps.note_engine("phase2_tag", "phase2_reason");
+                            (void)ps.format_warnings();
+                        }
+                    }
+                } catch (...) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+        join_all(workers);
+        SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
+    }
+
+    ps.reset();
+    SEPPIA_TEST_CHECK(ps.format_warnings().empty());
+    perf::set_console_echo(true);
+    log::set_console_echo(true);
+}
+
 }  // namespace
 
 int main() {
@@ -1265,5 +1343,6 @@ int main() {
         test_disk_tier_concurrent_stress();
         test_ple_prefetch_worker_concurrent_stress();
         test_os_direct_io_and_stream_parser_concurrent_stress();
+        test_perf_engine_notes_and_nvml_load_stress();
     });
 }

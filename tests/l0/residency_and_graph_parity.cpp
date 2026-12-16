@@ -77,6 +77,42 @@ void verify_vmm_heap_residency(const GpuContext& ctx) {
 
     heap.release();
     SEPPIA_TEST_EQ(heap.mapped_bytes(), std::size_t{0});
+
+    if (cuda::vmm_supported()) {
+        cuda::Heap heap_a;
+        cuda::Heap heap_b;
+        heap_a.reserve(16 * k_mib);
+        heap_b.reserve(16 * k_mib);
+        const std::size_t g = std::max<std::size_t>(heap_a.granularity_bytes(), 2 * k_mib);
+        heap_a.grow(g * 3);
+        heap_b.grow(g);
+        SEPPIA_TEST_EQ(heap_a.mapped_bytes(), g * 3);
+        SEPPIA_TEST_EQ(heap_b.mapped_bytes(), g);
+
+        auto moved = heap_a.detach_tail_chunks(g, g * 2);
+        SEPPIA_TEST_EQ(heap_a.mapped_bytes(), g);
+        SEPPIA_TEST_CHECK(!moved.empty());
+        heap_b.attach_tail_chunks(std::move(moved));
+        SEPPIA_TEST_EQ(heap_b.mapped_bytes(), g * 3);
+
+        auto back = heap_b.detach_tail_chunks(g, g * 2);
+        SEPPIA_TEST_EQ(heap_b.mapped_bytes(), g);
+        heap_a.attach_tail_chunks(std::move(back));
+        SEPPIA_TEST_EQ(heap_a.mapped_bytes(), g * 3);
+
+        {
+            auto dropped = heap_a.detach_tail_chunks(g, g);
+            SEPPIA_TEST_EQ(heap_a.mapped_bytes(), g * 2);
+        }
+
+        std::vector<cuda::VmmChunk> bad_chunks;
+        bad_chunks.emplace_back();
+        SEPPIA_TEST_THROWS(heap_b.attach_tail_chunks(std::move(bad_chunks)), std::runtime_error);
+        SEPPIA_TEST_EQ(heap_b.mapped_bytes(), g);
+
+        heap_a.release();
+        heap_b.release();
+    }
 }
 
 void verify_graph_and_park_restore_parity(const GpuContext& ctx) {

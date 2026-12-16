@@ -170,6 +170,20 @@ inline std::string perf_note_reason(const char* key) {
     return it == st.notes.end() ? std::string{} : it->second.second;
 }
 
+inline std::size_t perf_engine_note_count(const char* key) {
+    auto& st = perf::state();
+    std::lock_guard lock(st.notes_mu);
+    const auto it = st.engine_notes.find(key);
+    return it == st.engine_notes.end() ? std::size_t{0} : it->second.first;
+}
+
+inline std::string perf_engine_note_reason(const char* key) {
+    auto& st = perf::state();
+    std::lock_guard lock(st.notes_mu);
+    const auto it = st.engine_notes.find(key);
+    return it == st.engine_notes.end() ? std::string{} : it->second.second;
+}
+
 template <class Fn>
 int run(const char* suite_name, Fn&& fn) {
     try {
