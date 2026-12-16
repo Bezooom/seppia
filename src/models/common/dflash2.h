@@ -44,11 +44,11 @@ inline constexpr int k_topk_chunks = 32;
 inline constexpr int k_q6k_topk_max_blocks = 512;
 inline constexpr std::size_t k_q4_tile_bytes = 288;
 inline constexpr int k_q4_topk_max_blocks = 256;
-inline constexpr int k_shortlist_tier0 = 65536;
-inline constexpr int k_shortlist_tier1 = 98304;
-inline constexpr int k_shortlist_tier2 = 151552;
+inline constexpr int k_q4_max_top_k = 16;
+inline constexpr int k_shortlist_tier0 = 32768;
 inline constexpr int k_shortlist_hot_slots = 512;
 inline constexpr int k_max_shortlist_tiers = 4;
+inline constexpr std::size_t k_compact_q4_vram_headroom_bytes = std::size_t{256} << 20;
 inline constexpr int k_exl3_shortlist_hot_strips = 64;
 inline constexpr int k_exl3_shortlist_tail_strips = 4;
 inline constexpr int k_exl3_shortlist_tier0_strips = 324;
@@ -81,6 +81,58 @@ constexpr int q4_hot_tail_blocks(int hot_count) noexcept {
     if (hot_count <= 0) return 0;
     const int blocks = (hot_count + 3) / 4;
     return blocks < 128 ? blocks : 128;
+}
+
+struct ShortlistTierPlan {
+    std::array<int, k_max_shortlist_tiers> vocabs{};
+    int count = 0;
+};
+
+constexpr ShortlistTierPlan plan_shortlist_tiers(int valid_vocab, int selector_top_k) noexcept {
+    ShortlistTierPlan plan{};
+    if (valid_vocab <= 0) return plan;
+    constexpr int k_min_margin = 4096;
+    constexpr int k_min_step = 8192;
+    constexpr int k_align = 4096;
+    const bool can_prune = (valid_vocab > k_shortlist_tier0 + k_min_margin) &&
+                           (k_shortlist_tier0 > k_shortlist_hot_slots + selector_top_k);
+    if (!can_prune) {
+        plan.vocabs[0] = valid_vocab;
+        plan.count = 1;
+        return plan;
+    }
+    auto push_tier = [&](int v) {
+        if (plan.count >= k_max_shortlist_tiers - 1) return;
+        if (v <= k_shortlist_hot_slots + selector_top_k) return;
+        if (v > valid_vocab - k_min_margin) return;
+        if (plan.count > 0 &&
+            v < plan.vocabs[static_cast<std::size_t>(plan.count - 1)] + k_min_step) {
+            return;
+        }
+        plan.vocabs[static_cast<std::size_t>(plan.count++)] = v;
+    };
+    const int t0 = k_shortlist_tier0;
+    const int t1 = t0 * 2;
+    push_tier(t0);
+    push_tier(t1);
+    const int prev = plan.vocabs[static_cast<std::size_t>(plan.count - 1)];
+    const int mid = ((prev + valid_vocab) / 2) & ~(k_align - 1);
+    push_tier(mid);
+    plan.vocabs[static_cast<std::size_t>(plan.count++)] = valid_vocab;
+    return plan;
+}
+
+constexpr bool should_build_compact_q4(std::size_t avail_vram_bytes,
+                                       std::size_t vram_reserve_bytes,
+                                       std::size_t compact_q4_bytes) noexcept {
+    if (compact_q4_bytes == 0) return false;
+    std::size_t rem = avail_vram_bytes;
+    for (const std::size_t need :
+         {vram_reserve_bytes, compact_q4_bytes, k_compact_q4_vram_headroom_bytes}) {
+        if (rem < need) return false;
+        rem -= need;
+    }
+    return true;
 }
 
 constexpr int batch_block_size(int active_slots, int verify_row_cap, int max_block,
@@ -321,6 +373,8 @@ void set_advance_params(DeviceParams* params_dev, int32_t anchor_token,
 
 bool supports_int4_gemv(const weights::Dense& w, int m) noexcept;
 
+bool supports_int4_gemv_swiglu(const weights::Dense& w, int m) noexcept;
+
 void quantize_int4_g128(const __nv_bfloat16* w_bf16, int rows, int cols, uint32_t* out_qwords,
                         uint16_t* out_scales_f16, Stream stream);
 
@@ -330,19 +384,25 @@ void quantize_int4_g32(const __nv_bfloat16* w_bf16, int rows, int cols, uint32_t
 void int4_gemv_bf16(const __nv_bfloat16* x, int m, const weights::Dense& w, __nv_bfloat16* out,
                     bool add_to_out, Stream stream);
 
+void int4_gemv_swiglu_bf16(const __nv_bfloat16* x, int m, const weights::Dense& w,
+                           __nv_bfloat16* out, Stream stream);
+
 bool supports_q6k_lm_head_topk(const weights::Dense& w, int m, int top_k) noexcept;
 
 void q6k_lm_head_topk(const __nv_bfloat16* x, int m, int k, const weights::Dense& w,
                       int valid_vocab, int top_k, int32_t* q8_qs_ws, float* q8_d_ws,
                       float* stage_vals, int32_t* stage_ids, Stream stream);
 
-void repack_q6k_to_q4_tiles(const weights::Dense& w, int max_rows, void* dst_q4_tiles,
-                            Stream stream);
+bool supports_compact_q4_head(const weights::Dense& w) noexcept;
+
+bool supports_q4_lm_head_topk(const weights::Dense& w, int m, int top_k) noexcept;
+
+void repack_to_q4_tiles(const weights::Dense& w, int max_rows, void* dst_q4_tiles, Stream stream);
 
 void prewarm_topk_attributes();
 
 void q4_lm_head_topk(const __nv_bfloat16* x, int m, int k, const void* q4_tiles, int prefix_vocab,
-                     const weights::Dense& hot_q6k_w, int total_vocab, int top_k, int32_t* q8_qs_ws,
+                     const weights::Dense& hot_w, int total_vocab, int top_k, int32_t* q8_qs_ws,
                      float* q8_d_ws, float* stage_vals, int32_t* stage_ids, Stream stream);
 
 void grouped_conv_add_norm(const __nv_bfloat16* x, const __nv_bfloat16* delta,
@@ -432,7 +492,8 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
 std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
                                         const weights::Dense& unembed, int valid_vocab = 0,
                                         bool with_strip_map = false, int map_strips = 0,
-                                        int batch_num_slots = 0, int batch_block_size = 0);
+                                        int batch_num_slots = 0, int batch_block_size = 0,
+                                        bool with_compact_q4 = false);
 
 std::size_t measure_commit_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
                                          int max_chunk_rows = k_ctx_chunk_rows);
@@ -485,6 +546,8 @@ class DFlash2 final : public draft::Drafter {
     std::size_t heap_bytes() const noexcept { return heap_.used_bytes(); }
     std::size_t workspace_bytes() const noexcept override { return heap_.used_bytes(); }
     int length() const noexcept { return length_; }
+    int compact_q4_vocab() const noexcept { return compact_q4_vocab_; }
+    int num_shortlist_tiers() const noexcept { return num_tiers_; }
 
     void commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int start_pos, Stream stream);
     draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream);
@@ -637,6 +700,7 @@ class DFlash2 final : public draft::Drafter {
 
     cuda::DeviceBuffer compact_q4_buf_;
     int compact_q4_vocab_ = 0;
+    std::size_t vram_reserve_bytes_ = 0;
 
     int slot_count_ = 1;
     bool slots_initialized_ = false;
