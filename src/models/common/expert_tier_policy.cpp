@@ -26,7 +26,7 @@ uint32_t crc32_ieee(std::span<const std::byte> data) noexcept {
     for (const std::byte b : data) {
         crc ^= static_cast<uint32_t>(std::to_integer<uint8_t>(b));
         for (int bit = 0; bit < 8; ++bit) {
-            const uint32_t mask = -(crc & 1u);
+            const uint32_t mask = (crc & 1u) ? 0xFFFFFFFFu : 0u;
             crc = (crc >> 1) ^ (0xEDB88320u & mask);
         }
     }
