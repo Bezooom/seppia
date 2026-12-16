@@ -730,6 +730,101 @@ bool test_gqa_solo_paged_parity(GpuContext& ctx, Rng& rng, kv::Format fmt) {
     return ok;
 }
 
+bool test_qsa_index_select_paged_tc_parity(GpuContext& ctx, Rng& rng) {
+    constexpr int k_q_heads = 4;
+    constexpr int k_hd = 128;
+    constexpr int k_ratio = 4;
+    constexpr int k_pages = 32;
+    constexpr int k_seq = k_pages * attn::k_kv_page_tokens;
+    constexpr int k_blocks = k_seq / k_ratio;
+    constexpr int k_budget = 64;
+    constexpr int k_top = k_budget / k_ratio;
+
+    std::vector<int32_t> bt(k_pages);
+    for (int p = 0; p < k_pages; ++p) bt[static_cast<std::size_t>(p)] = k_pages - 1 - p;
+    DeviceArray<int32_t> d_bt(bt);
+
+    const auto k_raw_h = randn_bf16(rng, static_cast<std::size_t>(k_seq * k_hd), 0.35);
+    const auto k_nw_h = randn(rng, k_hd, 0.5);
+    DeviceArray<uint16_t> d_kraw(to_bf16(k_raw_h));
+    DeviceArray<float> d_knw(k_nw_h);
+    DeviceArray<float> d_tail_ref(static_cast<std::size_t>(k_ratio * k_hd));
+    DeviceArray<float> d_tail_pg(static_cast<std::size_t>(k_ratio * k_hd));
+    DeviceArray<uint8_t> d_pool_ref(static_cast<std::size_t>(k_blocks * k_hd));
+    DeviceArray<uint8_t> d_pool_pg(static_cast<std::size_t>(k_blocks * k_hd));
+    d_tail_ref.zero();
+    d_tail_pg.zero();
+    d_pool_ref.zero();
+    d_pool_pg.zero();
+
+    attn::QsaIndexAppend app_ref{};
+    app_ref.k_raw = d_kraw.get();
+    app_ref.k_norm_weight = d_knw.get();
+    app_ref.norm_eps = 1e-6f;
+    app_ref.rotary_dim = 64;
+    app_ref.rope_theta = 10000000.0f;
+    app_ref.head_dim = k_hd;
+    app_ref.compress_ratio = k_ratio;
+    app_ref.tokens = k_seq;
+    app_ref.pos0 = 0;
+    app_ref.k_raw_tail = d_tail_ref.get();
+    app_ref.k_pool_fp8 = d_pool_ref.get();
+    attn::qsa_index_append(app_ref, ctx.stream.get());
+
+    attn::QsaIndexAppendPaged app_pg{};
+    app_pg.k_raw = d_kraw.get();
+    app_pg.k_norm_weight = d_knw.get();
+    app_pg.norm_eps = 1e-6f;
+    app_pg.rotary_dim = 64;
+    app_pg.rope_theta = 10000000.0f;
+    app_pg.head_dim = k_hd;
+    app_pg.compress_ratio = k_ratio;
+    app_pg.tokens = k_seq;
+    app_pg.pos0 = 0;
+    app_pg.block_table = d_bt.get();
+    app_pg.max_pages = k_pages;
+    app_pg.k_raw_tail = d_tail_pg.get();
+    app_pg.k_pool_fp8 = d_pool_pg.get();
+    attn::qsa_index_append_paged(app_pg, ctx.stream.get());
+
+    bool ok = true;
+    for (int m : {1, 8, 64}) {
+        const auto q_h = randn_bf16(rng, static_cast<std::size_t>(m * k_q_heads * k_hd), 0.35);
+        DeviceArray<uint16_t> d_q(to_bf16(q_h));
+        const std::size_t ws_b = attn::qsa_index_select_scratch_bytes(m, k_blocks);
+        DeviceArray<uint8_t> d_ws(std::max<std::size_t>(ws_b, 256));
+        DeviceArray<int32_t> d_sel_ref(static_cast<std::size_t>(m * k_top));
+        DeviceArray<int32_t> d_sel_pg(static_cast<std::size_t>(m * k_top));
+
+        auto run_sel = [&](const uint8_t* pool, const int32_t* bt_ptr, int max_p, int32_t* out) {
+            attn::QsaIndexSelect sel{};
+            sel.q_idx = d_q.get();
+            sel.k_pool_fp8 = pool;
+            sel.m = m;
+            sel.q_heads = k_q_heads;
+            sel.head_dim = k_hd;
+            sel.compress_ratio = k_ratio;
+            sel.budget_tokens = k_budget;
+            sel.pos0 = k_seq - m;
+            sel.max_blocks = k_blocks;
+            sel.scratch = d_ws.get();
+            sel.scratch_bytes = d_ws.bytes();
+            sel.selected_blocks = out;
+            sel.sort_output = true;
+            sel.block_table = bt_ptr;
+            sel.max_pages = max_p;
+            attn::qsa_index_select(sel, ctx.stream.get());
+        };
+        run_sel(d_pool_ref.get(), nullptr, 0, d_sel_ref.get());
+        run_sel(d_pool_pg.get(), d_bt.get(), k_pages, d_sel_pg.get());
+        ctx.sync();
+        const bool match = (d_sel_ref.download() == d_sel_pg.download());
+        std::printf("%s qsa_index_select paged TC parity (m=%d)\n", match ? "PASS" : "FAIL", m);
+        ok &= match;
+    }
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -745,6 +840,7 @@ int main() {
         ok &= test_gqa_solo_paged_parity(ctx, rng, kv::Format::bf16);
         ok &= test_gqa_solo_paged_parity(ctx, rng, kv::Format::fp8);
         ok &= test_gqa_solo_paged_parity(ctx, rng, kv::Format::seal4);
+        ok &= test_qsa_index_select_paged_tc_parity(ctx, rng);
         ok &= test_gdn_slots_parity_and_deferred_commit(ctx, rng);
         SEPPIA_TEST_CHECK(ok);
     });

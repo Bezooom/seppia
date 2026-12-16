@@ -244,15 +244,15 @@ PleParams PleParams::from_config(const ModelConfig& cfg, uint64_t seed, int ple_
 
 PleParams PleParams::from_bundle(const ModelConfig& cfg, const checkpoint::Bundle& bundle) {
     PleParams p = from_config(cfg);
-    const gguf::File* gf = bundle.gguf_of("per_layer_token_embd.weight");
-    if (gf == nullptr) gf = bundle.gguf();
-    if (gf != nullptr) {
+    auto read_gguf_ple = [&](const gguf::File* gf) -> bool {
+        if (gf == nullptr) return false;
         const gguf::File& f = *gf;
         const std::string arch(f.kv_string("general.architecture").value_or("qwen4exp"));
         const std::string pfx = arch + ".";
         const auto mults = model::gguf_u64_array(f, pfx + "ple.layer_multipliers");
         const auto offs = model::gguf_u64_array(f, pfx + "ple.head_offsets");
         const auto vocs = model::gguf_u64_array(f, pfx + "ple.head_vocab_sizes");
+        if (mults.empty() && offs.empty() && vocs.empty()) return false;
         if (mults.size() >= static_cast<std::size_t>(p.ngram_size)) {
             for (int i = 0; i < p.ngram_size; ++i) {
                 p.multipliers[static_cast<std::size_t>(i)] = mults[static_cast<std::size_t>(i)];
@@ -271,8 +271,13 @@ PleParams PleParams::from_bundle(const ModelConfig& cfg, const checkpoint::Bundl
             }
             p.total_rows = std::max(p.total_rows, max_end);
         }
-        return p;
-    }
+        return true;
+    };
+    const gguf::File* const gf_ple = bundle.gguf_of("per_layer_token_embd.weight");
+    const gguf::File* const gf_main = bundle.gguf();
+    if (read_gguf_ple(gf_ple)) return p;
+    if (gf_main != gf_ple && read_gguf_ple(gf_main)) return p;
+    if (gf_ple != nullptr || gf_main != nullptr) return p;
 
     const int lyr = p.layer_idx >= 0 ? p.layer_idx : k_ple_layer;
     const std::string bases[2] = {

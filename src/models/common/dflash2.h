@@ -519,6 +519,7 @@ class DFlash2 final : public draft::Drafter {
     int active_slot_ = 0;
     std::vector<cuda::DeviceBuffer> extra_kv_rings_;
     std::vector<int> slot_lengths_;
+    cuda::DeviceBuffer batch_prop_stage_;
 };
 
 std::unique_ptr<draft::Drafter> make_dflash2(const draft::Settings& settings,

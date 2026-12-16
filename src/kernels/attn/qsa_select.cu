@@ -412,66 +412,6 @@ qsa_score_slots_paged_kernel(const uint16_t* __restrict__ q_idx,
     pdl_launch_dependents();
 }
 
-__global__ void __launch_bounds__(256, 2)
-qsa_score_paged_prefill_kernel(const uint16_t* __restrict__ q_idx,
-                               const uint8_t* __restrict__ k_pool_fp8,
-                               const int32_t* __restrict__ block_table, int max_pages,
-                               int q_heads, int compress_ratio, int64_t pos0_val,
-                               const int64_t* __restrict__ pos_dev, int max_blocks,
-                               bool tree_mode, float* __restrict__ scores) {
-    __shared__ float s_q[k_max_qsa_heads][k_qsa_head_dim];
-
-    const int mi = static_cast<int>(blockIdx.y);
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-
-    const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
-    const int64_t n_vis = (tree_mode ? p0 : (p0 + mi + 1)) / compress_ratio;
-    const int n_blocks = n_vis < max_blocks ? static_cast<int>(n_vis) : max_blocks;
-    const int blocks_per_cta = 8 * 4;
-    const int b_first = static_cast<int>(blockIdx.x) * blocks_per_cta;
-    if (b_first >= n_blocks) return;
-
-    const auto* const q_row = q_idx + static_cast<int64_t>(mi) * q_heads * k_qsa_head_dim;
-    for (int idx = tid; idx < q_heads * 32; idx += 256) {
-        const int h = idx >> 5;
-        const int l = idx & 31;
-        float qv[4];
-        load_bf16x4(q_row + static_cast<int64_t>(h) * k_qsa_head_dim + 4 * l, qv);
-        *reinterpret_cast<float4*>(&s_q[h][4 * l]) = make_float4(qv[0], qv[1], qv[2], qv[3]);
-    }
-    __syncthreads();
-
-    float* const score_row = scores + static_cast<int64_t>(mi) * max_blocks;
-    const int blocks_per_page = k_kv_page_tokens / compress_ratio;
-    const int grid_stride = static_cast<int>(gridDim.x) * blocks_per_cta;
-
-    for (int b_base = b_first; b_base < n_blocks; b_base += grid_stride) {
-#pragma unroll
-        for (int step = 0; step < 4; ++step) {
-            const int b = b_base + step * 8 + warp;
-            if (b >= n_blocks) break;
-            const int lp = b / blocks_per_page;
-            const int phys_page = (lp >= 0 && lp < max_pages) ? block_table[lp] : 0;
-            const int64_t phys_b =
-                static_cast<int64_t>(phys_page) * blocks_per_page + (b % blocks_per_page);
-            const uint32_t pk = __ldg(
-                reinterpret_cast<const uint32_t*>(k_pool_fp8 + phys_b * k_qsa_head_dim + 4 * lane));
-            float k4[4];
-            fp8x::unpack_e4m3x4(pk, k4);
-            float total = 0.0f;
-            for (int h = 0; h < q_heads; ++h) {
-                const float4 qv = *reinterpret_cast<const float4*>(&s_q[h][4 * lane]);
-                const float d = warp_reduce_sum(
-                    fmaf(qv.x, k4[0], fmaf(qv.y, k4[1], fmaf(qv.z, k4[2], qv.w * k4[3]))));
-                total += fmaxf(d, 0.0f);
-            }
-            if (lane == 0) score_row[b] = fmaxf(total * k_rsqrt_d, 0.0f) + 0.0f;
-        }
-    }
-}
-
 __global__ void __launch_bounds__(k_fused_topk_nt, 2)
 qsa_select_slots_kernel(const float* __restrict__ scores, const SlotInput* __restrict__ slots_dev,
                         int bucket_slots, int compress_ratio, int top_blocks, int max_blocks,
@@ -569,7 +509,6 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
                             static_cast<int>((args.pos0 + args.m) / args.compress_ratio));
 
     const bool has_fused_aux =
-        args.block_table == nullptr &&
         (args.m <= k_topk_multi_max_m && grid_blocks > k_fused_part_min_blocks &&
          args.scratch_bytes >= need);
     const std::size_t aux_off = (score_bytes + 127u) & ~std::size_t{127};
@@ -578,19 +517,7 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
 
     const int sms = cached_device_sms();
     if (grid_blocks > 0) {
-        if (args.block_table != nullptr) {
-            SEPPIA_CHECK(args.max_pages > 0 && (k_kv_page_tokens % args.compress_ratio) == 0,
-                         "qsa_index_select: invalid paged block_table config");
-            const int x_ctas = std::clamp(math::ceil_div(grid_blocks, 32), 1, 128);
-            const dim3 sgrid(static_cast<unsigned>(x_ctas), static_cast<unsigned>(args.m));
-            qsa_score_paged_prefill_kernel<<<sgrid, 256, 0, s>>>(
-                static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8, args.block_table,
-                args.max_pages, args.q_heads, args.compress_ratio, args.pos0, args.pos_dev,
-                max_blocks, args.tree_mode, scores);
-            CUDA_CHECK(cudaGetLastError());
-        } else {
-            launch_qsa_score_blocks(args, max_blocks, grid_blocks, sms, scores, fused_aux_base, s);
-        }
+        launch_qsa_score_blocks(args, max_blocks, grid_blocks, sms, scores, fused_aux_base, s);
     }
 
     if (has_fused_aux) {

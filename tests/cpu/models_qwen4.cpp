@@ -1037,6 +1037,68 @@ void test_ple_prefetch_worker_lifecycle() {
     }
 }
 
+void test_ple_params_split_gguf_reads_shard0_metadata() {
+    test::TempDir tmp("seppia_ple_split_gguf");
+    const std::filesystem::path s1 = tmp.child("qwen4-00001-of-00002.gguf");
+    const std::filesystem::path s2 = tmp.child("qwen4-00002-of-00002.gguf");
+
+    const std::array<uint64_t, 3> custom_mults{111111111ULL, 222222222ULL, 333333333ULL};
+    std::array<uint64_t, 16> custom_offs{};
+    std::array<uint64_t, 16> custom_vocs{};
+    for (std::size_t h = 0; h < 16; ++h) {
+        custom_offs[h] = h * 4096ULL;
+        custom_vocs[h] = 4093ULL;
+    }
+
+    auto write_u64_arr = [](test::GgufWriter& w, std::string_view key,
+                            std::span<const uint64_t> vals) {
+        w.kv_header(key, gguf::ValueType::array);
+        w.pod<uint32_t>(static_cast<uint32_t>(gguf::ValueType::uint64));
+        w.pod<uint64_t>(static_cast<uint64_t>(vals.size()));
+        for (uint64_t v : vals) w.pod<uint64_t>(v);
+    };
+
+    test::GgufWriter w1;
+    w1.header(1, 6);
+    w1.kv_str("general.architecture", "qwen4exp");
+    w1.kv_u32("split.no", 0);
+    w1.kv_u32("split.count", 2);
+    write_u64_arr(w1, "qwen4exp.ple.layer_multipliers", custom_mults);
+    write_u64_arr(w1, "qwen4exp.ple.head_offsets", custom_offs);
+    write_u64_arr(w1, "qwen4exp.ple.head_vocab_sizes", custom_vocs);
+    const std::array<float, 4> dummy_w{1.0f, 2.0f, 3.0f, 4.0f};
+    w1.add_f32_tensor("token_embd.weight", {4}, dummy_w);
+    w1.emit_tensors();
+    w1.write_to(s1);
+
+    test::GgufWriter w2;
+    w2.header(1, 2);
+    w2.kv_u32("split.no", 1);
+    w2.kv_u32("split.count", 2);
+    w2.add_f32_tensor("per_layer_token_embd.weight", {4}, dummy_w);
+    w2.emit_tensors();
+    w2.write_to(s2);
+
+    const checkpoint::Bundle bundle(s1);
+    ModelConfig cfg{};
+    cfg.vocab_size = 248320;
+    cfg.ple_layer_idx = 1;
+    cfg.ple_embed_dim = 2048;
+    cfg.ple_ngram_size = 3;
+    cfg.ple_heads_per_ngram = 8;
+    const q4::PleParams pp = q4::PleParams::from_bundle(cfg, bundle);
+    for (int i = 0; i < 3; ++i) {
+        SEPPIA_TEST_EQ(pp.multipliers[static_cast<std::size_t>(i)],
+                       custom_mults[static_cast<std::size_t>(i)]);
+    }
+    for (int h = 0; h < 16; ++h) {
+        SEPPIA_TEST_EQ(pp.head_offsets[static_cast<std::size_t>(h)],
+                       static_cast<uint32_t>(custom_offs[static_cast<std::size_t>(h)]));
+        SEPPIA_TEST_EQ(pp.head_vocab_sizes[static_cast<std::size_t>(h)],
+                       static_cast<uint32_t>(custom_vocs[static_cast<std::size_t>(h)]));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1044,6 +1106,7 @@ int main() {
         test_classify_and_detect();
         test_layer_pattern();
         test_ple_hash_parity();
+        test_ple_params_split_gguf_reads_shard0_metadata();
         test_ple_host_table_gather_and_pretouch();
         test_ple_direct_io_parity();
         test_ple_direct_cache_dedup_collision_and_concurrency();
