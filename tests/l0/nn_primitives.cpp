@@ -991,7 +991,7 @@ void test_lm_head_wide_no_dequant_fallback(Rng& rng, const GpuContext& gpu) {
 
     for (const weights::Dense& w_desc : cases) {
         const nn::LmHead head{w_desc, &gpu.facts, &gpu.paths, std::size_t{4} << 20};
-        for (int m : {1, 8, 16, 32, 48, 64}) {
+        for (int m : {1, 8, 16, 20, 32, 48, 64}) {
             const auto x = rand_bf16(rng, std::size_t(m) * k_hidden, 0.35);
             DeviceArray<__nv_bfloat16> d_x(x);
             DeviceArray<float> d_logits(std::size_t(m) * k_vocab);
@@ -1000,6 +1000,12 @@ void test_lm_head_wide_no_dequant_fallback(Rng& rng, const GpuContext& gpu) {
             nn::Ctx mc = nn::Ctx::measure();
             head.forward(mc, {nullptr, m, k_hidden}, {nullptr, m, k_vocab});
             SEPPIA_TEST_CHECK(perf::state().format_warnings().empty());
+            if (w_desc.format == weights::DenseFormat::fp8 &&
+                m <= kernels::dense::k_fp8_a16_max_m) {
+                SEPPIA_TEST_EQ(mc.total_bytes(),
+                               kernels::dense::fp8_a16_scratch_bytes(k_vocab, k_hidden, m,
+                                                                     gpu.facts));
+            }
             SEPPIA_TEST_CHECK(mc.total_bytes() < std::size_t(k_vocab) * k_hidden * sizeof(__nv_bfloat16));
 
             cuda::Arena scratch(std::max<std::size_t>(mc.total_bytes(), 256));

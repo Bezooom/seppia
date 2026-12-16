@@ -31,7 +31,8 @@ bool test_step_graph_key_and_buckets(const GpuContext& ctx) {
     ok &= (q4::pick_step_row_bucket(3, k_24g) == 4);
     ok &= (q4::pick_step_row_bucket(7, k_24g) == 8);
     ok &= (q4::pick_step_row_bucket(12, k_24g) == 16);
-    ok &= (q4::pick_step_row_bucket(20, k_24g) == 24);
+    ok &= (q4::pick_step_row_bucket(20, k_24g) == 20);
+    ok &= (q4::pick_step_row_bucket(22, k_24g) == 24);
     ok &= (q4::pick_step_row_bucket(32, k_24g) == 32);
     ok &= (q4::pick_step_row_bucket(48, k_24g) == 32);
     ok &= (q4::pick_step_row_bucket(40, k_48g) == 48);
@@ -47,6 +48,11 @@ bool test_step_graph_key_and_buckets(const GpuContext& ctx) {
         {8, q4::StepHeadKind::pruned_argmax, q4::StepKind::solo_drafter_mega, 0},
         {8, q4::StepHeadKind::pruned_topk, q4::StepKind::solo_verify_only, q4::k_step_flag_cvec_steer},
         {16, q4::StepHeadKind::pruned_argmax, q4::StepKind::batch_verify, q4::k_step_flag_paged},
+        {20, q4::StepHeadKind::dense_logits, q4::StepKind::batch_verify,
+         static_cast<uint8_t>(q4::k_step_flag_paged | q4::k_step_flag_has_modifiers)},
+        {20, q4::StepHeadKind::dense_logits, q4::StepKind::batch_verify,
+         static_cast<uint8_t>(q4::k_step_flag_paged | q4::k_step_flag_has_modifiers |
+                              q4::k_step_flag_has_bitmask)},
         {32, q4::StepHeadKind::dense_logits, q4::StepKind::batch_verify,
          static_cast<uint8_t>(q4::k_step_flag_paged | q4::k_step_flag_cvec_steer)},
     };
@@ -176,6 +182,43 @@ bool test_mapped_and_fallback_io(const GpuContext& ctx) {
     return ok;
 }
 
+bool test_mask_inactive_router_rows(const GpuContext& ctx) {
+    constexpr int k_tokens = 20;
+    constexpr int k_top_k = 8;
+    constexpr int k_active = 13;
+    std::vector<int32_t> h_idx(k_tokens * k_top_k);
+    std::vector<float> h_wts(k_tokens * k_top_k);
+    for (int i = 0; i < k_tokens * k_top_k; ++i) {
+        h_idx[static_cast<std::size_t>(i)] = i % 256;
+        h_wts[static_cast<std::size_t>(i)] = 0.125f;
+    }
+    DeviceArray<int32_t> d_idx(h_idx);
+    DeviceArray<float> d_wts(h_wts);
+    DeviceArray<int32_t> d_active(std::vector<int32_t>{k_active});
+
+    q4k::mask_inactive_router_rows(d_idx.get(), d_wts.get(), k_tokens, k_top_k, d_active.get(),
+                                   ctx.stream.get());
+    ctx.sync();
+
+    const auto got_idx = d_idx.download();
+    const auto got_wts = d_wts.download();
+    bool ok = true;
+    for (int r = 0; r < k_tokens; ++r) {
+        for (int k = 0; k < k_top_k; ++k) {
+            const std::size_t off = static_cast<std::size_t>(r * k_top_k + k);
+            if (r < k_active) {
+                ok &= (got_idx[off] == h_idx[off]);
+                ok &= (got_wts[off] == h_wts[off]);
+            } else {
+                ok &= (got_idx[off] == -1);
+                ok &= (got_wts[off] == 0.0f);
+            }
+        }
+    }
+    std::printf("%s mask_inactive_router_rows\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -183,5 +226,6 @@ int main() {
     bool ok = true;
     ok &= test_step_graph_key_and_buckets(ctx);
     ok &= test_mapped_and_fallback_io(ctx);
+    ok &= test_mask_inactive_router_rows(ctx);
     return ok ? 0 : 1;
 }

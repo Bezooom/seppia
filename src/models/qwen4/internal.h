@@ -57,8 +57,8 @@ inline constexpr int k_lm_head_strip_rows = 8;
 inline constexpr int k_max_step_rows = 64;
 inline constexpr int k_graph_top_k = kernels::head::pruned::k_max_top_k;
 inline constexpr int k_step_graph_cache_cap = 24;
-inline constexpr std::array<uint8_t, 6> k_step_row_buckets_24g = {1, 4, 8, 16, 24, 32};
-inline constexpr std::array<uint8_t, 8> k_step_row_buckets_48g = {1, 4, 8, 16, 24, 32, 48, 64};
+inline constexpr std::array<uint8_t, 7> k_step_row_buckets_24g = {1, 4, 8, 16, 20, 24, 32};
+inline constexpr std::array<uint8_t, 9> k_step_row_buckets_48g = {1, 4, 8, 16, 20, 24, 32, 48, 64};
 
 constexpr uint8_t pick_step_row_bucket(int rows, std::size_t vram_bytes) noexcept {
     constexpr std::size_t k_48gb = std::size_t{46} << 30;
@@ -66,6 +66,7 @@ constexpr uint8_t pick_step_row_bucket(int rows, std::size_t vram_bytes) noexcep
     if (rows <= 4) return 4;
     if (rows <= 8) return 8;
     if (rows <= 16) return 16;
+    if (rows <= 20) return 20;
     if (rows <= 24) return 24;
     if (rows <= 32) return 32;
     if (vram_bytes >= k_48gb) {
@@ -90,6 +91,8 @@ enum class StepKind : uint8_t {
 
 inline constexpr uint8_t k_step_flag_paged = 1u << 0;
 inline constexpr uint8_t k_step_flag_cvec_steer = 1u << 1;
+inline constexpr uint8_t k_step_flag_has_modifiers = 1u << 2;
+inline constexpr uint8_t k_step_flag_has_bitmask = 1u << 3;
 
 struct StepGraphKey {
     uint8_t bucket_rows = 1;
@@ -100,6 +103,12 @@ struct StepGraphKey {
     constexpr bool paged() const noexcept { return (flags & k_step_flag_paged) != 0u; }
     constexpr bool has_cvec_steer() const noexcept {
         return (flags & k_step_flag_cvec_steer) != 0u;
+    }
+    constexpr bool has_modifiers() const noexcept {
+        return (flags & k_step_flag_has_modifiers) != 0u;
+    }
+    constexpr bool has_bitmask() const noexcept {
+        return (flags & k_step_flag_has_bitmask) != 0u;
     }
     constexpr bool operator==(const StepGraphKey&) const noexcept = default;
 };
@@ -608,6 +617,9 @@ struct State {
     int64_t rope_pos_delta = 0;
     int last_set_m = 1;
     std::array<int32_t, k_max_step_rows> last_set_tokens{};
+    int32_t solo_linear_token = 0;
+    int32_t solo_linear_accepted = 0;
+    SlotError solo_linear_error = SlotError::none;
 };
 
 std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfig& model,
@@ -835,8 +847,7 @@ class Qwen4Runtime final : public ModelRuntime {
                    const int32_t* ple_tokens_dev = nullptr, int slot_id = 0,
                    const int32_t* block_table = nullptr,
                    std::span<const PrefillSlotSlice> prefill_slices = {},
-                   const BatchStepSlots* batch_slots = nullptr,
-                   bool fork_bg_after_tap = false, int bg_tap_rows = 0) const;
+                   const BatchStepSlots* batch_slots = nullptr) const;
 
     void emit_step(nn::Ctx& c, const StepGraphKey& key,
                    const BatchRequest* batch_req = nullptr) const;

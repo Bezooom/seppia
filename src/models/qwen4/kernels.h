@@ -202,6 +202,9 @@ void copy_strided_bf16(const __nv_bfloat16* src, int src_row_stride, __nv_bfloat
 void zero_inactive_rows_bf16(__nv_bfloat16* rows_bf16, const kernels::SlotInput* slots_dev,
                              int bucket_slots, int batch_rows, int cols, cudaStream_t stream);
 
+void mask_inactive_router_rows(int32_t* top_idx, float* top_wts, int tokens, int top_k,
+                               const int32_t* active_rows_dev, cudaStream_t stream);
+
 struct SoloStepArgs {
     int64_t verify_pos[2]{};
     int64_t commit_pos0 = 0;

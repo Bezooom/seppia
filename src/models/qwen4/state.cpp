@@ -429,6 +429,7 @@ void Qwen4Runtime::flush_pending_gdn_if_needed(Stream stream) {
         CUDA_CHECK(cudaMemsetAsync(&state_->step_in_dev->cur_gdn_bank, 0, sizeof(int32_t), s));
     }
     if (StepInDev* hin = state_->step_io.in_host()) {
+        wait_step_in_consumed();
         hin->prev_tree_commit.count = 0;
         std::memset(hin->prev_slot_accepted, 0, sizeof(hin->prev_slot_accepted));
         hin->cur_gdn_bank = 0;
@@ -439,7 +440,10 @@ void Qwen4Runtime::allocate_batch_state(const PoolConfig& cfg) {
     (void)cfg;
     const int slots = std::max(1, state_->max_slots);
     const int total_slots = slots + std::max(0, state_->checkpoint_slots);
-    const int max_rows = std::max(slots, state_->fitted_spec_verify_rows);
+    const int raw_max_rows = std::max(slots, state_->fitted_spec_verify_rows);
+    const int max_rows = std::max(
+        raw_max_rows,
+        static_cast<int>(pick_step_row_bucket(raw_max_rows, cfg_.facts.vram_bytes)));
     const int pages_per_slot = std::max(1, state_->max_pages_per_slot);
     state_->batch_logits_rows = max_rows;
 

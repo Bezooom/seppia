@@ -3174,32 +3174,21 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
             layer_expert_plan_for(cfg.memory_plan, il, experts);
         std::vector<cuda::PinnedHost>* host_pool =
             is_layer_spilled(layer_plan, experts) ? &w->moe_pinned : nullptr;
-        const std::optional<weights::DenseFormat> shared_exp_fmt =
-            (cfg.facts.has_block_scaled_mma && dense_fmt == weights::DenseFormat::fp8 &&
-             (sh_inter % 32) == 0 && (hidden % 32) == 0)
-                ? std::optional<weights::DenseFormat>(weights::DenseFormat::mxfp8)
-                : std::nullopt;
         if (ld.is_gguf()) {
             lw.moe.router_w = ld.bf16_matrix(gp + "ffn_gate_inp.weight", experts, hidden);
             lw.moe.experts = ld.experts_for_layer(il, experts, moe_inter, hidden, {}, host_pool);
-            lw.moe.shared_gate =
-                ld.dense(gp + "ffn_gate_shexp.weight", sh_inter, hidden, shared_exp_fmt);
-            lw.moe.shared_up =
-                ld.dense(gp + "ffn_up_shexp.weight", sh_inter, hidden, shared_exp_fmt);
-            lw.moe.shared_down =
-                ld.dense(gp + "ffn_down_shexp.weight", hidden, sh_inter, shared_exp_fmt);
+            lw.moe.shared_gate = ld.dense(gp + "ffn_gate_shexp.weight", sh_inter, hidden);
+            lw.moe.shared_up = ld.dense(gp + "ffn_up_shexp.weight", sh_inter, hidden);
+            lw.moe.shared_down = ld.dense(gp + "ffn_down_shexp.weight", hidden, sh_inter);
             lw.moe.shared_gate_inp =
                 ld.dense(gp + "ffn_gate_inp_shexp.weight", 1, hidden, weights::DenseFormat::bf16);
         } else {
             const std::string mp = hp + "mlp.";
             lw.moe.router_w = ld.bf16_matrix(mp + "gate.weight", experts, hidden);
             lw.moe.experts = ld.experts_for_layer(il, experts, moe_inter, hidden, {}, host_pool);
-            lw.moe.shared_gate =
-                ld.dense(mp + "shared_expert.gate_proj.weight", sh_inter, hidden, shared_exp_fmt);
-            lw.moe.shared_up =
-                ld.dense(mp + "shared_expert.up_proj.weight", sh_inter, hidden, shared_exp_fmt);
-            lw.moe.shared_down =
-                ld.dense(mp + "shared_expert.down_proj.weight", hidden, sh_inter, shared_exp_fmt);
+            lw.moe.shared_gate = ld.dense(mp + "shared_expert.gate_proj.weight", sh_inter, hidden);
+            lw.moe.shared_up = ld.dense(mp + "shared_expert.up_proj.weight", sh_inter, hidden);
+            lw.moe.shared_down = ld.dense(mp + "shared_expert.down_proj.weight", hidden, sh_inter);
             lw.moe.shared_gate_inp = ld.dense(mp + "shared_expert_gate.weight", 1, hidden,
                                               weights::DenseFormat::bf16);
         }

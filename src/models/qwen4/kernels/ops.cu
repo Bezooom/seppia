@@ -2213,4 +2213,33 @@ void scale_bf16_unpad(const __nv_bfloat16* src, int src_ld, __nv_bfloat16* dst, 
                        "qwen4::scale_bf16_unpad: invalid arguments", stream);
 }
 
+__global__ void __launch_bounds__(k_threads)
+mask_inactive_router_rows_kernel(int32_t* __restrict__ top_idx, float* __restrict__ top_wts,
+                                 int tokens, int top_k, const int32_t* __restrict__ active_rows_dev) {
+    const int idx = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    const int total = tokens * top_k;
+    if (idx >= total) return;
+    seppia::kernels::pdl_wait();
+    const int active = pdl_ldg_dep_i32(active_rows_dev);
+    const int row = idx / top_k;
+    if (row >= active) {
+        top_idx[idx] = -1;
+        top_wts[idx] = 0.0f;
+    }
+    seppia::kernels::pdl_trigger();
+}
+
+void mask_inactive_router_rows(int32_t* top_idx, float* top_wts, int tokens, int top_k,
+                               const int32_t* active_rows_dev, cudaStream_t stream) {
+    if (tokens <= 0 || top_k <= 0) return;
+    SEPPIA_CHECK(top_idx != nullptr && top_wts != nullptr && active_rows_dev != nullptr,
+                 "qwen4::mask_inactive_router_rows: null pointer");
+    const int total = tokens * top_k;
+    const unsigned grid = static_cast<unsigned>(math::ceil_div(total, k_threads));
+    const bool use_pdl = pdl_device_enabled();
+    CUDA_CHECK(seppia::kernels::pdl_launch(mask_inactive_router_rows_kernel, dim3(grid),
+                                           dim3(k_threads), 0, stream, use_pdl, top_idx, top_wts,
+                                           tokens, top_k, active_rows_dev));
+}
+
 }  // namespace seppia::models::qwen4::kernels_q4

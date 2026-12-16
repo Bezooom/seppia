@@ -101,6 +101,130 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
     SEPPIA_CHECK(state_->batch_pool_initialized, "qwen4::step_batch: init_batch_pool not called");
     sync_pending_draft_prompt();
 
+    Stream stream = stream_.get();
+    const bool use_uva_ple = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
+    const bool is_solo_linear_t1 =
+        (req.active_slots == 1 && !req.is_spec_verify() && !req.slots.empty() &&
+         !req.sampling.empty() && req.slots[0].slot_id == 0 && req.slots[0].draft_tokens == 0 &&
+         req.slots[0].offset_rows == 0);
+    if (is_solo_linear_t1) {
+        const SlotInput& slot0 = req.slots[0];
+        if (state_->pending_gdn.solo_active || state_->pending_gdn.batch_active) {
+            flush_pending_gdn_if_needed(stream);
+        }
+        if (slot0.new_page_id >= 0 && slot0.new_logical_page >= 0 &&
+            slot0.new_logical_page < state_->max_pages_per_slot) {
+            auto& pages = state_->host_slot_pages[0];
+            if (static_cast<int>(pages.size()) <= slot0.new_logical_page) {
+                pages.resize(static_cast<std::size_t>(slot0.new_logical_page + 1), -1);
+            }
+            pages[static_cast<std::size_t>(slot0.new_logical_page)] = slot0.new_page_id;
+            if (state_->dev_block_tables != nullptr) {
+                state_->host_batch_tokens_pinned[0] = slot0.new_page_id;
+                CUDA_CHECK(cudaMemcpyAsync(state_->dev_block_tables + slot0.new_logical_page,
+                                           state_->host_batch_tokens_pinned, sizeof(int32_t),
+                                           cudaMemcpyHostToDevice, stream));
+            }
+        }
+
+        wait_step_in_consumed();
+        StepInDev& in = *state_->step_io.in_host();
+        in = {};
+        in.tokens[0] = slot0.token_id;
+        in.pos[0] = static_cast<int64_t>(slot0.seq_tokens);
+        in.pos[1] = static_cast<int64_t>(slot0.seq_tokens) + state_->rope_pos_delta;
+        in.active_rows = 1;
+        in.active_slots = 1;
+        if (state_->has_ple && !state_->host_slot_ple_prev.empty()) {
+            const int n_prev = std::min(k_max_ple_ngram - 1,
+                                        std::max(0, weights_->ple_table.params().ngram_size - 1));
+            for (int i = 0; i < k_max_ple_ngram; ++i) in.ple_prev[i] = -1;
+            for (int i = 0; i < n_prev; ++i) {
+                in.ple_prev[i] = state_->host_slot_ple_prev[0][static_cast<std::size_t>(i)];
+            }
+        }
+
+        const std::array<int32_t, 1> tok_arr{slot0.token_id};
+        stage_embed_if_host(tok_arr);
+        if (state_->has_ple && !use_uva_ple) {
+            stage_ple_from_slot(0, 0, tok_arr);
+            state_->ple_ready_event[0].wait(stream);
+        }
+
+        BatchRequest effective_req = req;
+        effective_req.bucket_slots = 1;
+        effective_req.verify_bucket_rows = 0;
+        effective_req.total_rows = 1;
+
+        const bool supports_s8tc_q6k =
+            kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
+        const SamplerGraphKey sk = state_->batch_sampler.select_graph_key(
+            effective_req, state_->pruned_unembed.ready, supports_s8tc_q6k);
+        const StepHeadKind head_kind = head_kind_from_sampler(sk);
+        const bool paged = (slot0_block_table() != nullptr);
+        const StepGraphKey key{1, head_kind, StepKind::linear_decode, current_step_flags(paged)};
+        const bool allow_graph = effective_req.allow_graph && (!state_->has_ple || use_uva_ple);
+        if (graphs_enabled_ && !allow_graph) {
+            perf::state().note("batch_graph_bypass",
+                               !effective_req.allow_graph ? "disabled by request" : "PLE without UVA");
+        }
+        if (head_kind != StepHeadKind::pruned_argmax) {
+            state_->batch_sampler.stage_request(effective_req, stream);
+        }
+
+        const model::GraphCaptureResult replay = run_step_graph(key, allow_graph, &effective_req);
+        if (state_->has_ple && !use_uva_ple) {
+            state_->ple_consumed_event[0].record(stream);
+            state_->ple_dev_in_use[0] = true;
+        }
+
+        BatchResult result{};
+        if (head_kind == StepHeadKind::pruned_argmax) {
+            cuda::sync_download(stream);
+            state_->step_in_in_flight = false;
+            const int32_t tok = (req.sampling[0].forced_token_id >= 0)
+                                    ? req.sampling[0].forced_token_id
+                                    : state_->step_io.out_host()->argmax_tokens[0];
+            const bool valid = (tok >= 0 && tok < model_.vocab_size);
+            state_->solo_linear_token = valid ? tok : 0;
+            state_->solo_linear_accepted = valid ? 1 : 0;
+            state_->solo_linear_error = valid ? SlotError::none : SlotError::invalid_logits;
+            result.sampled_tokens = std::span<const int32_t>(&state_->solo_linear_token, 1);
+            result.slot_accepted_tokens =
+                std::span<const int32_t>(&state_->solo_linear_accepted, 1);
+            result.slot_errors = std::span<const SlotError>(&state_->solo_linear_error, 1);
+        } else {
+            if (head_kind == StepHeadKind::pruned_topk) {
+                state_->batch_sampler.emit_sample_topk(state_->dev_topk_ids, state_->dev_topk_vals,
+                                                       k_graph_top_k, effective_req, stream);
+            } else {
+                state_->batch_sampler.emit_apply_and_sample(state_->dev_logits, model_.vocab_size,
+                                                            effective_req, stream,
+                                                            sk.has_modifiers);
+            }
+            const float* const logits_for_logprobs =
+                (head_kind == StepHeadKind::dense_logits) ? state_->dev_logits : nullptr;
+            result = state_->batch_sampler.download_and_commit(effective_req, stream,
+                                                               logits_for_logprobs,
+                                                               model_.vocab_size);
+            state_->step_in_in_flight = false;
+        }
+        result.was_graph_capture = (replay.status == model::GraphReplay::captured);
+        if (req.record_taps && num_taps_ > 0 && state_->dev_taps != nullptr) {
+            result.verified_taps_bf16_dev = state_->dev_taps;
+            result.tap_row_stride_elems = num_taps_ * model_.hidden;
+        }
+
+        const int accepted_tokens =
+            !result.slot_accepted_tokens.empty() ? result.slot_accepted_tokens[0] : 0;
+        if (accepted_tokens > 0) {
+            if (state_->has_ple) shift_slot_ple_prev(0, tok_arr);
+            state_->cur_pos = slot0.seq_tokens + accepted_tokens;
+            state_->host_slot_pos[0] = state_->cur_pos;
+        }
+        return result;
+    }
+
     const int req_rows =
         req.verify_bucket_rows > 0
             ? req.verify_bucket_rows
@@ -114,9 +238,7 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
 
     BatchRequest effective_req = req;
     effective_req.bucket_slots = capture_slots;
-    effective_req.verify_bucket_rows = exec_rows;
-
-    Stream stream = stream_.get();
+    effective_req.verify_bucket_rows = req.is_spec_verify() ? exec_rows : 0;
     if (state_->pending_gdn.solo_active) {
         flush_pending_gdn_if_needed(stream);
     }
@@ -237,7 +359,6 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
         }
     }
 
-    const bool use_uva_ple = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
     if (use_uva_ple) {
         const int prev_token_count = std::min(
             k_max_ple_ngram - 1, std::max(0, weights_->ple_table.params().ngram_size - 1));
@@ -289,14 +410,19 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
     const SamplerGraphKey sk = state_->batch_sampler.select_graph_key(
         effective_req, state_->pruned_unembed.ready, supports_s8tc_q6k);
     const StepHeadKind head_kind = head_kind_from_sampler(sk);
-    const StepGraphKey key{bucket_rows, head_kind, StepKind::batch_verify,
-                           current_step_flags(true)};
-    const bool has_dynamic_dense_ops = (head_kind == StepHeadKind::dense_logits) &&
-                                       (sk.has_modifiers || sk.has_bitmask);
-    const bool allow_graph =
-        effective_req.allow_graph && (!state_->has_ple || use_uva_ple) && !has_dynamic_dense_ops;
-    if (effective_req.allow_graph && graphs_enabled_ && state_->has_ple && !use_uva_ple) {
-        perf::state().note("batch_graph_bypass", "PLE without UVA");
+    uint8_t step_flags = current_step_flags(true);
+    if (head_kind == StepHeadKind::dense_logits) {
+        if (sk.has_modifiers) step_flags |= k_step_flag_has_modifiers;
+        if (sk.has_bitmask && effective_req.bitmasks_host != nullptr &&
+            effective_req.bitmask_stride_words > 0) {
+            step_flags |= k_step_flag_has_bitmask;
+        }
+    }
+    const StepGraphKey key{bucket_rows, head_kind, StepKind::batch_verify, step_flags};
+    const bool allow_graph = effective_req.allow_graph && (!state_->has_ple || use_uva_ple);
+    if (graphs_enabled_ && !allow_graph) {
+        perf::state().note("batch_graph_bypass",
+                           !effective_req.allow_graph ? "disabled by request" : "PLE without UVA");
     }
 
     const model::GraphCaptureResult replay = run_step_graph(key, allow_graph, &effective_req);
@@ -305,6 +431,7 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
         (head_kind == StepHeadKind::dense_logits) ? state_->dev_batch_logits : nullptr;
     BatchResult result = state_->batch_sampler.download_and_commit(
         effective_req, stream, logits_for_logprobs, model_.vocab_size);
+    state_->step_in_in_flight = false;
     result.was_graph_capture = (replay.status == model::GraphReplay::captured);
     if (req.record_taps && num_taps_ > 0 && state_->dev_batch_taps != nullptr) {
         result.verified_taps_bf16_dev = state_->dev_batch_taps;
@@ -351,6 +478,23 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
             next_pending.batch_active = true;
             state_->pending_gdn = next_pending;
         } else {
+            if (next_gdn_bank == 1) {
+                const std::size_t conv_b =
+                    static_cast<std::size_t>(state_->gdn_conv_slot_stride) * sizeof(float);
+                for (int b = 0; b < req.active_slots; ++b) {
+                    const int32_t sid = req.slots[static_cast<std::size_t>(b)].slot_id;
+                    if (sid < 0) continue;
+                    const std::size_t off =
+                        static_cast<std::size_t>(sid) *
+                        static_cast<std::size_t>(state_->gdn_conv_slot_stride);
+                    for (int g = 0; g < state_->num_gdn; ++g) {
+                        const auto gi = static_cast<std::size_t>(g);
+                        CUDA_CHECK(cudaMemcpyAsync(state_->gdn_conv[0][gi] + off,
+                                                   state_->gdn_conv[1][gi] + off, conv_b,
+                                                   cudaMemcpyDeviceToDevice, stream));
+                    }
+                }
+            }
             state_->pending_gdn = {};
         }
     }

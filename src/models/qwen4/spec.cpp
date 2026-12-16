@@ -393,6 +393,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                            stream_.get()));
             }
             cuda::sync_download(stream_.get());
+            state_->step_in_in_flight = false;
             const StepOutDev& out = *state_->step_io.out_host();
             accepted = std::clamp(out.solo_out.accept.accepted, 0, k_max_decode_m - 1);
             next_tok = out.solo_out.accept.next;
@@ -437,6 +438,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                     (void)run_step_graph(key, !state_->has_ple || ple_uva);
                     if (use_fast_greedy) {
                         cuda::sync_download(stream_.get());
+                        state_->step_in_in_flight = false;
                         single_tok = state_->step_io.out_host()->argmax_tokens[0];
                     } else {
                         kernels::head::sample_topk(state_->dev_topk_ids, state_->dev_topk_vals, 1,
@@ -446,6 +448,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                                    state_->dev_argmax, sizeof(int32_t),
                                                    cudaMemcpyDeviceToHost, stream_.get()));
                         cuda::sync_download(stream_.get());
+                        state_->step_in_in_flight = false;
                         single_tok = *state_->host_out_token_pinned;
                     }
                     if (state_->has_ple && !ple_uva) {
@@ -580,6 +583,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                        sizeof(kernels::head::AcceptResult), cudaMemcpyDeviceToHost,
                                        stream_.get()));
             cuda::sync_download(stream_.get());
+            state_->step_in_in_flight = false;
             accepted = std::clamp(state_->host_accept_pinned->accepted, 0, k_draft);
             next_tok = state_->host_accept_pinned->next;
             round_gdn_commit = {};

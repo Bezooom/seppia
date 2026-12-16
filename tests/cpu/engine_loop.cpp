@@ -188,6 +188,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
         if (req.active_slots > max_observed_active_slots) {
             max_observed_active_slots = req.active_slots;
         }
+        if (on_step_batch) on_step_batch(req);
         if (req.is_spec_verify()) ++spec_verify_steps;
         sampled_out_.assign(static_cast<std::size_t>(req.total_rows), 0);
         accepted_out_.assign(static_cast<std::size_t>(req.active_slots), 0);
@@ -309,6 +310,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     std::function<void(const models::PrefillRequest&)> on_prefill;
     std::function<void(std::span<const models::PrefillRequest>, std::span<models::PrefillResult>)>
         on_prefill_batch;
+    std::function<void(const models::BatchRequest&)> on_step_batch;
     std::mutex record_mu_;
     std::vector<std::vector<RecordedPrefillItem>> recorded_batches;
     std::vector<int32_t> sampled_slots;
@@ -2039,6 +2041,76 @@ void test_packed_burst_midburst_cancel_and_kv_pressure() {
     }
 }
 
+void test_loop_constrained_slot_disables_batch_draft() {
+    models::BatchSpec spec{};
+    spec.page_tokens = 16;
+    spec.min_prefix_align_tokens = 16;
+    spec.max_slots = 4;
+    spec.recommended_max_slots = 4;
+    spec.max_kv_pages = 128;
+    spec.mapped_kv_pages = 128;
+    spec.max_neural_spec_slots = 4;
+    spec.max_suffix_spec_slots = 4;
+    spec.max_spec_verify_rows = 20;
+
+    FakeBatchRuntime runtime(spec);
+    runtime.prefill_delay_ms = 2;
+    runtime.init_batch_pool({4, 128, 128, 0, 20});
+    FakeMultiSlotDrafter drafter;
+    drafter.init_slots(4, 4, nullptr);
+    runtime.bind_drafter(&drafter);
+
+    std::atomic<int> bitmask_with_draft{0};
+    std::atomic<int> bitmask_steps{0};
+    std::atomic<int> unmasked_draft_steps{0};
+    runtime.on_step_batch = [&](const models::BatchRequest& req) {
+        for (int i = 0; i < req.active_slots; ++i) {
+            const auto ui = static_cast<std::size_t>(i);
+            if (req.sampling[ui].has_bitmask) {
+                bitmask_steps.fetch_add(1, std::memory_order_relaxed);
+                if (req.slots[ui].draft_tokens > 0) {
+                    bitmask_with_draft.fetch_add(1, std::memory_order_relaxed);
+                }
+            } else if (req.slots[ui].draft_tokens > 0) {
+                unmasked_draft_steps.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    };
+
+    engine::LoopConfig cfg{};
+    cfg.prefill_chunk_tokens = 64;
+    cfg.use_multi_slot_spec = true;
+    engine::Loop loop(runtime, &drafter, nullptr, cfg);
+
+    auto tc = std::make_shared<DormantThresholdConstraint>();
+    tc->active = true;
+
+    std::thread t_constrained([&] {
+        std::vector<int32_t> ids(32, 21);
+        Sampling s{};
+        s.temperature = 0.0f;
+        s.constraint = tc;
+        const GenerateStats st = loop.generate(
+            Prompt{.ids = ids}, 12, s, {}, [](std::span<const int32_t>) { return true; });
+        SEPPIA_TEST_EQ(st.generated_tokens, 12);
+    });
+    std::thread t_free([&] {
+        std::vector<int32_t> ids(32, 42);
+        Sampling s{};
+        s.temperature = 0.0f;
+        const GenerateStats st = loop.generate(
+            Prompt{.ids = ids}, 12, s, {}, [](std::span<const int32_t>) { return true; });
+        SEPPIA_TEST_EQ(st.generated_tokens, 12);
+    });
+    t_constrained.join();
+    t_free.join();
+
+    SEPPIA_TEST_CHECK(bitmask_steps.load() >= 1);
+    SEPPIA_TEST_EQ(bitmask_with_draft.load(), 0);
+    SEPPIA_TEST_CHECK(unmasked_draft_steps.load() >= 1);
+    SEPPIA_TEST_EQ(runtime.prefill_calls, 2);
+}
+
 }  // namespace
 
 int main() {
@@ -2058,5 +2130,6 @@ int main() {
         test_batch_draft_overlap_cancel_safety();
         test_packed_burst_prefill_scheduling();
         test_packed_burst_midburst_cancel_and_kv_pressure();
+        test_loop_constrained_slot_disables_batch_draft();
     });
 }

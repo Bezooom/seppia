@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -43,6 +44,16 @@ bool is_strong_suffix_cover(int suffix_count, int max_allowed_drafts,
     if (suffix_count <= 0 || max_allowed_drafts <= 0 || suffix_confs == nullptr) return false;
     const int strong_min_tokens = std::min(max_allowed_drafts, 4);
     return suffix_count >= strong_min_tokens && suffix_confs[0] >= 0.85f;
+}
+
+bool bitmask_allows_single_token(const GrammarBitmaskView& view, int word_count) noexcept {
+    if (!view.has_mask || view.words == nullptr || word_count <= 0) return false;
+    int bits = 0;
+    for (int w = 0; w < word_count; ++w) {
+        bits += std::popcount(view.words[w]);
+        if (bits > 1) return false;
+    }
+    return bits == 1;
 }
 
 }  // namespace
@@ -1014,9 +1025,6 @@ void Loop::step_batched_decode() {
     const int bitmask_words = kernels::head::bitmask_words(runtime_.vocab_size());
     const int bitmask_stride_words = kernels::head::bitmask_stride_words(runtime_.vocab_size());
 
-    const int matched_pending = reap_pending_batch_draft(
-        decode_indices, neural_eligible, max_allowed_drafts, allow_spec, proposals);
-
     std::array<GrammarBitmaskView, models::k_max_active_slots> acquired_bitmasks{};
     std::vector<std::tuple<std::size_t, int32_t, std::exception_ptr>> acquire_errors;
     for (int decode_index = 0; decode_index < active_decode_count; ++decode_index) {
@@ -1049,6 +1057,22 @@ void Loop::step_batched_decode() {
         }
         return;
     }
+
+    any_neural_eligible = false;
+    any_suffix_eligible = false;
+    for (int decode_index = 0; decode_index < active_decode_count; ++decode_index) {
+        const auto didx = static_cast<std::size_t>(decode_index);
+        if (bitmask_allows_single_token(acquired_bitmasks[didx], bitmask_words)) {
+            max_allowed_drafts[didx] = 0;
+            neural_eligible[didx] = false;
+            suffix_eligible[didx] = false;
+        }
+        any_neural_eligible = any_neural_eligible || neural_eligible[didx];
+        any_suffix_eligible = any_suffix_eligible || suffix_eligible[didx];
+    }
+
+    const int matched_pending = reap_pending_batch_draft(
+        decode_indices, neural_eligible, max_allowed_drafts, allow_spec, proposals);
 
     if (allow_spec) {
         (void)matched_pending;

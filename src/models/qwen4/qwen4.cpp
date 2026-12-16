@@ -804,21 +804,33 @@ std::size_t Qwen4Runtime::measure_decode_scratch_bytes(int max_batch_rows) const
         decode_bytes = std::max(decode_bytes, m.total_bytes());
     };
 
+    for (int m = 1; m <= std::min(cap_rows, k_max_decode_m); ++m) {
+        for (StepHeadKind hk :
+             {StepHeadKind::dense_logits, StepHeadKind::pruned_argmax, StepHeadKind::pruned_topk}) {
+            for (uint8_t paged_bit : {uint8_t{0}, k_step_flag_paged}) {
+                const uint8_t flags = static_cast<uint8_t>(paged_bit | steer_flag);
+                probe(StepGraphKey{static_cast<uint8_t>(m), hk, StepKind::linear_decode, flags});
+            }
+        }
+    }
+
     for (uint8_t br : k_step_row_buckets_48g) {
         if (static_cast<int>(br) > cap_rows) continue;
         for (StepHeadKind hk :
              {StepHeadKind::dense_logits, StepHeadKind::pruned_argmax, StepHeadKind::pruned_topk}) {
             for (uint8_t paged_bit : {uint8_t{0}, k_step_flag_paged}) {
                 const uint8_t flags = static_cast<uint8_t>(paged_bit | steer_flag);
-                if (br == 1) {
-                    probe(StepGraphKey{br, hk, StepKind::linear_decode, flags});
-                }
                 probe(StepGraphKey{br, hk, StepKind::solo_verify_only, flags});
                 if (br == k_max_decode_m) {
                     probe(StepGraphKey{br, hk, StepKind::solo_drafter_mega, flags});
                 }
                 if (paged_bit != 0u) {
                     probe(StepGraphKey{br, hk, StepKind::batch_verify, flags});
+                    if (hk == StepHeadKind::dense_logits) {
+                        const uint8_t mod_bm_flags = static_cast<uint8_t>(
+                            flags | k_step_flag_has_modifiers | k_step_flag_has_bitmask);
+                        probe(StepGraphKey{br, hk, StepKind::batch_verify, mod_bm_flags});
+                    }
                 }
             }
         }
@@ -868,7 +880,10 @@ std::size_t Qwen4Runtime::measure_prefill_scratch_bytes(int m_chunk) const {
 }
 
 void Qwen4Runtime::allocate_scratch() {
-    const int max_batch_rows = std::max({1, state_->max_slots, state_->fitted_spec_verify_rows});
+    const int raw_batch_rows = std::max({1, state_->max_slots, state_->fitted_spec_verify_rows});
+    const int max_batch_rows = std::max(
+        raw_batch_rows,
+        static_cast<int>(pick_step_row_bucket(raw_batch_rows, cfg_.facts.vram_bytes)));
     state_->decode_scratch.resize(measure_decode_scratch_bytes(max_batch_rows));
 
     int cap = std::clamp(cfg_.profile.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);

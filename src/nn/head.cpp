@@ -51,6 +51,17 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
         kernels::dense::head(x.data, x.rows, w, logits.data, f, p, c.stream);
         return;
     }
+    if (kernels::dense::supports_fp8_a16(w, x.rows)) {
+        auto tmp = c.scope();
+        const std::size_t ws_bytes =
+            kernels::dense::fp8_a16_scratch_bytes(w.rows, w.cols, x.rows, f);
+        auto ws = ws_bytes > 0 ? c.alloc_ws(ws_bytes) : Workspace{};
+        if (c.is_measuring()) return;
+        const kernels::dense::Fp8A16Workspace fws{ws.data, ws.bytes};
+        kernels::dense::fp8_a16_f32(x.data, x.rows, w, logits.data, logits.cols, false, 0.0f, fws,
+                                    f, p, c.stream);
+        return;
+    }
     if (kernels::dense::supports_gemv(w, x.rows)) {
         if (c.is_measuring()) return;
         kernels::dense::gemv(x.data, x.rows, in_features(), w, logits.data, f, p, c.stream);
