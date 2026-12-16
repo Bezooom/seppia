@@ -248,6 +248,9 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     state_->prefill_draft_event = cuda::Event::create();
     state_->num_full = num_full_layers(model_);
     state_->num_gdn = num_gdn_layers(model_);
+    const int idx_ratio =
+        model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
+    state_->max_qsa_blocks = math::ceil_div(std::max(16, cfg_.max_ctx_tokens), idx_ratio);
     verify_widths_ = {1, 2, 3, 4, 5, 6, 7, 8};
     tap_slot_.assign(static_cast<std::size_t>(model_.num_layers), -1);
 
@@ -855,7 +858,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
     }
 }
 
-void Qwen4Runtime::allocate_scratch() {
+std::size_t Qwen4Runtime::measure_decode_scratch_bytes(int max_batch_rows) const {
     std::size_t decode_bytes = 4096;
     for (int m_probe : {1, 3, 7, k_max_decode_m}) {
         if (m_probe > k_max_decode_m) continue;
@@ -875,11 +878,7 @@ void Qwen4Runtime::allocate_scratch() {
             decode_bytes = std::max(decode_bytes, m1.total_bytes());
         }
     }
-    {
-        const int max_batch_rows =
-            std::max({1, state_->max_slots, state_->fitted_spec_verify_rows});
-        decode_bytes = std::max(decode_bytes, measure_batch_scratch_bytes(max_batch_rows));
-    }
+    decode_bytes = std::max(decode_bytes, measure_batch_scratch_bytes(std::max(1, max_batch_rows)));
     if (kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head,
                                                draft::k_suffix_wide_max_tokens + 1, 32)) {
         const int max_wm = draft::k_suffix_wide_max_tokens + 1;
@@ -889,7 +888,50 @@ void Qwen4Runtime::allocate_scratch() {
             static_cast<std::size_t>(max_wm) * 32u * 16u + 4096u;
         decode_bytes = std::max(decode_bytes, wide_topk_b);
     }
-    state_->decode_scratch.resize(decode_bytes);
+    return decode_bytes;
+}
+
+std::size_t Qwen4Runtime::measure_prefill_scratch_bytes(int m_chunk) const {
+    const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
+    const int hc_dim = hc_count * model_.hidden;
+    nn::Ctx mp = nn::Ctx::measure();
+    auto hc_state = mp.alloc<__nv_bfloat16>(m_chunk, hc_dim);
+    auto hc_norm = mp.alloc<__nv_bfloat16>(m_chunk, hc_dim);
+    if (num_taps_ > 0) (void)mp.alloc<uint16_t>(m_chunk, num_taps_ * model_.hidden);
+    (void)mp.alloc<int32_t>(m_chunk, 3);
+    if (state_->has_ple && weights_->ple_uva_dev_ptr != nullptr) {
+        (void)mp.alloc<int32_t>(m_chunk, 1);
+    }
+    {
+        auto sc = mp.scope();
+        if (!weights_->embed_on_host) (void)mp.alloc<int32_t>(m_chunk, 1);
+        (void)mp.alloc<__nv_bfloat16>(m_chunk, model_.hidden);
+    }
+    bool hc_norm_valid = false;
+    bool hc_q8_valid = false;
+    for (int il = 0; il < model_.num_layers; ++il) {
+        run_layer(mp, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
+                  next_layer_norm_w(il, model_.num_layers, false), false, 0, nullptr, nullptr, true,
+                  false, nullptr, nullptr);
+    }
+    {
+        bool dummy_q8 = false;
+        (void)run_hc_mix(mp, weights_->hc_head, hc_state, {}, nullptr, false, false, nullptr, 0, -1,
+                         dummy_q8);
+    }
+    {
+        auto last_hc = mp.alloc<__nv_bfloat16>(1, hc_dim);
+        bool dummy_q8 = false;
+        auto final_h = run_hc_mix(mp, weights_->hc_head, last_hc, {}, nullptr, false, false,
+                                  nullptr, 0, -1, dummy_q8);
+        make_lm_head().forward(mp, final_h, {nullptr, 1, model_.vocab_size});
+    }
+    return mp.total_bytes();
+}
+
+void Qwen4Runtime::allocate_scratch() {
+    const int max_batch_rows = std::max({1, state_->max_slots, state_->fitted_spec_verify_rows});
+    state_->decode_scratch.resize(measure_decode_scratch_bytes(max_batch_rows));
 
     int cap = std::clamp(cfg_.profile.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
     if (state_->max_ctx > 0) cap = std::min(cap, state_->max_ctx);
@@ -899,41 +941,6 @@ void Qwen4Runtime::allocate_scratch() {
     const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
     const int hc_dim = hc_count * model_.hidden;
 
-    const auto measure_prefill = [&](int m_chunk) -> std::size_t {
-        nn::Ctx mp = nn::Ctx::measure();
-        auto hc_state = mp.alloc<__nv_bfloat16>(m_chunk, hc_dim);
-        auto hc_norm = mp.alloc<__nv_bfloat16>(m_chunk, hc_dim);
-        if (num_taps_ > 0) (void)mp.alloc<uint16_t>(m_chunk, num_taps_ * model_.hidden);
-        (void)mp.alloc<int32_t>(m_chunk, 3);
-        if (state_->has_ple && weights_->ple_uva_dev_ptr != nullptr) {
-            (void)mp.alloc<int32_t>(m_chunk, 1);
-        }
-        {
-            auto sc = mp.scope();
-            if (!weights_->embed_on_host) (void)mp.alloc<int32_t>(m_chunk, 1);
-            (void)mp.alloc<__nv_bfloat16>(m_chunk, model_.hidden);
-        }
-        bool hc_norm_valid = false;
-        bool hc_q8_valid = false;
-        for (int il = 0; il < model_.num_layers; ++il) {
-            run_layer(mp, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
-                      next_layer_norm_w(il, model_.num_layers, false), false, 0, nullptr, nullptr,
-                      true, false, nullptr, nullptr);
-        }
-        {
-            bool dummy_q8 = false;
-            (void)run_hc_mix(mp, weights_->hc_head, hc_state, {}, nullptr, false, false, nullptr, 0,
-                             -1, dummy_q8);
-        }
-        {
-            auto last_hc = mp.alloc<__nv_bfloat16>(1, hc_dim);
-            bool dummy_q8 = false;
-            auto final_h = run_hc_mix(mp, weights_->hc_head, last_hc, {}, nullptr, false, false,
-                                      nullptr, 0, -1, dummy_q8);
-            make_lm_head().forward(mp, final_h, {nullptr, 1, model_.vocab_size});
-        }
-        return mp.total_bytes();
-    };
     const auto measure_wide = [&](int m_wide) -> std::size_t {
         if (!state_->spec_deferred_ready) return 0;
         nn::Ctx mw = nn::Ctx::measure();
@@ -968,19 +975,20 @@ void Qwen4Runtime::allocate_scratch() {
         emit_wide_greedy_head(mw, final_h);
         return mw.total_bytes();
     };
-    std::size_t peak_prefill = measure_prefill(cap);
+    std::size_t peak_prefill = measure_prefill_scratch_bytes(cap);
     if (cap > k_min_vram_clamped_chunk) {
         std::size_t free_bytes = 0;
         std::size_t total_bytes = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
         const std::size_t avail_bytes = free_bytes + state_->prefill_scratch.capacity_bytes();
-        const std::size_t reserve_bytes = finalize_reserve_bytes() + k_prefill_vram_headroom_bytes;
+        const std::size_t reserve_bytes =
+            pruned_unembed_reserve_bytes() + k_prefill_vram_headroom_bytes;
         const std::size_t budget_bytes =
             avail_bytes > reserve_bytes ? (avail_bytes - reserve_bytes) : 0;
         const int req_cap = cap;
         while (cap > k_min_vram_clamped_chunk && peak_prefill > budget_bytes) {
             cap = std::max(k_min_vram_clamped_chunk, cap / 2);
-            peak_prefill = measure_prefill(cap);
+            peak_prefill = measure_prefill_scratch_bytes(cap);
         }
         if (cap < req_cap) {
             char msg[160];
@@ -994,7 +1002,7 @@ void Qwen4Runtime::allocate_scratch() {
     const int chunk_cap = cap;
     for (int tail_m : {255, 128, 127, 63, 17, 16}) {
         if (tail_m > 0 && tail_m < chunk_cap) {
-            peak_prefill = std::max(peak_prefill, measure_prefill(tail_m));
+            peak_prefill = std::max(peak_prefill, measure_prefill_scratch_bytes(tail_m));
         }
     }
     const int wide_max = std::min(draft::k_suffix_wide_max_tokens + 1, chunk_cap);
@@ -1155,9 +1163,33 @@ bool Qwen4Runtime::can_use_pruned_unembed() const noexcept {
            model::PrunedHead::supports(weights_->lm_head);
 }
 
-std::size_t Qwen4Runtime::finalize_reserve_bytes() const noexcept {
+std::size_t Qwen4Runtime::pruned_unembed_reserve_bytes() const noexcept {
     if (!can_use_pruned_unembed()) return 0;
     return state_->pruned_unembed.reserve_bytes(weights_->lm_head, model_.vocab_size);
+}
+
+std::size_t Qwen4Runtime::finalize_reserve_bytes() const noexcept {
+    std::size_t total = pruned_unembed_reserve_bytes();
+    if (!state_->batch_pool_initialized) {
+        total += measure_slot_state_bytes();
+        const int chunk = std::clamp(cfg_.profile.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
+        const int min_chunk = std::min(chunk, k_min_vram_clamped_chunk);
+        try {
+            total += measure_decode_scratch_bytes(k_max_spec_verify_rows / 2);
+            total += measure_prefill_scratch_bytes(min_chunk);
+        } catch (...) {
+            const std::size_t hidden = static_cast<std::size_t>(std::max(1, model_.hidden));
+            total += std::max<std::size_t>(std::size_t{128} << 20, hidden * 32768u);
+            total += std::max<std::size_t>(std::size_t{256} << 20,
+                                           static_cast<std::size_t>(min_chunk) * hidden * 64u);
+        }
+        const std::size_t ple_dev_est = state_->has_ple ? (k_max_ple_ring_bytes * 2u) : 0;
+        const std::size_t vmm_round_est =
+            static_cast<std::size_t>(std::max(0, state_->num_full)) * 4u * (std::size_t{2} << 20);
+        const std::size_t fixed_misc = std::size_t{96} << 20;
+        total += ple_dev_est + vmm_round_est + fixed_misc;
+    }
+    return total;
 }
 
 void Qwen4Runtime::init_pruned_unembed() {

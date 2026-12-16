@@ -259,7 +259,11 @@ void Qwen4Runtime::emit_batch_full(nn::Ctx& c, const BatchRequest& req,
                 if (!merged_qkvz_ba) {
                     if (merged_ba) {
                         if (is_spec) {
-                            ba = {state_->batch_gdn_ba_stash[gi], R, 2 * gshape.v_heads};
+                            __nv_bfloat16* const ba_ptr =
+                                gi < state_->batch_gdn_ba_stash.size()
+                                    ? state_->batch_gdn_ba_stash[gi]
+                                    : nullptr;
+                            ba = {ba_ptr, R, 2 * gshape.v_heads};
                             run_linear_bf16(c, lw.gdn.ba, x, ba, &qx_gdn);
                         } else {
                             ba = run_linear_bf16(c, lw.gdn.ba, x, &qx_gdn);
@@ -267,10 +271,14 @@ void Qwen4Runtime::emit_batch_full(nn::Ctx& c, const BatchRequest& req,
                     } else if (is_spec) {
                         const int max_rows =
                             std::max(state_->max_slots, state_->fitted_spec_verify_rows);
-                        b_t = {state_->batch_gdn_ba_stash[gi], R, gshape.v_heads};
-                        a_t = {state_->batch_gdn_ba_stash[gi] +
-                                   static_cast<std::size_t>(max_rows) *
-                                       static_cast<std::size_t>(gshape.v_heads),
+                        __nv_bfloat16* const ba_ptr =
+                            gi < state_->batch_gdn_ba_stash.size()
+                                ? state_->batch_gdn_ba_stash[gi]
+                                : nullptr;
+                        b_t = {ba_ptr, R, gshape.v_heads};
+                        a_t = {ba_ptr ? (ba_ptr + static_cast<std::size_t>(max_rows) *
+                                                      static_cast<std::size_t>(gshape.v_heads))
+                                      : nullptr,
                                R, gshape.v_heads};
                         run_linear_bf16(c, lw.gdn.b, x, b_t, &qx_gdn);
                         run_linear_bf16(c, lw.gdn.a, x, a_t, &qx_gdn);
@@ -279,8 +287,11 @@ void Qwen4Runtime::emit_batch_full(nn::Ctx& c, const BatchRequest& req,
                         a_t = run_linear_bf16(c, lw.gdn.a, x, &qx_gdn);
                     }
                 }
+                __nv_bfloat16* const qkv_stash_ptr =
+                    gi < state_->batch_gdn_qkv_stash.size() ? state_->batch_gdn_qkv_stash[gi]
+                                                            : nullptr;
                 nn::Tensor<__nv_bfloat16> qkv_conv =
-                    is_spec ? nn::Tensor<__nv_bfloat16>{state_->batch_gdn_qkv_stash[gi], R, qkv_dim}
+                    is_spec ? nn::Tensor<__nv_bfloat16>{qkv_stash_ptr, R, qkv_dim}
                             : c.alloc<__nv_bfloat16>(R, qkv_dim);
                 auto core_out = c.alloc<__nv_bfloat16>(R, val_dim);
                 if (!c.is_measuring()) {

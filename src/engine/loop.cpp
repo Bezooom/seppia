@@ -193,8 +193,16 @@ void Loop::sync_slot_pages_trimmed(int32_t slot_id, int prev_pages) {
     runtime_.set_slot_pages(slot_id, pages);
 }
 
+bool Loop::is_identity_pages(std::span<const int32_t> pages) noexcept {
+    for (std::size_t i = 0; i < pages.size(); ++i) {
+        if (pages[i] != static_cast<int32_t>(i)) return false;
+    }
+    return true;
+}
+
 void Loop::seal_and_sync(ActiveReq& ar, bool force_seal_tail) {
-    const int kv_tokens = ar.is_prefilling ? ar.seq_tokens : std::max(0, ar.seq_tokens - 1);
+    const int raw_kv = ar.is_prefilling ? ar.seq_tokens : std::max(0, ar.seq_tokens - 1);
+    const int kv_tokens = std::clamp(raw_kv, 0, static_cast<int>(ar.all_tokens.size()));
     const KvSealResult sr = kv_pool_.seal_pages(
         ar.slot_id,
         std::span<const int32_t>(ar.all_tokens.data(), static_cast<std::size_t>(kv_tokens)),
@@ -685,7 +693,8 @@ void Loop::step_prefill(ActiveReq& ar) {
         return;
     }
 
-    if (active_.size() == 1 && ar.slot_id == 0 && drafter_ != nullptr && !ar.req->sampling.logprobs) {
+    if (active_.size() == 1 && ar.slot_id == 0 && drafter_ != nullptr && !ar.req->sampling.logprobs &&
+        is_identity_pages(kv_pool_.slot_pages(0))) {
         bool has_waiting = false;
         {
             std::lock_guard lock(mu_);

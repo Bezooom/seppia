@@ -55,13 +55,16 @@ bool Loop::step_solo_spec(ActiveReq& ar) {
                 return false;
             }
             sync_slot_pages(ar.slot_id);
+            if (!is_identity_pages(kv_pool_.slot_pages(ar.slot_id))) {
+                handoff_to_batch = true;
+                return false;
+            }
         }
         return true;
     };
     hook.after_round = [&](int new_pos_tokens, std::span<const int32_t> committed) -> bool {
         if (!committed.empty()) {
-            ar.all_tokens.insert(ar.all_tokens.end(), committed.begin(), committed.end());
-            ar.seq_tokens = new_pos_tokens;
+            ar.seq_tokens = static_cast<int>(ar.all_tokens.size());
             used_ctx_tokens_.store(new_pos_tokens, std::memory_order_relaxed);
             seal_and_sync(ar);
         }
@@ -88,6 +91,8 @@ bool Loop::step_solo_spec(ActiveReq& ar) {
             ar.req->saw_first_token = true;
         }
         ar.req->committed_gen.insert(ar.req->committed_gen.end(), chunk.begin(), chunk.end());
+        ar.all_tokens.insert(ar.all_tokens.end(), chunk.begin(), chunk.end());
+        ar.seq_tokens = static_cast<int>(ar.all_tokens.size());
         ar.req->rng_counter += chunk.size();
         return ar.req->on_tokens ? ar.req->on_tokens(chunk) : true;
     };

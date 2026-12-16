@@ -26,6 +26,8 @@
 
 namespace seppia::models::inkling2 {
 
+inline constexpr int k_max_checkpoint_slots = 16;
+
 struct MappedControlBlock {
     int32_t chain_tokens[2]{};
     int32_t selected_width = 0;

@@ -29,6 +29,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -278,33 +279,44 @@ class LiveEngine final : public Engine {
         runtime_->bind_drafter(drafter_.get());
 
         log::progress("load", "done=0 total=0 label=warmup");
-        runtime_->finalize_ctx_and_graphs(plan.fitted_ctx_tokens);
 
-        std::size_t free_after_finalize = 0;
-        std::size_t total_after_finalize = 0;
-        if (cudaMemGetInfo(&free_after_finalize, &total_after_finalize) != cudaSuccess) {
+        std::size_t free_before_pool = 0;
+        std::size_t total_before_pool = 0;
+        if (cudaMemGetInfo(&free_before_pool, &total_before_pool) != cudaSuccess) {
             (void)cudaGetLastError();
-            free_after_finalize = 0;
+            free_before_pool = 0;
         }
         const std::size_t vram_floor =
             !plan.cards.empty() ? plan.cards[0].vram_floor_bytes : std::size_t{0};
 
-        plan::PoolPlanInput plan_in{};
-        plan_in.spec = runtime_->batch_spec();
-        if (plan.recommended_max_slots > 0) {
-            plan_in.spec.recommended_max_slots =
-                std::min(plan_in.spec.recommended_max_slots, plan.recommended_max_slots);
+        const plan::RuntimePoolOptions pool_opts{
+            .requested_max_batch_slots = resolved.options.max_batch_slots,
+            .plan_recommended_max_slots = plan.recommended_max_slots,
+            .target_ctx_tokens = plan.fitted_ctx_tokens,
+            .free_vram_bytes = free_before_pool,
+            .vram_floor_bytes = vram_floor,
+            .host_ram_available_bytes = os::ram_available_bytes(),
+            .kv_grow = cfg.kv_grow,
+            .use_multi_slot_spec = resolved.options.use_multi_slot_spec,
+        };
+        const std::size_t finalize_reserve = runtime_->finalize_reserve_bytes();
+        const plan::PoolPlanResult plan_res =
+            plan::init_runtime_pool(*runtime_, drafter_.get(), pool_opts);
+        {
+            char msg[224];
+            constexpr double k_mib = 1048576.0;
+            std::snprintf(
+                msg, sizeof(msg),
+                "engine: batch pool slots=%d ckpt=%d verify_rows=%d neural=%d suffix=%d "
+                "kv_pages=%d/%d (free=%.0f MiB floor=%.0f MiB reserve=%.0f MiB)",
+                plan_res.pool.max_slots, plan_res.pool.checkpoint_slots,
+                plan_res.pool.max_spec_verify_rows, plan_res.fitted_neural_slots,
+                plan_res.fitted_suffix_slots, plan_res.pool.initial_kv_pages,
+                plan_res.pool.reserved_kv_pages, static_cast<double>(free_before_pool) / k_mib,
+                static_cast<double>(vram_floor) / k_mib,
+                static_cast<double>(finalize_reserve) / k_mib);
+            log::info(msg);
         }
-        plan_in.draft_caps = drafter_ ? drafter_->slot_caps() : draft::SlotCaps{};
-        plan_in.requested_max_batch_slots = resolved.options.max_batch_slots;
-        plan_in.target_ctx_tokens = plan.fitted_ctx_tokens;
-        plan_in.free_vram_bytes = free_after_finalize;
-        plan_in.vram_reserve_bytes = vram_floor;
-        plan_in.host_ram_available_bytes = os::ram_available_bytes();
-        plan_in.kv_grow = cfg.kv_grow;
-        plan_in.use_multi_slot_spec = resolved.options.use_multi_slot_spec;
-
-        const plan::PoolPlanResult plan_res = plan::pool(plan_in);
         if (plan_res.spec_verify_vram_clamped) {
             perf::state().note_engine("spec_verify_clamped",
                                       "spec verify rows clamped to fit VRAM budget");
@@ -312,11 +324,6 @@ class LiveEngine final : public Engine {
         if (plan_res.suffix_slots_ram_clamped) {
             perf::state().note_engine("suffix_slots_clamped",
                                       "suffix slots clamped to fit host RAM budget");
-        }
-        runtime_->init_batch_pool(plan_res.pool);
-        if (drafter_) {
-            drafter_->init_slots(plan_res.fitted_neural_slots, plan_res.fitted_suffix_slots,
-                                 runtime_->stream());
         }
 
         const models::BatchSpec bspec = runtime_->batch_spec();

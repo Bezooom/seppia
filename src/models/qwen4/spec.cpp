@@ -569,6 +569,11 @@ SpecStats Qwen4Runtime::run_spec_decode(
                     stats.finish = FinishReason::cancelled;
                     break;
                 }
+                if (hook != nullptr && hook->after_round && !hook->after_round(pos, verified)) {
+                    stats.drafter_synced = false;
+                    stats.finish = FinishReason::cancelled;
+                    break;
+                }
                 continue;
             }
 

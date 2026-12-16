@@ -112,7 +112,8 @@ BatchSpec Inkling2Runtime::batch_spec() const noexcept {
     s.recommended_max_slots = 16;
     s.max_kv_pages = state_->max_kv_pages;
     s.mapped_kv_pages = state_->mapped_kv_pages;
-    s.checkpoint_slots = state_->checkpoint_slots;
+    s.checkpoint_slots =
+        state_->batch_pool_initialized ? state_->checkpoint_slots : k_max_checkpoint_slots;
     s.kv_page_bytes = static_cast<std::size_t>(k_full_visits) *
                       single_layer_page_bytes(state_->kv_format);
     const std::size_t rec_b = state_->per_slot_recurrent_bytes();
@@ -259,7 +260,7 @@ void Inkling2Runtime::init_batch_pool(const PoolConfig& cfg) {
     SEPPIA_CHECK(cfg.reserved_kv_pages >= 1, "inkling2::init_batch_pool: reserved_kv_pages < 1");
 
     state_->max_slots = cfg.max_slots;
-    state_->checkpoint_slots = std::max(0, cfg.checkpoint_slots);
+    state_->checkpoint_slots = std::clamp(cfg.checkpoint_slots, 0, k_max_checkpoint_slots);
     state_->max_kv_pages = cfg.reserved_kv_pages;
     state_->max_pages_per_slot = cfg.reserved_kv_pages;
     state_->fitted_spec_verify_rows = std::clamp(cfg.max_spec_verify_rows, 0, 64);

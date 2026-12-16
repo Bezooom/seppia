@@ -977,12 +977,19 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
                      : c.alloc<__nv_bfloat16>(tokens, qkv_dim);
     auto core_out = c.alloc<__nv_bfloat16>(tokens, val_dim);
 
+    const auto gi = static_cast<std::size_t>(gdn_idx);
     float* const conv_s =
-        state_->gdn_conv[static_cast<std::size_t>(gdn_idx)] +
-        static_cast<std::size_t>(slot_id) * static_cast<std::size_t>(state_->gdn_conv_slot_stride);
+        gi < state_->gdn_conv.size()
+            ? (state_->gdn_conv[gi] +
+               static_cast<std::size_t>(slot_id) *
+                   static_cast<std::size_t>(state_->gdn_conv_slot_stride))
+            : nullptr;
     float* const rec_s =
-        state_->gdn_rec[static_cast<std::size_t>(gdn_idx)] +
-        static_cast<std::size_t>(slot_id) * static_cast<std::size_t>(state_->gdn_rec_slot_stride);
+        gi < state_->gdn_rec.size()
+            ? (state_->gdn_rec[gi] +
+               static_cast<std::size_t>(slot_id) *
+                   static_cast<std::size_t>(state_->gdn_rec_slot_stride))
+            : nullptr;
 
     bool out_q8 = false;
     bool norm_done = false;

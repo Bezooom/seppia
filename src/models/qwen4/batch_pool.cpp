@@ -152,7 +152,9 @@ BatchSpec Qwen4Runtime::batch_spec() const noexcept {
     s.recommended_max_slots = 32;
     s.max_kv_pages = state_->max_kv_pages;
     s.mapped_kv_pages = state_->mapped_kv_pages;
-    s.checkpoint_slots = state_->checkpoint_slots;
+    s.checkpoint_slots = state_->batch_pool_initialized
+                             ? state_->checkpoint_slots
+                             : (has_rec ? k_max_checkpoint_slots : 0);
     s.kv_page_bytes = kv_page_bytes_total();
     s.slot_state_bytes = measure_slot_state_bytes();
     const std::size_t sampler_slot_b = models::Sampler::per_slot_state_bytes(model_.vocab_size);
@@ -387,7 +389,7 @@ void Qwen4Runtime::init_batch_pool(const PoolConfig& cfg) {
     SEPPIA_CHECK(cfg.reserved_kv_pages >= 1, "qwen4::init_batch_pool: reserved_kv_pages < 1");
     clear_all_graphs();
     state_->max_slots = cfg.max_slots;
-    state_->checkpoint_slots = std::max(0, cfg.checkpoint_slots);
+    state_->checkpoint_slots = std::clamp(cfg.checkpoint_slots, 0, k_max_checkpoint_slots);
     state_->max_kv_pages = cfg.reserved_kv_pages;
     state_->max_pages_per_slot = cfg.reserved_kv_pages;
     state_->fitted_spec_verify_rows =

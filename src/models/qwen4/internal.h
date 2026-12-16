@@ -50,6 +50,7 @@ namespace seppia::models::qwen4 {
 
 inline constexpr int k_kv_grow_init_tokens = 16384;
 inline constexpr int k_kv_grow_step_tokens = 8192;
+inline constexpr int k_max_checkpoint_slots = 32;
 inline constexpr std::array<int, 4> k_wide_buckets = {16, 32, 64, 128};
 
 constexpr int wide_bucket_index(int n) noexcept {
@@ -583,6 +584,7 @@ class Qwen4Runtime final : public ModelRuntime {
         batch_graphs_.clear(stream_.get());
     }
     bool can_use_pruned_unembed() const noexcept;
+    std::size_t pruned_unembed_reserve_bytes() const noexcept;
     void init_pruned_unembed();
     void ensure_kv_capacity(int needed_tokens);
     void set_kv_mapped_tokens(int target_tokens);
@@ -676,6 +678,8 @@ class Qwen4Runtime final : public ModelRuntime {
                                 models::HeadPath head_mode);
     void emit_batch_full(nn::Ctx& c, const BatchRequest& req, const BatchGraphKey& key) const;
     std::size_t measure_batch_scratch_bytes(int max_rows) const;
+    std::size_t measure_decode_scratch_bytes(int max_batch_rows) const;
+    std::size_t measure_prefill_scratch_bytes(int m_chunk) const;
     std::size_t measure_slot_state_bytes() const noexcept;
     std::size_t measure_spec_verify_row_bytes() const noexcept;
     std::size_t kv_page_bytes_total() const noexcept;

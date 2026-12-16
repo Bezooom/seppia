@@ -168,6 +168,7 @@ class Loop {
     void sync_slot_pages(int32_t slot_id);
     void sync_slot_pages_trimmed(int32_t slot_id, int prev_pages);
     void seal_and_sync(ActiveReq& ar, bool force_seal_tail = false);
+    static bool is_identity_pages(std::span<const int32_t> pages) noexcept;
     void reset_slot_and_drafter(int32_t slot_id) noexcept;
     models::SlotSampling build_slot_sampling(const ActiveReq& ar, bool has_gumbel) const noexcept;
     bool commit_tokens(ActiveReq& ar, std::span<const int32_t> tokens,
