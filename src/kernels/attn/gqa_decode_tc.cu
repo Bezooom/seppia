@@ -18,6 +18,7 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
                           const int32_t* __restrict__ selected_blocks, int top_blocks,
                           int compress_ratio, float scale_log2e,
                           const uint8_t* __restrict__ tree_attn_mask,
+                          const int32_t* __restrict__ block_table, int max_pages,
                           float* __restrict__ partials, uint16_t* __restrict__ out) {
     __shared__ __align__(128) GqaTcCoopSmem<Tag::k_is_seal> sm;
 
@@ -115,10 +116,10 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
             if (is_full_seal_blk) {
                 constexpr std::size_t k_kb = static_cast<std::size_t>(Tag::k_bk * 256 + 32);
                 constexpr std::size_t k_vb = static_cast<std::size_t>(Tag::k_bv * 256 + 32);
-                const int bi = tok0 >> 4;
+                const int phys_bi = gqa_map_block(block_table, max_pages, tok0 >> 4);
                 const int half = warp >> 1;
                 const int sub_w = warp & 1;
-                const std::size_t hb0_b = (static_cast<std::size_t>(bi) * kv_heads + g) * k_gqa_halves;
+                const std::size_t hb0_b = (static_cast<std::size_t>(phys_bi) * kv_heads + g) * k_gqa_halves;
                 const std::size_t hb = hb0_b + half;
                 const char* const k_blk = static_cast<const char*>(k_cache) + hb * k_kb;
                 const char* const v_blk = static_cast<const char*>(v_cache) + hb * k_vb;
@@ -257,7 +258,7 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
 
         stage_tc_coop_kv_cta<Tag>(sm.s_k, sm.s_v, sm.s_tok, k_cache, v_cache, aux_cache, k_sink,
                                   v_sink, k_win, v_win, kv_heads, g, boundary, sm.s_lut, tid, warp,
-                                  lane);
+                                  lane, block_table, max_pages);
         __syncthreads();
 
         float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -399,6 +400,7 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
                              const void* __restrict__ v_win, int q_heads, int kv_heads, int m,
                              int splits, int64_t pos0_val, const int64_t* __restrict__ pos_dev,
                              float scale_log2e, const uint8_t* __restrict__ tree_attn_mask,
+                             const int32_t* __restrict__ block_table, int max_pages,
                              float* __restrict__ partials, uint16_t* __restrict__ out) {
     using S = GqaTcDenseMSmem<Tag::k_is_seal>;
     extern __shared__ __align__(128) char smc[];
@@ -456,7 +458,7 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
                 if (!tree_tok_visible(tok, p0, mi, tree_attn_mask)) continue;
                 float k0[4], k1[4], v0[4], v1[4];
                 load_gqa_kv_reg_short<Tag>(k_cache, v_cache, k_sink, v_sink, k_win, v_win, kv_heads,
-                                           g, tok, lane, k0, k1, v0, v1);
+                                           g, tok, lane, k0, k1, v0, v1, block_table, max_pages);
                 if (act0) online_softmax_step(q00, q01, k0, k1, v0, v1, scale_log2e, mw0, lw0, a00, a01);
                 if (act1) online_softmax_step(q10, q11, k0, k1, v0, v1, scale_log2e, mw1, lw1, a10, a11);
             }
@@ -550,10 +552,12 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
 #pragma unroll 1
     for (int t0 = s_lo; t0 < s_hi; t0 += k_dm_tile) {
         stage_tc_dense_kv_cta<Tag, false>(s_k, k_cache, aux_cache, k_sink, k_win, kv_heads, g, t0,
-                                          s_hi, boundary, s_lut, tid, warp, lane);
+                                          s_hi, boundary, s_lut, tid, warp, lane, block_table,
+                                          max_pages);
         if constexpr (!Tag::k_is_seal) {
             stage_tc_dense_kv_cta<Tag, true>(s_v, v_cache, aux_cache, v_sink, v_win, kv_heads, g,
-                                             t0, s_hi, boundary, s_lut, tid, warp, lane);
+                                             t0, s_hi, boundary, s_lut, tid, warp, lane,
+                                             block_table, max_pages);
             if constexpr (Tag::k_kind == GqaKvKind::bf16) {
                 cp_async_commit();
                 cp_async_wait<0>();
@@ -577,7 +581,8 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
         if constexpr (Tag::k_is_seal) {
             __syncthreads();
             stage_tc_dense_kv_cta<Tag, true>(s_v, v_cache, aux_cache, v_sink, v_win, kv_heads, g,
-                                             t0, s_hi, boundary, s_lut, tid, warp, lane);
+                                             t0, s_hi, boundary, s_lut, tid, warp, lane,
+                                             block_table, max_pages);
             __syncthreads();
         }
 
@@ -648,8 +653,8 @@ void launch_gqa_decode_tc_dense_m(const GqaDecode& args, int splits, int gate_hs
             static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate), gate_hs,
             gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink,
             args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads, args.m, splits,
-            args.pos0, args.pos_dev, scale_log2e, args.tree_attn_mask,
-            static_cast<float*>(args.scratch), static_cast<uint16_t*>(args.out));
+            args.pos0, args.pos_dev, scale_log2e, args.tree_attn_mask, args.block_table,
+            args.max_pages, static_cast<float*>(args.scratch), static_cast<uint16_t*>(args.out));
         CUDA_CHECK(cudaGetLastError());
     });
 }
@@ -667,8 +672,8 @@ void launch_gqa_decode_tc_coop(const GqaDecode& args, int splits, int gate_hs, i
             gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink,
             args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads, args.m, splits,
             args.pos0, args.pos_dev, args.selected_blocks, args.top_blocks, args.compress_ratio,
-            scale_log2e, args.tree_attn_mask, static_cast<float*>(args.scratch),
-            static_cast<uint16_t*>(args.out));
+            scale_log2e, args.tree_attn_mask, args.block_table, args.max_pages,
+            static_cast<float*>(args.scratch), static_cast<uint16_t*>(args.out));
         CUDA_CHECK(cudaGetLastError());
     });
 }

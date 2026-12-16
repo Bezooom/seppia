@@ -227,6 +227,10 @@ class GrammarConstraint final : public TokenConstraint {
                phase_ == Phase::forcing_stop;
     }
 
+    bool may_activate_mid_round() const noexcept override {
+        return phase_ == Phase::dormant;
+    }
+
     bool fill_bitmask(uint32_t* dst_words, int word_count) override {
         SEPPIA_CHECK(dst_words != nullptr && word_count >= bitmask_words_,
                      "grammar: bitmask buffer too small");
@@ -415,6 +419,10 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
     bool is_active() const noexcept override {
         if (phase_ == Phase::forcing_close) return true;
         return inner_ != nullptr && inner_->is_active();
+    }
+
+    bool may_activate_mid_round() const noexcept override {
+        return inner_ != nullptr && inner_->may_activate_mid_round();
     }
 
     bool fill_bitmask(uint32_t* dst_words, int word_count) override {

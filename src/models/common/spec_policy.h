@@ -13,7 +13,7 @@ namespace seppia::draft {
 inline constexpr int k_cost_buckets = static_cast<int>(models::k_slot_buckets.size());
 inline constexpr int k_plain_warmup_rounds = 4;
 inline constexpr int k_spec_warmup_rounds = 8;
-inline constexpr int k_reprobe_interval_rounds = 300;
+inline constexpr int k_reprobe_interval_rounds = 48;
 inline constexpr int k_reprobe_rounds = 4;
 inline constexpr int k_baseline_refresh_rounds = 300;
 inline constexpr float k_spec_shutoff_ratio = 0.98f;

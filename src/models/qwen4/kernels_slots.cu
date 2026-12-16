@@ -338,7 +338,7 @@ ple_uva_gather_dequant_slots_kernel(const uint8_t* __restrict__ table_dev, PleDe
     __nv_bfloat16* dst = out_bf16 + static_cast<int64_t>(row_linear) * params.head_dim;
     for (int blk = 0; blk < blocks_per_row; ++blk) {
         const uint8_t* src_blk = src_row + static_cast<std::size_t>(blk) * k_block_bytes;
-        if (lane < k_block_bytes) smem_blk[warp][lane] = src_blk[lane];
+        for (int i = lane; i < k_block_bytes; i += 32) smem_blk[warp][i] = src_blk[i];
         __syncwarp();
         dst[blk * 32 + lane] = slot_ple_dequant<k_fmt>(smem_blk[warp], lane, params.fp8_scale);
         __syncwarp();
@@ -376,10 +376,10 @@ __device__ __forceinline__ void slot_rmsnorm_neox_rope(
     if (apply_rope && rotary_dim > 0) {
         const int half_rot = rotary_dim >> 1;
         for (int p = tid; p < half_rot; p += k_nt) {
-            const float inv_freq = __expf(static_cast<float>(p) * neg_2_log_theta_over_d);
+            const float inv_freq = expf(static_cast<float>(p) * neg_2_log_theta_over_d);
             float s = 0.0f;
             float c = 0.0f;
-            __sincosf(static_cast<float>(pos) * inv_freq, &s, &c);
+            kernels::sincos_cody_waite(static_cast<float>(pos) * inv_freq, s, c);
             const float x0 = s_rot[p];
             const float x1 = s_rot[p + half_rot];
             dst[p] = __float2bfloat16_rn(fmaf(x0, c, -x1 * s));

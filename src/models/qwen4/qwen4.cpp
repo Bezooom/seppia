@@ -1255,6 +1255,7 @@ void Qwen4Runtime::reset_state() {
                                    stream_.get()));
     }
     state_->token_history.clear();
+    if (!state_->host_slot_pages.empty()) state_->host_slot_pages[0].clear();
     state_->cur_pos = 0;
     state_->rope_pos_delta = 0;
 }

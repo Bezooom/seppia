@@ -286,6 +286,50 @@ SpecStats Qwen4Runtime::run_spec_decode(
         ~DraftPromptSyncGuard() noexcept { rt->sync_pending_draft_prompt(); }
     } draft_prompt_guard{this};
 
+    if (static_cast<int>(prompt_ids.size()) == start_pos) {
+        state_->token_history.assign(prompt_ids.begin(), prompt_ids.end());
+    } else if (static_cast<int>(state_->token_history.size()) != start_pos) {
+        if (state_->has_ple && !state_->host_slot_ple_prev.empty()) {
+            state_->token_history.assign(static_cast<std::size_t>(start_pos), -1);
+            const int n_prev = std::min(k_max_ple_ngram - 1,
+                                        std::max(0, weights_->ple_table.params().ngram_size - 1));
+            const auto& prev = state_->host_slot_ple_prev[0];
+            for (int i = 0; i < n_prev && i < start_pos; ++i) {
+                state_->token_history[static_cast<std::size_t>(start_pos - n_prev + i)] =
+                    prev[static_cast<std::size_t>(i)];
+            }
+        } else {
+            state_->token_history.resize(static_cast<std::size_t>(start_pos), -1);
+        }
+    }
+    state_->cur_pos = start_pos;
+
+    struct Slot0PleSyncGuard {
+        State* st;
+        int n_prev;
+        ~Slot0PleSyncGuard() noexcept {
+            if (st->has_ple && !st->host_slot_ple_prev.empty() && n_prev > 0) {
+                auto& prev = st->host_slot_ple_prev[0];
+                const int hlen = static_cast<int>(st->token_history.size());
+                for (int i = 0; i < n_prev; ++i) {
+                    const int idx = hlen - (n_prev - i);
+                    prev[static_cast<std::size_t>(i)] =
+                        (idx >= 0 && idx < hlen) ? st->token_history[static_cast<std::size_t>(idx)]
+                                                 : -1;
+                }
+            }
+            if (!st->host_slot_pos.empty()) {
+                st->host_slot_pos[0] = st->cur_pos;
+            }
+        }
+    } slot0_ple_sync{
+        state_.get(),
+        state_->has_ple
+            ? std::min(k_max_ple_ngram - 1,
+                       std::max(0, weights_->ple_table.params().ngram_size - 1))
+            : 0,
+    };
+
     SpecStats stats{};
     if (max_new_tokens <= 0) {
         stats.finish = FinishReason::length;
@@ -306,7 +350,10 @@ SpecStats Qwen4Runtime::run_spec_decode(
         sample_token_host(*state_, model_.vocab_size, stream_.get(), sampler, rng, hws,
                           first_logits_dev, modifier, constraint)
             .token;
-    if (constraint != nullptr) constraint->accept(anchor);
+    if (constraint != nullptr) {
+        constraint->accept(anchor);
+        constraint->commit();
+    }
     modifier.commit(std::span<const int32_t>(&anchor, 1), stream_.get());
     ++stats.generated_tokens;
 
@@ -539,7 +586,10 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                                    sampler, rng, hws, logits, modifier, constraint)
                                        .token;
                 }
-                if (constraint != nullptr) constraint->accept(single_tok);
+                if (constraint != nullptr) {
+                    constraint->accept(single_tok);
+                    constraint->commit();
+                }
                 modifier.commit(std::span<const int32_t>(&single_tok, 1), stream_.get());
                 ++stats.generated_tokens;
                 ++stats.rounds;
@@ -635,6 +685,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         if (constraint != nullptr && !constrain_round) {
             for (int i = 0; i < raw_round_len; ++i) {
                 constraint->accept(committed[static_cast<std::size_t>(i)]);
+                constraint->commit();
                 if (constraint->is_active() && i + 1 < raw_round_len) {
                     round_len = i + 1;
                     break;
@@ -715,6 +766,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         if (constraint != nullptr && constrain_round) {
             for (int i = 0; i < round_len; ++i) {
                 constraint->accept(committed[static_cast<std::size_t>(i)]);
+                constraint->commit();
             }
         }
         modifier.commit(

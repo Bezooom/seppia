@@ -548,6 +548,14 @@ int32_t KvPool::admit_slot(uint64_t request_id, const KvMatchResult& match, int 
     return slot_id;
 }
 
+void KvPool::rebind_slot_request(int32_t slot_id, uint64_t request_id) {
+    std::lock_guard lock(mu_);
+    check_slot_active_locked(slot_id, "rebind_slot_request");
+    ActiveSlot& slot = slots_[static_cast<std::size_t>(slot_id)];
+    slot.request_id = request_id;
+    slot.admit_order = ++admit_clock_;
+}
+
 bool KvPool::try_reserve_step(std::span<const KvStepReserveRequest> requests,
                               std::vector<KvStepAllocation>& out_allocs) {
     std::lock_guard lock(mu_);

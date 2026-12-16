@@ -228,6 +228,7 @@ struct GraphKey {
     models::HeadPath head_mode = models::HeadPath::dense_logits;
     int pruned_top_k = 0;
     bool tree_mode = false;
+    bool paged = false;
     bool operator==(const GraphKey&) const noexcept = default;
 };
 
@@ -236,6 +237,7 @@ struct WideGraphKey {
     bool sparse_qsa = false;
     bool record_taps = false;
     models::HeadPath head_mode = models::HeadPath::dense_logits;
+    bool paged = false;
     bool operator==(const WideGraphKey&) const noexcept = default;
 };
 
@@ -257,6 +259,7 @@ struct WideGraphPayload {
 
 struct WideCommitGraphKey {
     int n = 16;
+    bool paged = false;
     bool operator==(const WideCommitGraphKey&) const noexcept = default;
 };
 
@@ -507,6 +510,7 @@ class Qwen4Runtime final : public ModelRuntime {
 
     PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr) override;
     bool supports_logprobs() const noexcept override { return true; }
+    bool supports_paged_solo_spec() const noexcept override { return true; }
 
     SpecStats run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
                               const Sampling& sampling, std::span<const int32_t> stop_ids,
@@ -698,6 +702,7 @@ class Qwen4Runtime final : public ModelRuntime {
                             Stream commit_stream = nullptr, bool taps_already_compacted = false);
     void commit_wide_deferred(int total_tokens, int keep_tokens, int round_pos);
     void seal_step_all_layers(int m, cudaStream_t stream) const;
+    const int32_t* slot0_block_table() const noexcept;
     void sync_pending_draft_prompt() noexcept;
 
     RuntimeConfig cfg_{};

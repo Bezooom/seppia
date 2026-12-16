@@ -17,7 +17,8 @@ gqa_prefill_sparse_grouped_tc_kernel(
     int pos0, const int64_t* pos_dev, int total_tokens, int kv_len,
     const int32_t* __restrict__ selected_blocks, int top_blocks, int compress_ratio,
     float scale_log2e, uint16_t* __restrict__ out, const int32_t* __restrict__ remapped_blocks,
-    const int32_t* __restrict__ blk_to_slot, int kv_head_offset) {
+    const int32_t* __restrict__ blk_to_slot, int kv_head_offset,
+    const int32_t* __restrict__ block_table, int max_pages) {
     using S = GqaSparseGroupedSmem<Tag::k_is_seal>;
     extern __shared__ __align__(128) char smc[];
 
@@ -257,7 +258,7 @@ gqa_prefill_sparse_grouped_tc_kernel(
                 uint32_t qm_dummy = 0u;
                 const int tok = resolve_row(tile, row_base + r, qm_dummy);
                 const int bytes = tok >= 0 ? 16 : 0;
-                const int t_safe = tok >= 0 ? tok : 0;
+                const int t_safe = gqa_map_tok(block_table, max_pages, tok >= 0 ? tok : 0);
                 const uint16_t* const src =
                     ptr + (static_cast<std::size_t>(t_safe) * cache_kv_heads + cache_g) * k_gqa_d +
                     lane * 8;
@@ -314,13 +315,15 @@ gqa_prefill_sparse_grouped_tc_kernel(
             raw0 = make_uint4(0u, 0u, 0u, 0u);
             raw1 = make_uint4(0u, 0u, 0u, 0u);
             if (tok0 >= 0) {
+                const int p0_tok = gqa_map_tok(block_table, max_pages, tok0);
                 raw0 = __ldg(reinterpret_cast<const uint4*>(
-                    ptr + (static_cast<std::size_t>(tok0) * cache_kv_heads + cache_g) * k_gqa_d +
+                    ptr + (static_cast<std::size_t>(p0_tok) * cache_kv_heads + cache_g) * k_gqa_d +
                     c * 16));
             }
             if (tok1 >= 0) {
+                const int p1_tok = gqa_map_tok(block_table, max_pages, tok1);
                 raw1 = __ldg(reinterpret_cast<const uint4*>(
-                    ptr + (static_cast<std::size_t>(tok1) * cache_kv_heads + cache_g) * k_gqa_d +
+                    ptr + (static_cast<std::size_t>(p1_tok) * cache_kv_heads + cache_g) * k_gqa_d +
                     c * 16));
             }
         };
@@ -364,7 +367,7 @@ gqa_prefill_sparse_grouped_tc_kernel(
         if (total_tiles > 0) {
             stage_grouped_seal_tile<Tag, false>(s_k, k_cache, aux_cache, k_sink, k_win,
                                                 cache_kv_heads, cache_g, 0, boundary, s_lut, warp,
-                                                lane, resolve_row);
+                                                lane, resolve_row, block_table, max_pages);
         }
 
 #pragma unroll 1
@@ -380,14 +383,15 @@ gqa_prefill_sparse_grouped_tc_kernel(
 
             stage_grouped_seal_tile<Tag, true>(s_v, v_cache, aux_cache, v_sink, v_win,
                                                cache_kv_heads, cache_g, tile, boundary, s_lut, warp,
-                                               lane, resolve_row);
+                                               lane, resolve_row, block_table, max_pages);
             __syncthreads();
 
             if (active) compute_pv(s_v, pb0, pb1);
             if (tile + 1 < total_tiles) {
                 stage_grouped_seal_tile<Tag, false>(s_k, k_cache, aux_cache, k_sink, k_win,
                                                     cache_kv_heads, cache_g, tile + 1, boundary,
-                                                    s_lut, warp, lane, resolve_row);
+                                                    s_lut, warp, lane, resolve_row, block_table,
+                                                    max_pages);
             }
         }
     }
@@ -462,7 +466,8 @@ gqa_prefill_sparse_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
                              const uint16_t* __restrict__ k_unpacked,
                              const uint16_t* __restrict__ v_unpacked,
                              const int32_t* __restrict__ remapped_blocks,
-                             int kv_head_offset) {
+                             int kv_head_offset, const int32_t* __restrict__ block_table,
+                             int max_pages) {
     using S = GqaSparseSmem<Tag::k_is_seal>;
     extern __shared__ __align__(128) char smc[];
 
@@ -575,16 +580,18 @@ gqa_prefill_sparse_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
 
         if constexpr (Tag::k_is_seal) {
             if (remapped_blocks != nullptr) {
-                stage_sparse_kv_warp_cached<Tag, false, true>(s_kv_w, s_tok_w, k_unpacked, k_cache,
-                                                              aux_cache, k_sink, k_win, kv_heads, g,
-                                                              boundary, s_lut, lane);
+                stage_sparse_kv_warp_cached<Tag, false, true>(
+                    s_kv_w, s_tok_w, k_unpacked, k_cache, aux_cache, k_sink, k_win, kv_heads, g,
+                    boundary, s_lut, lane, block_table, max_pages);
             } else {
                 stage_sparse_kv_warp<Tag, false>(s_kv_w, s_tok_w, k_cache, aux_cache, k_sink, k_win,
-                                                 kv_heads, g, boundary, s_lut, lane);
+                                                 kv_heads, g, boundary, s_lut, lane, block_table,
+                                                 max_pages);
             }
         } else {
             stage_sparse_kv_warp<Tag, false>(s_kv_w, s_tok_w, k_cache, aux_cache, k_sink, k_win,
-                                             kv_heads, g, boundary, s_lut, lane);
+                                             kv_heads, g, boundary, s_lut, lane, block_table,
+                                             max_pages);
             if constexpr (Tag::k_kind == GqaKvKind::bf16) cp_async_wait<0>();
         }
         __syncwarp();
@@ -603,13 +610,14 @@ gqa_prefill_sparse_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
         bool v_async_seal = false;
         if constexpr (Tag::k_kind == GqaKvKind::bf16) {
             stage_sparse_kv_warp<Tag, true>(s_kv_w, s_tok_w, v_cache, aux_cache, v_sink, v_win,
-                                            kv_heads, g, boundary, s_lut, lane);
+                                            kv_heads, g, boundary, s_lut, lane, block_table,
+                                            max_pages);
         } else if constexpr (Tag::k_is_seal) {
             if (remapped_blocks != nullptr) {
                 __syncwarp();
                 v_async_seal = stage_sparse_kv_warp_cached<Tag, true, false>(
                     s_kv_w, s_tok_w, v_unpacked, v_cache, aux_cache, v_sink, v_win, kv_heads, g,
-                    boundary, s_lut, lane);
+                    boundary, s_lut, lane, block_table, max_pages);
             }
         }
 
@@ -625,11 +633,13 @@ gqa_prefill_sparse_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
                 if (v_async_seal) cp_async_wait<0>();
             } else {
                 stage_sparse_kv_warp<Tag, true>(s_kv_w, s_tok_w, v_cache, aux_cache, v_sink, v_win,
-                                                kv_heads, g, boundary, s_lut, lane);
+                                                kv_heads, g, boundary, s_lut, lane, block_table,
+                                                max_pages);
             }
         } else {
             stage_sparse_kv_warp<Tag, true>(s_kv_w, s_tok_w, v_cache, aux_cache, v_sink, v_win,
-                                            kv_heads, g, boundary, s_lut, lane);
+                                            kv_heads, g, boundary, s_lut, lane, block_table,
+                                            max_pages);
         }
         __syncwarp();
 
@@ -734,7 +744,8 @@ void run_gqa_prefill_sparse_impl(const GqaPrefill& args, int dense_tokens, int s
                 args.v_sink, args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads,
                 args.shape.kv_heads, dense_tokens, args.pos0, args.pos_dev, args.tokens, kv_len,
                 args.selected_blocks, args.top_blocks, args.compress_ratio, scale_log2e,
-                static_cast<uint16_t*>(args.out), nullptr, nullptr, 0);
+                static_cast<uint16_t*>(args.out), nullptr, nullptr, 0, args.block_table,
+                args.max_pages);
         CUDA_CHECK(cudaGetLastError());
     } else {
         constexpr std::size_t k_smem =
@@ -749,7 +760,7 @@ void run_gqa_prefill_sparse_impl(const GqaPrefill& args, int dense_tokens, int s
             args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads, dense_tokens,
             args.pos0, args.pos_dev, args.tokens, kv_len, args.selected_blocks, args.top_blocks,
             args.compress_ratio, scale_log2e, static_cast<uint16_t*>(args.out), nullptr, nullptr,
-            nullptr, 0);
+            nullptr, 0, args.block_table, args.max_pages);
         CUDA_CHECK(cudaGetLastError());
     }
 }
@@ -789,7 +800,7 @@ void launch_gqa_prefill_sparse_grouped_bf16_rot(const GqaPrefill& args, const ui
             gate_rs, k_bf16, v_bf16, nullptr, nullptr, nullptr, nullptr, nullptr,
             args.shape.q_heads, args.shape.kv_heads, out_kv_heads, 0, args.pos0, nullptr,
             args.tokens, kv_len, args.selected_blocks, args.top_blocks, args.compress_ratio,
-            scale_log2e, static_cast<uint16_t*>(args.out), d_remap, d_b2s, g_offset);
+            scale_log2e, static_cast<uint16_t*>(args.out), d_remap, d_b2s, g_offset, nullptr, 0);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -812,7 +823,7 @@ void launch_gqa_prefill_sparse_seal_cached(const GqaPrefill& args, int qi_offset
                 args.v_sink, args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads,
                 qi_offset, args.pos0, nullptr, args.tokens, kv_len, args.selected_blocks,
                 args.top_blocks, args.compress_ratio, scale_log2e, static_cast<uint16_t*>(args.out),
-                d_k_bf16, d_v_bf16, d_remap, g_offset);
+                d_k_bf16, d_v_bf16, d_remap, g_offset, args.block_table, args.max_pages);
             CUDA_CHECK(cudaGetLastError());
         }
     });

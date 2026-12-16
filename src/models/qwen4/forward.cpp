@@ -1370,7 +1370,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
             }
         }
 
-        if (block_table != nullptr) {
+        if (block_table != nullptr && pos_dev == nullptr && is_prefill) {
             kernels::attn::GqaPackKvPaged pk{};
             pk.format = state_->kv_fmt;
             pk.k = k.data;
@@ -1423,6 +1423,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
             pk.v_sink = v_sink_slot;
             pk.k_win = k_win_slot;
             pk.v_win = v_win_slot;
+            pk.block_table = block_table;
+            pk.max_pages = state_->max_pages_per_slot;
             pk.shape = shape;
 
             const bool is_tree = (!is_prefill && deferred != nullptr && deferred->tree_spec != nullptr);
@@ -1443,6 +1445,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
                 app.k_raw_tail = qsa_tail_slot;
                 app.k_pool_fp8 = state_->qsa_k_pool[full_idx];
                 app.save_tail = !stash_k_idx;
+                app.block_table = block_table;
+                app.max_pages = state_->max_pages_per_slot;
                 kernels::attn::gqa_pack_and_index_append(pk, app, c.stream);
             }
         }
@@ -1485,6 +1489,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
                 sel.selected_counts = sel_counts.data;
                 sel.tree_mode = is_tree;
                 sel.sort_output = false;
+                sel.block_table = block_table;
+                sel.max_pages = state_->max_pages_per_slot;
                 kernels::attn::qsa_index_select(sel, c.stream);
             }
 
@@ -1513,6 +1519,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
             dec.scratch_bytes = dec_ws.bytes;
             dec.out = attn_out.data;
             dec.tree_attn_mask = is_tree ? deferred->tree_spec->attn_mask : nullptr;
+            dec.block_table = block_table;
+            dec.max_pages = state_->max_pages_per_slot;
             dec.shape = shape;
             dec.sms = cfg_.facts.sms;
             kernels::attn::gqa_decode(dec, c.stream);
@@ -1906,6 +1914,15 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
     }
 }
 
+const int32_t* Qwen4Runtime::slot0_block_table() const noexcept {
+    if (!state_ || !state_->batch_pool_initialized || state_->dev_block_tables == nullptr ||
+        state_->max_pages_per_slot <= 0 || state_->host_slot_pages.empty() ||
+        state_->host_slot_pages[0].empty()) {
+        return nullptr;
+    }
+    return state_->dev_block_tables;
+}
+
 void Qwen4Runtime::seal_step_all_layers(int m, cudaStream_t stream) const {
     if (!kv::is_sealed(state_->kv_fmt) || state_->num_full <= 0) return;
     kernels::attn::GqaSealStep st{};
@@ -1920,6 +1937,8 @@ void Qwen4Runtime::seal_step_all_layers(int m, cudaStream_t stream) const {
         st.k_win[f] = state_->kv_k_win[f];
         st.v_win[f] = state_->kv_v_win[f];
     }
+    st.block_table = slot0_block_table();
+    st.max_pages = state_->max_pages_per_slot;
     st.shape = kernels::attn::GqaShape{
         .q_heads = model_.q_heads,
         .kv_heads = model_.kv_heads,
@@ -1972,11 +1991,12 @@ void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool deferred_commit, boo
     auto hc_norm = c.alloc<__nv_bfloat16>(m, hc_dim);
     bool hc_norm_valid = false;
     bool hc_q8_valid = false;
+    const int32_t* const bt0 = slot0_block_table();
     for (int il = 0; il < model_.num_layers; ++il) {
         run_layer(c, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
                   next_layer_norm_w(il, model_.num_layers, true),
                   next_layer_wants_hc_q8(il, model_.num_layers, true, m), 0, state_->dev_pos,
-                  nullptr, false, sparse_qsa, def_ptr, state_->dev_taps, tok_dev);
+                  nullptr, false, sparse_qsa, def_ptr, state_->dev_taps, tok_dev, 0, bt0);
     }
     if (!c.is_measuring()) {
         seal_step_all_layers(m, c.stream);
@@ -2068,8 +2088,13 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
     const bool sparse_qsa = top_blocks > 0 && ((state_->cur_pos + m) / idx_ratio) > top_blocks;
 
     if (use_graph) {
-        const GraphKey key{m, record_snapshots, sparse_qsa, head_mode,
-                           head_mode == models::HeadPath::pruned_topk ? pruned_top_k : 0, is_tree};
+        const GraphKey key{m,
+                           record_snapshots,
+                           sparse_qsa,
+                           head_mode,
+                           head_mode == models::HeadPath::pruned_topk ? pruned_top_k : 0,
+                           is_tree,
+                           slot0_block_table() != nullptr};
         const auto r = model::capture_or_replay(graphs_, key, stream_.get(), [&] {
             nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                       state_->decode_scratch.capacity_bytes(), stream_.get());
@@ -2175,6 +2200,8 @@ void Qwen4Runtime::commit_qsa_deferred(int keep_tokens, int round_pos, bool comp
     batch.tokens = keep_tokens;
     batch.pos0 = round_pos;
     batch.pos_dev = nullptr;
+    batch.block_table = slot0_block_table();
+    batch.max_pages = state_->max_pages_per_slot;
     for (int il = 0; il < model_.num_layers; ++il) {
         const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(il)];
         if (!lw.full_attn) continue;
@@ -2236,6 +2263,8 @@ void Qwen4Runtime::commit_decode_tree(int keep_tokens, int round_pos, bool need_
             ckv.k_win[f] = state_->kv_k_win[f];
             ckv.v_win[f] = state_->kv_v_win[f];
         }
+        ckv.block_table = slot0_block_table();
+        ckv.max_pages = state_->max_pages_per_slot;
         ckv.shape = kernels::attn::GqaShape{
             .q_heads = model_.q_heads,
             .kv_heads = model_.kv_heads,
@@ -2388,6 +2417,8 @@ void Qwen4Runtime::commit_wide_deferred(int total_tokens, int keep_tokens, int r
             batch.pos0 = use_dev_args ? 0 : static_cast<int64_t>(round_pos);
             batch.pos_dev = pos_dev;
             batch.tokens_dev = keep_dev;
+            batch.block_table = slot0_block_table();
+            batch.max_pages = state_->max_pages_per_slot;
             for (int il = 0; il < model_.num_layers; ++il) {
                 const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(il)];
                 if (!lw.full_attn) continue;
@@ -2408,7 +2439,7 @@ void Qwen4Runtime::commit_wide_deferred(int total_tokens, int keep_tokens, int r
         CUDA_CHECK(cudaMemcpyAsync(state_->dev_wide_commit_args,
                                    state_->host_wide_commit_args_pinned, sizeof(WideCommitArgs),
                                    cudaMemcpyHostToDevice, stream_.get()));
-        const WideCommitGraphKey ckey{total_tokens};
+        const WideCommitGraphKey ckey{total_tokens, slot0_block_table() != nullptr};
         const auto r = model::capture_or_replay(wide_commit_graphs_, ckey, stream_.get(),
                                                 [&] { emit_commit(true); });
         if (r.status == model::GraphReplay::fallback) {
@@ -2527,6 +2558,7 @@ Qwen4Runtime::WidePassOut Qwen4Runtime::run_wide_layers(std::span<const int32_t>
 
         bool hc_norm_valid = false;
         bool hc_q8_valid = false;
+        const int32_t* const bt0 = slot0_block_table();
         for (int il = 0; il < model_.num_layers; ++il) {
             if (il == ple_layer && !ple_uva) {
                 if (ple_layer > 0) stage_ple_from_history(0, tokens);
@@ -2536,7 +2568,8 @@ Qwen4Runtime::WidePassOut Qwen4Runtime::run_wide_layers(std::span<const int32_t>
             run_layer(body_c, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
                       next_layer_norm_w(il, model_.num_layers, false), false,
                       pos_dev_arg ? 0 : pos0, pos_dev_arg, nullptr, true, sparse_wide, &def,
-                      record_taps ? taps.data : nullptr, ple_uva ? ple_tok_dev.data : nullptr);
+                      record_taps ? taps.data : nullptr, ple_uva ? ple_tok_dev.data : nullptr, 0,
+                      bt0);
             if (state_->has_ple && !ple_uva && il == ple_layer) {
                 state_->ple_consumed_event[0].record(stream_.get());
                 state_->ple_dev_in_use[0] = true;
@@ -2557,7 +2590,8 @@ Qwen4Runtime::WidePassOut Qwen4Runtime::run_wide_layers(std::span<const int32_t>
         state_->host_pos_pinned[1] = static_cast<int64_t>(pos0) + state_->rope_pos_delta;
         CUDA_CHECK(cudaMemcpyAsync(state_->dev_pos, state_->host_pos_pinned, 2 * sizeof(int64_t),
                                    cudaMemcpyHostToDevice, stream_.get()));
-        const WideGraphKey wkey{n, sparse_wide, record_taps, head_mode};
+        const WideGraphKey wkey{n, sparse_wide, record_taps, head_mode,
+                                slot0_block_table() != nullptr};
         model::GraphCacheEntry<WideGraphKey, WideGraphPayload>* entry = nullptr;
         const auto r = model::capture_or_replay(
             wide_graphs_, wkey, stream_.get(),
@@ -2604,6 +2638,9 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
     if (!paged) {
         SEPPIA_CHECK(req.start_pos >= 0 && req.start_pos + total <= state_->max_ctx,
                      "qwen4::prefill: prompt exceeds max_ctx_tokens");
+        if (slot_id == 0 && !state_->host_slot_pages.empty()) {
+            state_->host_slot_pages[0].clear();
+        }
     } else {
         SEPPIA_CHECK(req.start_pos >= 0 &&
                          req.start_pos + total <= static_cast<int>(req.page_ids.size()) *

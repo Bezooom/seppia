@@ -211,6 +211,7 @@ class ModelRuntime {
 
     virtual PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr) = 0;
     virtual bool supports_logprobs() const noexcept { return false; }
+    virtual bool supports_paged_solo_spec() const noexcept { return false; }
 
     virtual SpecStats run_spec_decode(const float* first_logits_dev, int start_pos,
                                       int max_new_tokens, const Sampling& sampling,

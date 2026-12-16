@@ -613,7 +613,8 @@ void test_plan_pool_24g_and_32g_qwen4_footprints() {
         SEPPIA_TEST_EQ(r4090.pool.reserved_kv_pages, k_pages_140k);
         SEPPIA_TEST_EQ(r4090.pool.initial_kv_pages, k_pages_140k);
         SEPPIA_TEST_CHECK(r4090.pool.checkpoint_slots >= 1);
-        SEPPIA_TEST_CHECK(r4090.pool.max_spec_verify_rows >= 16);
+        SEPPIA_TEST_CHECK(r4090.pool.max_spec_verify_rows >= 32);
+        SEPPIA_TEST_CHECK(!r4090.spec_verify_vram_clamped);
         SEPPIA_TEST_EQ(r4090.fitted_neural_slots, 8);
 
         const std::size_t used =
@@ -781,6 +782,100 @@ void test_loop_sequential_shared_prefix_solo_and_paged_spec() {
     SEPPIA_TEST_CHECK(runtime.batch_steps > 0);
 }
 
+struct DormantThresholdConstraint final : TokenConstraint {
+    int activate_after = 3;
+    int forced_tok = 77;
+    int seen_accept = 0;
+    int seen_commit = 0;
+    bool active = false;
+    int bitmask_calls = 0;
+
+    bool is_active() const noexcept override { return active; }
+    bool may_activate_mid_round() const noexcept override { return !active; }
+    bool fill_bitmask(uint32_t* words, int n_words) override {
+        ++bitmask_calls;
+        if (!active || words == nullptr || n_words <= 0) return false;
+        std::fill_n(words, n_words, 0u);
+        const int wi = forced_tok / 32;
+        if (wi < n_words) words[wi] = 1u << (forced_tok % 32);
+        return true;
+    }
+    bool try_accept(int32_t /*token_id*/) override {
+        ++seen_accept;
+        if (seen_accept >= activate_after) active = true;
+        return true;
+    }
+    void accept(int32_t token_id) override { (void)try_accept(token_id); }
+    int checkpoint() const override { return seen_accept; }
+    void rollback_to(int mark) override {
+        seen_accept = mark;
+        active = (seen_accept >= activate_after);
+    }
+    void commit() override { ++seen_commit; }
+};
+
+void test_loop_dormant_constraint_and_idle_slot0_extend() {
+    models::BatchSpec spec{};
+    spec.branch_mode = models::BranchMode::checkpointed;
+    spec.page_tokens = 16;
+    spec.min_prefix_align_tokens = 16;
+    spec.max_slots = 4;
+    spec.recommended_max_slots = 4;
+    spec.max_kv_pages = 128;
+    spec.mapped_kv_pages = 128;
+    spec.checkpoint_slots = 2;
+    spec.max_neural_spec_slots = 4;
+    spec.max_suffix_spec_slots = 4;
+    spec.max_spec_verify_rows = 16;
+
+    FakeBatchRuntime runtime(spec);
+    runtime.init_batch_pool({4, 128, 128, 2, 16});
+    engine::LoopConfig cfg{};
+    cfg.prefill_chunk_tokens = 64;
+    engine::Loop loop(runtime, nullptr, nullptr, cfg);
+
+    auto tc = std::make_shared<DormantThresholdConstraint>();
+    Sampling samp{};
+    samp.temperature = 0.0f;
+    samp.constraint = tc;
+
+    std::vector<int32_t> p1(24);
+    for (int i = 0; i < 24; ++i) p1[static_cast<std::size_t>(i)] = 10 + i;
+    std::vector<int32_t> out1;
+    const GenerateStats st1 = loop.generate(
+        Prompt{.ids = p1}, 8, samp, {},
+        [&](std::span<const int32_t> toks) {
+            out1.insert(out1.end(), toks.begin(), toks.end());
+            return true;
+        });
+    SEPPIA_TEST_EQ(st1.generated_tokens, 8);
+    SEPPIA_TEST_EQ(tc->seen_accept, 8);
+    SEPPIA_TEST_EQ(tc->seen_commit, 8);
+    SEPPIA_TEST_CHECK(tc->active);
+    SEPPIA_TEST_CHECK(tc->bitmask_calls >= 1);
+    SEPPIA_TEST_EQ(loop.stats().active_slots, 0);
+
+    std::vector<int32_t> p2 = p1;
+    p2.insert(p2.end(), out1.begin(), out1.end() - 1);
+    p2.push_back(901);
+    p2.push_back(902);
+    const GenerateStats st2 = loop.generate(
+        Prompt{.ids = p2}, 4, Sampling{.temperature = 0.0f}, {},
+        [](std::span<const int32_t>) { return true; });
+    SEPPIA_TEST_CHECK(st2.reuse == ReuseMode::extend);
+    SEPPIA_TEST_EQ(st2.reused_tokens, static_cast<int>(p1.size() + out1.size() - 1));
+    SEPPIA_TEST_EQ(loop.stats().active_slots, 0);
+
+    std::vector<int32_t> p3(20, 404);
+    const GenerateStats st3 = loop.generate(
+        Prompt{.ids = p3}, 4, Sampling{.temperature = 0.0f}, {},
+        [](std::span<const int32_t>) { return true; });
+    SEPPIA_TEST_CHECK(st3.reuse == ReuseMode::none);
+    SEPPIA_TEST_EQ(st3.reused_tokens, 0);
+    loop.clear_caches();
+    SEPPIA_TEST_EQ(loop.kv_pool().stats().active_slots, 0);
+}
+
 }  // namespace
 
 int main() {
@@ -793,5 +888,6 @@ int main() {
         test_loop_slot_error_isolation_and_preemption();
         test_loop_checkpoint_warm_and_clear_caches();
         test_loop_sequential_shared_prefix_solo_and_paged_spec();
+        test_loop_dormant_constraint_and_idle_slot0_extend();
     });
 }

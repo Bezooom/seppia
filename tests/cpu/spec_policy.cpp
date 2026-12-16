@@ -12,6 +12,26 @@ namespace {
 using namespace seppia;
 using namespace seppia::draft;
 
+void test_cost_learner_solo_c1_never_disabled() {
+    CostLearner learner;
+    const int b1 = models::slot_bucket_index(1);
+    SEPPIA_TEST_EQ(b1, 0);
+    SEPPIA_TEST_CHECK(!learner.needs_plain_calibration(b1));
+    SEPPIA_TEST_CHECK(learner.is_enabled(b1, Source::neural));
+    SEPPIA_TEST_CHECK(learner.is_enabled(b1, Source::suffix));
+
+    for (int i = 0; i < k_plain_warmup_rounds; ++i) {
+        learner.record_step(b1, Source::none, 2.0, 1, 1, false);
+    }
+    for (int i = 0; i < k_spec_warmup_rounds * 4; ++i) {
+        learner.record_step(b1, Source::neural, 50.0, 1, 1, false);
+        learner.record_step(b1, Source::suffix, 50.0, 1, 1, false);
+    }
+    SEPPIA_TEST_CHECK(!learner.needs_plain_calibration(b1));
+    SEPPIA_TEST_CHECK(learner.is_enabled(b1, Source::neural));
+    SEPPIA_TEST_CHECK(learner.is_enabled(b1, Source::suffix));
+}
+
 void test_cost_learner_warmup_capture_skip_and_shutoff() {
     CostLearner learner;
     const int b = models::slot_bucket_index(4);
@@ -109,6 +129,14 @@ void test_planner_selection_and_gating() {
     SEPPIA_TEST_EQ(p_neural.verify_bucket_rows, 16);
     SEPPIA_TEST_CHECK(!p_neural.wants_neural_reanchor);
     for (int i = 0; i < 4; ++i) SEPPIA_TEST_EQ(p_neural.draft_tokens[static_cast<std::size_t>(i)], 3);
+
+    for (auto& s : slots) s.max_draft_tokens = 7;
+    const Plan p_c4_capped = Planner::build(spec, caps, learner, slots, true);
+    SEPPIA_TEST_CHECK(p_c4_capped.source == Source::neural);
+    SEPPIA_TEST_EQ(p_c4_capped.total_rows, 16);
+    SEPPIA_TEST_EQ(p_c4_capped.verify_bucket_rows, 16);
+    for (int i = 0; i < 4; ++i) SEPPIA_TEST_EQ(p_c4_capped.draft_tokens[static_cast<std::size_t>(i)], 3);
+    for (auto& s : slots) s.max_draft_tokens = 3;
 
     slots[1].neural_synced_pos = 120;
     const Plan p_reanchor = Planner::build(spec, caps, learner, slots, true);
@@ -209,6 +237,7 @@ void test_suffix_slot_pool_64_slots_isolation() {
 
 int main() {
     return seppia::test::run("spec_policy", [] {
+        test_cost_learner_solo_c1_never_disabled();
         test_cost_learner_warmup_capture_skip_and_shutoff();
         test_cost_learner_baseline_refresh();
         test_planner_selection_and_gating();

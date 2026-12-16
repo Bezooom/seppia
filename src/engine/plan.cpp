@@ -78,14 +78,18 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
     const bool has_ckpt_caps = sp.checkpoint_slots > 0 && sp.checkpoint_bytes > 0;
     const std::size_t one_ckpt_bytes = has_ckpt_caps ? sp.checkpoint_bytes : 0;
 
-    const auto fit_slots_for = [&](bool reserve_spec, bool reserve_ckpt) noexcept -> int {
+    const auto fit_slots_for = [&](bool reserve_spec, bool reserve_ckpt,
+                                   bool full_verify_bucket) noexcept -> int {
         if (req_slots <= 1) return 1;
         int best = 1;
         for (int s = 2; s <= req_slots; ++s) {
             std::size_t need = static_cast<std::size_t>(s - 1) * sp.slot_state_bytes;
             if (reserve_spec) {
+                const int target_v = full_verify_bucket
+                                         ? std::max(s * 2, std::min(128, s + 32))
+                                         : std::max(2, s * 2);
                 const int min_v =
-                    floor_verify_bucket(std::min(sp.max_spec_verify_rows, std::max(2, s * 2)));
+                    floor_verify_bucket(std::min(sp.max_spec_verify_rows, target_v));
                 need = vram::sat_add(
                     need, static_cast<std::size_t>(min_v) * sp.spec_verify_row_bytes);
                 const int n_s =
@@ -93,7 +97,7 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
                 if (n_s > 1 && in.draft_caps.neural_slot_bytes > 0) {
                     const std::size_t n_need =
                         static_cast<std::size_t>(n_s - 1) * in.draft_caps.neural_slot_bytes;
-                    need = vram::sat_add(need, std::min(n_need, rem_vram / 4));
+                    need = vram::sat_add(need, std::min(n_need, rem_vram / 2));
                 }
             } else if (sp.spec_verify_row_bytes > 0) {
                 need = vram::sat_add(need, static_cast<std::size_t>(s - 1) * sp.spec_verify_row_bytes);
@@ -110,10 +114,14 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
 
     int fitted_slots = 1;
     if (req_slots > 1) {
-        if (has_spec_caps && has_ckpt_caps) fitted_slots = fit_slots_for(true, true);
-        if (fitted_slots <= 1 && has_spec_caps) fitted_slots = fit_slots_for(true, false);
-        if (fitted_slots <= 1 && has_ckpt_caps) fitted_slots = fit_slots_for(false, true);
-        if (fitted_slots <= 1) fitted_slots = fit_slots_for(false, false);
+        if (has_spec_caps && has_ckpt_caps) fitted_slots = fit_slots_for(true, true, true);
+        if (fitted_slots <= 1 && has_spec_caps && has_ckpt_caps) {
+            fitted_slots = fit_slots_for(true, true, false);
+        }
+        if (fitted_slots <= 1 && has_spec_caps) fitted_slots = fit_slots_for(true, false, true);
+        if (fitted_slots <= 1 && has_spec_caps) fitted_slots = fit_slots_for(true, false, false);
+        if (fitted_slots <= 1 && has_ckpt_caps) fitted_slots = fit_slots_for(false, true, false);
+        if (fitted_slots <= 1) fitted_slots = fit_slots_for(false, false, false);
         if (fitted_slots <= 1 && sp.slot_state_bytes > 0 && rem_vram >= sp.slot_state_bytes) {
             const std::size_t max_by_slot = 1 + (rem_vram / sp.slot_state_bytes);
             fitted_slots = std::min(req_slots, static_cast<int>(max_by_slot));

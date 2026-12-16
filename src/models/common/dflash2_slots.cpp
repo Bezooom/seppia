@@ -109,8 +109,8 @@ void DFlash2::observe_slots(std::span<const draft::ObserveSlot> slots,
             (taps_bf16_dev != nullptr && tap_row_stride_elems > 0)
                 ? (taps_bf16_dev + static_cast<int64_t>(s.offset_rows) * tap_row_stride_elems)
                 : nullptr;
-        observe_slot(s.slot_id, s.start_pos, accepted_token_ids.subspan(off, cnt), taps_ptr,
-                     stream);
+        observe_slot(s.slot_id, std::max(0, s.start_pos - 1),
+                     accepted_token_ids.subspan(off, cnt), taps_ptr, stream);
     }
 }
 
