@@ -2,13 +2,16 @@
 
 #include "engine/fake.h"
 #include "serve/http.h"
+#include "serve/router.h"
 #include "test_support.h"
 #include "text/chat.h"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cstddef>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -138,13 +141,77 @@ inline FakeConfig make_reply_cfg(std::string model_id, const text::ChatFormat& f
     return cfg;
 }
 
+class BorrowedEngine final : public Engine {
+  public:
+    explicit BorrowedEngine(Engine& inner) : inner_(inner) {}
+
+    std::string_view model_id() const noexcept override { return inner_.model_id(); }
+    int max_ctx_tokens() const noexcept override { return inner_.max_ctx_tokens(); }
+    bool has_vision() const noexcept override { return inner_.has_vision(); }
+    bool supports_logprobs() const noexcept override { return inner_.supports_logprobs(); }
+    bool supports_prompt_logprobs() const noexcept override {
+        return inner_.supports_prompt_logprobs();
+    }
+    bool supports_batched_submit() const noexcept override {
+        return inner_.supports_batched_submit();
+    }
+    int vision_tile_px() const noexcept override { return inner_.vision_tile_px(); }
+    std::span<const int> device_indices() const noexcept override {
+        return inner_.device_indices();
+    }
+    std::size_t resident_vram_bytes() const noexcept override {
+        return inner_.resident_vram_bytes();
+    }
+    bool sleep_to_ram(std::size_t ram_floor_bytes) override {
+        return inner_.sleep_to_ram(ram_floor_bytes);
+    }
+    bool wake_from_ram() override { return inner_.wake_from_ram(); }
+    bool is_parked() const noexcept override { return inner_.is_parked(); }
+    void clear_caches() override { inner_.clear_caches(); }
+    LiveStats live_stats() const override { return inner_.live_stats(); }
+
+    GenerateStats generate(
+        const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
+        std::span<const int32_t> stop_ids,
+        const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel = {},
+        const std::function<void(int reused_tokens, int cache_created_tokens)>& on_prefill = {},
+        const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs = {})
+        override {
+        return inner_.generate(prompt, max_new_tokens, sampling, stop_ids, on_tokens, cancel,
+                               on_prefill, on_token_logprobs);
+    }
+
+  private:
+    Engine& inner_;
+};
+
+inline std::unique_ptr<serve::ModelRouter> make_single_model_router(
+    Engine& engine, const text::ChatFormat& fmt, const serve::ServerOptions& opts = {}) {
+    serve::ModelSpec spec;
+    spec.id = !opts.model_id.empty() ? opts.model_id : std::string(engine.model_id());
+    const auto devs = engine.device_indices();
+    spec.device_indices.assign(devs.begin(), devs.end());
+    spec.max_model_len = opts.max_model_len > 0 ? opts.max_model_len : engine.max_ctx_tokens();
+    spec.sampling_defaults = opts.sampling;
+    serve::RouterOptions ropts;
+    ropts.max_loaded_models = 1;
+    ropts.max_queue_per_model = std::max(0, opts.max_queue);
+    auto router = std::make_unique<serve::ModelRouter>(std::vector<serve::ModelSpec>{spec}, ropts);
+    router->adopt_loaded(spec.id, std::make_unique<BorrowedEngine>(engine), fmt);
+    return router;
+}
+
 struct TestServer {
     FakeEngine engine;
+    std::unique_ptr<serve::ModelRouter> router;
     serve::Server server;
     httplib::Client cli;
 
     TestServer(FakeConfig cfg, const text::ChatFormat& fmt, serve::ServerOptions opts = {})
-        : engine(std::move(cfg)), server(engine, fmt, std::move(opts)), cli("127.0.0.1", bind_port()) {
+        : engine(std::move(cfg)),
+          router(make_single_model_router(engine, fmt, opts)),
+          server(*router, std::move(opts)),
+          cli("127.0.0.1", bind_port()) {
         server.start();
         cli.set_read_timeout(5, 0);
     }

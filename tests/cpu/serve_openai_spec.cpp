@@ -6,6 +6,7 @@
 #include "serve/http.h"
 #include "serve/openai.h"
 #include "serve/protocol.h"
+#include "serve/telemetry.h"
 #include "serve_test_helpers.h"
 #include "test_support.h"
 #include "text/chat.h"
@@ -424,11 +425,12 @@ void test_cors_preflight_with_api_key() {
     }
     {
         FakeEngine eng(FakeConfig{});
+        auto router = make_single_model_router(eng, fmt);
         for (const std::string& bad : {std::string("*\r\nX-Injected: 1"), std::string("https://a\nb"),
                                        std::string("https://a") + '\0' + "b"}) {
             serve::ServerOptions bad_opts;
             bad_opts.cors_origin = bad;
-            SEPPIA_TEST_THROWS((void)serve::Server(eng, fmt, bad_opts), std::invalid_argument);
+            SEPPIA_TEST_THROWS((void)serve::Server(*router, bad_opts), std::invalid_argument);
         }
     }
 }
@@ -662,11 +664,11 @@ void test_anthropic_branch_checkpoint_split() {
     SEPPIA_TEST_EQ(calls.size(), std::size_t{2});
     const auto& ca = calls[0];
     const auto& cs = calls[1];
-    SEPPIA_TEST_CHECK(ca.checkpoint_split > 0 &&
-                      static_cast<std::size_t>(ca.checkpoint_split) < ca.prompt_ids.size() &&
-                      static_cast<std::size_t>(ca.checkpoint_split) < cs.prompt_ids.size());
+    SEPPIA_TEST_CHECK(ca.checkpoint_split_count == 1 && ca.checkpoint_splits[0] > 0 &&
+                      static_cast<std::size_t>(ca.checkpoint_splits[0]) < ca.prompt_ids.size() &&
+                      static_cast<std::size_t>(ca.checkpoint_splits[0]) < cs.prompt_ids.size());
     SEPPIA_TEST_CHECK(std::equal(ca.prompt_ids.begin(),
-                                 ca.prompt_ids.begin() + static_cast<std::ptrdiff_t>(ca.checkpoint_split),
+                                 ca.prompt_ids.begin() + static_cast<std::ptrdiff_t>(ca.checkpoint_splits[0]),
                                  cs.prompt_ids.begin()));
 }
 
@@ -883,7 +885,7 @@ class ConstraintDrivingEngine final : public Engine {
 
     GenerateStats generate(const Prompt& prompt, int, const Sampling& sampling, std::span<const int32_t>,
                            const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken,
-                           const std::function<void(int)>&,
+                           const std::function<void(int, int)>&,
                            const std::function<void(std::span<const TokenLogprob>)>&) override {
         perf::state().reset_request();
         const text::Tokenizer& tok = fmt_.tokenizer();
@@ -953,15 +955,16 @@ void test_thinking_answer_reserve_and_loop_guard() {
     const text::ChatFormat fmt = make_qwen4_chat_format();
     {
         FakeEngine eng(FakeConfig{});
+        auto router = make_single_model_router(eng, fmt);
         for (int bad_res : {-1, -100}) {
             serve::ServerOptions bad;
             bad.thinking_answer_reserve_tokens = bad_res;
-            SEPPIA_TEST_THROWS((void)serve::Server(eng, fmt, bad), std::invalid_argument);
+            SEPPIA_TEST_THROWS((void)serve::Server(*router, bad), std::invalid_argument);
         }
         for (int bad_ngram : {-1, 7, 129}) {
             serve::ServerOptions bad;
             bad.thinking_loop_ngram_tokens = bad_ngram;
-            SEPPIA_TEST_THROWS((void)serve::Server(eng, fmt, bad), std::invalid_argument);
+            SEPPIA_TEST_THROWS((void)serve::Server(*router, bad), std::invalid_argument);
         }
     }
 
@@ -1057,7 +1060,8 @@ void test_thinking_answer_reserve_and_loop_guard() {
             ConstraintDrivingEngine eng(fmt, true, commit_loop);
             serve::ServerOptions opts;
             opts.thinking_loop_ngram_tokens = 8;
-            serve::Server server(eng, fmt, opts);
+            auto router = make_single_model_router(eng, fmt, opts);
+            serve::Server server(*router, opts);
             SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
             server.start();
             httplib::Client cli("127.0.0.1", server.port());
@@ -1069,6 +1073,136 @@ void test_thinking_answer_reserve_and_loop_guard() {
         }
     }
     perf::state().reset();
+}
+
+void test_legacy_completions_and_openrouter_compliance() {
+    const text::ChatFormat fmt = make_qwen4_chat_format();
+    {
+        FakeConfig cfg = make_reply_cfg("comp-model", fmt, "world!<|im_end|>");
+        cfg.logprob_fn = [](int32_t tok, int top_k) {
+            TokenLogprob row;
+            row.token_id = tok;
+            row.logprob = -0.2f;
+            if (top_k > 0) row.top.push_back(TokenLogprob::Alt{tok, -0.2f});
+            return row;
+        };
+        TestServer ts(std::move(cfg), fmt);
+
+        const Json r1 = post_json(ts.cli, "/v1/completions",
+                                  {{"model", "comp-model"}, {"prompt", "hello "}, {"suffix", " END"}, {"echo", true}});
+        SEPPIA_TEST_EQ(r1.at("object").get<std::string>(), "text_completion");
+        const std::string t1 = r1.at("choices")[0].at("text").get<std::string>();
+        SEPPIA_TEST_CHECK(t1.starts_with("hello "));
+        SEPPIA_TEST_CHECK(t1.ends_with(" END"));
+
+        const Json r2 = post_json(ts.cli, "/v1/completions",
+                                  {{"model", "comp-model"}, {"prompt", Json::array({"hello"})}, {"logprobs", 2}});
+        SEPPIA_TEST_CHECK(r2.at("choices")[0].at("logprobs").is_object());
+        SEPPIA_TEST_CHECK(r2.at("choices")[0].at("logprobs").contains("tokens"));
+
+        const auto tok_ids = fmt.tokenizer().encode("hi", true);
+        const Json r3 = post_json(ts.cli, "/v1/completions",
+                                  {{"model", "comp-model"}, {"prompt", tok_ids}});
+        SEPPIA_TEST_EQ(r3.at("object").get<std::string>(), "text_completion");
+
+        (void)post_json(ts.cli, "/v1/completions",
+                        {{"model", "comp-model"}, {"prompt", Json::array({99999999})}}, 400);
+        (void)post_json(ts.cli, "/v1/completions",
+                        {{"model", "comp-model"}, {"prompt", "hi"}, {"echo", true}, {"logprobs", 1}}, 400);
+        (void)post_json(ts.cli, "/v1/completions",
+                        {{"model", "comp-model"}, {"prompt", "hi"}, {"best_of", 2}}, 400);
+        (void)post_json(ts.cli, "/v1/completions",
+                        {{"model", "comp-model"}, {"prompt", "hi"}, {"n", 2}}, 400);
+        (void)post_json(ts.cli, "/v1/completions",
+                        {{"model", "comp-model"}, {"prompt", "hi"}, {"logprobs", 6}}, 400);
+
+        const auto sres = post_raw(
+            ts.cli, "/v1/completions",
+            Json{{"model", "comp-model"}, {"prompt", "hello"}, {"stream", true},
+                 {"stream_options", {{"include_usage", true}}}}.dump(),
+            200);
+        bool saw_done = false;
+        const auto chunks = parse_openai_sse_chunks(sres.body, saw_done);
+        SEPPIA_TEST_CHECK(saw_done && !chunks.empty());
+        SEPPIA_TEST_EQ(chunks.front().at("object").get<std::string>(), "text_completion");
+        SEPPIA_TEST_CHECK(chunks.back().contains("usage") && chunks.back().at("usage").is_object());
+    }
+
+    {
+        TestServer ts(make_reply_cfg("cc-model", fmt, "</think>ok<|im_end|>"), fmt);
+        const Json anth_cc = {
+            {"model", "cc-model"},
+            {"max_tokens", 16},
+            {"system", Json::array({
+                {{"type", "text"}, {"text", "sys block 1"}, {"cache_control", {{"type", "ephemeral"}}}},
+            })},
+            {"messages", Json::array({
+                {{"role", "user"}, {"content", Json::array({
+                    {{"type", "text"}, {"text", "turn 1"}, {"cache_control", {{"type", "ephemeral"}}}},
+                })}},
+                {{"role", "assistant"}, {"content", "reply 1"}},
+                {{"role", "user"}, {"content", "turn 2"}},
+            })},
+        };
+        const auto h1 = post_raw(ts.cli, "/v1/messages", anth_cc.dump(), 200,
+                                 {{"X-Seppia-Cache-Namespace", "tenant-alpha"},
+                                  {"X-Request-Id", "req-custom-42"}});
+        SEPPIA_TEST_EQ(h1.get_header_value("X-Request-Id"), "req-custom-42");
+        SEPPIA_TEST_EQ(h1.get_header_value("X-Seppia-Prefix-Hash").size(), std::size_t{16});
+        const Json j1 = Json::parse(h1.body);
+        const auto& u1 = j1.at("usage");
+        const int total1 = u1.at("input_tokens").get<int>() +
+                           u1.at("cache_read_input_tokens").get<int>() +
+                           u1.at("cache_creation_input_tokens").get<int>();
+        SEPPIA_TEST_EQ(total1, static_cast<int>(ts.engine.calls().back().prompt_ids.size()));
+        SEPPIA_TEST_CHECK(u1.at("cache_creation_input_tokens").get<int>() > 0);
+        SEPPIA_TEST_EQ(ts.engine.calls().back().checkpoint_split_count, 2);
+
+        const auto h2 = post_raw(ts.cli, "/v1/messages", anth_cc.dump(), 200,
+                                 {{"X-Seppia-Cache-Namespace", "tenant-alpha"}});
+        const Json j2 = Json::parse(h2.body);
+        SEPPIA_TEST_CHECK(j2.at("usage").at("cache_read_input_tokens").get<int>() > 0);
+        SEPPIA_TEST_EQ(h1.get_header_value("X-Seppia-Prefix-Hash"),
+                       h2.get_header_value("X-Seppia-Prefix-Hash"));
+
+        const auto h3 = post_raw(ts.cli, "/v1/messages", anth_cc.dump(), 200,
+                                 {{"X-Seppia-Cache-Namespace", "tenant-beta"}});
+        const Json j3 = Json::parse(h3.body);
+        SEPPIA_TEST_EQ(j3.at("usage").at("cache_read_input_tokens").get<int>(), 0);
+        SEPPIA_TEST_CHECK(h1.get_header_value("X-Seppia-Prefix-Hash") !=
+                          h3.get_header_value("X-Seppia-Prefix-Hash"));
+
+        Json too_many = anth_cc;
+        too_many["messages"] = Json::array({
+            {{"role", "user"}, {"content", Json::array({
+                {{"type", "text"}, {"text", "a"}, {"cache_control", {{"type", "ephemeral"}}}},
+                {{"type", "text"}, {"text", "b"}, {"cache_control", {{"type", "ephemeral"}}}},
+                {{"type", "text"}, {"text", "c"}, {"cache_control", {{"type", "ephemeral"}}}},
+                {{"type", "text"}, {"text", "d"}, {"cache_control", {{"type", "ephemeral"}}}},
+            })}},
+        });
+        (void)post_json(ts.cli, "/v1/messages", too_many, 400);
+
+        Json bad_type = anth_cc;
+        bad_type["system"][0]["cache_control"]["type"] = "persistent";
+        (void)post_json(ts.cli, "/v1/messages", bad_type, 400);
+    }
+
+    {
+        const auto devs = serve::telemetry::parse_visible_devices("2, 0, 5");
+        SEPPIA_TEST_EQ(devs.size(), std::size_t{3});
+        SEPPIA_TEST_EQ(devs[0].index, 2u);
+        SEPPIA_TEST_EQ(devs[1].index, 0u);
+        SEPPIA_TEST_EQ(devs[2].index, 5u);
+
+        serve::ServerOptions zdr_opts;
+        zdr_opts.zdr = true;
+        zdr_opts.model_id = "zdr-model";
+        TestServer ts(make_reply_cfg("zdr-model", fmt, "</think>ok<|im_end|>"), fmt, zdr_opts);
+        (void)post_json(ts.cli, "/v1/chat/completions", chat_req("zdr-model", "SECRET_ZDR_CANARY"));
+        const auto logs = get_raw(ts.cli, "/v1/logs", 200);
+        SEPPIA_TEST_CHECK(logs.body.find("SECRET_ZDR_CANARY") == std::string::npos);
+    }
 }
 
 }  // namespace
@@ -1085,5 +1219,6 @@ int main() {
         test_context_length_exceeded_message();
         test_logprobs_suite();
         test_thinking_answer_reserve_and_loop_guard();
+        test_legacy_completions_and_openrouter_compliance();
     });
 }

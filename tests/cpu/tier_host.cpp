@@ -260,6 +260,24 @@ int main() {
     SEPPIA_TEST_CHECK(slab.usage().slots_used == 0);
     SEPPIA_TEST_CHECK(slab.usage().used_bytes == 0);
 
+    {
+        Slab tenant_slab(1024, 256);
+        Entry t1 = make_entry({10, 20, 30, 40});
+        t1.tenant_ns = 111;
+        Entry t2 = make_entry({10, 20, 30, 40});
+        t2.tenant_ns = 222;
+        const auto a1 = tenant_slab.alloc(t1, 256);
+        const auto a2 = tenant_slab.alloc(t2, 256);
+        SEPPIA_TEST_CHECK(a1.has_value() && a2.has_value());
+        const std::vector<int32_t> q{10, 20, 30, 40, 50};
+        const auto m1 = tenant_slab.find_prefix(q, 2, 111);
+        const auto m2 = tenant_slab.find_prefix(q, 2, 222);
+        const auto m0 = tenant_slab.find_prefix(q, 2, 0);
+        SEPPIA_TEST_CHECK(m1.has_value() && m1->id == a1->id);
+        SEPPIA_TEST_CHECK(m2.has_value() && m2->id == a2->id);
+        SEPPIA_TEST_CHECK(!m0.has_value());
+    }
+
     test_auto_host_budget_and_retry();
 
     });
