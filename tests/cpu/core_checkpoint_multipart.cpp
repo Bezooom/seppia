@@ -133,14 +133,16 @@ void test_split_gguf_and_hf_symlinks() {
     SEPPIA_TEST_EQ(checkpoint::resolve_model_path(s2), s1);
     SEPPIA_TEST_EQ(checkpoint::resolve_model_path(s3), s1);
 
-    const checkpoint::Bundle b1(s1);
-    const checkpoint::Bundle b2(s2);
-    const checkpoint::Bundle b3(s3);
-    SEPPIA_TEST_EQ(b1.size(), std::size_t{3});
-    SEPPIA_TEST_EQ(b2.size(), std::size_t{3});
-    SEPPIA_TEST_EQ(b3.size(), std::size_t{3});
-    SEPPIA_TEST_EQ(b2.container(), weights::Container::gguf);
-    SEPPIA_TEST_NEAR(b2.read_f32("t3")[1], 6.0f, 1e-6);
+    {
+        const checkpoint::Bundle b1(s1);
+        const checkpoint::Bundle b2(s2);
+        const checkpoint::Bundle b3(s3);
+        SEPPIA_TEST_EQ(b1.size(), std::size_t{3});
+        SEPPIA_TEST_EQ(b2.size(), std::size_t{3});
+        SEPPIA_TEST_EQ(b3.size(), std::size_t{3});
+        SEPPIA_TEST_EQ(b2.container(), weights::Container::gguf);
+        SEPPIA_TEST_NEAR(b2.read_f32("t3")[1], 6.0f, 1e-6);
+    }
 
     const models::DetectedModel det = models::detect_model(s2);
     SEPPIA_TEST_EQ(det.family, models::ArchFamily::qwen3);
@@ -227,9 +229,11 @@ void test_safetensors_discovery_and_security() {
         test::write_text_file(
             d / "custom.safetensors.index.json",
             R"({"weight_map":{"w.a":"part_a.safetensors","w.b":"part_b.safetensors"}})");
-        const safetensors::Bundle b(d);
-        SEPPIA_TEST_EQ(b.size(), std::size_t{2});
-        SEPPIA_TEST_NEAR(b.read_f32("w.b")[0], 3.0f, 1e-6);
+        {
+            const safetensors::Bundle b(d);
+            SEPPIA_TEST_EQ(b.size(), std::size_t{2});
+            SEPPIA_TEST_NEAR(b.read_f32("w.b")[0], 3.0f, 1e-6);
+        }
 
         test::write_text_file(
             d / "second.safetensors.index.json",
@@ -242,10 +246,12 @@ void test_safetensors_discovery_and_security() {
         fs::create_directories(d);
         write_st_f32(d / "weights-00001-of-00002.safetensors", "a", {1.0f});
         write_st_f32(d / "weights-00002-of-00002.safetensors", "b", {2.0f});
-        const safetensors::Bundle b_dir(d);
-        SEPPIA_TEST_EQ(b_dir.size(), std::size_t{2});
-        const safetensors::Bundle b_file(d / "weights-00002-of-00002.safetensors");
-        SEPPIA_TEST_EQ(b_file.size(), std::size_t{2});
+        {
+            const safetensors::Bundle b_dir(d);
+            SEPPIA_TEST_EQ(b_dir.size(), std::size_t{2});
+            const safetensors::Bundle b_file(d / "weights-00002-of-00002.safetensors");
+            SEPPIA_TEST_EQ(b_file.size(), std::size_t{2});
+        }
 
         write_st_f32(d / "weights-00002-of-00002.safetensors", "a", {9.0f});
         SEPPIA_TEST_THROWS((void)safetensors::Bundle(d), std::runtime_error);
@@ -266,8 +272,10 @@ void test_safetensors_discovery_and_security() {
         write_st_f32(d / "consolidated.00.safetensors", "c0", {1.0f});
         write_st_f32(d / "consolidated.01.safetensors", "c1", {2.0f});
         write_st_f32(d / "consolidated.02.safetensors", "c2", {3.0f});
-        const safetensors::Bundle b(d);
-        SEPPIA_TEST_EQ(b.size(), std::size_t{3});
+        {
+            const safetensors::Bundle b(d);
+            SEPPIA_TEST_EQ(b.size(), std::size_t{3});
+        }
 
         fs::remove(d / "consolidated.01.safetensors");
         SEPPIA_TEST_THROWS((void)safetensors::Bundle(d), std::runtime_error);
