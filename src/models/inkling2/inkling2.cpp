@@ -5,6 +5,7 @@
 #include "core/check.h"
 #include "core/perf.h"
 #include "models/common/registry.h"
+#include "models/inkling2/dspark.h"
 #include "models/inkling2/runtime_internal.h"
 #include "models/inkling2/kernels/draft/draft.h"
 #include "nn/head.h"
@@ -146,8 +147,17 @@ draft::SharedWeights Inkling2Runtime::shared_drafter_weights() const noexcept {
         sw.embed_norm_dev = weights_->embed_norm;
         sw.unembed = weights_->unembed;
         sw.valid_vocab_size = k_vocab_unpadded;
+        sw.image_placeholder_token_id = k_image_placeholder_token_id;
     }
     return sw;
+}
+
+std::unique_ptr<draft::Drafter> Inkling2Runtime::make_native_drafter(
+    draft::Kind kind, const draft::Settings& settings, int max_ctx_tokens) {
+    const draft::SharedWeights sw = shared_drafter_weights();
+    if (sw.embed.data == nullptr) return nullptr;
+    return draft::make_inkling2_drafter(kind, settings, cfg_.facts, cfg_.use_cuda_graphs,
+                                        cfg_.model_path, sw, max_ctx_tokens, stream_.get());
 }
 
 kernels::head::pruned::Handle Inkling2Runtime::pruned_unembed() const noexcept {

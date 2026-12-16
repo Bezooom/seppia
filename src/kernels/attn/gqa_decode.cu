@@ -20,8 +20,9 @@ gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ g
                   int kv_heads, int m, int splits, int64_t pos0_val,
                   const int64_t* __restrict__ pos_dev, const int32_t* __restrict__ selected_blocks,
                   int top_blocks, int compress_ratio, float scale_log2e,
-                  const uint8_t* __restrict__ tree_attn_mask, float* __restrict__ partials,
-                  uint16_t* __restrict__ out) {
+                  const uint8_t* __restrict__ tree_attn_mask,
+                  const int32_t* __restrict__ block_table, int max_pages,
+                  float* __restrict__ partials, uint16_t* __restrict__ out) {
     using S = GqaSmem<Tag::k_is_seal>;
     extern __shared__ __align__(16) char smc[];
 
@@ -137,7 +138,8 @@ gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ g
             if (warp < n_tile) {
                 load_gqa_kv_token<Tag>(k_cache, v_cache, aux_cache, k_sink, v_sink, k_win, v_win,
                                        kv_heads, g, s_toks[warp], boundary, s_lut, lane,
-                                       s_k + warp * k_gqa_d, s_v + warp * k_gqa_d);
+                                       s_k + warp * k_gqa_d, s_v + warp * k_gqa_d, block_table,
+                                       max_pages);
             }
             __syncthreads();
 
@@ -342,7 +344,8 @@ void launch_gqa_decode_scalar(const GqaDecode& args, int splits, int gate_hs, in
         gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink, args.k_win,
         args.v_win, args.shape.q_heads, args.shape.kv_heads, args.m, splits, args.pos0,
         args.pos_dev, args.selected_blocks, args.top_blocks, args.compress_ratio, scale_log2e,
-        args.tree_attn_mask, static_cast<float*>(args.scratch), static_cast<uint16_t*>(args.out));
+        args.tree_attn_mask, args.block_table, args.max_pages, static_cast<float*>(args.scratch),
+        static_cast<uint16_t*>(args.out));
     CUDA_CHECK(cudaGetLastError());
 }
 

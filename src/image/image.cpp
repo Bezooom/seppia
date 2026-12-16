@@ -157,10 +157,21 @@ void composite_to_rgb(const DecodedRaw& raw, std::vector<std::uint8_t>& rgb) {
 }  // namespace
 
 std::pair<int, int> fit(int height_px, int width_px, int max_tokens, int tile_px) {
-    const int step = tile_px > 0 ? tile_px : k_tile_px;
-    if (tokens(height_px, width_px, step) <= max_tokens) return {height_px, width_px};
+    GridSpec g{};
+    g.tile_px = tile_px > 0 ? tile_px : k_tile_px;
+    g.max_tokens = max_tokens;
+    return fit(height_px, width_px, g);
+}
+
+std::pair<int, int> fit(int height_px, int width_px, const GridSpec& grid) {
+    const int step = grid.tile_px > 0 ? grid.tile_px : k_tile_px;
+    const int max_tokens = std::max(1, grid.max_tokens);
+    GridSpec eff = grid;
+    eff.tile_px = step;
+    if (eff.tokens(height_px, width_px) <= max_tokens) return {height_px, width_px};
+    const int usable = std::max(1, max_tokens - eff.image_extra_tokens);
     const double scale =
-        std::sqrt(double(max_tokens) * step * step / (double(height_px) * double(width_px)));
+        std::sqrt(double(usable) * step * step / (double(height_px) * double(width_px)));
     const bool wide = width_px >= height_px;
     int longer = std::max(1, int(std::floor((wide ? width_px : height_px) * scale)));
     const double ratio = double(wide ? height_px : width_px) / double(wide ? width_px : height_px);
@@ -168,7 +179,7 @@ std::pair<int, int> fit(int height_px, int width_px, int max_tokens, int tile_px
         const int shorter = std::max(1, int(std::lround(longer * ratio)));
         const int h = wide ? shorter : longer;
         const int w = wide ? longer : shorter;
-        if (tokens(h, w, step) <= max_tokens || longer == 1) return {h, w};
+        if (eff.tokens(h, w) <= max_tokens || longer == 1) return {h, w};
     }
 }
 
@@ -244,15 +255,18 @@ Image decode(std::span<const std::uint8_t> bytes, const Limits& limits) {
     composite_to_rgb(raw, rgb);
     raw.pixels.reset();
 
-    const int tile_px = limits.tile_px > 0 ? limits.tile_px : k_tile_px;
-    const auto [out_height_px, out_width_px] =
-        fit(height_px, width_px, std::clamp(limits.max_tokens, 1, k_max_tokens), tile_px);
+    GridSpec eff = limits.grid;
+    eff.tile_px = limits.tile_px > 0 ? limits.tile_px : (eff.tile_px > 0 ? eff.tile_px : k_tile_px);
+    const int cap = std::clamp(limits.max_tokens, 1, k_max_tokens);
+    eff.max_tokens = eff.max_tokens > 0 ? std::min(eff.max_tokens, cap) : cap;
+    const auto [out_height_px, out_width_px] = fit(height_px, width_px, eff);
     if (out_height_px != height_px || out_width_px != width_px) {
         rgb = reduce(rgb, height_px, width_px, out_height_px, out_width_px);
     }
     image.width_px = out_width_px;
     image.height_px = out_height_px;
-    image.tile_px = tile_px;
+    image.tile_px = eff.tile_px;
+    image.grid = eff;
     image.rgb = std::move(rgb);
     image.hash = hash_pixels(image.width_px, image.height_px, image.rgb);
     return image;

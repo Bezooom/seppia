@@ -52,6 +52,7 @@ namespace seppia::models::qwen4 {
 
 inline constexpr int k_kv_grow_init_tokens = 16384;
 inline constexpr int k_kv_grow_step_tokens = 8192;
+inline constexpr int k_max_checkpoint_slots = 32;
 inline constexpr std::array<int, 4> k_wide_buckets = {16, 32, 64, 128};
 
 constexpr int wide_bucket_index(int n) noexcept {
@@ -230,6 +231,7 @@ struct GraphKey {
     models::HeadPath head_mode = models::HeadPath::dense_logits;
     int pruned_top_k = 0;
     bool tree_mode = false;
+    bool paged = false;
     bool operator==(const GraphKey&) const noexcept = default;
 };
 
@@ -238,6 +240,7 @@ struct WideGraphKey {
     bool sparse_qsa = false;
     bool record_taps = false;
     models::HeadPath head_mode = models::HeadPath::dense_logits;
+    bool paged = false;
     bool operator==(const WideGraphKey&) const noexcept = default;
 };
 
@@ -259,6 +262,7 @@ struct WideGraphPayload {
 
 struct WideCommitGraphKey {
     int n = 16;
+    bool paged = false;
     bool operator==(const WideCommitGraphKey&) const noexcept = default;
 };
 
@@ -468,11 +472,17 @@ class Qwen4Runtime final : public ModelRuntime {
     }
     uint64_t model_hash() const noexcept override { return weights_->hash; }
     std::string_view family_name() const noexcept override { return "qwen4"; }
+    std::string_view default_model_id() const noexcept override { return "qwen4-35b-a3b"; }
+    draft::Kind default_drafter_kind() const noexcept override {
+        return has_native_mtp() ? draft::Kind::mtp : draft::Kind::none;
+    }
     int vocab_size() const noexcept override { return model_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return state_->max_ctx; }
     kv::Format kv_format() const noexcept override { return state_->kv_fmt; }
     bool has_vision() const noexcept override { return vision_ != nullptr; }
-    int vision_tile_px() const noexcept override { return vk::k_tile_px; }
+    image::GridSpec vision_grid() const noexcept override {
+        return image::GridSpec{.tile_px = vk::k_tile_px};
+    }
     bool has_drafter() const noexcept override { return drafter_ != nullptr; }
     bool has_native_mtp() const noexcept override;
     bool has_width(int m) const noexcept override { return m >= 1 && m <= k_max_decode_m; }
@@ -513,6 +523,7 @@ class Qwen4Runtime final : public ModelRuntime {
 
     PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr) override;
     bool supports_logprobs() const noexcept override { return true; }
+    bool supports_paged_solo_spec() const noexcept override { return true; }
 
     SpecStats run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
                               const Sampling& sampling, std::span<const int32_t> stop_ids,
@@ -590,6 +601,7 @@ class Qwen4Runtime final : public ModelRuntime {
         batch_graphs_.clear(stream_.get());
     }
     bool can_use_pruned_unembed() const noexcept;
+    std::size_t pruned_unembed_reserve_bytes() const noexcept;
     void init_pruned_unembed();
     void ensure_kv_capacity(int needed_tokens);
     void set_kv_mapped_tokens(int target_tokens);
@@ -683,6 +695,8 @@ class Qwen4Runtime final : public ModelRuntime {
                                 models::HeadPath head_mode);
     void emit_batch_full(nn::Ctx& c, const BatchRequest& req, const BatchGraphKey& key) const;
     std::size_t measure_batch_scratch_bytes(int max_rows) const;
+    std::size_t measure_decode_scratch_bytes(int max_batch_rows) const;
+    std::size_t measure_prefill_scratch_bytes(int m_chunk) const;
     std::size_t measure_slot_state_bytes() const noexcept;
     std::size_t measure_spec_verify_row_bytes() const noexcept;
     std::size_t kv_page_bytes_total() const noexcept;
@@ -701,6 +715,7 @@ class Qwen4Runtime final : public ModelRuntime {
                             Stream commit_stream = nullptr, bool taps_already_compacted = false);
     void commit_wide_deferred(int total_tokens, int keep_tokens, int round_pos);
     void seal_step_all_layers(int m, cudaStream_t stream) const;
+    const int32_t* slot0_block_table() const noexcept;
     void sync_pending_draft_prompt() noexcept;
 
     RuntimeConfig cfg_{};

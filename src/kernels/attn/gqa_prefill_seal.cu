@@ -25,6 +25,7 @@ seal_unpack_to_bf16_kernel(const void* __restrict__ k_cache, const void* __restr
                            const void* __restrict__ aux_cache, const void* __restrict__ k_sink,
                            const void* __restrict__ v_sink, const void* __restrict__ k_win,
                            const void* __restrict__ v_win, int kv_heads, int kv_len, int boundary,
+                           const int32_t* __restrict__ block_table, int max_pages,
                            uint16_t* __restrict__ k_out, uint16_t* __restrict__ v_out) {
     __shared__ float s_mu[2][128];
     __shared__ uint16_t s_lut[k_seal_lut_entries];
@@ -81,7 +82,8 @@ seal_unpack_to_bf16_kernel(const void* __restrict__ k_cache, const void* __restr
 
     constexpr std::size_t k_kblk_bytes = static_cast<std::size_t>(Tag::k_bk * 256 + 32);
     constexpr std::size_t k_vblk_bytes = static_cast<std::size_t>(Tag::k_bv * 256 + 32);
-    const std::size_t hb = (static_cast<std::size_t>(bi) * kv_heads + g) * k_gqa_halves + h;
+    const int phys_bi = gqa_map_block(block_table, max_pages, bi);
+    const std::size_t hb = (static_cast<std::size_t>(phys_bi) * kv_heads + g) * k_gqa_halves + h;
     const char* const k_blk = static_cast<const char*>(k_cache) + hb * k_kblk_bytes;
     const char* const v_blk = static_cast<const char*>(v_cache) + hb * k_vblk_bytes;
     const char* const a_blk = static_cast<const char*>(aux_cache) + hb * k_seal_aux_bytes;
@@ -193,13 +195,16 @@ void run_seal_unpack_prefill(const GqaPrefill& args, int kv_len, int gate_hs, in
     const int boundary = kv::seal_boundary(kv_len);
     seal_unpack_to_bf16_kernel<Tag><<<grid, k_unpack_nt, 0, stream>>>(
         args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink, args.k_win,
-        args.v_win, args.shape.kv_heads, kv_len, boundary, k_bf16, v_bf16);
+        args.v_win, args.shape.kv_heads, kv_len, boundary, args.block_table, args.max_pages,
+        k_bf16, v_bf16);
     CUDA_CHECK(cudaGetLastError());
 
     GqaPrefill bf16_args = args;
     bf16_args.format = kv::Format::bf16;
     bf16_args.k_cache = k_bf16;
     bf16_args.v_cache = v_bf16;
+    bf16_args.block_table = nullptr;
+    bf16_args.max_pages = 0;
     launch_gqa_prefill_bf16_rot(bf16_args, kv_len, gate_hs, gate_rs, scale_log2e, stream);
 }
 
@@ -254,6 +259,7 @@ seal_unpack_sparse_slots_kernel(const void* __restrict__ k_cache, const void* __
                                 int out_kv_heads, int kv_len, int boundary, int compress_ratio,
                                 int max_slots, const int32_t* __restrict__ slot_to_blk,
                                 const uint32_t* __restrict__ slot_count,
+                                const int32_t* __restrict__ block_table, int max_pages,
                                 uint16_t* __restrict__ k_out, uint16_t* __restrict__ v_out) {
     __shared__ uint16_t s_lut[k_seal_lut_entries];
     const uint32_t raw_cnt = *slot_count;
@@ -312,8 +318,9 @@ seal_unpack_sparse_slots_kernel(const void* __restrict__ k_cache, const void* __
                 __ldg(reinterpret_cast<const uint2*>(vw + rslot * k_gqa_d + 4 * lane));
         } else {
             const int bi = t >> 4;
+            const int phys_bi = gqa_map_block(block_table, max_pages, bi);
             const int s_in = t & 15;
-            const std::size_t hb = (static_cast<std::size_t>(bi) * kv_heads + g) * k_gqa_halves + h;
+            const std::size_t hb = (static_cast<std::size_t>(phys_bi) * kv_heads + g) * k_gqa_halves + h;
             const char* const k_blk = static_cast<const char*>(k_cache) + hb * k_kblk_bytes;
             const char* const v_blk = static_cast<const char*>(v_cache) + hb * k_vblk_bytes;
             const char* const a_blk = static_cast<const char*>(aux_cache) + hb * k_seal_aux_bytes;
@@ -422,7 +429,8 @@ bool run_seal_sparse_unpack_prefill(const GqaPrefill& args, int kv_len, int gate
             seal_unpack_sparse_slots_kernel<Tag><<<ugrid, k_unpack_nt, 0, stream>>>(
                 args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink, args.k_win,
                 args.v_win, args.shape.kv_heads, g, out_kv_heads, kv_len, boundary,
-                args.compress_ratio, n_qsa_blocks, d_s2b, d_count, d_k_bf16, d_v_bf16);
+                args.compress_ratio, n_qsa_blocks, d_s2b, d_count, args.block_table,
+                args.max_pages, d_k_bf16, d_v_bf16);
             CUDA_CHECK(cudaGetLastError());
 
             launch_gqa_prefill_sparse_grouped_bf16_rot(args, d_k_bf16, d_v_bf16, out_kv_heads,
@@ -486,7 +494,7 @@ bool run_seal_sparse_unpack_prefill(const GqaPrefill& args, int kv_len, int gate
             seal_unpack_sparse_slots_kernel<Tag><<<ugrid, k_unpack_nt, 0, stream>>>(
                 args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink, args.k_win,
                 args.v_win, args.shape.kv_heads, g, 1, kv_len, boundary, args.compress_ratio,
-                max_slots, d_s2b, d_count, d_k_bf16, d_v_bf16);
+                max_slots, d_s2b, d_count, args.block_table, args.max_pages, d_k_bf16, d_v_bf16);
             CUDA_CHECK(cudaGetLastError());
 
             launch_gqa_prefill_sparse_seal_cached(args, qb0, qb_n, kv_len, gate_hs, gate_rs,

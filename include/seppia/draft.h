@@ -96,6 +96,8 @@ struct Settings {
     weights::DenseFormat weight_format = weights::DenseFormat::bf16;
     std::optional<bool> host_codebooks;
     bool has_dflash2_suffix = true;
+    int max_active_experts = 0;
+    std::optional<std::filesystem::path> expert_profile_path;
     std::size_t vram_reserve_bytes = 0;
 };
 
@@ -120,6 +122,7 @@ struct SharedWeights {
     const float* embed_norm_dev = nullptr;
     weights::Dense unembed{};
     int valid_vocab_size = 0;
+    int32_t image_placeholder_token_id = 0;
     bool embed_on_host = false;
 };
 

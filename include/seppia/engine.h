@@ -23,6 +23,31 @@
 #include <utility>
 #include <vector>
 
+namespace seppia::image {
+
+struct GridSpec {
+    int tile_px = 40;
+    int row_extra_tokens = 0;
+    int image_extra_tokens = 0;
+    int min_pixels = 0;
+    int max_tokens = 4096;
+
+    constexpr int tokens(int height_px, int width_px) const noexcept {
+        if (height_px <= 0 || width_px <= 0) return 0;
+        const int step = tile_px > 0 ? tile_px : 40;
+        const int rows = (height_px + step - 1) / step;
+        const int cols = (width_px + step - 1) / step;
+        return rows * (cols + row_extra_tokens) + image_extra_tokens;
+    }
+
+    constexpr bool operator==(const GridSpec&) const noexcept = default;
+};
+
+static_assert(std::is_trivially_copyable_v<GridSpec>);
+static_assert(!std::is_polymorphic_v<GridSpec>);
+
+}  // namespace seppia::image
+
 namespace seppia {
 
 enum class CancelReason : uint8_t {
@@ -72,6 +97,7 @@ class TokenConstraint {
     virtual ~TokenConstraint() = default;
 
     virtual bool is_active() const noexcept = 0;
+    virtual bool may_activate_mid_round() const noexcept { return false; }
     virtual bool fill_bitmask(uint32_t* dst_words, int word_count) = 0;
     virtual bool try_accept(int32_t token) = 0;
     virtual void accept(int32_t token) = 0;
@@ -299,6 +325,7 @@ struct Options {
     bool use_cuda_graphs = true;
     bool use_pruned_unembed = true;
     bool kv_grow = true;
+    bool allow_prompt_skip = true;
     int max_batch_slots = 0;
     tier::CacheIsolation cache_isolation = tier::CacheIsolation::global;
     int itl_target_ms = 0;
@@ -331,7 +358,8 @@ class Engine {
     virtual bool supports_prompt_logprobs() const noexcept { return false; }
     virtual bool supports_batched_submit() const noexcept { return max_batch_slots() > 1; }
     virtual int max_batch_slots() const noexcept { return 1; }
-    virtual int vision_tile_px() const noexcept { return 40; }
+    virtual image::GridSpec vision_grid() const noexcept { return image::GridSpec{}; }
+    virtual int vision_tile_px() const noexcept { return vision_grid().tile_px; }
     virtual std::span<const int> device_indices() const noexcept {
         return std::span<const int>(&device_index_, 1);
     }

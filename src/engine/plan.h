@@ -12,6 +12,10 @@
 #include <type_traits>
 #include <vector>
 
+namespace seppia::models {
+class ModelRuntime;
+}
+
 namespace seppia::plan {
 
 struct PoolPlanInput {
@@ -37,7 +41,22 @@ struct PoolPlanResult {
 static_assert(std::is_trivially_copyable_v<PoolPlanInput>);
 static_assert(std::is_trivially_copyable_v<PoolPlanResult>);
 
+struct RuntimePoolOptions {
+    int requested_max_batch_slots = 0;
+    int plan_recommended_max_slots = 0;
+    int target_ctx_tokens = 0;
+    std::size_t free_vram_bytes = 0;
+    std::size_t vram_floor_bytes = 0;
+    std::size_t host_ram_available_bytes = 0;
+    bool kv_grow = true;
+    bool use_multi_slot_spec = true;
+};
+static_assert(std::is_trivially_copyable_v<RuntimePoolOptions>);
+
 PoolPlanResult pool(const PoolPlanInput& in) noexcept;
+
+PoolPlanResult init_runtime_pool(models::ModelRuntime& runtime, draft::Drafter* drafter,
+                                 const RuntimePoolOptions& opts);
 
 void validate(const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
               int max_ctx_tokens, int prefill_chunk_tokens, bool has_vision, int vision_tile_px,

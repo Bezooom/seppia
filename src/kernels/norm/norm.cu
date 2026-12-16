@@ -94,6 +94,13 @@ f32_to_bf16_kernel(const float* __restrict__ src, __nv_bfloat16* __restrict__ ds
 }
 
 __global__ void __launch_bounds__(k_block_threads)
+bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ src, float* __restrict__ dst,
+                   std::size_t count) {
+    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * k_block_threads + threadIdx.x;
+    if (i < count) dst[i] = __bfloat162float(src[i]);
+}
+
+__global__ void __launch_bounds__(k_block_threads)
 add_bias_bf16_kernel(__nv_bfloat16* __restrict__ y, const __nv_bfloat16* __restrict__ bias,
                      int rows, int cols) {
     const int row = static_cast<int>(blockIdx.x);
@@ -250,6 +257,14 @@ void f32_to_bf16(const float* src, __nv_bfloat16* dst, std::size_t count, cudaSt
     if (count == 0) return;
     SEPPIA_CHECK(src != nullptr && dst != nullptr, "norm::f32_to_bf16: null pointer");
     f32_to_bf16_kernel<<<blocks_for(count, k_block_threads), k_block_threads, 0, stream>>>(
+        src, dst, count);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void bf16_to_f32(const __nv_bfloat16* src, float* dst, std::size_t count, cudaStream_t stream) {
+    if (count == 0) return;
+    SEPPIA_CHECK(src != nullptr && dst != nullptr, "norm::bf16_to_f32: null pointer");
+    bf16_to_f32_kernel<<<blocks_for(count, k_block_threads), k_block_threads, 0, stream>>>(
         src, dst, count);
     CUDA_CHECK(cudaGetLastError());
 }

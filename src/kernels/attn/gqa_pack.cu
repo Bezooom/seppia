@@ -30,10 +30,10 @@ gqa_compact_kv_kernel(GqaCompactKv args, const TreeCommit* __restrict__ commit_d
     for (int i = 1; i < n; ++i) {
         const int src_tok = static_cast<int>(commit_dev->path[i]);
         if (src_tok == i) continue;
-        const std::size_t src_off =
-            (static_cast<std::size_t>(p0 + src_tok) * kv_heads + g) * k_gqa_d + d;
-        const std::size_t dst_off =
-            (static_cast<std::size_t>(p0 + i) * kv_heads + g) * k_gqa_d + d;
+        const int64_t p_src = gqa_map_tok64(args.block_table, args.max_pages, p0 + src_tok);
+        const int64_t p_dst = gqa_map_tok64(args.block_table, args.max_pages, p0 + i);
+        const std::size_t src_off = (static_cast<std::size_t>(p_src) * kv_heads + g) * k_gqa_d + d;
+        const std::size_t dst_off = (static_cast<std::size_t>(p_dst) * kv_heads + g) * k_gqa_d + d;
         kc[dst_off] = kc[src_off];
         vc[dst_off] = vc[src_off];
     }
@@ -151,8 +151,8 @@ struct GqaPackBlockSmem {
 __global__ void __launch_bounds__(256)
 pack_gqa_bf16_kernel(const uint16_t* __restrict__ k_src, const uint16_t* __restrict__ v_src,
                      int tokens, int kv_heads, int64_t pos0_val,
-                     const int64_t* __restrict__ pos_dev, uint16_t* __restrict__ k_dst,
-                     uint16_t* __restrict__ v_dst) {
+                     const int64_t* __restrict__ pos_dev, const int32_t* __restrict__ block_table,
+                     int max_pages, uint16_t* __restrict__ k_dst, uint16_t* __restrict__ v_dst) {
     const int warp = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
     const int item = static_cast<int>(blockIdx.x) * 8 + warp;
@@ -161,9 +161,10 @@ pack_gqa_bf16_kernel(const uint16_t* __restrict__ k_src, const uint16_t* __restr
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
     const int tok = item / kv_heads;
     const int g = item % kv_heads;
+    const int64_t ptok = gqa_map_tok64(block_table, max_pages, p0 + tok);
     const std::size_t src_off = (static_cast<std::size_t>(tok) * kv_heads + g) * k_gqa_d;
     const std::size_t dst_off =
-        (static_cast<std::size_t>(p0 + tok) * kv_heads + g) * k_gqa_d;
+        (static_cast<std::size_t>(ptok) * kv_heads + g) * k_gqa_d;
 
     *reinterpret_cast<uint4*>(k_dst + dst_off + 8 * lane) =
         *reinterpret_cast<const uint4*>(k_src + src_off + 8 * lane);
@@ -175,8 +176,8 @@ template <int WarpsPerCta>
 __global__ void __launch_bounds__(WarpsPerCta * 32)
 pack_gqa_fp8_kernel(const uint16_t* __restrict__ k_src, const uint16_t* __restrict__ v_src,
                     int tokens, int kv_heads, int64_t pos0_val,
-                    const int64_t* __restrict__ pos_dev, uint8_t* __restrict__ k_dst,
-                    uint8_t* __restrict__ v_dst) {
+                    const int64_t* __restrict__ pos_dev, const int32_t* __restrict__ block_table,
+                    int max_pages, uint8_t* __restrict__ k_dst, uint8_t* __restrict__ v_dst) {
     const int warp = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
     const int item = static_cast<int>(blockIdx.x) * WarpsPerCta + warp;
@@ -185,9 +186,10 @@ pack_gqa_fp8_kernel(const uint16_t* __restrict__ k_src, const uint16_t* __restri
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
     const int tok = item / kv_heads;
     const int g = item % kv_heads;
+    const int64_t ptok = gqa_map_tok64(block_table, max_pages, p0 + tok);
     const std::size_t src_off = (static_cast<std::size_t>(tok) * kv_heads + g) * k_gqa_d;
     const std::size_t dst_off =
-        (static_cast<std::size_t>(p0 + tok) * kv_heads + g) * k_gqa_d;
+        (static_cast<std::size_t>(ptok) * kv_heads + g) * k_gqa_d;
 
     float k0[4], k1[4], v0[4], v1[4];
     load_bf16x4(k_src + src_off + 4 * lane, k0);
@@ -210,6 +212,7 @@ __global__ void __launch_bounds__(k_pack_nt, B == 2 ? 4 : 2)
 pack_gqa_seal_blocks_kernel(const uint16_t* __restrict__ k_src, const uint16_t* __restrict__ k_win,
                             const uint16_t* __restrict__ v_src, const uint16_t* __restrict__ v_win,
                             int kv_heads, int64_t pos0, int64_t b_start, int n_blocks, int kv_base,
+                            const int32_t* __restrict__ block_table, int max_pages,
                             char* __restrict__ k_cache, char* __restrict__ v_cache,
                             char* __restrict__ aux_cache) {
     using S = GqaPackBlockSmem<B>;
@@ -269,7 +272,8 @@ pack_gqa_seal_blocks_kernel(const uint16_t* __restrict__ k_src, const uint16_t* 
     }
     __syncthreads();
 
-    const std::size_t hb = (static_cast<std::size_t>(bi) * kv_heads + g) * k_gqa_halves + h;
+    const int phys_bi = gqa_map_block(block_table, max_pages, static_cast<int>(bi));
+    const std::size_t hb = (static_cast<std::size_t>(phys_bi) * kv_heads + g) * k_gqa_halves + h;
     if (warp == 0) {
         float mu[4], mu_hat[4];
         pairwise_mean_16_strided(s_rows, 128, lane, mu);
@@ -381,6 +385,8 @@ struct GqaSealStepParams {
     int kv_base;
     int count;
     int kv_heads;
+    const int32_t* block_table;
+    int max_pages;
     void* cache[2][k_seal_batch_layers];
     void* aux[k_seal_batch_layers];
     const void* win[2][k_seal_batch_layers];
@@ -421,7 +427,8 @@ gqa_seal_step_kernel(const GqaSealStepParams p) {
         static_cast<const uint16_t*>(p.win[kv_idx][li]) +
         (static_cast<std::size_t>(g) * k_seal_ring + rbase) * k_gqa_d + h * 128;
 
-    const std::size_t hb = (static_cast<std::size_t>(bi) * p.kv_heads + g) * k_gqa_halves + h;
+    const int phys_bi = gqa_map_block(p.block_table, p.max_pages, static_cast<int>(bi));
+    const std::size_t hb = (static_cast<std::size_t>(phys_bi) * p.kv_heads + g) * k_gqa_halves + h;
     char* const aux_blk = static_cast<char*>(p.aux[li]) + hb * k_seal_aux_bytes;
     float mu_hat[4];
     if (k < slot) {
@@ -450,7 +457,8 @@ template <int B>
 void launch_pack_gqa_seal_blocks(const uint16_t* k_src, const uint16_t* k_win,
                                  const uint16_t* v_src, const uint16_t* v_win, int kv_heads,
                                  int64_t pos0, int64_t b_start, int n_blocks, int kv_base,
-                                 int kv_count, char* k_cache, char* v_cache, char* aux_cache,
+                                 int kv_count, const int32_t* block_table, int max_pages,
+                                 char* k_cache, char* v_cache, char* aux_cache,
                                  cudaStream_t stream) {
     const dim3 grid(static_cast<unsigned>(n_blocks * kv_heads * k_gqa_halves),
                     static_cast<unsigned>(kv_count));
@@ -459,8 +467,8 @@ void launch_pack_gqa_seal_blocks(const uint16_t* k_src, const uint16_t* k_win,
                  : static_cast<std::size_t>(GqaPackBlockSmem<B>::k_bytes);
     set_dynamic_smem_once(pack_gqa_seal_blocks_kernel<B>, k_smem, true);
     pack_gqa_seal_blocks_kernel<B><<<grid, k_pack_nt, k_smem, stream>>>(
-        k_src, k_win, v_src, v_win, kv_heads, pos0, b_start, n_blocks, kv_base, k_cache, v_cache,
-        aux_cache);
+        k_src, k_win, v_src, v_win, kv_heads, pos0, b_start, n_blocks, kv_base, block_table,
+        max_pages, k_cache, v_cache, aux_cache);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -488,12 +496,15 @@ void run_pack_gqa_seal(const GqaPackKv& args, cudaStream_t stream) {
             auto* const ac = static_cast<char*>(args.aux_cache);
             if constexpr (B_K == B_V) {
                 launch_pack_gqa_seal_blocks<B_K>(ks, kw, vs, vw, kv_heads, args.pos0, b_start,
-                                                 n_blocks, 0, 2, kc, vc, ac, stream);
+                                                 n_blocks, 0, 2, args.block_table, args.max_pages,
+                                                 kc, vc, ac, stream);
             } else {
                 launch_pack_gqa_seal_blocks<B_K>(ks, kw, vs, vw, kv_heads, args.pos0, b_start,
-                                                 n_blocks, 0, 1, kc, vc, ac, stream);
+                                                 n_blocks, 0, 1, args.block_table, args.max_pages,
+                                                 kc, vc, ac, stream);
                 launch_pack_gqa_seal_blocks<B_V>(ks, kw, vs, vw, kv_heads, args.pos0, b_start,
-                                                 n_blocks, 1, 1, kc, vc, ac, stream);
+                                                 n_blocks, 1, 1, args.block_table, args.max_pages,
+                                                 kc, vc, ac, stream);
             }
         }
     }
@@ -535,6 +546,8 @@ void run_gqa_seal_step(const GqaSealStep& args, cudaStream_t stream) {
             p.kv_base = 0;
             p.count = n;
             p.kv_heads = args.shape.kv_heads;
+            p.block_table = args.block_table;
+            p.max_pages = args.max_pages;
             for (int i = 0; i < n; ++i) {
                 const int src = base + i;
                 p.cache[0][i] = args.k_cache[src];
@@ -551,6 +564,8 @@ void run_gqa_seal_step(const GqaSealStep& args, cudaStream_t stream) {
             pk.kv_base = 0;
             pk.count = n;
             pk.kv_heads = args.shape.kv_heads;
+            pk.block_table = args.block_table;
+            pk.max_pages = args.max_pages;
             GqaSealStepParams pv = pk;
             pv.kv_base = 1;
             for (int i = 0; i < n; ++i) {
@@ -610,8 +625,8 @@ void gqa_pack_kv(const GqaPackKv& args, Stream stream) {
             static_cast<unsigned>((args.tokens * args.shape.kv_heads + 7) / 8);
         pack_gqa_bf16_kernel<<<grid, 256, 0, s>>>(
             static_cast<const uint16_t*>(args.k), static_cast<const uint16_t*>(args.v), args.tokens,
-            args.shape.kv_heads, args.pos0, args.pos_dev, static_cast<uint16_t*>(args.k_cache),
-            static_cast<uint16_t*>(args.v_cache));
+            args.shape.kv_heads, args.pos0, args.pos_dev, args.block_table, args.max_pages,
+            static_cast<uint16_t*>(args.k_cache), static_cast<uint16_t*>(args.v_cache));
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -623,14 +638,16 @@ void gqa_pack_kv(const GqaPackKv& args, Stream stream) {
         if (items <= 64) {
             pack_gqa_fp8_kernel<1><<<static_cast<unsigned>(items), 32, 0, s>>>(
                 static_cast<const uint16_t*>(args.k), static_cast<const uint16_t*>(args.v),
-                args.tokens, args.shape.kv_heads, args.pos0, args.pos_dev,
-                static_cast<uint8_t*>(args.k_cache), static_cast<uint8_t*>(args.v_cache));
+                args.tokens, args.shape.kv_heads, args.pos0, args.pos_dev, args.block_table,
+                args.max_pages, static_cast<uint8_t*>(args.k_cache),
+                static_cast<uint8_t*>(args.v_cache));
         } else {
             const unsigned grid = static_cast<unsigned>((items + 7) / 8);
             pack_gqa_fp8_kernel<8><<<grid, 256, 0, s>>>(
                 static_cast<const uint16_t*>(args.k), static_cast<const uint16_t*>(args.v),
-                args.tokens, args.shape.kv_heads, args.pos0, args.pos_dev,
-                static_cast<uint8_t*>(args.k_cache), static_cast<uint8_t*>(args.v_cache));
+                args.tokens, args.shape.kv_heads, args.pos0, args.pos_dev, args.block_table,
+                args.max_pages, static_cast<uint8_t*>(args.k_cache),
+                static_cast<uint8_t*>(args.v_cache));
         }
         CUDA_CHECK(cudaGetLastError());
         return;

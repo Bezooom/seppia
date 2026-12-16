@@ -53,8 +53,12 @@ bool can_w8a8_linear(const weights::Dense& w) noexcept {
         case weights::DenseFormat::q4_0:
         case weights::DenseFormat::q5_0:
         case weights::DenseFormat::q8_0:
+        case weights::DenseFormat::q4_1:
+        case weights::DenseFormat::q5_1:
         case weights::DenseFormat::iq4_nl:
             return true;
+        case weights::DenseFormat::q2_0:
+            return (w.cols % 64) == 0;
         case weights::DenseFormat::mxfp4:
             return w.layout == weights::DenseLayout::row_major;
         case weights::DenseFormat::q2_k:
@@ -63,6 +67,13 @@ bool can_w8a8_linear(const weights::Dense& w) noexcept {
         case weights::DenseFormat::q5_k:
         case weights::DenseFormat::q6_k:
         case weights::DenseFormat::iq4_xs:
+        case weights::DenseFormat::iq1_s:
+        case weights::DenseFormat::iq1_m:
+        case weights::DenseFormat::iq2_xxs:
+        case weights::DenseFormat::iq2_xs:
+        case weights::DenseFormat::iq2_s:
+        case weights::DenseFormat::iq3_xxs:
+        case weights::DenseFormat::iq3_s:
             return (w.cols % 256) == 0;
         case weights::DenseFormat::int4:
             return w.layout == weights::DenseLayout::row_major && w.group_elems == 128 &&
@@ -92,7 +103,9 @@ bool is_unexpected_dequant_fallback(const weights::Dense& w, int step,
                                     const gpu::Facts& facts) noexcept {
     if (w.format == weights::DenseFormat::bf16) return false;
     const bool is_block_scaled_fmt =
-        w.format == weights::DenseFormat::nvfp4 || w.format == weights::DenseFormat::mxfp8;
+        w.format == weights::DenseFormat::nvfp4 || w.format == weights::DenseFormat::mxfp8 ||
+        w.format == weights::DenseFormat::mxfp8_block32 ||
+        w.format == weights::DenseFormat::fp8_block;
     return step <= kernels::dense::k_max_decode_m ||
            (facts.has_block_scaled_mma && is_block_scaled_fmt) || w.row_map != nullptr;
 }

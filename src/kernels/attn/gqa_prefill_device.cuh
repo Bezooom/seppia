@@ -102,7 +102,7 @@ __device__ __forceinline__ void load_seal_single_to_smem(
     uint16_t* dst, int row, const void* __restrict__ cache, const void* __restrict__ aux_cache,
     const void* __restrict__ sink, const void* __restrict__ win, int kv_heads, int g, int tok,
     int boundary, const uint16_t* s_lut, int lane, int& cached_bi, float (&mu0)[4],
-    float (&mu1)[4]) {
+    float (&mu1)[4], const int32_t* __restrict__ block_table = nullptr, int max_pages = 0) {
     if (tok < k_seal_sink || tok >= boundary) {
         const int c0 = lane >> 1;
         const int h0 = (lane & 1) << 2;
@@ -123,8 +123,9 @@ __device__ __forceinline__ void load_seal_single_to_smem(
     constexpr int k_kv_slot = IsV ? 1 : 0;
     constexpr std::size_t k_blk_bytes = static_cast<std::size_t>(k_bits * 256 + 32);
     const int bi = tok >> 4;
+    const int phys_bi = gqa_map_block(block_table, max_pages, bi);
     const int slot = tok & 15;
-    const std::size_t hb0 = (static_cast<std::size_t>(bi) * kv_heads + g) * k_gqa_halves;
+    const std::size_t hb0 = (static_cast<std::size_t>(phys_bi) * kv_heads + g) * k_gqa_halves;
     const std::size_t hb1 = hb0 + 1;
     const auto* const cptr = static_cast<const char*>(cache);
     const auto* const aptr = static_cast<const char*>(aux_cache);
@@ -144,7 +145,8 @@ template <class Tag, bool IsV>
 __device__ __forceinline__ void stage_dense_kv_tile(
     uint16_t* dst, const void* __restrict__ cache, const void* __restrict__ aux_cache,
     const void* __restrict__ sink, const void* __restrict__ win, int kv_heads, int g, int j0,
-    int kv_end, int boundary, const uint16_t* s_lut, int tid, int warp, int lane) {
+    int kv_end, int boundary, const uint16_t* s_lut, int tid, int warp, int lane,
+    const int32_t* __restrict__ block_table = nullptr, int max_pages = 0) {
     if constexpr (Tag::k_kind == GqaKvKind::bf16) {
         (void)aux_cache;
         (void)sink;
@@ -161,7 +163,8 @@ __device__ __forceinline__ void stage_dense_kv_tile(
             const int c = id & 31;
             const int j = j0 + row;
             const int bytes = (j < kv_end) ? 16 : 0;
-            const int j_clamped = j < kv_end ? j : (kv_end - 1);
+            const int j_clamped =
+                gqa_map_tok(block_table, max_pages, j < kv_end ? j : (kv_end - 1));
             const uint16_t* const src =
                 ptr + (static_cast<std::size_t>(j_clamped) * kv_heads + g) * k_gqa_d + c * 8;
             cp_async16(dst + swizzle_chunk<k_pf_dch>(row, c), src, bytes);
@@ -184,8 +187,9 @@ __device__ __forceinline__ void stage_dense_kv_tile(
             const int j = j0 + row;
             uint4 raw = make_uint4(0u, 0u, 0u, 0u);
             if (j < kv_end) {
+                const int pj = gqa_map_tok(block_table, max_pages, j);
                 raw = __ldg(reinterpret_cast<const uint4*>(
-                    ptr + (static_cast<std::size_t>(j) * kv_heads + g) * k_gqa_d + c * 16));
+                    ptr + (static_cast<std::size_t>(pj) * kv_heads + g) * k_gqa_d + c * 16));
             }
             store_swizzled_fp8x16_as_bf16(dst, row, c, raw);
         }
@@ -200,7 +204,7 @@ __device__ __forceinline__ void stage_dense_kv_tile(
             if (tok < kv_end) {
                 load_seal_single_to_smem<Tag, IsV>(dst, row, cache, aux_cache, sink, win, kv_heads,
                                                    g, tok, boundary, s_lut, lane, cached_bi, mu0,
-                                                   mu1);
+                                                   mu1, block_table, max_pages);
             } else {
                 gqa_tc_store_zero_row(dst, row, lane);
             }
@@ -213,7 +217,7 @@ __device__ __forceinline__ void stage_sparse_kv_warp(
     uint16_t* dst, const int* __restrict__ s_tok_w, const void* __restrict__ cache,
     const void* __restrict__ aux_cache, const void* __restrict__ sink,
     const void* __restrict__ win, int kv_heads, int g, int boundary, const uint16_t* s_lut,
-    int lane) {
+    int lane, const int32_t* __restrict__ block_table = nullptr, int max_pages = 0) {
     if constexpr (Tag::k_kind == GqaKvKind::bf16) {
         (void)aux_cache;
         (void)sink;
@@ -225,7 +229,7 @@ __device__ __forceinline__ void stage_sparse_kv_warp(
         for (int row = 0; row < 16; ++row) {
             const int tok = s_tok_w[row];
             const int bytes = tok >= 0 ? 16 : 0;
-            const int t_safe = tok >= 0 ? tok : 0;
+            const int t_safe = gqa_map_tok(block_table, max_pages, tok >= 0 ? tok : 0);
             const uint16_t* const src =
                 ptr + (static_cast<std::size_t>(t_safe) * kv_heads + g) * k_gqa_d + lane * 8;
             cp_async16(dst + swizzle_chunk<k_pf_dch>(row, lane), src, bytes);
@@ -246,8 +250,9 @@ __device__ __forceinline__ void stage_sparse_kv_warp(
             const int tok = s_tok_w[row];
             uint4 raw = make_uint4(0u, 0u, 0u, 0u);
             if (tok >= 0) {
+                const int ptok = gqa_map_tok(block_table, max_pages, tok);
                 raw = __ldg(reinterpret_cast<const uint4*>(
-                    ptr + (static_cast<std::size_t>(tok) * kv_heads + g) * k_gqa_d + c * 16));
+                    ptr + (static_cast<std::size_t>(ptok) * kv_heads + g) * k_gqa_d + c * 16));
             }
             store_swizzled_fp8x16_as_bf16(dst, row, c, raw);
         }
@@ -260,7 +265,7 @@ __device__ __forceinline__ void stage_sparse_kv_warp(
             if (tok >= 0) {
                 load_seal_single_to_smem<Tag, IsV>(dst, row, cache, aux_cache, sink, win, kv_heads,
                                                    g, tok, boundary, s_lut, lane, cached_bi, mu0,
-                                                   mu1);
+                                                   mu1, block_table, max_pages);
             } else {
                 gqa_tc_store_zero_row(dst, row, lane);
             }
@@ -273,7 +278,8 @@ __device__ __forceinline__ bool stage_sparse_kv_warp_cached(
     uint16_t* dst, const int* __restrict__ s_tok_w, const uint16_t* __restrict__ unpacked,
     const void* __restrict__ cache, const void* __restrict__ aux_cache,
     const void* __restrict__ sink, const void* __restrict__ win, int kv_heads, int g, int boundary,
-    const uint16_t* s_lut, int lane) {
+    const uint16_t* s_lut, int lane, const int32_t* __restrict__ block_table = nullptr,
+    int max_pages = 0) {
     const int tok_lane = lane < 16 ? s_tok_w[lane] : -1;
     if (__all_sync(0xFFFFFFFFu, tok_lane >= -1)) {
 #pragma unroll
@@ -300,7 +306,7 @@ __device__ __forceinline__ bool stage_sparse_kv_warp_cached(
         } else if (tok <= -2) {
             load_seal_single_to_smem<Tag, IsV>(dst, row, cache, aux_cache, sink, win, kv_heads, g,
                                                -(tok + 2), boundary, s_lut, lane, cached_bi, mu0,
-                                               mu1);
+                                               mu1, block_table, max_pages);
         } else {
             gqa_tc_store_zero_row(dst, row, lane);
         }
@@ -394,7 +400,8 @@ template <class Tag, bool IsV, class ResolveFn>
 __device__ __forceinline__ void stage_grouped_seal_tile(
     uint16_t* dst, const void* __restrict__ cache, const void* __restrict__ aux_cache,
     const void* __restrict__ sink, const void* __restrict__ win, int kv_heads, int g, int tile,
-    int boundary, const uint16_t* s_lut, int warp, int lane, ResolveFn&& resolve_row) {
+    int boundary, const uint16_t* s_lut, int warp, int lane, ResolveFn&& resolve_row,
+    const int32_t* __restrict__ block_table = nullptr, int max_pages = 0) {
     int cached_bi = -1;
     float mu0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float mu1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -405,7 +412,7 @@ __device__ __forceinline__ void stage_grouped_seal_tile(
         if (tok >= 0) {
             load_seal_single_to_smem<Tag, IsV>(dst, row_base + r, cache, aux_cache, sink, win,
                                                kv_heads, g, tok, boundary, s_lut, lane, cached_bi,
-                                               mu0, mu1);
+                                               mu0, mu1, block_table, max_pages);
         } else {
             gqa_tc_store_zero_row(dst, row_base + r, lane);
         }

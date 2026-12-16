@@ -135,6 +135,7 @@ class Loop {
         int target_prefill_tokens = 0;
         int prefill_pos = 0;
         int seq_tokens = 0;
+        int kv_synced_tokens = 0;
         int yields_so_far = 0;
         int neural_synced_pos = -1;
         int suffix_synced_pos = -1;
@@ -163,6 +164,17 @@ class Loop {
         uint64_t key_hash = 0;
     };
 
+    struct IdleSlot0 {
+        bool active = false;
+        uint64_t tenant_ns = 0;
+        std::vector<int32_t> tokens;
+        std::vector<tier::ImageDigest> image_digests;
+        bool drafter_synced = false;
+    };
+
+    void release_idle_slot0() noexcept;
+    bool try_admit_idle_slot0(const std::shared_ptr<Request>& req,
+                              std::vector<int32_t>& full_tokens);
     void worker_main() noexcept;
     void worker_tick();
     void handle_control_cmds();
@@ -180,6 +192,7 @@ class Loop {
     void sync_slot_pages(int32_t slot_id);
     void sync_slot_pages_trimmed(int32_t slot_id, int prev_pages);
     void seal_and_sync(ActiveReq& ar, bool force_seal_tail = false);
+    static bool is_identity_pages(std::span<const int32_t> pages) noexcept;
     void reset_slot_and_drafter(int32_t slot_id) noexcept;
     models::SlotSampling build_slot_sampling(const ActiveReq& ar, bool has_gumbel) const noexcept;
     bool commit_tokens(ActiveReq& ar, std::span<const int32_t> tokens,
@@ -217,9 +230,11 @@ class Loop {
 
     bool slot0_is_active_chat_ = false;
     std::chrono::steady_clock::time_point slot0_last_used_{};
+    IdleSlot0 idle_slot0_{};
     double measured_prefill_tok_s_ = 0.0;
     int prefill_chunks_since_decode_ = 0;
 
+    std::atomic<int> active_request_count_{0};
     std::atomic<int> used_ctx_tokens_{0};
     std::thread worker_;
 

@@ -43,6 +43,7 @@ constexpr kernels::moe::Shape moe_shape(const ModelConfig& cfg,
         .experts = cfg.experts,
         .top_k = cfg.top_k,
         .softcap_act = has_softcap,
+        .swiglu_limit = cfg.swiglu_limit,
     };
 }
 
@@ -55,6 +56,9 @@ struct MoE {
     kernels::moe::Shape shape{};
     std::size_t blas_workspace_bytes = kernels::blas::k_default_workspace_bytes;
     const kernels::moe::ExpertLora* lora = nullptr;
+    RouterScore router_score = RouterScore::sigmoid;
+    float routed_scaling_factor = 1.0f;
+    const float* router_bias_alt = nullptr;
 
     kernels::moe::WorkspaceBytes workspace_bytes(int max_m, int max_prefill_tokens) const noexcept;
 
@@ -66,14 +70,16 @@ struct MoE {
     void prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_logits,
                  Tensor<__nv_bfloat16> out, const kernels::moe::Workspace& ws = {},
                  const kernels::moe::cache::Table* cache = nullptr,
-                 bool softmax_topk = false) const;
+                 RouterScore score = RouterScore::sigmoid,
+                 const std::uint8_t* alt_bias_mask = nullptr) const;
 
     Tensor<__nv_bfloat16> prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_logits,
                                   const kernels::moe::Workspace& ws = {},
                                   const kernels::moe::cache::Table* cache = nullptr,
-                                  bool softmax_topk = false) const {
+                                  RouterScore score = RouterScore::sigmoid,
+                                  const std::uint8_t* alt_bias_mask = nullptr) const {
         auto out = c.alloc<__nv_bfloat16>(x.rows, x.cols);
-        prefill(c, x, router_logits, out, ws, cache, softmax_topk);
+        prefill(c, x, router_logits, out, ws, cache, score, alt_bias_mask);
         return out;
     }
 };

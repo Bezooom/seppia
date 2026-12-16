@@ -367,6 +367,58 @@ void test_arg_parser() {
                           bare.model_path == std::filesystem::path("model"));
     }
     {
+        const Options d0 = parse({"seppia", "model", "--draft-experts", "0"});
+        SEPPIA_TEST_EQ(d0.drafter.max_active_experts, 0);
+        validate_options(d0);
+        const Options d32 = parse({"seppia", "model", "--draft-experts", "32"});
+        SEPPIA_TEST_EQ(d32.drafter.max_active_experts, 32);
+        validate_options(d32);
+        for (int bad_e : {-1, 2, 129}) {
+            Options bad;
+            bad.drafter.max_active_experts = bad_e;
+            SEPPIA_TEST_THROWS(validate_options(bad), std::invalid_argument);
+        }
+        const Options nps = parse({"seppia", "model", "--no-prompt-skip"});
+        SEPPIA_TEST_CHECK(!nps.allow_prompt_skip);
+        test::TempDir ptmp("seppia_test_draft_profile");
+        const auto good_p = ptmp.path() / "good.json";
+        {
+            std::ofstream out(good_p);
+            out << "[0, 1, 2, 3]";
+        }
+        Options ok_p;
+        ok_p.drafter.max_active_experts = 4;
+        ok_p.drafter.expert_profile_path = good_p;
+        validate_options(ok_p);
+        Options missing_p;
+        missing_p.drafter.expert_profile_path = ptmp.path() / "missing.json";
+        SEPPIA_TEST_THROWS(validate_options(missing_p), std::invalid_argument);
+        const auto corrupt_p = ptmp.path() / "corrupt.json";
+        {
+            std::ofstream out(corrupt_p);
+            out << "[0, \"bad\"]";
+        }
+        Options bad_corrupt;
+        bad_corrupt.drafter.expert_profile_path = corrupt_p;
+        SEPPIA_TEST_THROWS(validate_options(bad_corrupt), std::invalid_argument);
+        const auto dupe_p = ptmp.path() / "dupe.json";
+        {
+            std::ofstream out(dupe_p);
+            out << "[1, 2, 1]";
+        }
+        Options bad_dupe;
+        bad_dupe.drafter.expert_profile_path = dupe_p;
+        SEPPIA_TEST_THROWS(validate_options(bad_dupe), std::invalid_argument);
+        const auto oob_p = ptmp.path() / "oob.json";
+        {
+            std::ofstream out(oob_p);
+            out << "[0, 1, 128]";
+        }
+        Options bad_oob;
+        bad_oob.drafter.expert_profile_path = oob_p;
+        SEPPIA_TEST_THROWS(validate_options(bad_oob), std::invalid_argument);
+    }
+    {
         SEPPIA_TEST_CHECK(parse({"seppia", "model", "--embed-host"}).overrides.is_embed_host == true);
         SEPPIA_TEST_CHECK(parse({"seppia", "model", "--embed-host", "off"}).overrides.is_embed_host == false);
         SEPPIA_TEST_CHECK(parse({"seppia", "model", "--no-embed-host"}).overrides.is_embed_host == false);

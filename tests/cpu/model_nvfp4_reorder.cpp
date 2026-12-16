@@ -1,4 +1,5 @@
 #include "core/safetensors.h"
+#include "kernels/common/iq_grids.h"
 #include "models/common/nvfp4_reorder.h"
 #include "test_support.h"
 
@@ -353,10 +354,218 @@ void test_dequant_mxfp4() {
         SEPPIA_TEST_NEAR(out[32 + j], k_mxfp4_values[static_cast<std::size_t>((j + 4) & 0x0F)] * 1.0f, 0.0f);
         SEPPIA_TEST_NEAR(out[32 + j + 16], k_mxfp4_values[static_cast<std::size_t>((j + 9) & 0x0F)] * 1.0f, 0.0f);
     }
-    SEPPIA_TEST_NEAR(e8m0_to_f32_half(0), std::ldexp(1.0f, -128), 0.0f);
-    SEPPIA_TEST_NEAR(e8m0_to_f32_half(1), std::ldexp(1.0f, -127), 0.0f);
-    SEPPIA_TEST_NEAR(e8m0_to_f32_half(2), std::ldexp(1.0f, -126), 0.0f);
+    SEPPIA_TEST_NEAR(seppia::ue8m0_to_f32_half(0), std::ldexp(1.0f, -128), 0.0f);
+    SEPPIA_TEST_NEAR(seppia::ue8m0_to_f32_half(1), std::ldexp(1.0f, -127), 0.0f);
+    SEPPIA_TEST_NEAR(seppia::ue8m0_to_f32_half(2), std::ldexp(1.0f, -126), 0.0f);
     SEPPIA_TEST_NEAR(f16_to_f32(k_f16_1_0), 1.0f, 0.0f);
+}
+
+uint64_t fnv64_bytes(const void* data, std::size_t n) {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (std::size_t i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= 0x100000001B3ULL;
+    }
+    return h;
+}
+
+void test_iq_codebook_hashes() {
+    namespace iq = seppia::kernels::iq_tables;
+    SEPPIA_TEST_EQ(fnv64_bytes(iq::k_kmask_iq2xs, sizeof(iq::k_kmask_iq2xs)),
+                   uint64_t{0x0AF7003A53C25E16ULL});
+    SEPPIA_TEST_EQ(fnv64_bytes(iq::k_ksigns_iq2xs, sizeof(iq::k_ksigns_iq2xs)),
+                   uint64_t{0xF19BA8F8C3292BA5ULL});
+    SEPPIA_TEST_EQ(fnv64_bytes(iq::k_iq2xxs_grid, sizeof(iq::k_iq2xxs_grid)),
+                   uint64_t{0xBB4EE025B5AC6E8EULL});
+    SEPPIA_TEST_EQ(fnv64_bytes(iq::k_iq2xs_grid, sizeof(iq::k_iq2xs_grid)),
+                   uint64_t{0xC9B1EE61E79909BDULL});
+    SEPPIA_TEST_EQ(fnv64_bytes(iq::k_iq2s_grid, sizeof(iq::k_iq2s_grid)),
+                   uint64_t{0x123EDD38A3B62B90ULL});
+    SEPPIA_TEST_EQ(fnv64_bytes(iq::k_iq3xxs_grid, sizeof(iq::k_iq3xxs_grid)),
+                   uint64_t{0xDFA5DC83D6A155D5ULL});
+    SEPPIA_TEST_EQ(fnv64_bytes(iq::k_iq3s_grid, sizeof(iq::k_iq3s_grid)),
+                   uint64_t{0xFA37020C25B44829ULL});
+    SEPPIA_TEST_EQ(fnv64_bytes(iq::k_iq1s_grid, sizeof(iq::k_iq1s_grid)),
+                   uint64_t{0xA66110DEE694D927ULL});
+}
+
+void test_dequant_all_new_gguf_and_mxfp8_ggml() {
+    for (int e = 0; e < 256; ++e) {
+        const auto eb = static_cast<uint8_t>(e);
+        const float f = seppia::ue8m0_to_f32(eb);
+        const float fh = seppia::ue8m0_to_f32_half(eb);
+        if (e == 0xFF) {
+            SEPPIA_TEST_EQ(std::bit_cast<uint32_t>(f), uint32_t{0x7FC00000u});
+            SEPPIA_TEST_EQ(std::bit_cast<uint32_t>(fh), uint32_t{0x7FC00000u});
+        } else if (e == 0) {
+            SEPPIA_TEST_EQ(f, std::ldexp(1.0f, -127));
+            SEPPIA_TEST_EQ(fh, std::ldexp(1.0f, -128));
+        } else {
+            SEPPIA_TEST_EQ(f, std::ldexp(1.0f, e - 127));
+            SEPPIA_TEST_EQ(fh, std::ldexp(1.0f, e - 128));
+        }
+    }
+
+    {
+        uint8_t blk[24]{};
+        store_u16_le(blk + 0, k_f16_0_5);
+        store_u16_le(blk + 2, k_f16_0_25);
+        store_u32_le(blk + 4, 0x00010005u);
+        blk[8] = 0x32u;
+        blk[9] = 0x10u;
+        blk[10] = 0x0Fu;
+        float out[32]{};
+        dequant_row_f32(weights::Storage::q5_1, blk, 32, out);
+        SEPPIA_TEST_EQ(out[0], 0.5f * (2.0f + 16.0f) + 0.25f);
+        SEPPIA_TEST_EQ(out[1], 0.5f * 0.0f + 0.25f);
+        SEPPIA_TEST_EQ(out[2], 0.5f * (15.0f + 16.0f) + 0.25f);
+        SEPPIA_TEST_EQ(out[16], 0.5f * (3.0f + 16.0f) + 0.25f);
+        SEPPIA_TEST_EQ(out[17], 0.5f * 1.0f + 0.25f);
+    }
+
+    {
+        uint8_t blk[18]{};
+        store_u16_le(blk + 0, k_f16_0_5);
+        blk[2] = 0xE4u;
+        blk[3] = 0xFFu;
+        float out[64]{};
+        dequant_row_f32(weights::Storage::q2_0, blk, 64, out);
+        SEPPIA_TEST_EQ(out[0], -0.5f);
+        SEPPIA_TEST_EQ(out[1], 0.0f);
+        SEPPIA_TEST_EQ(out[2], 0.5f);
+        SEPPIA_TEST_EQ(out[3], 1.0f);
+        for (int j = 4; j < 8; ++j) SEPPIA_TEST_EQ(out[j], 1.0f);
+    }
+
+    {
+        uint8_t blk[50]{};
+        store_u16_le(blk + 0, k_f16_1_0);
+        blk[2] = 0u;
+        store_u16_le(blk + 34, 0x0000u);
+        store_u16_le(blk + 36, 0x9000u);
+        float out[256]{};
+        dequant_row_f32(weights::Storage::iq1_s, blk, 256, out);
+        for (int j = 0; j < 8; ++j) SEPPIA_TEST_EQ(out[j], -1.0f + 0.125f);
+        for (int j = 32; j < 40; ++j) SEPPIA_TEST_EQ(out[j], 3.0f * (-1.0f - 0.125f));
+    }
+
+    {
+        uint8_t blk[56]{};
+        blk[32] = 0x80u;
+        const uint16_t d_bits = k_f16_1_0;
+        store_u16_le(blk + 48, static_cast<uint16_t>((d_bits & 0x000Fu) << 12));
+        store_u16_le(blk + 50, static_cast<uint16_t>((d_bits & 0x00F0u) << 8));
+        store_u16_le(blk + 52, static_cast<uint16_t>((d_bits & 0x0F00u) << 4));
+        store_u16_le(blk + 54, static_cast<uint16_t>(d_bits & 0xF000u));
+        float out[256]{};
+        dequant_row_f32(weights::Storage::iq1_m, blk, 256, out);
+        for (int j = 0; j < 8; ++j) SEPPIA_TEST_EQ(out[j], -1.0f + 0.125f);
+        for (int j = 8; j < 16; ++j) SEPPIA_TEST_EQ(out[j], -1.0f - 0.125f);
+    }
+
+    {
+        uint8_t blk[66]{};
+        store_u16_le(blk + 0, k_f16_1_0);
+        store_u32_le(blk + 2, 0x00000001u);
+        store_u32_le(blk + 6, 0x20000001u);
+        float out[256]{};
+        dequant_row_f32(weights::Storage::iq2_xxs, blk, 256, out);
+        const float db = 1.0f * (0.5f + 2.0f) * 0.25f;
+        SEPPIA_TEST_EQ(out[0], -db * 43.0f);
+        SEPPIA_TEST_EQ(out[1], db * 8.0f);
+        SEPPIA_TEST_EQ(out[7], -db * 8.0f);
+    }
+
+    {
+        uint8_t blk[74]{};
+        store_u16_le(blk + 0, k_f16_1_0);
+        store_u16_le(blk + 2, static_cast<uint16_t>(1u | (1u << 9)));
+        blk[66] = 0x31u;
+        float out[256]{};
+        dequant_row_f32(weights::Storage::iq2_xs, blk, 256, out);
+        const float db0 = 1.0f * (0.5f + 1.0f) * 0.25f;
+        const float db2 = 1.0f * (0.5f + 3.0f) * 0.25f;
+        SEPPIA_TEST_EQ(out[0], -db0 * 43.0f);
+        SEPPIA_TEST_EQ(out[1], db0 * 8.0f);
+        SEPPIA_TEST_EQ(out[7], -db0 * 8.0f);
+        SEPPIA_TEST_EQ(out[16], db2 * 8.0f);
+    }
+
+    {
+        uint8_t blk[82]{};
+        store_u16_le(blk + 0, k_f16_1_0);
+        blk[2] = 1u;
+        blk[34] = 0x05u;
+        blk[74] = 0x20u;
+        float out[256]{};
+        dequant_row_f32(weights::Storage::iq2_s, blk, 256, out);
+        const float db0 = 1.0f * 0.5f * 0.25f;
+        SEPPIA_TEST_EQ(out[0], -db0 * 43.0f);
+        SEPPIA_TEST_EQ(out[1], db0 * 8.0f);
+        SEPPIA_TEST_EQ(out[2], -db0 * 8.0f);
+    }
+
+    {
+        uint8_t blk[98]{};
+        store_u16_le(blk + 0, k_f16_1_0);
+        blk[2] = 1u;
+        blk[3] = 0u;
+        store_u32_le(blk + 66, 0x10000001u);
+        float out[256]{};
+        dequant_row_f32(weights::Storage::iq3_xxs, blk, 256, out);
+        const float db = 1.0f * (0.5f + 1.0f) * 0.5f;
+        SEPPIA_TEST_EQ(out[0], -db * 20.0f);
+        SEPPIA_TEST_EQ(out[1], db * 4.0f);
+        SEPPIA_TEST_EQ(out[7], -db * 4.0f);
+    }
+
+    {
+        uint8_t blk[110]{};
+        store_u16_le(blk + 0, k_f16_0_5);
+        blk[2] = 1u;
+        blk[3] = 2u;
+        blk[74] = 0x11u;
+        blk[106] = 0x21u;
+        float out[256]{};
+        dequant_row_f32(weights::Storage::iq3_s, blk, 256, out);
+        const float db0 = 0.5f * 3.0f;
+        SEPPIA_TEST_EQ(out[0], -db0 * 3.0f);
+        SEPPIA_TEST_EQ(out[1], db0 * 1.0f);
+        SEPPIA_TEST_EQ(out[4], -db0 * 5.0f);
+        SEPPIA_TEST_EQ(out[5], db0 * 1.0f);
+    }
+
+    {
+        uint8_t blk[132]{};
+        blk[0] = 127u;
+        blk[1] = 128u;
+        blk[2] = 126u;
+        blk[3] = 127u;
+        for (int j = 0; j < 128; ++j) {
+            blk[4 + j] = (j & 1) ? 0x38u : 0xB8u;
+        }
+        float out[128]{};
+        dequant_row_f32(weights::Storage::mxfp8_ggml, blk, 128, out);
+        SEPPIA_TEST_EQ(out[0], -1.0f);
+        SEPPIA_TEST_EQ(out[1], 1.0f);
+        SEPPIA_TEST_EQ(out[32], -2.0f);
+        SEPPIA_TEST_EQ(out[33], 2.0f);
+        SEPPIA_TEST_EQ(out[64], -0.5f);
+        SEPPIA_TEST_EQ(out[65], 0.5f);
+
+        uint8_t codes[128]{};
+        uint8_t scales[4]{};
+        unpack_mxfp8_ggml_row(blk, 128, codes, scales);
+        SEPPIA_TEST_EQ(scales[0], uint8_t{127u});
+        SEPPIA_TEST_EQ(scales[1], uint8_t{128u});
+        SEPPIA_TEST_EQ(scales[2], uint8_t{126u});
+        SEPPIA_TEST_EQ(scales[3], uint8_t{127u});
+        SEPPIA_TEST_EQ(codes[0], uint8_t{0xB8u});
+        SEPPIA_TEST_EQ(codes[1], uint8_t{0x38u});
+        SEPPIA_TEST_THROWS(unpack_mxfp8_ggml_row(blk, 64, codes, scales), std::invalid_argument);
+        SEPPIA_TEST_THROWS(unpack_mxfp8_ggml_row(nullptr, 128, codes, scales), std::invalid_argument);
+    }
 }
 
 void test_f32_to_fp8_e4m3_exhaustive() {
@@ -625,6 +834,8 @@ int main() {
         test_dequant_q6_k();
         test_dequant_iq4_nl_and_xs();
         test_dequant_mxfp4();
+        test_iq_codebook_hashes();
+        test_dequant_all_new_gguf_and_mxfp8_ggml();
         test_error_paths();
     });
 }

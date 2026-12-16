@@ -161,6 +161,22 @@ struct RawTile<weights::DenseFormat::iq4_xs> {
     float d1;
 };
 
+template <>
+struct RawTile<weights::DenseFormat::iq3_xxs> {
+    uint32_t ql;
+    uint16_t signs;
+    float d0;
+    float d1;
+};
+
+template <>
+struct RawTile<weights::DenseFormat::iq3_s> {
+    uint32_t ql;
+    uint32_t signs_qh;
+    float d0;
+    float d1;
+};
+
 template <weights::DenseFormat Fmt, l2::Evict Evict>
 __device__ __forceinline__ RawTile<Fmt> fetch_raw_tile(const void* __restrict__ tile_ptr, int lane,
                                                        int gid, uint64_t wpol) {
@@ -212,6 +228,19 @@ __device__ __forceinline__ RawTile<Fmt> fetch_raw_tile(const void* __restrict__ 
     } else if constexpr (Fmt == weights::DenseFormat::iq4_xs) {
         const auto* t = static_cast<const S8tcTileIQ4_XS*>(tile_ptr);
         rt.ql = ld_s8tc_u2<Evict>(&t->ql[lane], wpol);
+        rt.d0 = __ldg(&t->d[gid]);
+        rt.d1 = __ldg(&t->d[gid + 8]);
+    } else if constexpr (Fmt == weights::DenseFormat::iq3_xxs) {
+        const auto* t = static_cast<const S8tcTileIQ3_XXS*>(tile_ptr);
+        rt.ql = ld_s8tc_u32<Evict>(&t->ql[lane], wpol);
+        rt.signs = ld_s8tc_u16<Evict>(&t->signs[lane], wpol);
+        rt.d0 = __ldg(&t->d[gid]);
+        rt.d1 = __ldg(&t->d[gid + 8]);
+    } else if constexpr (Fmt == weights::DenseFormat::iq3_s) {
+        const auto* t = static_cast<const S8tcTileIQ3_S*>(tile_ptr);
+        rt.ql = ld_s8tc_u32<Evict>(&t->ql[lane], wpol);
+        rt.signs_qh = static_cast<uint32_t>(ld_s8tc_u16<Evict>(&t->signs[lane], wpol)) |
+                      (static_cast<uint32_t>(__ldg(&t->qh[lane])) << 16);
         rt.d0 = __ldg(&t->d[gid]);
         rt.d1 = __ldg(&t->d[gid + 8]);
     }
@@ -372,6 +401,15 @@ __device__ __forceinline__ void mma_raw_tile_step(const RawTile<Fmt>& rt,
         a3 = static_cast<uint32_t>(iq4nl_decode4_nibbles((rt.ql.y >> 4) & 0x0F0F0F0Fu));
         dw0 = rt.d0;
         dw1 = rt.d1;
+    } else if constexpr (Fmt == weights::DenseFormat::iq3_xxs) {
+        unpack_iq3_xxs_4(rt.ql, rt.signs, a0, a1, a2, a3);
+        dw0 = rt.d0;
+        dw1 = rt.d1;
+    } else if constexpr (Fmt == weights::DenseFormat::iq3_s) {
+        unpack_iq3_s_4(rt.ql, static_cast<uint16_t>(rt.signs_qh),
+                       static_cast<uint8_t>(rt.signs_qh >> 16), a0, a1, a2, a3);
+        dw0 = rt.d0;
+        dw1 = rt.d1;
     }
 
 #pragma unroll
@@ -526,6 +564,18 @@ __device__ __forceinline__ void accumulate_s8tc_k_loop(
     const int32_t* __restrict__ q8_qs_sub, const float2* __restrict__ q8_ds_sub, int loc_m,
     float (&acc)[BT][4]) {
     constexpr std::size_t k_tb = s8tc_tile_bytes_ct<Fmt>();
+    constexpr bool k_iq3 =
+        (Fmt == weights::DenseFormat::iq3_xxs || Fmt == weights::DenseFormat::iq3_s);
+    if constexpr (k_iq3) {
+        pdl_wait();
+#pragma unroll 1
+        for (int blk = 0; blk < n_blks; ++blk) {
+            const RawTile<Fmt> cur = fetch_raw_tile<Fmt, Evict>(
+                tp + static_cast<std::size_t>(blk) * k_tb, lane, gid, wpol);
+            mma_raw_tile_step<Fmt, BT>(cur, q8_qs_sub, q8_ds_sub, n_blks, blk, loc_m, gid, gth, acc);
+        }
+        return;
+    }
     if (n_blks == 8) {
         if constexpr (BT == 1) {
             RawTile<Fmt> r0 = fetch_raw_tile<Fmt, Evict>(tp + 0u * k_tb, lane, gid, wpol);
@@ -548,15 +598,12 @@ __device__ __forceinline__ void accumulate_s8tc_k_loop(
         } else {
             RawTile<Fmt> r0 = fetch_raw_tile<Fmt, Evict>(tp + 0u * k_tb, lane, gid, wpol);
             pdl_wait();
+            mma_raw_tile_step<Fmt, BT>(r0, q8_qs_sub, q8_ds_sub, 8, 0, loc_m, gid, gth, acc);
 #pragma unroll
-            for (int blk = 0; blk < 8; ++blk) {
-                RawTile<Fmt> r1{};
-                if (blk + 1 < 8) {
-                    r1 = fetch_raw_tile<Fmt, Evict>(tp + static_cast<std::size_t>(blk + 1) * k_tb,
-                                                    lane, gid, wpol);
-                }
+            for (int blk = 1; blk < 8; ++blk) {
+                r0 = fetch_raw_tile<Fmt, Evict>(tp + static_cast<std::size_t>(blk) * k_tb, lane,
+                                                gid, wpol);
                 mma_raw_tile_step<Fmt, BT>(r0, q8_qs_sub, q8_ds_sub, 8, blk, loc_m, gid, gth, acc);
-                r0 = r1;
             }
         }
     } else if (n_blks > 0) {
@@ -600,8 +647,10 @@ inline void dispatch_s8tc_fmt(weights::DenseFormat fmt, const char* msg, Fn&& fn
         case F::q4_k: fn(std::integral_constant<F, F::q4_k>{}); break;
         case F::q5_k: fn(std::integral_constant<F, F::q5_k>{}); break;
         case F::q6_k: fn(std::integral_constant<F, F::q6_k>{}); break;
-        case F::iq4_nl: fn(std::integral_constant<F, F::iq4_nl>{}); break;
-        case F::iq4_xs: fn(std::integral_constant<F, F::iq4_xs>{}); break;
+        case F::iq4_nl:  fn(std::integral_constant<F, F::iq4_nl>{}); break;
+        case F::iq4_xs:  fn(std::integral_constant<F, F::iq4_xs>{}); break;
+        case F::iq3_xxs: fn(std::integral_constant<F, F::iq3_xxs>{}); break;
+        case F::iq3_s:   fn(std::integral_constant<F, F::iq3_s>{}); break;
         default: SEPPIA_CHECK(false, msg);
     }
 }

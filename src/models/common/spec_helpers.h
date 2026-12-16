@@ -262,10 +262,9 @@ class SuffixHybridMixin : public Base {
 
     void observe_slot(int32_t slot_id, int start_token_pos, std::span<const int32_t> tokens,
                       const uint16_t* taps_bf16_dev, Stream stream) override {
-        if (suffix_pool_initialized_) {
-            suffix_pool_.observe_slot(slot_id, start_token_pos, tokens);
-        } else if (slot_id == 0 && !tokens.empty()) {
-            suffix_.append(start_token_pos, tokens);
+        if (!tokens.empty()) {
+            if (slot_id == 0) suffix_.append(start_token_pos, tokens);
+            if (suffix_pool_initialized_) suffix_pool_.observe_slot(slot_id, start_token_pos, tokens);
         }
         inner_.observe_slot(slot_id, start_token_pos, tokens, taps_bf16_dev, stream);
     }
@@ -280,11 +279,8 @@ class SuffixHybridMixin : public Base {
             const auto cnt = static_cast<std::size_t>(s.accepted_tokens);
             if (off + cnt > accepted_token_ids.size()) continue;
             const auto tok_span = accepted_token_ids.subspan(off, cnt);
-            if (suffix_pool_initialized_) {
-                suffix_pool_.observe_slot(s.slot_id, s.start_pos, tok_span);
-            } else if (s.slot_id == 0) {
-                suffix_.append(s.start_pos, tok_span);
-            }
+            if (s.slot_id == 0) suffix_.append(s.start_pos, tok_span);
+            if (suffix_pool_initialized_) suffix_pool_.observe_slot(s.slot_id, s.start_pos, tok_span);
         }
         inner_.observe_slots(slots, accepted_token_ids, taps_bf16_dev, tap_row_stride_elems,
                              stream);

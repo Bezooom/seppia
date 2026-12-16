@@ -91,6 +91,8 @@ struct GqaPackKv {
     void* v_sink = nullptr;
     void* k_win = nullptr;
     void* v_win = nullptr;
+    const int32_t* block_table = nullptr;
+    int max_pages = 0;
     GqaShape shape{};
 };
 static_assert(std::is_trivially_copyable_v<GqaPackKv>);
@@ -108,6 +110,8 @@ struct GqaSealStep {
     void* aux_cache[kv::k_max_full_visits]{};
     const void* k_win[kv::k_max_full_visits]{};
     const void* v_win[kv::k_max_full_visits]{};
+    const int32_t* block_table = nullptr;
+    int max_pages = 0;
     GqaShape shape{};
 };
 static_assert(std::is_trivially_copyable_v<GqaSealStep>);
@@ -129,6 +133,8 @@ struct QsaIndexAppend {
     float* k_raw_tail = nullptr;
     uint8_t* k_pool_fp8 = nullptr;
     bool save_tail = true;
+    const int32_t* block_table = nullptr;
+    int max_pages = 0;
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexAppend>);
 static_assert(!std::is_polymorphic_v<QsaIndexAppend>);
@@ -148,6 +154,8 @@ struct QsaIndexAppendBatch {
     int64_t pos0 = 0;
     const int64_t* pos_dev = nullptr;
     const int32_t* tokens_dev = nullptr;
+    const int32_t* block_table = nullptr;
+    int max_pages = 0;
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexAppendBatch>);
 static_assert(!std::is_polymorphic_v<QsaIndexAppendBatch>);
@@ -208,6 +216,8 @@ struct GqaDecode {
     std::size_t scratch_bytes = 0;
     void* out = nullptr;
     const uint8_t* tree_attn_mask = nullptr;
+    const int32_t* block_table = nullptr;
+    int max_pages = 0;
     GqaShape shape{};
     int sms = 0;
 };
@@ -228,6 +238,8 @@ struct GqaCompactKv {
     void* v_sink[kv::k_max_full_visits]{};
     void* k_win[kv::k_max_full_visits]{};
     void* v_win[kv::k_max_full_visits]{};
+    const int32_t* block_table = nullptr;
+    int max_pages = 0;
     GqaShape shape{};
 };
 static_assert(std::is_trivially_copyable_v<GqaCompactKv>);

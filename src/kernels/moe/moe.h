@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/common/expert_types.h"
+#include "seppia/model_config.h"
 
 #include <cuda_runtime.h>
 
@@ -42,6 +43,7 @@ struct Shape {
     int experts = 128;
     int top_k = 8;
     bool softcap_act = true;
+    float swiglu_limit = 0.0f;
 
     constexpr bool matches(int h, int i, int e, int k = 8) const noexcept {
         return hidden == h && inter == i && experts == e && top_k == k;
@@ -308,7 +310,9 @@ void repack_s8tc_inplace(void* data, int experts, int rows, int cols, ExpertForm
                          cudaStream_t stream);
 
 void topk(const float* logits_f32, const float* bias_f32, int tokens, int32_t* idx, float* wts,
-          int32_t* counts, cudaStream_t stream, const Shape& shape = {}, bool use_softmax = false);
+          int32_t* counts, cudaStream_t stream, const Shape& shape = {},
+          RouterScore score = RouterScore::sigmoid, float routed_scaling_factor = 1.0f,
+          const float* bias_alt_f32 = nullptr, const uint8_t* alt_bias_mask = nullptr);
 
 void route(const int32_t* idx, int tokens, const RouteWork& work, cudaStream_t stream);
 
@@ -332,6 +336,34 @@ void wgemm_gate_up_nvfp4(const Expert& expert, const uint8_t* x_codes, const uin
 void wgemm_down_nvfp4(const Expert& expert, const uint8_t* act_codes, const uint8_t* act_scales,
                       const float* act_factors, int tokens, const RouteWork& work,
                       uint16_t* down_bf16, const LaunchPolicy& policy, cudaStream_t stream);
+
+bool wgemm_mxfp4_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
+                           const LaunchPolicy& policy, const Shape& shape = {}) noexcept;
+
+void quantize_mxfp4(const uint16_t* x_bf16, int rows, int cols, uint8_t* out_codes,
+                    uint8_t* out_scales, cudaStream_t stream);
+
+void wgemm_gate_up_mxfp4(const Expert& expert, const uint8_t* x_codes, const uint8_t* x_scales,
+                         int tokens, const RouteWork& work, uint16_t* act_bf16,
+                         const LaunchPolicy& policy, cudaStream_t stream);
+
+void wgemm_down_mxfp4(const Expert& expert, const uint8_t* act_codes, const uint8_t* act_scales,
+                      int tokens, const RouteWork& work, uint16_t* down_bf16,
+                      const LaunchPolicy& policy, cudaStream_t stream);
+
+bool wgemm_mxfp8_120a_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
+                                const LaunchPolicy& policy, const Shape& shape = {}) noexcept;
+
+void quantize_mxfp8(const uint16_t* x_bf16, int rows, int cols, uint8_t* out_codes,
+                    uint8_t* out_scales, cudaStream_t stream);
+
+void wgemm_gate_up_mxfp8_120a(const Expert& expert, const uint8_t* x_codes, const uint8_t* x_scales,
+                              int tokens, const RouteWork& work, uint16_t* act_bf16,
+                              const LaunchPolicy& policy, cudaStream_t stream);
+
+void wgemm_down_mxfp8_120a(const Expert& expert, const uint8_t* act_codes,
+                           const uint8_t* act_scales, int tokens, const RouteWork& work,
+                           uint16_t* down_bf16, const LaunchPolicy& policy, cudaStream_t stream);
 
 bool wgemm_fp8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
                          const LaunchPolicy& policy, const Shape& shape = {}) noexcept;

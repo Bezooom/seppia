@@ -46,6 +46,16 @@ enum class Storage : uint8_t {
     nvfp4_ggml,
     fp8_e5m2,
     fp8_e8m0,
+    q5_1,
+    q2_0,
+    iq1_s,
+    iq1_m,
+    iq2_xxs,
+    iq2_xs,
+    iq2_s,
+    iq3_xxs,
+    iq3_s,
+    mxfp8_ggml,
 };
 
 static_assert(static_cast<uint8_t>(Storage::nvfp4_ggml) == 21);
@@ -79,6 +89,16 @@ enum class DenseFormat : uint8_t {
     mxfp8_block32,
     nvfp4,
     fp8_block,
+    q4_1,
+    q5_1,
+    q2_0,
+    iq1_s,
+    iq1_m,
+    iq2_xxs,
+    iq2_xs,
+    iq2_s,
+    iq3_xxs,
+    iq3_s,
 };
 
 static_assert(static_cast<uint8_t>(DenseFormat::exl3) == 15);
@@ -104,8 +124,18 @@ inline constexpr auto k_dense_names = std::to_array<std::pair<std::string_view, 
     {"mxfp8_block32", DenseFormat::mxfp8_block32},
     {"nvfp4", DenseFormat::nvfp4},
     {"fp8_block", DenseFormat::fp8_block},
+    {"q4_1", DenseFormat::q4_1},
+    {"q5_1", DenseFormat::q5_1},
+    {"q2_0", DenseFormat::q2_0},
+    {"iq1_s", DenseFormat::iq1_s},
+    {"iq1_m", DenseFormat::iq1_m},
+    {"iq2_xxs", DenseFormat::iq2_xxs},
+    {"iq2_xs", DenseFormat::iq2_xs},
+    {"iq2_s", DenseFormat::iq2_s},
+    {"iq3_xxs", DenseFormat::iq3_xxs},
+    {"iq3_s", DenseFormat::iq3_s},
 });
-static_assert(k_dense_names.size() == 20);
+static_assert(k_dense_names.size() == 30);
 
 using kernels::ExpertFormat;
 static_assert(static_cast<uint8_t>(ExpertFormat::exl3) == 17);
@@ -129,8 +159,19 @@ inline constexpr auto k_expert_names = std::to_array<std::pair<std::string_view,
     {"iq4_xs", ExpertFormat::iq4_xs},
     {"mxfp4", ExpertFormat::mxfp4},
     {"exl3", ExpertFormat::exl3},
+    {"q4_1", ExpertFormat::q4_1},
+    {"q5_1", ExpertFormat::q5_1},
+    {"q2_0", ExpertFormat::q2_0},
+    {"iq1_s", ExpertFormat::iq1_s},
+    {"iq1_m", ExpertFormat::iq1_m},
+    {"iq2_xxs", ExpertFormat::iq2_xxs},
+    {"iq2_xs", ExpertFormat::iq2_xs},
+    {"iq2_s", ExpertFormat::iq2_s},
+    {"iq3_xxs", ExpertFormat::iq3_xxs},
+    {"iq3_s", ExpertFormat::iq3_s},
+    {"mxfp8_block32", ExpertFormat::mxfp8_block32},
 });
-static_assert(k_expert_names.size() == 18);
+static_assert(k_expert_names.size() == 29);
 
 enum class Exl3DenseMode : uint8_t {
     native = 0,
@@ -213,32 +254,107 @@ constexpr FormatSpec dense_spec(DenseFormat fmt) noexcept {
         case DenseFormat::mxfp8_block32: return {32,  32,  32,  true,  false, true,  0};
         case DenseFormat::nvfp4:         return {16,  1,   8,   true,  false, false, 0};
         case DenseFormat::fp8_block:     return {128, 128, 128, true,  false, true,  0};
+        case DenseFormat::q4_1:          return {32,  1,   20,  false, true,  false, 0};
+        case DenseFormat::q5_1:          return {32,  1,   24,  false, true,  false, 0};
+        case DenseFormat::q2_0:          return {64,  1,   18,  false, false, false, 0};
+        case DenseFormat::iq1_s:         return {256, 1,   50,  false, true,  false, 0};
+        case DenseFormat::iq1_m:         return {256, 1,   56,  false, false, false, 0};
+        case DenseFormat::iq2_xxs:       return {256, 1,   66,  false, false, false, 0};
+        case DenseFormat::iq2_xs:        return {256, 1,   74,  false, false, false, 0};
+        case DenseFormat::iq2_s:         return {256, 1,   82,  false, false, false, 0};
+        case DenseFormat::iq3_xxs:       return {256, 1,   98,  false, false, false, 256};
+        case DenseFormat::iq3_s:         return {256, 1,   110, false, false, false, 288};
     }
     return {};
 }
 
 constexpr FormatSpec expert_spec(ExpertFormat fmt) noexcept {
     switch (fmt) {
-        case ExpertFormat::nvfp4:     return {16,  1,   8,   true,  false, false, 0};
-        case ExpertFormat::mxfp8:     return {32,  1,   32,  true,  false, false, 0};
-        case ExpertFormat::bf16:      return {1,   1,   2,   false, false, false, 0};
-        case ExpertFormat::fp8:       return {1,   1,   1,   true,  false, false, 0};
-        case ExpertFormat::fp8_block: return {128, 128, 128, true,  false, false, 0};
-        case ExpertFormat::int8:      return {1,   1,   1,   true,  false, false, 0};
-        case ExpertFormat::q4_0:      return {32,  1,   18,  false, false, false, 0};
-        case ExpertFormat::q5_0:      return {32,  1,   22,  false, false, false, 0};
-        case ExpertFormat::q8_0:      return {32,  1,   34,  false, false, false, 0};
-        case ExpertFormat::q2_k:      return {256, 1,   84,  false, false, false, 1344};
-        case ExpertFormat::q3_k:      return {256, 1,   110, false, false, false, 1760};
-        case ExpertFormat::q4_k:      return {256, 1,   144, false, true,  false, 2304};
-        case ExpertFormat::q5_k:      return {256, 1,   176, false, true,  false, 0};
-        case ExpertFormat::q6_k:      return {256, 1,   210, false, false, false, 0};
-        case ExpertFormat::iq4_nl:    return {32,  1,   18,  false, false, false, 0};
-        case ExpertFormat::iq4_xs:    return {256, 1,   136, false, false, false, 2176};
-        case ExpertFormat::mxfp4:     return {32,  1,   17,  false, false, false, 0};
-        case ExpertFormat::exl3:      return {128, 128, 0,   true,  false, false, 0};
+        case ExpertFormat::nvfp4:         return {16,  1,   8,   true,  false, false, 0};
+        case ExpertFormat::mxfp8:         return {32,  1,   32,  true,  false, false, 0};
+        case ExpertFormat::bf16:          return {1,   1,   2,   false, false, false, 0};
+        case ExpertFormat::fp8:           return {1,   1,   1,   true,  false, false, 0};
+        case ExpertFormat::fp8_block:     return {128, 128, 128, true,  false, false, 0};
+        case ExpertFormat::int8:          return {1,   1,   1,   true,  false, false, 0};
+        case ExpertFormat::q4_0:          return {32,  1,   18,  false, false, false, 0};
+        case ExpertFormat::q5_0:          return {32,  1,   22,  false, false, false, 0};
+        case ExpertFormat::q8_0:          return {32,  1,   34,  false, false, false, 0};
+        case ExpertFormat::q2_k:          return {256, 1,   84,  false, false, false, 1344};
+        case ExpertFormat::q3_k:          return {256, 1,   110, false, false, false, 1760};
+        case ExpertFormat::q4_k:          return {256, 1,   144, false, true,  false, 2304};
+        case ExpertFormat::q5_k:          return {256, 1,   176, false, true,  false, 0};
+        case ExpertFormat::q6_k:          return {256, 1,   210, false, false, false, 0};
+        case ExpertFormat::iq4_nl:        return {32,  1,   18,  false, false, false, 0};
+        case ExpertFormat::iq4_xs:        return {256, 1,   136, false, false, false, 2176};
+        case ExpertFormat::mxfp4:         return {32,  1,   17,  false, false, false, 0};
+        case ExpertFormat::exl3:          return {128, 128, 0,   true,  false, false, 0};
+        case ExpertFormat::q4_1:          return {32,  1,   20,  false, true,  false, 0};
+        case ExpertFormat::q5_1:          return {32,  1,   24,  false, true,  false, 0};
+        case ExpertFormat::q2_0:          return {64,  1,   18,  false, false, false, 0};
+        case ExpertFormat::iq1_s:         return {256, 1,   50,  false, true,  false, 0};
+        case ExpertFormat::iq1_m:         return {256, 1,   56,  false, false, false, 0};
+        case ExpertFormat::iq2_xxs:       return {256, 1,   66,  false, false, false, 0};
+        case ExpertFormat::iq2_xs:        return {256, 1,   74,  false, false, false, 0};
+        case ExpertFormat::iq2_s:         return {256, 1,   82,  false, false, false, 0};
+        case ExpertFormat::iq3_xxs:       return {256, 1,   98,  false, false, false, 0};
+        case ExpertFormat::iq3_s:         return {256, 1,   110, false, false, false, 0};
+        case ExpertFormat::mxfp8_block32: return {32,  32,  32,  true,  false, false, 0};
     }
     return {};
+}
+
+inline std::optional<Dense> slice_rows(const Dense& w, int row_off, int rows) noexcept {
+    if (w.data == nullptr || row_off < 0 || rows <= 0 || row_off > w.rows - rows || w.cols <= 0) {
+        return std::nullopt;
+    }
+    if (w.layout != DenseLayout::row_major || w.row_map != nullptr ||
+        w.format == DenseFormat::exl3) {
+        return std::nullopt;
+    }
+    const FormatSpec spec = dense_spec(w.format);
+    if (spec.group_rows > 1 && (row_off % spec.group_rows) != 0) return std::nullopt;
+
+    std::size_t row_bytes = 0;
+    if (w.format == DenseFormat::q8_0 && w.scales != nullptr) {
+        if ((w.cols % 32) != 0) return std::nullopt;
+        row_bytes = static_cast<std::size_t>(w.cols);
+    } else if (spec.allows_tail_cols) {
+        if ((w.cols % 16) != 0) return std::nullopt;
+        row_bytes = static_cast<std::size_t>(w.cols);
+    } else {
+        if (spec.qk <= 0 || (w.cols % spec.qk) != 0) return std::nullopt;
+        row_bytes = static_cast<std::size_t>(w.cols / spec.qk) * spec.block_bytes;
+    }
+
+    Dense out = w;
+    out.rows = rows;
+    out.data = static_cast<const uint8_t*>(w.data) + static_cast<std::size_t>(row_off) * row_bytes;
+    if (w.scales != nullptr) {
+        std::size_t sc_row_bytes = 0;
+        if (w.format == DenseFormat::fp8 || w.format == DenseFormat::int8) {
+            sc_row_bytes = sizeof(float);
+        } else if (w.format == DenseFormat::int4) {
+            sc_row_bytes = static_cast<std::size_t>(w.cols / 128) * sizeof(uint16_t);
+        } else if (w.format == DenseFormat::q8_0) {
+            sc_row_bytes = static_cast<std::size_t>(w.cols / 32) * sizeof(uint16_t);
+        } else if (w.format == DenseFormat::mxfp8 || w.format == DenseFormat::mxfp8_block32) {
+            sc_row_bytes = static_cast<std::size_t>((w.cols + 31) / 32);
+        } else if (w.format == DenseFormat::fp8_block) {
+            sc_row_bytes = static_cast<std::size_t>((w.cols + 127) / 128) * sizeof(float);
+        } else if (w.format == DenseFormat::nvfp4) {
+            sc_row_bytes = static_cast<std::size_t>(w.cols / 16);
+        } else {
+            return std::nullopt;
+        }
+        const std::size_t sc_row_off = static_cast<std::size_t>(row_off / spec.group_rows);
+        out.scales = static_cast<const uint8_t*>(w.scales) + sc_row_off * sc_row_bytes;
+    }
+    if (w.zeros != nullptr) {
+        if (w.format != DenseFormat::int4) return std::nullopt;
+        const std::size_t zstride = static_cast<std::size_t>(((w.cols / 128) + 1) / 2);
+        out.zeros = static_cast<const uint8_t*>(w.zeros) + static_cast<std::size_t>(row_off) * zstride;
+    }
+    return out;
 }
 
 inline void validate_dense(const Dense& w, int expected_k = 0, bool allow_row_map = true) {
@@ -328,11 +444,20 @@ inline void validate_expert(const Expert& e, int hidden, int inter, int experts,
             if (is_w13 && (gu != GateUpLayout::split || (inter_dim % 128) != 0)) {
                 throw std::runtime_error("weights::validate_expert: fp8_block w13 requires split layout");
             }
+        } else if (fmt == ExpertFormat::mxfp8_block32) {
+            if ((rows % 32) != 0 || (cols % 32) != 0) {
+                throw std::runtime_error(
+                    "weights::validate_expert: mxfp8_block32 requires 32-aligned dims");
+            }
+            if (is_w13 && (gu != GateUpLayout::split || (inter_dim % 32) != 0)) {
+                throw std::runtime_error(
+                    "weights::validate_expert: mxfp8_block32 w13 requires split layout");
+            }
         } else if (spec.qk > 1 && (cols % spec.qk) != 0) {
             throw std::runtime_error("weights::validate_expert: cols not aligned to qk");
         }
         if (layout == ExpertLayout::s8tc_16x256) {
-            if (spec.s8tc_tile_bytes == 0 || (rows % 16) != 0 || (cols % 256) != 0 || cols > 4096) {
+            if (spec.s8tc_tile_bytes == 0 || (rows % 16) != 0 || (cols % 256) != 0 || cols > 8192) {
                 throw std::runtime_error("weights::validate_expert: invalid s8tc_16x256 layout");
             }
             if (is_w13 && gu == GateUpLayout::split && (inter_dim % 16) != 0) {
@@ -390,6 +515,16 @@ constexpr std::optional<std::size_t> storage_bytes(Storage type, std::size_t row
         case Storage::nvfp4_ggml: qk = 64;  block_bytes = 36;  break;
         case Storage::fp8_e5m2:   qk = 1;   block_bytes = 1;   break;
         case Storage::fp8_e8m0:   qk = 1;   block_bytes = 1;   break;
+        case Storage::q5_1:       qk = 32;  block_bytes = 24;  break;
+        case Storage::q2_0:       qk = 64;  block_bytes = 18;  break;
+        case Storage::iq1_s:      qk = 256; block_bytes = 50;  break;
+        case Storage::iq1_m:      qk = 256; block_bytes = 56;  break;
+        case Storage::iq2_xxs:    qk = 256; block_bytes = 66;  break;
+        case Storage::iq2_xs:     qk = 256; block_bytes = 74;  break;
+        case Storage::iq2_s:      qk = 256; block_bytes = 82;  break;
+        case Storage::iq3_xxs:    qk = 256; block_bytes = 98;  break;
+        case Storage::iq3_s:      qk = 256; block_bytes = 110; break;
+        case Storage::mxfp8_ggml: qk = 128; block_bytes = 132; break;
     }
     if (block_bytes == 0 || (row_elems % qk) != 0) return std::nullopt;
     if (rows == 0) return std::size_t{0};

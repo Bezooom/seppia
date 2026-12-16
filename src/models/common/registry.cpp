@@ -1,11 +1,13 @@
 #include "core/os.h"
 #include "models/common/registry.h"
 
+#include "core/check.h"
 #include "core/checkpoint.h"
 #include "core/gguf.h"
 #include "core/parse.h"
 #include "models/common/footprint_helpers.h"
 #include "models/common/probe_helpers.h"
+#include "models/deepseek/probe.h"
 #include "models/inkling2/probe.h"
 #include "models/qwen4/probe.h"
 #include "text/chat.h"
@@ -100,8 +102,9 @@ std::vector<text::ChatDialect> registered_dialects(ArchFamily preferred) {
 
 struct RegistryState {
     std::mutex mu;
-    std::array<RuntimeFactory, 8> factories{};
+    std::array<RuntimeFactory, k_arch_family_names.size()> factories{};
 };
+static_assert(k_arch_family_names.size() > static_cast<std::size_t>(ArchFamily::deepseek));
 
 RegistryState& registry_state() {
     static RegistryState state;
@@ -138,14 +141,7 @@ std::span<const Family> families() noexcept {
             .parse_json = &standard_transformer_json,
             .parse_gguf = &standard_transformer_gguf,
         },
-        Family{
-            .id = ArchFamily::deepseek,
-            .name = "deepseek",
-            .matches_arch = +[](std::string_view s) noexcept { return s.find("deepseek") != std::string_view::npos; },
-            .default_config = nullptr,
-            .parse_json = &standard_transformer_json,
-            .parse_gguf = &standard_transformer_gguf,
-        },
+        deepseek::family(),
     };
     return k_families;
 }
@@ -222,8 +218,9 @@ text::ChatFormat load_chat_format(const std::filesystem::path& model_path) {
 void register_factory(ArchFamily family, RuntimeFactory factory) {
     const auto idx = static_cast<std::size_t>(family);
     auto& st = registry_state();
+    SEPPIA_CHECK(idx < st.factories.size(), "models::register_factory: family index out of range");
     std::lock_guard lock(st.mu);
-    if (idx < st.factories.size()) st.factories[idx] = factory;
+    st.factories[idx] = factory;
 }
 
 std::unique_ptr<ModelRuntime> open_model(const RuntimeConfig& cfg, edit::Plan edit_plan) {

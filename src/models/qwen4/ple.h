@@ -1,23 +1,17 @@
 #pragma once
 
 #include "core/checkpoint.h"
-#include "core/os.h"
+#include "models/common/host_table.h"
 #include "models/qwen4/arch.h"
 #include "seppia/model_config.h"
 #include "seppia/weights.h"
 
 #include <array>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
-#include <exception>
 #include <functional>
-#include <memory>
-#include <mutex>
 #include <optional>
 #include <span>
-#include <thread>
 #include <vector>
 
 namespace seppia::models::qwen4 {
@@ -46,18 +40,8 @@ void hash_tokens(const PleParams& params, std::span<const int32_t> tokens,
 
 std::size_t storage_row_bytes(weights::Storage storage, int cols);
 
-enum class PleIoMode : uint8_t {
-    mmap,
-    direct,
-    ram,
-};
-
-struct PleCacheStats {
-    uint64_t hits = 0;
-    uint64_t misses = 0;
-    uint64_t dedup_hits = 0;
-    uint64_t disk_reads = 0;
-};
+using PleIoMode = HostTableIoMode;
+using PleCacheStats = HostTableCacheStats;
 
 PleIoMode select_ple_host_io_mode(std::size_t table_bytes) noexcept;
 std::size_t select_ple_cache_bytes(std::size_t table_bytes,
@@ -65,70 +49,52 @@ std::size_t select_ple_cache_bytes(std::size_t table_bytes,
 
 class PleHostTable {
   public:
-    PleHostTable() noexcept;
-    ~PleHostTable() noexcept;
+    PleHostTable() noexcept = default;
+    ~PleHostTable() noexcept = default;
     PleHostTable(const PleHostTable&) = delete;
     PleHostTable& operator=(const PleHostTable&) = delete;
-    PleHostTable(PleHostTable&& other) noexcept;
-    PleHostTable& operator=(PleHostTable&& other) noexcept;
+    PleHostTable(PleHostTable&&) noexcept = default;
+    PleHostTable& operator=(PleHostTable&&) noexcept = default;
 
     bool load_from_bundle(const PleParams& params, const checkpoint::Bundle& bundle,
                           bool auto_prefault = true);
 
-    bool loaded() const noexcept { return !shards_.empty(); }
-    bool is_single_shard() const noexcept { return shards_.size() == 1; }
-    PleIoMode io_mode() const noexcept { return io_mode_; }
-    bool is_unbuffered_direct() const noexcept {
-        return io_mode_ == PleIoMode::direct && is_unbuffered_direct_;
+    bool loaded() const noexcept { return table_.loaded(); }
+    bool is_single_shard() const noexcept { return table_.is_single_shard(); }
+    PleIoMode io_mode() const noexcept { return table_.io_mode(); }
+    bool is_unbuffered_direct() const noexcept { return table_.is_unbuffered_direct(); }
+    std::size_t total_bytes() const noexcept { return table_.total_bytes(); }
+    void copy_all_shards_to(std::byte* dst) { table_.copy_all_shards_to(dst); }
+    void adopt_external_contiguous(const std::byte* data) noexcept {
+        table_.adopt_external_contiguous(data);
     }
-    std::size_t total_bytes() const noexcept {
-        return static_cast<std::size_t>(total_rows_) * row_bytes_;
+    bool enable_direct_io(std::size_t cache_bytes = 0) noexcept {
+        return table_.enable_direct_io(cache_bytes, "ple_cache_alloc_failed");
     }
-    void copy_all_shards_to(std::byte* dst);
-    void adopt_external_contiguous(const std::byte* data) noexcept;
-    bool enable_direct_io(std::size_t cache_bytes = 0) noexcept;
-    bool has_ram_cache() const noexcept;
-    std::size_t ram_cache_bytes() const noexcept;
-    std::size_t ram_cache_slots() const noexcept;
-    PleCacheStats cache_stats() const noexcept;
+    bool has_ram_cache() const noexcept { return table_.has_ram_cache(); }
+    std::size_t ram_cache_bytes() const noexcept { return table_.ram_cache_bytes(); }
+    std::size_t ram_cache_slots() const noexcept { return table_.ram_cache_slots(); }
+    PleCacheStats cache_stats() const noexcept { return table_.cache_stats(); }
     void start_prefault();
     const PleParams& params() const noexcept { return params_; }
     weights::Storage storage() const noexcept { return storage_; }
     float fp8_scale() const noexcept { return fp8_scale_; }
-    std::size_t row_bytes() const noexcept { return row_bytes_; }
-    uint64_t total_rows() const noexcept { return total_rows_; }
-    bool prefault_done() const noexcept { return prefaulter_.finished(); }
-    std::size_t prefaulted_bytes() const noexcept { return prefaulter_.prefaulted_bytes(); }
-    void stop_prefault() noexcept { prefaulter_.stop(); }
+    std::size_t row_bytes() const noexcept { return table_.row_bytes(); }
+    uint64_t total_rows() const noexcept { return table_.total_rows(); }
+    bool prefault_done() const noexcept { return table_.prefault_done(); }
+    std::size_t prefaulted_bytes() const noexcept { return table_.prefaulted_bytes(); }
+    void stop_prefault() noexcept { table_.stop_prefault(); }
+    const HostTable& host_table() const noexcept { return table_; }
 
-    void gather_rows_raw(std::span<const int32_t> row_ids, std::byte* dst) const;
+    void gather_rows_raw(std::span<const int32_t> row_ids, std::byte* dst) const {
+        table_.gather_rows_raw(row_ids, dst);
+    }
 
   private:
-    struct Shard {
-        const std::byte* data = nullptr;
-        uint64_t row_begin = 0;
-        uint64_t row_count = 0;
-        std::size_t file_index = 0;
-        std::size_t file_offset = 0;
-    };
-
-    struct RamCache;
-    const Shard* find_shard(uint64_t row) const noexcept;
-    void gather_rows_direct(std::span<const int32_t> row_ids, std::byte* dst) const;
-
     PleParams params_{};
     weights::Storage storage_ = weights::Storage::bf16;
     float fp8_scale_ = 1.0f;
-    std::size_t row_bytes_ = 0;
-    uint64_t total_rows_ = 0;
-    std::vector<os::MappedFile> owned_files_;
-    std::vector<Shard> shards_;
-    std::vector<std::size_t> direct_align_bytes_;
-    std::size_t max_direct_align_bytes_ = 0;
-    PleIoMode io_mode_ = PleIoMode::mmap;
-    bool is_unbuffered_direct_ = false;
-    std::unique_ptr<RamCache> ram_cache_;
-    os::AsyncPrefaulter prefaulter_;
+    HostTable table_;
 };
 
 struct PlePrefetchJob {
@@ -143,36 +109,28 @@ struct PlePrefetchJob {
 class PlePrefetchWorker {
   public:
     PlePrefetchWorker() = default;
-    ~PlePrefetchWorker() noexcept { shutdown(); }
+    ~PlePrefetchWorker() noexcept = default;
     PlePrefetchWorker(const PlePrefetchWorker&) = delete;
     PlePrefetchWorker& operator=(const PlePrefetchWorker&) = delete;
 
-    void submit(PlePrefetchJob job);
-    void wait_slot(int slot);
-    void cancel_pending();
-    void drain();
-    void cancel_noexcept() noexcept;
-    void shutdown() noexcept;
+    void submit(PlePrefetchJob job) {
+        worker_.submit(HostTablePrefetchJob{
+            .slot = job.slot,
+            .table = job.table != nullptr ? &job.table->host_table() : nullptr,
+            .row_ids = std::move(job.row_ids),
+            .host_dst = job.host_dst,
+            .before_gather = std::move(job.before_gather),
+            .after_gather = std::move(job.after_gather),
+        });
+    }
+    void wait_slot(int slot) { worker_.wait_slot(slot); }
+    void cancel_pending() { worker_.cancel_pending(); }
+    void drain() { worker_.drain(); }
+    void cancel_noexcept() noexcept { worker_.cancel_noexcept(); }
+    void shutdown() noexcept { worker_.shutdown(); }
 
   private:
-    struct QueueItem {
-        uint64_t seq = 0;
-        PlePrefetchJob job{};
-    };
-
-    void run_loop() noexcept;
-    void drop_pending_unlocked() noexcept;
-
-    std::thread thread_;
-    std::mutex mu_;
-    std::condition_variable work_cv_;
-    std::condition_variable done_cv_;
-    std::deque<QueueItem> queue_;
-    std::array<uint64_t, 2> submitted_seq_{0, 0};
-    std::array<uint64_t, 2> completed_seq_{0, 0};
-    uint64_t next_seq_ = 0;
-    bool stop_ = false;
-    std::exception_ptr err_;
+    HostTablePrefetchWorker worker_;
 };
 
 }  // namespace seppia::models::qwen4

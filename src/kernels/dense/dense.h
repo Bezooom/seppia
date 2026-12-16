@@ -3,6 +3,7 @@
 #include "kernels/common/slot_input.h"
 #include "seppia/edit_visit.h"
 #include "seppia/gpu_facts.h"
+#include "seppia/model_config.h"
 #include "seppia/types.h"
 #include "seppia/weights.h"
 
@@ -232,7 +233,7 @@ constexpr std::size_t s8tc_matrix_bytes(weights::DenseFormat fmt, int rows, int 
         (cols % spec.qk) != 0) {
         return 0;
     }
-    const std::size_t row_tiles = static_cast<std::size_t>((rows + 15) / 16);
+    const std::size_t row_tiles = (static_cast<std::size_t>(rows) + 15u) / 16u;
     const std::size_t col_tiles = static_cast<std::size_t>(cols / 32);
     if (row_tiles > (std::numeric_limits<std::size_t>::max() / spec.s8tc_tile_bytes) / col_tiles) {
         return 0;
@@ -365,7 +366,10 @@ struct Router {
     int experts = 128;
     int top_k = 8;
     Workspace workspace{};
-    bool use_softmax = false;
+    RouterScore score = RouterScore::sigmoid;
+    float routed_scaling_factor = 1.0f;
+    const float* bias_alt = nullptr;
+    const uint8_t* alt_bias_mask = nullptr;
     const void* extra_row_w_bf16 = nullptr;
     void* extra_row_out_bf16 = nullptr;
 };

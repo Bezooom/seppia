@@ -251,6 +251,14 @@ constexpr std::size_t visit_bytes(Format fmt, int tokens,
 
 constexpr std::size_t total_bytes(Format fmt, int tokens,
                                   const ModelConfig& cfg = ModelConfig::inkling2_mini()) noexcept {
+    if (tokens <= 0) return 0;
+    if (cfg.kv_bytes_per_token_fp8 > 0 || cfg.kv_bytes_per_token_fp16 > 0) {
+        const int bpt = (fmt == Format::bf16 && cfg.kv_bytes_per_token_fp16 > 0)
+                            ? cfg.kv_bytes_per_token_fp16
+                            : (cfg.kv_bytes_per_token_fp8 > 0 ? cfg.kv_bytes_per_token_fp8
+                                                              : cfg.kv_bytes_per_token_fp16);
+        return static_cast<std::size_t>(tokens) * static_cast<std::size_t>(bpt);
+    }
     return static_cast<std::size_t>(cfg.effective_full_visits()) * visit_bytes(fmt, tokens, cfg);
 }
 

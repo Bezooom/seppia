@@ -529,6 +529,12 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
                        &f.draft_tokens);
     ap.advanced_option("--draft-shortlist", "PATH", "custom uint32 draft shortlist binary for DSpark",
                        &f.draft_shortlist);
+    ap.advanced_option("--draft-experts", "N",
+                       "active expert subset for native drafter (0 keeps all)", &f.draft_experts);
+    ap.advanced_option("--draft-profile", "PATH",
+                       "expert ID profile list for --draft-experts pruning", &f.draft_profile);
+    ap.advanced_flag("--no-prompt-skip", "disable prefill tail-only prompt skip optimization",
+                     &f.no_prompt_skip);
     ap.advanced_option("--ple-path", "PATH", "external PLE n-gram table checkpoint", &f.ple_path);
     ap.advanced_option("--ple-io", "{" + join_names(k_ple_io_names) + "}",
                        "PLE n-gram table I/O mode (default: auto)", &f.ple_io,
@@ -636,6 +642,9 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
         opt.drafter.max_tokens = f.draft_tokens;
         opt.drafter.max_tokens_explicit = true;
     }
+    if (ap.given("--draft-experts")) opt.drafter.max_active_experts = f.draft_experts;
+    if (ap.given("--draft-profile")) opt.drafter.expert_profile_path = os::path_from_utf8(f.draft_profile);
+    if (f.no_prompt_skip) opt.allow_prompt_skip = false;
     if (ap.given("--embed-host")) {
         const std::string v = parse::ascii_lower(f.embed_host);
         if (v == "on") opt.overrides.is_embed_host = true;

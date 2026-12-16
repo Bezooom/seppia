@@ -43,7 +43,10 @@ void test_classify_arch() {
     SEPPIA_TEST_EQ(models::classify_arch("Qwen3MoeForCausalLM"), models::ArchFamily::qwen3);
     SEPPIA_TEST_EQ(models::classify_arch("llama"), models::ArchFamily::llama);
     SEPPIA_TEST_EQ(models::classify_arch("gemma3"), models::ArchFamily::gemma);
-    SEPPIA_TEST_EQ(models::classify_arch("deepseek_v3"), models::ArchFamily::deepseek);
+    SEPPIA_TEST_EQ(models::classify_arch("deepseek_v41"), models::ArchFamily::deepseek);
+    SEPPIA_TEST_EQ(models::classify_arch("deepseek41"), models::ArchFamily::deepseek);
+    SEPPIA_TEST_EQ(models::classify_arch("DeepseekV41ForCausalLM"), models::ArchFamily::deepseek);
+    SEPPIA_TEST_EQ(models::classify_arch("deepseek_v3"), models::ArchFamily::unknown);
     SEPPIA_TEST_EQ(models::classify_arch("unknown_arch"), models::ArchFamily::unknown);
 }
 

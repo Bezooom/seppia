@@ -570,6 +570,261 @@ bool test_gdn_slots_parity_and_deferred_commit(GpuContext& ctx, Rng& rng) {
     return ro_ok && c_match && r_match && out_match;
 }
 
+bool test_gqa_solo_paged_parity(GpuContext& ctx, Rng& rng, kv::Format fmt) {
+    constexpr int k_q_heads = 16;
+    constexpr int k_kv_heads = 2;
+    constexpr int k_d = 256;
+    constexpr int k_pre_len = 289;
+    constexpr int k_dec_m = 4;
+    constexpr int k_total = k_pre_len + k_dec_m;
+    constexpr int k_max_pages = 32;
+    constexpr int k_need_pages = (k_total + attn::k_kv_page_tokens - 1) / attn::k_kv_page_tokens;
+    const attn::GqaShape shape{k_q_heads, k_kv_heads, k_d};
+    const float scale = 1.0f / std::sqrt(static_cast<float>(k_d));
+    const bool is_seal = kv::is_sealed(fmt);
+
+    const std::size_t k_page_bytes =
+        fmt == kv::Format::bf16
+            ? static_cast<std::size_t>(attn::k_kv_page_tokens) * k_kv_heads * k_d * 2u
+            : (fmt == kv::Format::fp8
+                   ? static_cast<std::size_t>(attn::k_kv_page_tokens) * k_kv_heads * k_d
+                   : static_cast<std::size_t>(k_kv_heads) *
+                         static_cast<std::size_t>(attn::gqa_seal_k_block_bytes(fmt, k_d)));
+    const std::size_t v_page_bytes =
+        fmt == kv::Format::bf16
+            ? static_cast<std::size_t>(attn::k_kv_page_tokens) * k_kv_heads * k_d * 2u
+            : (fmt == kv::Format::fp8
+                   ? static_cast<std::size_t>(attn::k_kv_page_tokens) * k_kv_heads * k_d
+                   : static_cast<std::size_t>(k_kv_heads) *
+                         static_cast<std::size_t>(attn::gqa_seal_v_block_bytes(fmt, k_d)));
+    const std::size_t aux_page_bytes =
+        is_seal ? static_cast<std::size_t>(k_kv_heads) *
+                      static_cast<std::size_t>(attn::gqa_seal_aux_block_bytes(k_d))
+                : 16u;
+    const std::size_t sink_bytes = attn::gqa_seal_sink_bytes(k_kv_heads, k_d);
+    const std::size_t win_bytes = attn::gqa_seal_win_bytes(k_kv_heads, k_d);
+
+    std::vector<int32_t> h_bt(k_max_pages, -1);
+    for (int p = 0; p < k_need_pages; ++p) h_bt[static_cast<std::size_t>(p)] = k_max_pages - 1 - p;
+    DeviceArray<int32_t> d_bt(h_bt);
+
+    auto h_q_pre = randn_bf16(rng, static_cast<std::size_t>(k_pre_len * k_q_heads * k_d), 0.35);
+    auto h_q_dec = randn_bf16(rng, static_cast<std::size_t>(k_dec_m * k_q_heads * k_d), 0.35);
+    auto h_k_all = randn_bf16(rng, static_cast<std::size_t>(k_total * k_kv_heads * k_d), 0.35);
+    auto h_v_all = randn_bf16(rng, static_cast<std::size_t>(k_total * k_kv_heads * k_d), 0.35);
+
+    DeviceArray<uint16_t> d_q_pre(to_bf16(h_q_pre)), d_q_dec(to_bf16(h_q_dec));
+    DeviceArray<uint16_t> d_k_all(to_bf16(h_k_all)), d_v_all(to_bf16(h_v_all));
+    DeviceArray<int64_t> d_pos(std::vector<int64_t>{k_pre_len});
+
+    auto run_one = [&](const int32_t* bt, int max_p, std::vector<float>& out_pre,
+                       std::vector<float>& out_dec) {
+        DeviceArray<uint8_t> d_k(k_max_pages * k_page_bytes);
+        DeviceArray<uint8_t> d_v(k_max_pages * v_page_bytes);
+        DeviceArray<uint8_t> d_aux(k_max_pages * aux_page_bytes);
+        DeviceArray<uint8_t> d_ks(sink_bytes), d_vs(sink_bytes), d_kw(win_bytes), d_vw(win_bytes);
+        DeviceArray<uint16_t> d_pre_out(static_cast<std::size_t>(k_pre_len * k_q_heads * k_d));
+        DeviceArray<uint16_t> d_dec_out(static_cast<std::size_t>(k_dec_m * k_q_heads * k_d));
+        DeviceArray<uint8_t> d_dec_ws(std::max<std::size_t>(
+            attn::gqa_decode_scratch_bytes(k_dec_m, shape), 256u));
+
+        attn::GqaPackKv pk{};
+        pk.format = fmt;
+        pk.k = d_k_all.get();
+        pk.v = d_v_all.get();
+        pk.tokens = k_pre_len;
+        pk.pos0 = 0;
+        pk.k_cache = d_k.get();
+        pk.v_cache = d_v.get();
+        pk.aux_cache = d_aux.get();
+        pk.k_sink = d_ks.get();
+        pk.v_sink = d_vs.get();
+        pk.k_win = d_kw.get();
+        pk.v_win = d_vw.get();
+        pk.block_table = bt;
+        pk.max_pages = max_p;
+        pk.shape = shape;
+        attn::gqa_pack_kv(pk, ctx.stream.get());
+
+        attn::GqaPrefill pre{};
+        pre.q = d_q_pre.get();
+        pre.format = fmt;
+        pre.k_cache = d_k.get();
+        pre.v_cache = d_v.get();
+        pre.aux_cache = d_aux.get();
+        pre.k_sink = d_ks.get();
+        pre.v_sink = d_vs.get();
+        pre.k_win = d_kw.get();
+        pre.v_win = d_vw.get();
+        pre.tokens = k_pre_len;
+        pre.pos0 = 0;
+        pre.kv_len = k_pre_len;
+        pre.scale = scale;
+        pre.out = d_pre_out.get();
+        pre.shape = shape;
+        pre.block_table = bt;
+        pre.max_pages = max_p;
+        attn::gqa_prefill(pre, ctx.stream.get());
+
+        attn::GqaPackKv pk_dec = pk;
+        pk_dec.k = d_k_all.get() + static_cast<std::size_t>(k_pre_len * k_kv_heads * k_d);
+        pk_dec.v = d_v_all.get() + static_cast<std::size_t>(k_pre_len * k_kv_heads * k_d);
+        pk_dec.tokens = k_dec_m;
+        pk_dec.pos0 = 0;
+        pk_dec.pos_dev = d_pos.get();
+        attn::gqa_pack_kv(pk_dec, ctx.stream.get());
+
+        if (is_seal) {
+            attn::GqaSealStep st{};
+            st.format = fmt;
+            st.pos = d_pos.get();
+            st.m = k_dec_m;
+            st.layers = 1;
+            st.k_cache[0] = d_k.get();
+            st.v_cache[0] = d_v.get();
+            st.aux_cache[0] = d_aux.get();
+            st.k_win[0] = d_kw.get();
+            st.v_win[0] = d_vw.get();
+            st.block_table = bt;
+            st.max_pages = max_p;
+            st.shape = shape;
+            attn::gqa_seal_step(st, ctx.stream.get());
+        }
+
+        attn::GqaDecode dec{};
+        dec.q = d_q_dec.get();
+        dec.m = k_dec_m;
+        dec.format = fmt;
+        dec.k_cache = d_k.get();
+        dec.v_cache = d_v.get();
+        dec.aux_cache = d_aux.get();
+        dec.k_sink = d_ks.get();
+        dec.v_sink = d_vs.get();
+        dec.k_win = d_kw.get();
+        dec.v_win = d_vw.get();
+        dec.pos_dev = d_pos.get();
+        dec.max_ctx_tokens = k_max_pages * attn::k_kv_page_tokens;
+        dec.scale = scale;
+        dec.scratch = d_dec_ws.get();
+        dec.scratch_bytes = d_dec_ws.bytes();
+        dec.out = d_dec_out.get();
+        dec.block_table = bt;
+        dec.max_pages = max_p;
+        dec.shape = shape;
+        attn::gqa_decode(dec, ctx.stream.get());
+        ctx.sync();
+
+        out_pre = bf16_download(d_pre_out);
+        out_dec = bf16_download(d_dec_out);
+    };
+
+    std::vector<float> ref_pre, ref_dec, paged_pre, paged_dec;
+    run_one(nullptr, 0, ref_pre, ref_dec);
+    run_one(d_bt.get(), k_max_pages, paged_pre, paged_dec);
+
+    const std::vector<double> ref_pre_d(ref_pre.begin(), ref_pre.end());
+    const std::vector<double> ref_dec_d(ref_dec.begin(), ref_dec.end());
+    bool ok = true;
+    ok &= OracleCheck{"gqa_solo_paged_prefill", 0.0, 0.0, 0.0}(paged_pre, ref_pre_d);
+    ok &= OracleCheck{"gqa_solo_paged_decode", 0.0, 0.0, 0.0}(paged_dec, ref_dec_d);
+    return ok;
+}
+
+bool test_qsa_index_select_paged_tc_parity(GpuContext& ctx, Rng& rng) {
+    constexpr int k_q_heads = 4;
+    constexpr int k_hd = 128;
+    constexpr int k_ratio = 4;
+    constexpr int k_pages = 32;
+    constexpr int k_seq = k_pages * attn::k_kv_page_tokens;
+    constexpr int k_blocks = k_seq / k_ratio;
+    constexpr int k_budget = 64;
+    constexpr int k_top = k_budget / k_ratio;
+
+    std::vector<int32_t> bt(k_pages);
+    for (int p = 0; p < k_pages; ++p) bt[static_cast<std::size_t>(p)] = k_pages - 1 - p;
+    DeviceArray<int32_t> d_bt(bt);
+
+    const auto k_raw_h = randn_bf16(rng, static_cast<std::size_t>(k_seq * k_hd), 0.35);
+    const auto k_nw_h = randn(rng, k_hd, 0.5);
+    DeviceArray<uint16_t> d_kraw(to_bf16(k_raw_h));
+    DeviceArray<float> d_knw(k_nw_h);
+    DeviceArray<float> d_tail_ref(static_cast<std::size_t>(k_ratio * k_hd));
+    DeviceArray<float> d_tail_pg(static_cast<std::size_t>(k_ratio * k_hd));
+    DeviceArray<uint8_t> d_pool_ref(static_cast<std::size_t>(k_blocks * k_hd));
+    DeviceArray<uint8_t> d_pool_pg(static_cast<std::size_t>(k_blocks * k_hd));
+    d_tail_ref.zero();
+    d_tail_pg.zero();
+    d_pool_ref.zero();
+    d_pool_pg.zero();
+
+    attn::QsaIndexAppend app_ref{};
+    app_ref.k_raw = d_kraw.get();
+    app_ref.k_norm_weight = d_knw.get();
+    app_ref.norm_eps = 1e-6f;
+    app_ref.rotary_dim = 64;
+    app_ref.rope_theta = 10000000.0f;
+    app_ref.head_dim = k_hd;
+    app_ref.compress_ratio = k_ratio;
+    app_ref.tokens = k_seq;
+    app_ref.pos0 = 0;
+    app_ref.k_raw_tail = d_tail_ref.get();
+    app_ref.k_pool_fp8 = d_pool_ref.get();
+    attn::qsa_index_append(app_ref, ctx.stream.get());
+
+    attn::QsaIndexAppendPaged app_pg{};
+    app_pg.k_raw = d_kraw.get();
+    app_pg.k_norm_weight = d_knw.get();
+    app_pg.norm_eps = 1e-6f;
+    app_pg.rotary_dim = 64;
+    app_pg.rope_theta = 10000000.0f;
+    app_pg.head_dim = k_hd;
+    app_pg.compress_ratio = k_ratio;
+    app_pg.tokens = k_seq;
+    app_pg.pos0 = 0;
+    app_pg.block_table = d_bt.get();
+    app_pg.max_pages = k_pages;
+    app_pg.k_raw_tail = d_tail_pg.get();
+    app_pg.k_pool_fp8 = d_pool_pg.get();
+    attn::qsa_index_append_paged(app_pg, ctx.stream.get());
+
+    bool ok = true;
+    for (int m : {1, 8, 64}) {
+        const auto q_h = randn_bf16(rng, static_cast<std::size_t>(m * k_q_heads * k_hd), 0.35);
+        DeviceArray<uint16_t> d_q(to_bf16(q_h));
+        const std::size_t ws_b = attn::qsa_index_select_scratch_bytes(m, k_blocks);
+        DeviceArray<uint8_t> d_ws(std::max<std::size_t>(ws_b, 256));
+        DeviceArray<int32_t> d_sel_ref(static_cast<std::size_t>(m * k_top));
+        DeviceArray<int32_t> d_sel_pg(static_cast<std::size_t>(m * k_top));
+
+        auto run_sel = [&](const uint8_t* pool, const int32_t* bt_ptr, int max_p, int32_t* out) {
+            attn::QsaIndexSelect sel{};
+            sel.q_idx = d_q.get();
+            sel.k_pool_fp8 = pool;
+            sel.m = m;
+            sel.q_heads = k_q_heads;
+            sel.head_dim = k_hd;
+            sel.compress_ratio = k_ratio;
+            sel.budget_tokens = k_budget;
+            sel.pos0 = k_seq - m;
+            sel.max_blocks = k_blocks;
+            sel.scratch = d_ws.get();
+            sel.scratch_bytes = d_ws.bytes();
+            sel.selected_blocks = out;
+            sel.sort_output = true;
+            sel.block_table = bt_ptr;
+            sel.max_pages = max_p;
+            attn::qsa_index_select(sel, ctx.stream.get());
+        };
+        run_sel(d_pool_ref.get(), nullptr, 0, d_sel_ref.get());
+        run_sel(d_pool_pg.get(), d_bt.get(), k_pages, d_sel_pg.get());
+        ctx.sync();
+        const bool match = (d_sel_ref.download() == d_sel_pg.download());
+        std::printf("%s qsa_index_select paged TC parity (m=%d)\n", match ? "PASS" : "FAIL", m);
+        ok &= match;
+    }
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -582,6 +837,10 @@ int main() {
         ok &= test_gqa_paged_decode_and_prefill(ctx, rng, kv::Format::bf16);
         ok &= test_gqa_paged_decode_and_prefill(ctx, rng, kv::Format::fp8);
         ok &= test_gqa_paged_decode_and_prefill(ctx, rng, kv::Format::seal4);
+        ok &= test_gqa_solo_paged_parity(ctx, rng, kv::Format::bf16);
+        ok &= test_gqa_solo_paged_parity(ctx, rng, kv::Format::fp8);
+        ok &= test_gqa_solo_paged_parity(ctx, rng, kv::Format::seal4);
+        ok &= test_qsa_index_select_paged_tc_parity(ctx, rng);
         ok &= test_gdn_slots_parity_and_deferred_commit(ctx, rng);
         SEPPIA_TEST_CHECK(ok);
     });

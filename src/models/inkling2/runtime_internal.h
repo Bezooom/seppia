@@ -220,14 +220,19 @@ class Inkling2Runtime final : public ModelRuntime {
     const weights::Policy& resolved_policy() const noexcept override { return resolved_policy_; }
     uint64_t model_hash() const noexcept override { return model_hash_; }
     std::string_view family_name() const noexcept override { return "inkling2"; }
+    std::string_view default_model_id() const noexcept override { return "inkling-2-mini"; }
+    draft::Kind default_drafter_kind() const noexcept override { return draft::Kind::dspark; }
     int vocab_size() const noexcept override { return k_vocab_unpadded; }
     int max_ctx_tokens() const noexcept override { return cfg_.max_ctx_tokens; }
     kv::Format kv_format() const noexcept override { return state_->kv_format; }
     bool has_vision() const noexcept override { return vision_ != nullptr; }
+    image::GridSpec vision_grid() const noexcept override { return image::GridSpec{.tile_px = 40}; }
     bool has_drafter() const noexcept override { return drafter_ != nullptr; }
     bool has_width(int m) const noexcept override;
     std::span<const int> verify_widths() const noexcept override { return verify_widths_; }
     draft::SharedWeights shared_drafter_weights() const noexcept override;
+    std::unique_ptr<draft::Drafter> make_native_drafter(
+        draft::Kind kind, const draft::Settings& settings, int max_ctx_tokens) override;
     kernels::head::pruned::Handle pruned_unembed() const noexcept;
     void bind_drafter(draft::Drafter* drafter) override;
     std::size_t finalize_reserve_bytes() const noexcept override;

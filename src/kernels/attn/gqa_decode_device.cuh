@@ -48,9 +48,12 @@ __device__ __forceinline__ void load_gqa_kv_reg_short(const void* __restrict__ k
                                                       const void* __restrict__ v_win, int kv_heads,
                                                       int g, int tok, int lane, float (&k0)[4],
                                                       float (&k1)[4], float (&v0)[4],
-                                                      float (&v1)[4]) {
+                                                      float (&v1)[4],
+                                                      const int32_t* __restrict__ block_table = nullptr,
+                                                      int max_pages = 0) {
     if constexpr (Tag::k_kind == GqaKvKind::bf16) {
-        const std::size_t base = (static_cast<std::size_t>(tok) * kv_heads + g) * k_gqa_d;
+        const int ptok = gqa_map_tok(block_table, max_pages, tok);
+        const std::size_t base = (static_cast<std::size_t>(ptok) * kv_heads + g) * k_gqa_d;
         const auto* const kc = static_cast<const uint16_t*>(k_cache) + base;
         const auto* const vc = static_cast<const uint16_t*>(v_cache) + base;
         load_bf16x4(kc + 4 * lane, k0);
@@ -58,7 +61,8 @@ __device__ __forceinline__ void load_gqa_kv_reg_short(const void* __restrict__ k
         load_bf16x4(vc + 4 * lane, v0);
         load_bf16x4(vc + 128 + 4 * lane, v1);
     } else if constexpr (Tag::k_kind == GqaKvKind::fp8) {
-        const std::size_t base = (static_cast<std::size_t>(tok) * kv_heads + g) * k_gqa_d;
+        const int ptok = gqa_map_tok(block_table, max_pages, tok);
+        const std::size_t base = (static_cast<std::size_t>(ptok) * kv_heads + g) * k_gqa_d;
         const auto* const kc = static_cast<const uint8_t*>(k_cache) + base;
         const auto* const vc = static_cast<const uint8_t*>(v_cache) + base;
         fp8x::unpack_e4m3x4(*reinterpret_cast<const uint32_t*>(kc + 4 * lane), k0);
@@ -356,7 +360,8 @@ __device__ __forceinline__ void stage_tc_coop_kv_cta(
     const void* __restrict__ v_cache, const void* __restrict__ aux_cache,
     const void* __restrict__ k_sink, const void* __restrict__ v_sink,
     const void* __restrict__ k_win, const void* __restrict__ v_win, int kv_heads, int g,
-    int boundary, const uint16_t* s_lut, int tid, int warp, int lane) {
+    int boundary, const uint16_t* s_lut, int tid, int warp, int lane,
+    const int32_t* __restrict__ block_table = nullptr, int max_pages = 0) {
     if constexpr (Tag::k_kind == GqaKvKind::fp8) {
         (void)aux_cache;
         (void)k_sink;
@@ -377,8 +382,9 @@ __device__ __forceinline__ void stage_tc_coop_kv_cta(
             uint4 rk = make_uint4(0u, 0u, 0u, 0u);
             uint4 rv = make_uint4(0u, 0u, 0u, 0u);
             if (tok >= 0) {
+                const int ptok = gqa_map_tok(block_table, max_pages, tok);
                 const std::size_t off =
-                    (static_cast<std::size_t>(tok) * kv_heads + g) * k_gqa_d + c * 16;
+                    (static_cast<std::size_t>(ptok) * kv_heads + g) * k_gqa_d + c * 16;
                 rk = __ldg(reinterpret_cast<const uint4*>(k_ptr + off));
                 rv = __ldg(reinterpret_cast<const uint4*>(v_ptr + off));
             }
@@ -404,8 +410,9 @@ __device__ __forceinline__ void stage_tc_coop_kv_cta(
             uint4 rk = make_uint4(0u, 0u, 0u, 0u);
             uint4 rv = make_uint4(0u, 0u, 0u, 0u);
             if (tok >= 0) {
+                const int ptok = gqa_map_tok(block_table, max_pages, tok);
                 const std::size_t off =
-                    (static_cast<std::size_t>(tok) * kv_heads + g) * k_gqa_d + lane * 8;
+                    (static_cast<std::size_t>(ptok) * kv_heads + g) * k_gqa_d + lane * 8;
                 rk = __ldg(reinterpret_cast<const uint4*>(k_ptr + off));
                 rv = __ldg(reinterpret_cast<const uint4*>(v_ptr + off));
             }
@@ -423,9 +430,9 @@ __device__ __forceinline__ void stage_tc_coop_kv_cta(
             if (t0 >= k_seal_sink && t0 < boundary && t1 == t0 + 1 && t2 == t0 + 2 &&
                 t3 == t0 + 3 && (t0 & 15) <= 12) {
                 constexpr std::size_t k_blk_bytes = static_cast<std::size_t>(2 * 256 + 32);
-                const int bi = t0 >> 4;
+                const int phys_bi = gqa_map_block(block_table, max_pages, t0 >> 4);
                 const int slot0 = t0 & 15;
-                const std::size_t hb0 = (static_cast<std::size_t>(bi) * kv_heads + g) * k_gqa_halves;
+                const std::size_t hb0 = (static_cast<std::size_t>(phys_bi) * kv_heads + g) * k_gqa_halves;
                 const std::size_t hb1 = hb0 + 1;
                 const char* const k0 = static_cast<const char*>(k_cache) + hb0 * k_blk_bytes;
                 const char* const k1 = static_cast<const char*>(k_cache) + hb1 * k_blk_bytes;
@@ -474,9 +481,9 @@ __device__ __forceinline__ void stage_tc_coop_kv_cta(
                 gqa_tc_store_bf16x8_as_f16(s_k, row, lane, rk);
                 gqa_tc_store_bf16x8_as_f16(s_v, row, lane, rv);
             } else {
-                const int bi = tok >> 4;
+                const int phys_bi = gqa_map_block(block_table, max_pages, tok >> 4);
                 const int slot = tok & 15;
-                const std::size_t hb0 = (static_cast<std::size_t>(bi) * kv_heads + g) * k_gqa_halves;
+                const std::size_t hb0 = (static_cast<std::size_t>(phys_bi) * kv_heads + g) * k_gqa_halves;
                 const std::size_t hb1 = hb0 + 1;
                 float x0[4], x1[4];
                 decode_seal_half_token<Tag::k_bk>(kc + hb0 * k_kb, ac + hb0 * k_seal_aux_bytes, 0,
@@ -509,7 +516,8 @@ template <class Tag, bool IsV>
 __device__ __forceinline__ void stage_tc_dense_kv_cta(
     uint16_t* dst, const void* __restrict__ cache, const void* __restrict__ aux_cache,
     const void* __restrict__ sink, const void* __restrict__ win, int kv_heads, int g, int t0,
-    int s_hi, int boundary, const uint16_t* s_lut, int tid, int warp, int lane) {
+    int s_hi, int boundary, const uint16_t* s_lut, int tid, int warp, int lane,
+    const int32_t* __restrict__ block_table = nullptr, int max_pages = 0) {
     if constexpr (Tag::k_kind == GqaKvKind::bf16) {
         (void)aux_cache;
         (void)sink;
@@ -528,8 +536,9 @@ __device__ __forceinline__ void stage_tc_dense_kv_cta(
                 const int tok = t0 + row;
                 uint4 raw = make_uint4(0u, 0u, 0u, 0u);
                 if (tok < s_hi) {
+                    const int ptok = gqa_map_tok(block_table, max_pages, tok);
                     raw = __ldg(reinterpret_cast<const uint4*>(
-                        ptr + (static_cast<std::size_t>(tok) * kv_heads + g) * k_gqa_d + c * 8));
+                        ptr + (static_cast<std::size_t>(ptok) * kv_heads + g) * k_gqa_d + c * 8));
                 }
                 gqa_tc_store_bf16x8_as_f16(dst, row, c, raw);
             }
@@ -541,7 +550,7 @@ __device__ __forceinline__ void stage_tc_dense_kv_cta(
                 const int c = id & 31;
                 const int tok = t0 + row;
                 const int bytes = tok < s_hi ? 16 : 0;
-                const int t_safe = tok < s_hi ? tok : (s_hi - 1);
+                const int t_safe = gqa_map_tok(block_table, max_pages, tok < s_hi ? tok : (s_hi - 1));
                 const uint16_t* const src =
                     ptr + (static_cast<std::size_t>(t_safe) * kv_heads + g) * k_gqa_d + c * 8;
                 cp_async16(dst + swizzle_chunk<k_gqa_tc_dch>(row, c), src, bytes);
@@ -561,8 +570,9 @@ __device__ __forceinline__ void stage_tc_dense_kv_cta(
         const int tok = t0 + row;
         uint4 raw = make_uint4(0u, 0u, 0u, 0u);
         if (tok < s_hi) {
+            const int ptok = gqa_map_tok(block_table, max_pages, tok);
             raw = __ldg(reinterpret_cast<const uint4*>(
-                ptr + (static_cast<std::size_t>(tok) * kv_heads + g) * k_gqa_d + c * 16));
+                ptr + (static_cast<std::size_t>(ptok) * kv_heads + g) * k_gqa_d + c * 16));
         }
         gqa_tc_store_fp8x16_f16(dst, row, c, raw);
     } else {
@@ -575,7 +585,8 @@ __device__ __forceinline__ void stage_tc_dense_kv_cta(
             const int row = step * k_dm_nw + warp;
             const int tok = (t0 + row < s_hi) ? (t0 + row) : -1;
             gqa_tc_load_seal_row<Tag, IsV>(dst, row, cache, aux_cache, sink, win, kv_heads, g, tok,
-                                           boundary, s_lut, lane, cached_bi, mu0, mu1);
+                                           boundary, s_lut, lane, cached_bi, mu0, mu1, block_table,
+                                           max_pages);
         }
     }
 }

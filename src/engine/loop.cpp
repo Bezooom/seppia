@@ -175,7 +175,7 @@ void Loop::clear_caches(tier::TierMask mask) {
 LoopStats Loop::stats() const {
     const KvPoolStats ks = kv_pool_.stats();
     return LoopStats{
-        ks.active_slots,
+        active_request_count_.load(std::memory_order_relaxed),
         ks.max_slots,
         used_ctx_tokens_.load(std::memory_order_relaxed),
         ks.preemptions,
@@ -211,10 +211,18 @@ void Loop::sync_slot_pages_trimmed(int32_t slot_id, int prev_pages) {
     runtime_.set_slot_pages(slot_id, pages);
 }
 
+bool Loop::is_identity_pages(std::span<const int32_t> pages) noexcept {
+    for (std::size_t i = 0; i < pages.size(); ++i) {
+        if (pages[i] != static_cast<int32_t>(i)) return false;
+    }
+    return true;
+}
+
 void Loop::seal_and_sync(ActiveReq& ar, bool force_seal_tail) {
-    const int kv_tokens = (ar.is_prefilling || ar.req->committed_gen.empty())
-                              ? ar.seq_tokens
-                              : std::max(0, ar.seq_tokens - 1);
+    const int raw_kv = (ar.is_prefilling || ar.req->committed_gen.empty())
+                           ? ar.seq_tokens
+                           : std::max(0, ar.seq_tokens - 1);
+    const int kv_tokens = std::clamp(raw_kv, 0, static_cast<int>(ar.all_tokens.size()));
     const KvSealResult sr = kv_pool_.seal_pages(
         ar.slot_id,
         std::span<const int32_t>(ar.all_tokens.data(), static_cast<std::size_t>(kv_tokens)),
@@ -314,6 +322,7 @@ void Loop::worker_main() noexcept {
                     }
                     cmd->cv.notify_all();
                 }
+                release_idle_slot0();
                 try {
                     if (ops_.on_worker_stop) ops_.on_worker_stop();
                 } catch (...) {
@@ -345,6 +354,7 @@ void Loop::handle_control_cmds() {
             cmd->parked_count = run_force_park_on_worker();
         } else {
             if (tier::has_tier(cmd->mask, tier::TierMask::l1_vram)) {
+                release_idle_slot0();
                 kv_pool_.evict_cached_above(0);
                 cost_learner_.reset();
                 runtime_.reset_state();
@@ -358,11 +368,9 @@ void Loop::handle_control_cmds() {
                 tier::has_tier(cmd->mask, tier::TierMask::l3_disk)) {
                 drain_bg_park();
                 if (store_ != nullptr) store_->clear(cmd->mask);
-                if (tier::has_tier(cmd->mask, tier::TierMask::l2_ram) &&
-                    tier::has_tier(cmd->mask, tier::TierMask::l3_disk)) {
-                    kv_pool_.clear_tier_entries();
-                } else {
-                    kv_pool_.clear_tier_entries();
+                kv_pool_.clear_tier_entries();
+                if (!(tier::has_tier(cmd->mask, tier::TierMask::l2_ram) &&
+                      tier::has_tier(cmd->mask, tier::TierMask::l3_disk))) {
                     reload_tier_index();
                 }
             }
@@ -411,6 +419,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     if (!req->committed_gen.empty()) {
         full_tokens.insert(full_tokens.end(), req->committed_gen.begin(), req->committed_gen.end());
     }
+    if (try_admit_idle_slot0(req, full_tokens)) return true;
 
     const int page_tokens = kv_pool_.config().page_tokens;
     KvMatchResult match = kv_pool_.match_prefix(full_tokens, req->image_digests, req->tenant_ns);
@@ -517,6 +526,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     ar->target_prefill_tokens = static_cast<int>(ar->all_tokens.size());
     ar->prefill_pos = start_pos;
     ar->seq_tokens = start_pos;
+    ar->kv_synced_tokens = start_pos;
     ar->is_prefilling = true;
 
     if (!req->billing_frozen) {
@@ -534,6 +544,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     }
 
     active_.push_back(std::move(ar));
+    active_request_count_.store(static_cast<int>(active_.size()), std::memory_order_relaxed);
     return true;
 }
 
@@ -690,6 +701,7 @@ void Loop::step_prefill(ActiveReq& ar) {
 
     ar.prefill_pos = next_pos;
     ar.seq_tokens = next_pos;
+    ar.kv_synced_tokens = next_pos;
     used_ctx_tokens_.store(next_pos, std::memory_order_relaxed);
     seal_and_sync(ar);
     if (ar.req->on_prefill_progress) {
@@ -748,7 +760,8 @@ void Loop::step_prefill(ActiveReq& ar) {
         return;
     }
 
-    if (active_.size() == 1 && ar.slot_id == 0 && drafter_ != nullptr && !ar.req->sampling.logprobs) {
+    if (active_.size() == 1 && ar.slot_id == 0 && drafter_ != nullptr && !ar.req->sampling.logprobs &&
+        (runtime_.supports_paged_solo_spec() || is_identity_pages(kv_pool_.slot_pages(0)))) {
         bool has_waiting = false;
         {
             std::lock_guard lock(mu_);
@@ -791,7 +804,16 @@ void Loop::step_prefill(ActiveReq& ar) {
         lp_arr[0] = *sr.logprob;
         lp_span = std::span<const TokenLogprob>(lp_arr.data(), 1);
     }
+    const int pre_sample_seq = ar.seq_tokens;
     const bool keep_going = commit_tokens(ar, tok_arr, lp_span, reason);
+    if (keep_going && drafter_ != nullptr && ar.seq_tokens > pre_sample_seq) {
+        if (ar.neural_synced_pos == pre_sample_seq) ar.neural_synced_pos = ar.seq_tokens;
+        const draft::SlotCaps dcaps = drafter_->slot_caps();
+        if (ar.slot_id < dcaps.max_suffix_slots) {
+            drafter_->observe_slot(ar.slot_id, pre_sample_seq, tok_arr, nullptr, runtime_.stream());
+            ar.suffix_synced_pos = ar.seq_tokens;
+        }
+    }
     if (!keep_going) {
         for (std::size_t i = 0; i < active_.size(); ++i) {
             if (active_[i].get() == &ar) {
@@ -815,6 +837,7 @@ void Loop::preempt_one_victim() {
     if (vidx >= active_.size()) return;
     std::unique_ptr<ActiveReq> victim_ar = std::move(active_[vidx]);
     active_.erase(active_.begin() + static_cast<std::ptrdiff_t>(vidx));
+    active_request_count_.store(static_cast<int>(active_.size()), std::memory_order_relaxed);
 
     (void)kv_pool_.preempt_slot(vid);
     reset_slot_and_drafter(vid);
@@ -829,6 +852,7 @@ void Loop::finish_active(std::size_t idx, FinishReason reason, bool allow_seal) 
     if (idx >= active_.size()) return;
     std::unique_ptr<ActiveReq> ar = std::move(active_[idx]);
     active_.erase(active_.begin() + static_cast<std::ptrdiff_t>(idx));
+    active_request_count_.store(static_cast<int>(active_.size()), std::memory_order_relaxed);
 
     if (allow_seal) {
         seal_and_sync(*ar);
@@ -841,8 +865,22 @@ void Loop::finish_active(std::size_t idx, FinishReason reason, bool allow_seal) 
     if (ar->slot_id == 0 && static_cast<int>(ar->req->prompt_ids.size()) >= 2048) {
         slot0_last_used_ = now();
     }
-    kv_pool_.release_slot(ar->slot_id);
-    reset_slot_and_drafter(ar->slot_id);
+    const int kv_tokens = std::min(ar->kv_synced_tokens, static_cast<int>(ar->all_tokens.size()));
+    const bool keep_idle_slot0 = allow_seal && ar->slot_id == 0 && active_.empty() &&
+                                 cfg_.cache_isolation != tier::CacheIsolation::off &&
+                                 ar->req->max_new_tokens > 0 && kv_tokens > 0;
+    if (keep_idle_slot0) {
+        idle_slot0_.active = true;
+        idle_slot0_.tenant_ns =
+            cfg_.cache_isolation == tier::CacheIsolation::tenant ? ar->req->tenant_ns : 0ULL;
+        idle_slot0_.tokens.assign(ar->all_tokens.begin(), ar->all_tokens.begin() + kv_tokens);
+        idle_slot0_.image_digests = ar->req->image_digests;
+        idle_slot0_.drafter_synced =
+            (drafter_ != nullptr && ar->neural_synced_pos == ar->seq_tokens);
+    } else {
+        kv_pool_.release_slot(ar->slot_id);
+        reset_slot_and_drafter(ar->slot_id);
+    }
 
     const auto t_end = now();
     ar->req->stats.generated_tokens = static_cast<int>(ar->req->committed_gen.size());
@@ -869,6 +907,7 @@ void Loop::fail_active(std::size_t idx, std::exception_ptr ep) {
     if (idx >= active_.size()) return;
     std::unique_ptr<ActiveReq> ar = std::move(active_[idx]);
     active_.erase(active_.begin() + static_cast<std::ptrdiff_t>(idx));
+    active_request_count_.store(static_cast<int>(active_.size()), std::memory_order_relaxed);
 
     kv_pool_.release_slot(ar->slot_id);
     reset_slot_and_drafter(ar->slot_id);

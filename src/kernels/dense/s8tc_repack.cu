@@ -5,6 +5,7 @@
 #include "kernels/common/convert.cuh"
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/quant_blocks.cuh"
+#include "kernels/common/quant_decode.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -197,6 +198,56 @@ repack_s8tc_kernel(const uint8_t* __restrict__ src_raw, void* __restrict__ dst_t
 
     uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
     float dw0 = 0.0f, dm0 = 0.0f, dw1 = 0.0f, dm1 = 0.0f;
+    if constexpr (Fmt == weights::DenseFormat::iq3_xxs || Fmt == weights::DenseFormat::iq3_s) {
+        const int kbx = blk >> 3;
+        const int sub8 = blk & 7;
+        uint32_t i0 = 0u, i2 = 0u, s0 = 0u, s2 = 0u;
+        uint32_t i1 = 0u, i3 = 0u, s1 = 0u, s3 = 0u;
+        if constexpr (Fmt == weights::DenseFormat::iq3_xxs) {
+            if (r0 < rows) {
+                const uint8_t* bp = src_raw + static_cast<std::size_t>(r0) * row_bytes +
+                                    static_cast<std::size_t>(kbx) * sizeof(BlockIQ3_XXS);
+                qdec::load_iq3_xxs_s8tc_elem(bp, sub8, gth, i0, i2, s0, s2, dw0);
+            }
+            if (r1 < rows) {
+                const uint8_t* bp = src_raw + static_cast<std::size_t>(r1) * row_bytes +
+                                    static_cast<std::size_t>(kbx) * sizeof(BlockIQ3_XXS);
+                qdec::load_iq3_xxs_s8tc_elem(bp, sub8, gth, i1, i3, s1, s3, dw1);
+            }
+            auto* t = static_cast<S8tcTileIQ3_XXS*>(dst_tiles) + wid;
+            t->ql[lane] = (i0 & 0xFFu) | ((i2 & 0xFFu) << 8) | ((i1 & 0xFFu) << 16) |
+                          ((i3 & 0xFFu) << 24);
+            t->signs[lane] = static_cast<uint16_t>((s0 & 0x0Fu) | ((s2 & 0x0Fu) << 4) |
+                                                   ((s1 & 0x0Fu) << 8) | ((s3 & 0x0Fu) << 12));
+            if (gth == 0) {
+                t->d[gid] = dw0;
+                t->d[gid + 8] = dw1;
+            }
+        } else {
+            if (r0 < rows) {
+                const uint8_t* bp = src_raw + static_cast<std::size_t>(r0) * row_bytes +
+                                    static_cast<std::size_t>(kbx) * sizeof(BlockIQ3_S);
+                qdec::load_iq3_s_s8tc_elem(bp, sub8, gth, i0, i2, s0, s2, dw0);
+            }
+            if (r1 < rows) {
+                const uint8_t* bp = src_raw + static_cast<std::size_t>(r1) * row_bytes +
+                                    static_cast<std::size_t>(kbx) * sizeof(BlockIQ3_S);
+                qdec::load_iq3_s_s8tc_elem(bp, sub8, gth, i1, i3, s1, s3, dw1);
+            }
+            auto* t = static_cast<S8tcTileIQ3_S*>(dst_tiles) + wid;
+            t->ql[lane] = (i0 & 0xFFu) | ((i2 & 0xFFu) << 8) | ((i1 & 0xFFu) << 16) |
+                          ((i3 & 0xFFu) << 24);
+            t->signs[lane] = static_cast<uint16_t>((s0 & 0x0Fu) | ((s2 & 0x0Fu) << 4) |
+                                                   ((s1 & 0x0Fu) << 8) | ((s3 & 0x0Fu) << 12));
+            t->qh[lane] = static_cast<uint8_t>(((i0 >> 8) & 1u) | (((i2 >> 8) & 1u) << 1) |
+                                               (((i1 >> 8) & 1u) << 2) | (((i3 >> 8) & 1u) << 3));
+            if (gth == 0) {
+                t->d[gid] = dw0;
+                t->d[gid + 8] = dw1;
+            }
+        }
+        return;
+    }
     if (r0 < rows) {
         load_raw_row_32<Fmt>(src_raw + static_cast<std::size_t>(r0) * row_bytes, blk, gth, a0, a2,
                              dw0, dm0);
@@ -665,8 +716,12 @@ void repack_to_s8tc(const void* src_raw, weights::DenseFormat fmt, int rows, int
             row_bytes = static_cast<std::size_t>(cols / 256) * sizeof(BlockQ6_K);
         } else if constexpr (k_fmt == weights::DenseFormat::iq4_nl) {
             row_bytes = static_cast<std::size_t>(cols / 32) * sizeof(BlockIQ4_NL);
-        } else {
+        } else if constexpr (k_fmt == weights::DenseFormat::iq4_xs) {
             row_bytes = static_cast<std::size_t>(cols / 256) * sizeof(BlockIQ4_XS);
+        } else if constexpr (k_fmt == weights::DenseFormat::iq3_xxs) {
+            row_bytes = static_cast<std::size_t>(cols / 256) * sizeof(BlockIQ3_XXS);
+        } else {
+            row_bytes = static_cast<std::size_t>(cols / 256) * sizeof(BlockIQ3_S);
         }
         repack_s8tc_kernel<k_fmt><<<grid, 128, 0, stream>>>(raw, dst_tiles, rows, cols, row_bytes);
     });

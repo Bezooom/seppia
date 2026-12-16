@@ -17,6 +17,7 @@
 #include "models/common/dflash2.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
+#include "models/deepseek/deepseek.h"
 #include "models/inkling2/inkling2.h"
 #include "models/qwen4/qwen4.h"
 #include "seppia/engine.h"
@@ -29,6 +30,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <memory>
@@ -47,6 +49,7 @@ void register_builtin_models() {
     std::call_once(once, [] {
         models::inkling2::register_family();
         models::qwen4::register_family();
+        models::deepseek::register_family();
     });
 }
 
@@ -64,6 +67,7 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
         cfg.loras.emplace_back(lora.path, lora.strength);
     }
     cfg.vision_mode = memory_plan.vision_mode;
+    cfg.allow_prompt_skip = resolved.options.allow_prompt_skip;
     cfg.model = ModelConfig{};
     cfg.facts = facts;
     cfg.profile = resolved.profile;
@@ -161,12 +165,42 @@ double seconds_since(std::chrono::steady_clock::time_point t0) noexcept {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
-std::string derive_model_id(std::string_view family, edit::Kind edit_kind) {
-    const std::string base = (family == "qwen4") ? "qwen4-35b-a3b" : "inkling-2-mini";
+std::string derive_model_id(std::string_view base_id, edit::Kind edit_kind) {
+    std::string base(base_id);
     if (edit_kind == edit::Kind::ablation || edit_kind == edit::Kind::combined) {
         return base + "-abliterated";
     }
     return base;
+}
+
+draft::Kind resolve_drafter_kind(const ResolvedOptions& resolved, const models::ModelRuntime& runtime,
+                                 const draft::SharedWeights& shared_weights,
+                                 const draft::Settings& draft_settings, bool has_dflash2_path) {
+    const std::optional<draft::Kind> requested = resolved.options.overrides.drafter;
+    draft::Kind kind = requested.value_or(resolved.profile.drafter);
+    if (!requested.has_value() && kind != draft::Kind::none) {
+        if (has_dflash2_path) {
+            kind = draft_settings.has_dflash2_suffix ? draft::Kind::hybrid : draft::Kind::dflash2;
+        } else {
+            const draft::Kind family_default = runtime.default_drafter_kind();
+            if (family_default != draft::Kind::none) {
+                kind = family_default;
+            } else if (kind == draft::Kind::dspark || kind == draft::Kind::hybrid ||
+                       kind == draft::Kind::mtp) {
+                kind = draft::Kind::none;
+            }
+        }
+    }
+    if (draft_settings.suffix_corpus_path.has_value() &&
+        (kind == draft::Kind::dflash2 || kind == draft::Kind::dspark || kind == draft::Kind::mtp)) {
+        kind = draft::Kind::hybrid;
+    }
+    if (shared_weights.embed.data == nullptr &&
+        (kind == draft::Kind::dspark || kind == draft::Kind::dflash2 ||
+         kind == draft::Kind::mtp || kind == draft::Kind::hybrid)) {
+        kind = draft::Kind::none;
+    }
+    return kind;
 }
 
 class LiveEngine final : public Engine {
@@ -211,34 +245,8 @@ class LiveEngine final : public Engine {
         }
         const bool has_dflash2_path = draft_settings.weights_path.has_value() &&
                                       dflash2::is_dflash2_checkpoint(*draft_settings.weights_path);
-        const bool has_native_mtp = runtime_->has_native_mtp();
-        draft::Kind drafter_kind = resolved.profile.drafter;
-        if (!requested && has_dflash2_path && drafter_kind != draft::Kind::none) {
-            drafter_kind =
-                draft_settings.has_dflash2_suffix ? draft::Kind::hybrid : draft::Kind::dflash2;
-        }
-        if (runtime_->family_name() != "inkling2" && !requested) {
-            if (has_dflash2_path) {
-                drafter_kind =
-                    draft_settings.has_dflash2_suffix ? draft::Kind::hybrid : draft::Kind::dflash2;
-            } else if (has_native_mtp) {
-                drafter_kind = draft::Kind::mtp;
-            } else if (drafter_kind == draft::Kind::dspark ||
-                       drafter_kind == draft::Kind::hybrid ||
-                       drafter_kind == draft::Kind::mtp) {
-                drafter_kind = draft::Kind::none;
-            }
-        }
-        if (draft_settings.suffix_corpus_path.has_value() &&
-            (drafter_kind == draft::Kind::dflash2 || drafter_kind == draft::Kind::dspark ||
-             drafter_kind == draft::Kind::mtp)) {
-            drafter_kind = draft::Kind::hybrid;
-        }
-        if (shared_weights.embed.data == nullptr &&
-            (drafter_kind == draft::Kind::dspark || drafter_kind == draft::Kind::dflash2 ||
-             drafter_kind == draft::Kind::mtp || drafter_kind == draft::Kind::hybrid)) {
-            drafter_kind = draft::Kind::none;
-        }
+        const draft::Kind drafter_kind =
+            resolve_drafter_kind(resolved, *runtime_, shared_weights, draft_settings, has_dflash2_path);
         if (resolved.options.overrides.draft.has_value()) {
             draft_settings.weight_format = *resolved.options.overrides.draft;
         } else if (drafter_kind == draft::Kind::dflash2 ||
@@ -253,27 +261,26 @@ class LiveEngine final : public Engine {
                     ? weights::DenseFormat::int8
                     : weights::DenseFormat::bf16;
         }
-        const bool use_native_mtp =
-            has_native_mtp &&
-            (drafter_kind == draft::Kind::mtp || drafter_kind == draft::Kind::dspark ||
-             (drafter_kind == draft::Kind::hybrid && !has_dflash2_path));
         const int draft_ctx = plan.fitted_ctx_tokens;
         std::size_t draft_reserve_bytes = runtime_->finalize_reserve_bytes();
         if (!plan.cards.empty()) {
             draft_reserve_bytes += plan.cards[0].vram_floor_bytes;
         }
         if (!resolved.options.kv_grow) {
-            draft_reserve_bytes +=
-                kv::total_bytes(runtime_->kv_format(), draft_ctx, runtime_->config());
+            draft_reserve_bytes += runtime_->kv_bytes_for(draft_ctx);
         }
         draft_settings.vram_reserve_bytes = draft_reserve_bytes;
         if (drafter_kind != draft::Kind::none) {
             log::progress("load", "done=0 total=0 label=" +
                                       std::string(draft::name_of(drafter_kind)) + " drafter");
         }
-        if (use_native_mtp) {
+        const bool try_native =
+            drafter_kind == draft::Kind::mtp || drafter_kind == draft::Kind::dspark ||
+            (drafter_kind == draft::Kind::hybrid && !has_dflash2_path);
+        if (try_native) {
             drafter_ = runtime_->make_native_drafter(drafter_kind, draft_settings, draft_ctx);
-        } else {
+        }
+        if (!drafter_ && drafter_kind != draft::Kind::none) {
             drafter_ = draft::make(drafter_kind, draft_settings, facts,
                                    resolved.options.use_cuda_graphs, resolved.options.model_path,
                                    &shared_weights, draft_ctx, runtime_->stream());
@@ -281,33 +288,44 @@ class LiveEngine final : public Engine {
         runtime_->bind_drafter(drafter_.get());
 
         log::progress("load", "done=0 total=0 label=warmup");
-        runtime_->finalize_ctx_and_graphs(plan.fitted_ctx_tokens);
 
-        std::size_t free_after_finalize = 0;
-        std::size_t total_after_finalize = 0;
-        if (cudaMemGetInfo(&free_after_finalize, &total_after_finalize) != cudaSuccess) {
+        std::size_t free_before_pool = 0;
+        std::size_t total_before_pool = 0;
+        if (cudaMemGetInfo(&free_before_pool, &total_before_pool) != cudaSuccess) {
             (void)cudaGetLastError();
-            free_after_finalize = 0;
+            free_before_pool = 0;
         }
         const std::size_t vram_floor =
             !plan.cards.empty() ? plan.cards[0].vram_floor_bytes : std::size_t{0};
 
-        plan::PoolPlanInput plan_in{};
-        plan_in.spec = runtime_->batch_spec();
-        if (plan.recommended_max_slots > 0) {
-            plan_in.spec.recommended_max_slots =
-                std::min(plan_in.spec.recommended_max_slots, plan.recommended_max_slots);
+        const plan::RuntimePoolOptions pool_opts{
+            .requested_max_batch_slots = resolved.options.max_batch_slots,
+            .plan_recommended_max_slots = plan.recommended_max_slots,
+            .target_ctx_tokens = plan.fitted_ctx_tokens,
+            .free_vram_bytes = free_before_pool,
+            .vram_floor_bytes = vram_floor,
+            .host_ram_available_bytes = os::ram_available_bytes(),
+            .kv_grow = cfg.kv_grow,
+            .use_multi_slot_spec = resolved.options.use_multi_slot_spec,
+        };
+        const std::size_t finalize_reserve = runtime_->finalize_reserve_bytes();
+        const plan::PoolPlanResult plan_res =
+            plan::init_runtime_pool(*runtime_, drafter_.get(), pool_opts);
+        {
+            char msg[224];
+            constexpr double k_mib = 1048576.0;
+            std::snprintf(
+                msg, sizeof(msg),
+                "engine: batch pool slots=%d ckpt=%d verify_rows=%d neural=%d suffix=%d "
+                "kv_pages=%d/%d (free=%.0f MiB floor=%.0f MiB reserve=%.0f MiB)",
+                plan_res.pool.max_slots, plan_res.pool.checkpoint_slots,
+                plan_res.pool.max_spec_verify_rows, plan_res.fitted_neural_slots,
+                plan_res.fitted_suffix_slots, plan_res.pool.initial_kv_pages,
+                plan_res.pool.reserved_kv_pages, static_cast<double>(free_before_pool) / k_mib,
+                static_cast<double>(vram_floor) / k_mib,
+                static_cast<double>(finalize_reserve) / k_mib);
+            log::info(msg);
         }
-        plan_in.draft_caps = drafter_ ? drafter_->slot_caps() : draft::SlotCaps{};
-        plan_in.requested_max_batch_slots = resolved.options.max_batch_slots;
-        plan_in.target_ctx_tokens = plan.fitted_ctx_tokens;
-        plan_in.free_vram_bytes = free_after_finalize;
-        plan_in.vram_reserve_bytes = vram_floor;
-        plan_in.host_ram_available_bytes = os::ram_available_bytes();
-        plan_in.kv_grow = cfg.kv_grow;
-        plan_in.use_multi_slot_spec = resolved.options.use_multi_slot_spec;
-
-        const plan::PoolPlanResult plan_res = plan::pool(plan_in);
         if (plan_res.spec_verify_vram_clamped) {
             perf::state().note_engine("spec_verify_clamped",
                                       "spec verify rows clamped to fit VRAM budget");
@@ -315,11 +333,6 @@ class LiveEngine final : public Engine {
         if (plan_res.suffix_slots_ram_clamped) {
             perf::state().note_engine("suffix_slots_clamped",
                                       "suffix slots clamped to fit host RAM budget");
-        }
-        runtime_->init_batch_pool(plan_res.pool);
-        if (drafter_) {
-            drafter_->init_slots(plan_res.fitted_neural_slots, plan_res.fitted_suffix_slots,
-                                 runtime_->stream());
         }
 
         const models::BatchSpec bspec = runtime_->batch_spec();
@@ -511,7 +524,7 @@ class LiveEngine final : public Engine {
         std::size_t total_bytes = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
 
-        model_id_ = derive_model_id(runtime_->family_name(), runtime_->edit_plan().kind);
+        model_id_ = derive_model_id(runtime_->default_model_id(), runtime_->edit_plan().kind);
 
         LiveStats st{};
         st.model_id = model_id_;
@@ -527,8 +540,10 @@ class LiveEngine final : public Engine {
         }
         st.dense_summary = weights::summarize(resolved_policy);
         st.kv_format = kv_format_;
-        st.kv_bytes = static_cast<std::size_t>(std::max(0, bspec.mapped_kv_pages)) *
-                      bspec.kv_page_bytes;
+        st.kv_bytes = bspec.kv_page_bytes > 0
+                          ? static_cast<std::size_t>(std::max(0, bspec.mapped_kv_pages)) *
+                                bspec.kv_page_bytes
+                          : runtime_->kv_bytes_for(runtime_->max_ctx_tokens());
         st.max_ctx_tokens = runtime_->max_ctx_tokens();
         st.used_ctx_tokens = 0;
         st.prefill_chunk_tokens = resolved.profile.prefill_chunk_tokens;
@@ -580,6 +595,7 @@ class LiveEngine final : public Engine {
         return runtime_ ? runtime_->batch_spec().max_slots : 1;
     }
     int max_batch() const noexcept override { return max_batch_slots(); }
+    image::GridSpec vision_grid() const noexcept override { return runtime_->vision_grid(); }
     int vision_tile_px() const noexcept override { return runtime_->vision_tile_px(); }
 
     std::size_t resident_vram_bytes() const noexcept override {

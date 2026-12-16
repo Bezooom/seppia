@@ -155,7 +155,7 @@ class BorrowedEngine final : public Engine {
     bool supports_batched_submit() const noexcept override {
         return inner_.supports_batched_submit();
     }
-    int vision_tile_px() const noexcept override { return inner_.vision_tile_px(); }
+    image::GridSpec vision_grid() const noexcept override { return inner_.vision_grid(); }
     std::span<const int> device_indices() const noexcept override {
         return inner_.device_indices();
     }

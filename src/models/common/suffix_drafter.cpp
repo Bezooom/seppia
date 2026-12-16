@@ -86,11 +86,9 @@ class SuffixDrafter final : public Drafter {
     void observe_slot(int32_t slot_id, int start_pos, std::span<const int32_t> tokens,
                       const uint16_t* /*taps_bf16_dev*/, Stream stream) override {
         last_stream_ = stream;
-        if (slot_id == 0 && slot_pool_.slot_count() == 0) {
-            suffix_.append(start_pos, tokens);
-            return;
-        }
-        slot_pool_.observe_slot(slot_id, start_pos, tokens);
+        if (tokens.empty()) return;
+        if (slot_id == 0) suffix_.append(start_pos, tokens);
+        if (slot_pool_.slot_count() > 0) slot_pool_.observe_slot(slot_id, start_pos, tokens);
     }
 
     void propose_slots(Source source, std::span<const ProposeSlot> slots,

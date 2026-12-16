@@ -28,9 +28,19 @@ inline weights::Storage gguf_storage_of(weights::DenseFormat fmt) {
         case F::q4_k: return S::q4_k;
         case F::q5_k: return S::q5_k;
         case F::q6_k: return S::q6_k;
-        case F::iq4_nl: return S::iq4_nl;
-        case F::iq4_xs: return S::iq4_xs;
-        case F::mxfp4: return S::mxfp4;
+        case F::iq4_nl:  return S::iq4_nl;
+        case F::iq4_xs:  return S::iq4_xs;
+        case F::mxfp4:   return S::mxfp4;
+        case F::q4_1:    return S::q4_1;
+        case F::q5_1:    return S::q5_1;
+        case F::q2_0:    return S::q2_0;
+        case F::iq1_s:   return S::iq1_s;
+        case F::iq1_m:   return S::iq1_m;
+        case F::iq2_xxs: return S::iq2_xxs;
+        case F::iq2_xs:  return S::iq2_xs;
+        case F::iq2_s:   return S::iq2_s;
+        case F::iq3_xxs: return S::iq3_xxs;
+        case F::iq3_s:   return S::iq3_s;
         default: throw std::invalid_argument("unexpected gguf dense format");
     }
 }
@@ -39,14 +49,27 @@ inline weights::Storage gguf_storage_of(weights::ExpertFormat fmt) {
     using F = weights::ExpertFormat;
     using S = weights::Storage;
     switch (fmt) {
-        case F::q2_k: return S::q2_k;
-        case F::q3_k: return S::q3_k;
-        case F::q4_k: return S::q4_k;
-        case F::q5_k: return S::q5_k;
-        case F::q6_k: return S::q6_k;
-        case F::q8_0: return S::q8_0;
-        case F::iq4_nl: return S::iq4_nl;
-        case F::iq4_xs: return S::iq4_xs;
+        case F::q4_0:    return S::q4_0;
+        case F::q5_0:    return S::q5_0;
+        case F::q2_k:    return S::q2_k;
+        case F::q3_k:    return S::q3_k;
+        case F::q4_k:    return S::q4_k;
+        case F::q5_k:    return S::q5_k;
+        case F::q6_k:    return S::q6_k;
+        case F::q8_0:    return S::q8_0;
+        case F::iq4_nl:  return S::iq4_nl;
+        case F::iq4_xs:  return S::iq4_xs;
+        case F::mxfp4:   return S::mxfp4;
+        case F::q4_1:    return S::q4_1;
+        case F::q5_1:    return S::q5_1;
+        case F::q2_0:    return S::q2_0;
+        case F::iq1_s:   return S::iq1_s;
+        case F::iq1_m:   return S::iq1_m;
+        case F::iq2_xxs: return S::iq2_xxs;
+        case F::iq2_xs:  return S::iq2_xs;
+        case F::iq2_s:   return S::iq2_s;
+        case F::iq3_xxs: return S::iq3_xxs;
+        case F::iq3_s:   return S::iq3_s;
         default: throw std::invalid_argument("unexpected gguf expert format");
     }
 }
@@ -109,6 +132,94 @@ inline void fill_gguf_row(Rng& rng, weights::Storage st, uint8_t* rp, int cols, 
             kq::BlockMXFP4 blk{};
             blk.e = static_cast<uint8_t>(120 + (b % 5));
             rand_bytes(blk.qs);
+            put(b, blk);
+        }
+    } else if (st == S::q4_1) {
+        for (int b = 0; b < cols / 32; ++b) {
+            kq::BlockQ4_1 blk{};
+            blk.d = rand_d(8.0);
+            blk.m = rand_d(12.0, -0.5, 0.5);
+            rand_bytes(blk.qs);
+            put(b, blk);
+        }
+    } else if (st == S::q5_1) {
+        for (int b = 0; b < cols / 32; ++b) {
+            kq::BlockQ5_1 blk{};
+            blk.d = rand_d(16.0);
+            blk.m = rand_d(16.0, -0.5, 0.5);
+            rand_bytes(blk.qh);
+            rand_bytes(blk.qs);
+            put(b, blk);
+        }
+    } else if (st == S::q2_0) {
+        for (int b = 0; b < cols / 64; ++b) {
+            kq::BlockQ2_0 blk{};
+            blk.d = rand_d(4.0);
+            rand_bytes(blk.qs);
+            put(b, blk);
+        }
+    } else if (st == S::iq1_s) {
+        for (int b = 0; b < cols / 256; ++b) {
+            kq::BlockIQ1_S blk{};
+            blk.d = rand_d(12.0);
+            rand_bytes(blk.qs);
+            for (uint16_t& h : blk.qh) h = static_cast<uint16_t>(rng.next() & 0xFFFFu);
+            put(b, blk);
+        }
+    } else if (st == S::iq1_m) {
+        for (int b = 0; b < cols / 256; ++b) {
+            kq::BlockIQ1_M blk{};
+            rand_bytes(blk.qs);
+            rand_bytes(blk.qh);
+            const uint16_t d_bits = rand_d(12.0);
+            for (int k = 0; k < 4; ++k) {
+                const uint16_t lo12 = static_cast<uint16_t>(rng.next() & 0x0FFFu);
+                const uint16_t nib = static_cast<uint16_t>((d_bits >> (4 * k)) & 0x0Fu);
+                const uint16_t word = static_cast<uint16_t>(lo12 | (nib << 12));
+                blk.scales[2 * k + 0] = static_cast<uint8_t>(word & 0xFFu);
+                blk.scales[2 * k + 1] = static_cast<uint8_t>(word >> 8);
+            }
+            put(b, blk);
+        }
+    } else if (st == S::iq2_xxs) {
+        for (int b = 0; b < cols / 256; ++b) {
+            kq::BlockIQ2_XXS blk{};
+            blk.d = rand_d(64.0);
+            for (uint16_t& q : blk.qs) q = static_cast<uint16_t>(rng.next() & 0xFFFFu);
+            put(b, blk);
+        }
+    } else if (st == S::iq2_xs) {
+        for (int b = 0; b < cols / 256; ++b) {
+            kq::BlockIQ2_XS blk{};
+            blk.d = rand_d(64.0);
+            for (uint16_t& q : blk.qs) q = static_cast<uint16_t>(rng.next() & 0xFFFFu);
+            rand_bytes(blk.scales);
+            put(b, blk);
+        }
+    } else if (st == S::iq2_s) {
+        for (int b = 0; b < cols / 256; ++b) {
+            kq::BlockIQ2_S blk{};
+            blk.d = rand_d(64.0);
+            rand_bytes(blk.qs);
+            rand_bytes(blk.qh);
+            rand_bytes(blk.scales);
+            put(b, blk);
+        }
+    } else if (st == S::iq3_xxs) {
+        for (int b = 0; b < cols / 256; ++b) {
+            kq::BlockIQ3_XXS blk{};
+            blk.d = rand_d(64.0);
+            rand_bytes(blk.qs);
+            put(b, blk);
+        }
+    } else if (st == S::iq3_s) {
+        for (int b = 0; b < cols / 256; ++b) {
+            kq::BlockIQ3_S blk{};
+            blk.d = rand_d(64.0);
+            rand_bytes(blk.qs);
+            rand_bytes(blk.qh);
+            rand_bytes(blk.signs);
+            rand_bytes(blk.scales);
             put(b, blk);
         }
     } else if (st == S::q2_k) {

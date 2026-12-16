@@ -6,6 +6,7 @@
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/quant_blocks.cuh"
+#include "kernels/common/quant_decode.cuh"
 #include "seppia/weights.h"
 
 #include <cuda_bf16.h>
@@ -637,22 +638,73 @@ struct WeightTile<weights::DenseFormat::mxfp4>
     : BlockTileBase<WeightTile<weights::DenseFormat::mxfp4>, k_qk_mxfp4> {
 
     struct BlockState {
-        const uint8_t* qs;
-        float d;
+        const uint8_t* blk;
+        const uint8_t* row_end;
     };
 
     __device__ __forceinline__ static BlockState load_block(const weights::Dense& w, int phys_row,
                                                             int block_idx) {
-        const uint8_t* ptr = block_ptr<BlockMXFP4>(w, phys_row, block_idx, k_block_k);
-        return BlockState{ptr + 1, quant_e8m0_to_f32_half(__ldg(ptr))};
+        const std::size_t row_bytes =
+            static_cast<std::size_t>(w.cols / k_block_k) * sizeof(BlockMXFP4);
+        const uint8_t* row_ptr =
+            static_cast<const uint8_t*>(w.data) + static_cast<std::size_t>(phys_row) * row_bytes;
+        return BlockState{row_ptr + static_cast<std::size_t>(block_idx) * sizeof(BlockMXFP4),
+                          row_ptr + row_bytes};
     }
 
     __device__ __forceinline__ static void decode8_f32(const BlockState& st, int sub_k,
                                                        float (&out)[8]) {
-        decode8_nibble_half(st.qs, sub_k, st.d,
-                            [](uint8_t nib) { return static_cast<float>(mxfp4_value(nib)); }, out);
+        qdec::decode8_mxfp4_safe(st.blk, st.row_end, sub_k, out);
     }
 };
+
+template <class Block, int BlockK, void (*DecodeFn)(const uint8_t*, int, float (&)[8])>
+struct QdecWeightTile : BlockTileBase<QdecWeightTile<Block, BlockK, DecodeFn>, BlockK> {
+    struct BlockState {
+        const uint8_t* blk;
+    };
+
+    __device__ __forceinline__ static BlockState load_block(const weights::Dense& w, int phys_row,
+                                                            int block_idx) {
+        return BlockState{block_ptr<Block>(w, phys_row, block_idx, BlockK)};
+    }
+
+    __device__ __forceinline__ static void decode8_f32(const BlockState& st, int sub_k,
+                                                       float (&out)[8]) {
+        DecodeFn(st.blk, sub_k, out);
+    }
+};
+
+template <>
+struct WeightTile<weights::DenseFormat::q4_1>
+    : QdecWeightTile<BlockQ4_1, k_qk_q4_1, qdec::decode8_q4_1> {};
+template <>
+struct WeightTile<weights::DenseFormat::q5_1>
+    : QdecWeightTile<BlockQ5_1, k_qk_q5_1, qdec::decode8_q5_1> {};
+template <>
+struct WeightTile<weights::DenseFormat::q2_0>
+    : QdecWeightTile<BlockQ2_0, k_qk_q2_0, qdec::decode8_q2_0> {};
+template <>
+struct WeightTile<weights::DenseFormat::iq1_s>
+    : QdecWeightTile<BlockIQ1_S, k_qk_iq1_s, qdec::decode8_iq1_s> {};
+template <>
+struct WeightTile<weights::DenseFormat::iq1_m>
+    : QdecWeightTile<BlockIQ1_M, k_qk_iq1_m, qdec::decode8_iq1_m> {};
+template <>
+struct WeightTile<weights::DenseFormat::iq2_xxs>
+    : QdecWeightTile<BlockIQ2_XXS, k_qk_iq2_xxs, qdec::decode8_iq2_xxs> {};
+template <>
+struct WeightTile<weights::DenseFormat::iq2_xs>
+    : QdecWeightTile<BlockIQ2_XS, k_qk_iq2_xs, qdec::decode8_iq2_xs> {};
+template <>
+struct WeightTile<weights::DenseFormat::iq2_s>
+    : QdecWeightTile<BlockIQ2_S, k_qk_iq2_s, qdec::decode8_iq2_s> {};
+template <>
+struct WeightTile<weights::DenseFormat::iq3_xxs>
+    : QdecWeightTile<BlockIQ3_XXS, k_qk_iq3_xxs, qdec::decode8_iq3_xxs> {};
+template <>
+struct WeightTile<weights::DenseFormat::iq3_s>
+    : QdecWeightTile<BlockIQ3_S, k_qk_iq3_s, qdec::decode8_iq3_s> {};
 
 template <bool k_block32>
 struct Mxfp8WeightTile : BlockTileBase<Mxfp8WeightTile<k_block32>, 8> {
@@ -766,9 +818,19 @@ void dispatch_quant_format(weights::DenseFormat fmt, const char* err, Fn&& fn) {
         case F::q4_k:   fn(std::integral_constant<F, F::q4_k>{}); break;
         case F::q5_k:   fn(std::integral_constant<F, F::q5_k>{}); break;
         case F::q6_k:   fn(std::integral_constant<F, F::q6_k>{}); break;
-        case F::iq4_nl: fn(std::integral_constant<F, F::iq4_nl>{}); break;
-        case F::iq4_xs: fn(std::integral_constant<F, F::iq4_xs>{}); break;
-        case F::mxfp4:  fn(std::integral_constant<F, F::mxfp4>{}); break;
+        case F::iq4_nl:  fn(std::integral_constant<F, F::iq4_nl>{}); break;
+        case F::iq4_xs:  fn(std::integral_constant<F, F::iq4_xs>{}); break;
+        case F::mxfp4:   fn(std::integral_constant<F, F::mxfp4>{}); break;
+        case F::q4_1:    fn(std::integral_constant<F, F::q4_1>{}); break;
+        case F::q5_1:    fn(std::integral_constant<F, F::q5_1>{}); break;
+        case F::q2_0:    fn(std::integral_constant<F, F::q2_0>{}); break;
+        case F::iq1_s:   fn(std::integral_constant<F, F::iq1_s>{}); break;
+        case F::iq1_m:   fn(std::integral_constant<F, F::iq1_m>{}); break;
+        case F::iq2_xxs: fn(std::integral_constant<F, F::iq2_xxs>{}); break;
+        case F::iq2_xs:  fn(std::integral_constant<F, F::iq2_xs>{}); break;
+        case F::iq2_s:   fn(std::integral_constant<F, F::iq2_s>{}); break;
+        case F::iq3_xxs: fn(std::integral_constant<F, F::iq3_xxs>{}); break;
+        case F::iq3_s:   fn(std::integral_constant<F, F::iq3_s>{}); break;
         default: SEPPIA_CHECK(false, err);
     }
 }

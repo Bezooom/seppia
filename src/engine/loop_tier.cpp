@@ -97,9 +97,10 @@ bool Loop::park_active_to_tier(const ActiveReq& ar, bool warmed_prefix) {
     if (store_ == nullptr || cfg_.cache_isolation == tier::CacheIsolation::off) return false;
     const int page_tokens = kv_pool_.config().page_tokens;
     const int align = std::max(page_tokens, kv_pool_.config().min_prefix_align_tokens);
-    const int kv_tokens = (ar.is_prefilling || ar.req->committed_gen.empty())
-                              ? ar.seq_tokens
-                              : std::max(0, ar.seq_tokens - 1);
+    const int raw_kv = (ar.is_prefilling || ar.req->committed_gen.empty())
+                           ? ar.seq_tokens
+                           : std::max(0, ar.seq_tokens - 1);
+    const int kv_tokens = std::clamp(raw_kv, 0, static_cast<int>(ar.all_tokens.size()));
     const int aligned_tokens = (kv_tokens / align) * align;
     const int min_tokens = warmed_prefix ? align : std::max(align, cfg_.min_park_tokens);
     if (aligned_tokens < min_tokens) return false;

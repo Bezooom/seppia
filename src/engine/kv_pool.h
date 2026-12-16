@@ -142,6 +142,8 @@ class KvPool {
     int32_t admit_slot(uint64_t request_id, const KvMatchResult& match, int initial_extra_pages,
                        uint64_t tenant_ns = 0, int32_t preferred_slot_id = -1);
 
+    void rebind_slot_request(int32_t slot_id, uint64_t request_id);
+
     bool try_reserve_step(std::span<const KvStepReserveRequest> requests,
                           std::vector<KvStepAllocation>& out_allocs);
 

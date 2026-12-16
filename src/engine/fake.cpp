@@ -156,8 +156,8 @@ bool FakeEngine::sleep_cancellable(double delay_s, CancelToken cancel) {
     return !cancel.is_requested();
 }
 
-int FakeEngine::image_tile_tokens(const PromptImage& img) noexcept {
-    return image::tokens(img.height_px, img.width_px);
+int FakeEngine::image_tile_tokens(const PromptImage& img) const noexcept {
+    return image::tokens(img.height_px, img.width_px, config_.vision_grid);
 }
 
 GenerateStats FakeEngine::generate(

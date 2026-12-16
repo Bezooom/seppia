@@ -43,8 +43,10 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     std::span<const int> verify_widths() const noexcept override { return widths_; }
     draft::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
     void bind_drafter(draft::Drafter* d) override { drafter_ = d; }
+    std::size_t finalize_reserve_bytes() const noexcept override { return finalize_reserve_override; }
     models::BatchSpec batch_spec() const noexcept override { return spec_; }
     void init_batch_pool(const models::PoolConfig& cfg) override {
+        ++init_batch_pool_calls;
         spec_.max_slots = cfg.max_slots;
         spec_.max_kv_pages = cfg.reserved_kv_pages;
         spec_.mapped_kv_pages = cfg.initial_kv_pages;
@@ -224,6 +226,8 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     int spec_verify_steps = 0;
     int copy_slot_calls = 0;
     int max_observed_active_slots = 0;
+    int init_batch_pool_calls = 0;
+    std::size_t finalize_reserve_override = 0;
 
   private:
     struct SlotState {
@@ -256,8 +260,11 @@ class FakeMultiSlotDrafter final : public draft::Drafter {
     int max_tokens() const noexcept override { return 3; }
     uint64_t fingerprint_hash() const noexcept override { return 0xABCDULL; }
     draft::Proposal proposal_buffers() const noexcept override { return {}; }
-    draft::SlotCaps slot_caps() const noexcept override { return draft::SlotCaps{32, 64, 3}; }
-    void init_slots(int neural_slots, int /*suffix_slots*/, Stream) override {
+    draft::SlotCaps slot_caps() const noexcept override { return caps_override; }
+    void init_slots(int neural_slots, int suffix_slots, Stream) override {
+        ++init_slots_calls;
+        last_neural_slots = neural_slots;
+        last_suffix_slots = suffix_slots;
         tags_.assign(static_cast<std::size_t>(std::max(1, neural_slots)), 0);
     }
     void reset_slot(int32_t slot_id, Stream) override {
@@ -306,6 +313,11 @@ class FakeMultiSlotDrafter final : public draft::Drafter {
     std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
     std::span<const int32_t> context_tokens() const noexcept override { return {}; }
     bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
+
+    draft::SlotCaps caps_override{32, 64, 3};
+    int init_slots_calls = 0;
+    int last_neural_slots = 0;
+    int last_suffix_slots = 0;
 
   private:
     std::vector<int32_t> tags_;
@@ -553,34 +565,342 @@ void test_loop_checkpoint_warm_and_clear_caches() {
     SEPPIA_TEST_EQ(reused, 0);
 }
 
-void test_loop_3tier_warm_bg_park_force_park_and_restart() {
-    test::TempDir tmp("engine_loop_3tier");
-    tier::Fingerprint fp{};
-    fp.model_hash = 0x12345678ULL;
-    fp.kv_format = kv::Format::fp8;
+models::BatchSpec make_qwen4_capability_spec() noexcept {
+    constexpr std::size_t k_kib = std::size_t{1} << 10;
+    constexpr std::size_t k_mib = std::size_t{1} << 20;
+    models::BatchSpec spec{};
+    spec.branch_mode = models::BranchMode::checkpointed;
+    spec.page_tokens = 16;
+    spec.min_prefix_align_tokens = 16;
+    spec.max_slots = 64;
+    spec.recommended_max_slots = 32;
+    spec.max_kv_pages = 0;
+    spec.mapped_kv_pages = 0;
+    spec.checkpoint_slots = 32;
+    spec.kv_page_bytes = 165u * k_kib;
+    spec.slot_state_bytes = 64u * k_mib;
+    spec.checkpoint_bytes = 63u * k_mib;
+    spec.max_neural_spec_slots = 32;
+    spec.max_suffix_spec_slots = 64;
+    spec.max_spec_verify_rows = 128;
+    spec.spec_verify_row_bytes = 2200u * k_kib;
+    return spec;
+}
 
+void test_plan_pool_24g_and_32g_qwen4_footprints() {
+    constexpr std::size_t k_mib = std::size_t{1} << 20;
+    constexpr int k_ctx_140k = 140000;
+    constexpr int k_pages_140k = (k_ctx_140k + 15) / 16;
+
+    const models::BatchSpec q4_spec = make_qwen4_capability_spec();
+    const draft::SlotCaps dflash2_caps{8, 0, 10u * k_mib};
+    const std::size_t vram_floor = 550u * k_mib;
+    const std::size_t finalize_reserve = 384u * k_mib;
+
+    {
+        plan::PoolPlanInput in{};
+        in.spec = q4_spec;
+        in.draft_caps = dflash2_caps;
+        in.requested_max_batch_slots = 0;
+        in.target_ctx_tokens = k_ctx_140k;
+        in.free_vram_bytes = 3584u * k_mib;
+        in.vram_reserve_bytes = vram_floor + finalize_reserve;
+        in.host_ram_available_bytes = std::size_t{32} << 30;
+        in.kv_grow = true;
+        in.use_multi_slot_spec = true;
+
+        const plan::PoolPlanResult r4090 = plan::pool(in);
+        SEPPIA_TEST_CHECK(r4090.pool.max_slots >= 8);
+        SEPPIA_TEST_EQ(r4090.pool.reserved_kv_pages, k_pages_140k);
+        SEPPIA_TEST_EQ(r4090.pool.initial_kv_pages, k_pages_140k);
+        SEPPIA_TEST_CHECK(r4090.pool.checkpoint_slots >= 1);
+        SEPPIA_TEST_CHECK(r4090.pool.max_spec_verify_rows >= 32);
+        SEPPIA_TEST_CHECK(!r4090.spec_verify_vram_clamped);
+        SEPPIA_TEST_EQ(r4090.fitted_neural_slots, 8);
+
+        const std::size_t used =
+            static_cast<std::size_t>(r4090.pool.initial_kv_pages) * q4_spec.kv_page_bytes +
+            static_cast<std::size_t>(r4090.pool.max_slots - 1) * q4_spec.slot_state_bytes +
+            static_cast<std::size_t>(r4090.pool.checkpoint_slots) * q4_spec.checkpoint_bytes +
+            static_cast<std::size_t>(r4090.pool.max_spec_verify_rows) * q4_spec.spec_verify_row_bytes +
+            static_cast<std::size_t>(r4090.fitted_neural_slots - 1) * dflash2_caps.neural_slot_bytes;
+        SEPPIA_TEST_CHECK(used <= in.free_vram_bytes - in.vram_reserve_bytes);
+    }
+
+    {
+        plan::PoolPlanInput in{};
+        in.spec = q4_spec;
+        in.draft_caps = dflash2_caps;
+        in.requested_max_batch_slots = 0;
+        in.target_ctx_tokens = k_ctx_140k;
+        in.free_vram_bytes = 11776u * k_mib;
+        in.vram_reserve_bytes = 700u * k_mib + finalize_reserve;
+        in.host_ram_available_bytes = std::size_t{64} << 30;
+        in.kv_grow = true;
+        in.use_multi_slot_spec = true;
+
+        const plan::PoolPlanResult r5090 = plan::pool(in);
+        SEPPIA_TEST_EQ(r5090.pool.max_slots, 32);
+        SEPPIA_TEST_EQ(r5090.pool.reserved_kv_pages, k_pages_140k);
+        SEPPIA_TEST_EQ(r5090.pool.initial_kv_pages, k_pages_140k);
+        SEPPIA_TEST_CHECK(r5090.pool.checkpoint_slots >= 8);
+        SEPPIA_TEST_EQ(r5090.pool.max_spec_verify_rows, 64);
+        SEPPIA_TEST_EQ(r5090.fitted_neural_slots, 8);
+    }
+
+    {
+        plan::PoolPlanInput in{};
+        in.spec = q4_spec;
+        in.draft_caps = dflash2_caps;
+        in.requested_max_batch_slots = 32;
+        in.target_ctx_tokens = k_ctx_140k;
+        in.free_vram_bytes = 2500u * k_mib;
+        in.vram_reserve_bytes = vram_floor + finalize_reserve;
+        in.kv_grow = false;
+        in.use_multi_slot_spec = true;
+
+        const plan::PoolPlanResult fixed = plan::pool(in);
+        SEPPIA_TEST_EQ(fixed.pool.reserved_kv_pages, k_pages_140k);
+        SEPPIA_TEST_EQ(fixed.pool.initial_kv_pages, k_pages_140k);
+        SEPPIA_TEST_CHECK(fixed.pool.max_slots >= 2 && fixed.pool.max_slots < 32);
+    }
+
+    {
+        plan::PoolPlanInput in{};
+        in.spec = q4_spec;
+        in.draft_caps = dflash2_caps;
+        in.requested_max_batch_slots = 0;
+        in.target_ctx_tokens = k_ctx_140k;
+        in.free_vram_bytes = vram_floor + finalize_reserve;
+        in.vram_reserve_bytes = vram_floor + finalize_reserve;
+        in.kv_grow = true;
+        in.use_multi_slot_spec = true;
+
+        const plan::PoolPlanResult zero_avail = plan::pool(in);
+        SEPPIA_TEST_EQ(zero_avail.pool.max_slots, 1);
+        SEPPIA_TEST_EQ(zero_avail.pool.checkpoint_slots, 0);
+        SEPPIA_TEST_EQ(zero_avail.pool.max_spec_verify_rows, 0);
+        SEPPIA_TEST_EQ(zero_avail.pool.reserved_kv_pages, k_pages_140k);
+        SEPPIA_TEST_EQ(zero_avail.pool.initial_kv_pages, 1);
+
+        in.kv_grow = false;
+        const plan::PoolPlanResult zero_fixed = plan::pool(in);
+        SEPPIA_TEST_EQ(zero_fixed.pool.max_slots, 1);
+        SEPPIA_TEST_EQ(zero_fixed.pool.reserved_kv_pages, 1);
+        SEPPIA_TEST_EQ(zero_fixed.pool.initial_kv_pages, 1);
+    }
+}
+
+void test_init_runtime_pool_single_shot_no_poison() {
+    constexpr std::size_t k_mib = std::size_t{1} << 20;
+    constexpr int k_ctx_140k = 140000;
+    constexpr int k_pages_140k = (k_ctx_140k + 15) / 16;
+
+    FakeBatchRuntime runtime(make_qwen4_capability_spec(), k_ctx_140k);
+    runtime.finalize_reserve_override = 384u * k_mib;
+    FakeMultiSlotDrafter drafter;
+    drafter.caps_override = draft::SlotCaps{8, 0, 10u * k_mib};
+    runtime.bind_drafter(&drafter);
+
+    const plan::RuntimePoolOptions opts{
+        .requested_max_batch_slots = 0,
+        .plan_recommended_max_slots = 64,
+        .target_ctx_tokens = k_ctx_140k,
+        .free_vram_bytes = 3584u * k_mib,
+        .vram_floor_bytes = 550u * k_mib,
+        .host_ram_available_bytes = std::size_t{32} << 30,
+        .kv_grow = true,
+        .use_multi_slot_spec = true,
+    };
+    const plan::PoolPlanResult res = plan::init_runtime_pool(runtime, &drafter, opts);
+    SEPPIA_TEST_EQ(runtime.init_batch_pool_calls, 1);
+    SEPPIA_TEST_CHECK(runtime.batch_spec().max_slots >= 8);
+    SEPPIA_TEST_CHECK(runtime.batch_spec().checkpoint_slots >= 1);
+    SEPPIA_TEST_CHECK(runtime.batch_spec().max_spec_verify_rows >= 16);
+    SEPPIA_TEST_EQ(runtime.batch_spec().max_kv_pages, k_pages_140k);
+    SEPPIA_TEST_EQ(drafter.init_slots_calls, 1);
+    SEPPIA_TEST_EQ(drafter.last_neural_slots, res.fitted_neural_slots);
+    SEPPIA_TEST_EQ(drafter.last_neural_slots, 8);
+
+    FakeBatchRuntime poisoned(make_qwen4_capability_spec(), k_ctx_140k);
+    poisoned.finalize_reserve_override = 384u * k_mib;
+    poisoned.finalize_ctx_and_graphs(k_ctx_140k);
+    const plan::PoolPlanResult poisoned_res = plan::init_runtime_pool(poisoned, &drafter, opts);
+    SEPPIA_TEST_EQ(poisoned.init_batch_pool_calls, 2);
+    SEPPIA_TEST_EQ(poisoned_res.pool.max_slots, 1);
+    SEPPIA_TEST_EQ(poisoned_res.pool.max_spec_verify_rows, 0);
+}
+
+void test_loop_sequential_shared_prefix_solo_and_paged_spec() {
+    models::BatchSpec spec{};
+    spec.branch_mode = models::BranchMode::checkpointed;
+    spec.page_tokens = 16;
+    spec.min_prefix_align_tokens = 16;
+    spec.max_slots = 8;
+    spec.recommended_max_slots = 8;
+    spec.max_kv_pages = 256;
+    spec.mapped_kv_pages = 256;
+    spec.checkpoint_slots = 2;
+    spec.max_neural_spec_slots = 8;
+    spec.max_suffix_spec_slots = 8;
+    spec.max_spec_verify_rows = 32;
+
+    FakeBatchRuntime runtime(spec);
+    runtime.init_batch_pool({8, 256, 256, 2, 32});
+    FakeMultiSlotDrafter drafter;
+    drafter.init_slots(8, 8, nullptr);
+    runtime.bind_drafter(&drafter);
+
+    engine::LoopConfig cfg{};
+    cfg.prefill_chunk_tokens = 64;
+    cfg.use_multi_slot_spec = true;
+    engine::Loop loop(runtime, &drafter, nullptr, cfg);
+
+    std::vector<int32_t> p1(35);
+    for (int i = 0; i < 35; ++i) p1[static_cast<std::size_t>(i)] = 100 + i;
+    std::vector<int32_t> out1;
+    const GenerateStats st1 = loop.generate(
+        Prompt{.ids = p1}, 64, Sampling{.temperature = 0.0f}, {},
+        [&](std::span<const int32_t> toks) {
+            out1.insert(out1.end(), toks.begin(), toks.end());
+            return true;
+        });
+    SEPPIA_TEST_EQ(st1.generated_tokens, 64);
+    SEPPIA_TEST_EQ(out1.size(), std::size_t{64});
+
+    std::vector<int32_t> p2(42);
+    for (int i = 0; i < 16; ++i) p2[static_cast<std::size_t>(i)] = p1[static_cast<std::size_t>(i)];
+    for (int i = 16; i < 42; ++i) p2[static_cast<std::size_t>(i)] = 500 + i;
+    std::vector<int32_t> out2;
+    const GenerateStats st2 = loop.generate(
+        Prompt{.ids = p2}, 128, Sampling{.temperature = 0.0f}, {},
+        [&](std::span<const int32_t> toks) {
+            out2.insert(out2.end(), toks.begin(), toks.end());
+            return true;
+        });
+    SEPPIA_TEST_EQ(st2.generated_tokens, 128);
+    SEPPIA_TEST_EQ(out2.size(), std::size_t{128});
+    SEPPIA_TEST_CHECK(runtime.batch_steps > 0);
+}
+
+struct DormantThresholdConstraint final : TokenConstraint {
+    int activate_after = 3;
+    int forced_tok = 77;
+    int seen_accept = 0;
+    int seen_commit = 0;
+    bool active = false;
+    int bitmask_calls = 0;
+
+    bool is_active() const noexcept override { return active; }
+    bool may_activate_mid_round() const noexcept override { return !active; }
+    bool fill_bitmask(uint32_t* words, int n_words) override {
+        ++bitmask_calls;
+        if (!active || words == nullptr || n_words <= 0) return false;
+        std::fill_n(words, n_words, 0u);
+        const int wi = forced_tok / 32;
+        if (wi < n_words) words[wi] = 1u << (forced_tok % 32);
+        return true;
+    }
+    bool try_accept(int32_t /*token_id*/) override {
+        ++seen_accept;
+        if (seen_accept >= activate_after) active = true;
+        return true;
+    }
+    void accept(int32_t token_id) override { (void)try_accept(token_id); }
+    int checkpoint() const override { return seen_accept; }
+    void rollback_to(int mark) override {
+        seen_accept = mark;
+        active = (seen_accept >= activate_after);
+    }
+    void commit() override { ++seen_commit; }
+};
+
+void test_loop_dormant_constraint_and_idle_slot0_extend() {
     models::BatchSpec spec{};
     spec.branch_mode = models::BranchMode::checkpointed;
     spec.page_tokens = 16;
     spec.min_prefix_align_tokens = 16;
     spec.max_slots = 4;
     spec.recommended_max_slots = 4;
-    spec.max_kv_pages = 64;
-    spec.mapped_kv_pages = 64;
+    spec.max_kv_pages = 128;
+    spec.mapped_kv_pages = 128;
     spec.checkpoint_slots = 2;
+    spec.max_neural_spec_slots = 4;
+    spec.max_suffix_spec_slots = 4;
+    spec.max_spec_verify_rows = 16;
 
-    std::vector<int32_t> warm_pfx(32);
+    FakeBatchRuntime runtime(spec);
+    runtime.init_batch_pool({4, 128, 128, 2, 16});
+    engine::LoopConfig cfg{};
+    cfg.prefill_chunk_tokens = 64;
+    engine::Loop loop(runtime, nullptr, nullptr, cfg);
+
+    auto tc = std::make_shared<DormantThresholdConstraint>();
+    Sampling samp{};
+    samp.temperature = 0.0f;
+    samp.constraint = tc;
+
+    std::vector<int32_t> p1(24);
+    for (int i = 0; i < 24; ++i) p1[static_cast<std::size_t>(i)] = 10 + i;
+    std::vector<int32_t> out1;
+    const GenerateStats st1 = loop.generate(
+        Prompt{.ids = p1}, 8, samp, {},
+        [&](std::span<const int32_t> toks) {
+            out1.insert(out1.end(), toks.begin(), toks.end());
+            return true;
+        });
+    SEPPIA_TEST_EQ(st1.generated_tokens, 8);
+    SEPPIA_TEST_EQ(tc->seen_accept, 8);
+    SEPPIA_TEST_EQ(tc->seen_commit, 8);
+    SEPPIA_TEST_CHECK(tc->active);
+    SEPPIA_TEST_CHECK(tc->bitmask_calls >= 1);
+    SEPPIA_TEST_EQ(loop.stats().active_slots, 0);
+
+    std::vector<int32_t> p2 = p1;
+    p2.insert(p2.end(), out1.begin(), out1.end() - 1);
+    p2.push_back(901);
+    p2.push_back(902);
+    const GenerateStats st2 = loop.generate(
+        Prompt{.ids = p2}, 4, Sampling{.temperature = 0.0f}, {},
+        [](std::span<const int32_t>) { return true; });
+    SEPPIA_TEST_CHECK(st2.reuse == ReuseMode::extend);
+    SEPPIA_TEST_EQ(st2.reused_tokens, static_cast<int>(p1.size() + out1.size() - 1));
+    SEPPIA_TEST_EQ(loop.stats().active_slots, 0);
+
+    std::vector<int32_t> p3(20, 404);
+    const GenerateStats st3 = loop.generate(
+        Prompt{.ids = p3}, 4, Sampling{.temperature = 0.0f}, {},
+        [](std::span<const int32_t>) { return true; });
+    SEPPIA_TEST_CHECK(st3.reuse == ReuseMode::none);
+    SEPPIA_TEST_EQ(st3.reused_tokens, 0);
+    loop.clear_caches();
+    SEPPIA_TEST_EQ(loop.kv_pool().stats().active_slots, 0);
+}
+
+void test_loop_3tier_warm_bg_park_force_park_and_restart() {
+    test::TempDir tmp("engine_loop_3tier");
+    tier::Fingerprint fp{};
+    fp.model_hash = 0x12345678ULL;
+    fp.kv_format = kv::Format::fp8;
+    const models::BatchSpec spec{.branch_mode = models::BranchMode::checkpointed,
+                                 .page_tokens = 16,
+                                 .min_prefix_align_tokens = 16,
+                                 .max_slots = 4,
+                                 .recommended_max_slots = 4,
+                                 .max_kv_pages = 64,
+                                 .mapped_kv_pages = 64,
+                                 .checkpoint_slots = 2};
+
+    std::vector<int32_t> warm_pfx(32), turn_prompt(48);
     for (int i = 0; i < 32; ++i) warm_pfx[static_cast<std::size_t>(i)] = 200 + i;
-    std::vector<int32_t> turn_prompt(48);
     for (int i = 0; i < 48; ++i) turn_prompt[static_cast<std::size_t>(i)] = 500 + i;
 
-    auto make_ops = [](tier::Store& st, std::atomic<int>& snap_calls,
-                       std::atomic<int>& restore_calls) {
+    auto make_ops = [](tier::Store& st, std::atomic<int>& snaps, std::atomic<int>& restores) {
         engine::LoopHostOps ops{};
         ops.snapshot_pages_to_bytes = [&](std::span<const int32_t> pids,
                                           std::optional<models::SlotRef>,
                                           std::vector<std::byte>& out) {
-            ++snap_calls;
+            ++snaps;
             out.assign(pids.size() * 64u, std::byte{0x5A});
             return !out.empty();
         };
@@ -594,81 +914,54 @@ void test_loop_3tier_warm_bg_park_force_park_and_restart() {
         };
         ops.restore_pages = [&](uint64_t id, std::span<const int32_t> pids,
                                 std::optional<models::SlotRef>) {
-            ++restore_calls;
+            ++restores;
             std::vector<std::byte> blob(pids.size() * 64u);
             return st.restore_bytes(id, blob);
         };
         return ops;
     };
+    const engine::LoopConfig cfg{.prefill_chunk_tokens = 64,
+                                 .min_park_tokens = 32,
+                                 .cache_isolation = tier::CacheIsolation::tenant};
+    const auto sink = [](std::span<const int32_t>) { return true; };
 
     {
         auto store = tier::disk::open(tmp.path(), std::size_t{4} << 20, fp);
         FakeBatchRuntime runtime(spec);
         runtime.init_batch_pool({4, 64, 64, 2, 0});
-        std::atomic<int> snaps{0};
-        std::atomic<int> restores{0};
-
-        engine::LoopConfig cfg{};
-        cfg.prefill_chunk_tokens = 64;
-        cfg.min_park_tokens = 32;
-        cfg.cache_isolation = tier::CacheIsolation::tenant;
+        std::atomic<int> snaps{0}, restores{0};
         engine::Loop loop(runtime, nullptr, store.get(), cfg, make_ops(*store, snaps, restores));
-
-        const WarmStats ws = loop.warm_prefix(warm_pfx, 101);
-        SEPPIA_TEST_CHECK(ws.parked);
+        SEPPIA_TEST_CHECK(loop.warm_prefix(warm_pfx, 101).parked);
         SEPPIA_TEST_EQ(store->stats().disk->slots_used, 1);
 
-        Prompt p{};
-        p.ids = turn_prompt;
-        p.tenant_ns = 202;
-        (void)loop.generate(p, 2, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+        (void)loop.generate(Prompt{.ids = turn_prompt, .tenant_ns = 202}, 2, Sampling{}, {}, sink);
         SEPPIA_TEST_CHECK(snaps.load() >= 1);
-
-        const std::size_t flushed = loop.force_park_to_disk();
-        SEPPIA_TEST_CHECK(flushed >= 2);
+        SEPPIA_TEST_CHECK(loop.force_park_to_disk() >= 2);
         SEPPIA_TEST_EQ(store->stats().disk->slots_used, 2);
     }
-
     {
         auto reopened = tier::disk::open(tmp.path(), std::size_t{4} << 20, fp);
         SEPPIA_TEST_EQ(reopened->list_entries().size(), std::size_t{2});
         FakeBatchRuntime runtime(spec);
         runtime.init_batch_pool({4, 64, 64, 2, 0});
-        std::atomic<int> snaps{0};
-        std::atomic<int> restores{0};
-
-        engine::LoopConfig cfg{};
-        cfg.prefill_chunk_tokens = 64;
-        cfg.min_park_tokens = 32;
-        cfg.cache_isolation = tier::CacheIsolation::tenant;
-        engine::Loop loop(runtime, nullptr, reopened.get(), cfg,
-                          make_ops(*reopened, snaps, restores));
+        std::atomic<int> snaps{0}, restores{0};
+        engine::Loop loop(runtime, nullptr, reopened.get(), cfg, make_ops(*reopened, snaps, restores));
 
         std::vector<int32_t> q_warm = warm_pfx;
         q_warm.push_back(999);
-        Prompt pw{};
-        pw.ids = q_warm;
-        pw.tenant_ns = 101;
-        const GenerateStats sw = loop.generate(
-            pw, 2, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+        const GenerateStats sw =
+            loop.generate(Prompt{.ids = q_warm, .tenant_ns = 101}, 2, Sampling{}, {}, sink);
         SEPPIA_TEST_EQ(sw.reused_tokens, 32);
         SEPPIA_TEST_CHECK(sw.reuse == ReuseMode::parked);
         SEPPIA_TEST_CHECK(restores.load() >= 1);
-
-        Prompt wrong_tenant{};
-        wrong_tenant.ids = q_warm;
-        wrong_tenant.tenant_ns = 999;
-        const GenerateStats s_iso = loop.generate(
-            wrong_tenant, 2, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
-        SEPPIA_TEST_EQ(s_iso.reused_tokens, 0);
+        SEPPIA_TEST_EQ(
+            loop.generate(Prompt{.ids = q_warm, .tenant_ns = 999}, 2, Sampling{}, {}, sink).reused_tokens,
+            0);
 
         std::vector<int32_t> q_turn = turn_prompt;
         q_turn.push_back(777);
-        Prompt pt{};
-        pt.ids = q_turn;
-        pt.tenant_ns = 202;
-        const GenerateStats st = loop.generate(
-            pt, 2, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+        const GenerateStats st =
+            loop.generate(Prompt{.ids = q_turn, .tenant_ns = 202}, 2, Sampling{}, {}, sink);
         SEPPIA_TEST_EQ(st.reused_tokens, 48);
         SEPPIA_TEST_CHECK(st.reuse == ReuseMode::parked);
     }
@@ -680,9 +973,13 @@ int main() {
     return seppia::test::run("engine_loop", [] {
         test_select_head_path_crossover();
         test_plan_pure_functions();
+        test_plan_pool_24g_and_32g_qwen4_footprints();
+        test_init_runtime_pool_single_shot_no_poison();
         test_loop_concurrent_c8_and_spec_verify();
         test_loop_slot_error_isolation_and_preemption();
         test_loop_checkpoint_warm_and_clear_caches();
+        test_loop_sequential_shared_prefix_solo_and_paged_spec();
+        test_loop_dormant_constraint_and_idle_slot0_extend();
         test_loop_3tier_warm_bg_park_force_park_and_restart();
     });
 }

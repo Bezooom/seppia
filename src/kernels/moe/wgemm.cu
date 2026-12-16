@@ -303,9 +303,10 @@ __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g,
                     }
                 }
                 uint16_t* dst = g.out + base_idx;
-                dst[0] = f32_to_bf16_bits(swiglu_act<k_softcap>(g0, u0));
+                dst[0] = f32_to_bf16_bits(swiglu_act<k_softcap>(g0, u0, g.w.shape.swiglu_limit));
                 if (kH > 0 || pair_base + 1 < inter_ep) {
-                    dst[1] = f32_to_bf16_bits(swiglu_act<k_softcap>(g1, u1));
+                    dst[1] =
+                        f32_to_bf16_bits(swiglu_act<k_softcap>(g1, u1, g.w.shape.swiglu_limit));
                 }
             } else {
 #pragma unroll
@@ -323,7 +324,8 @@ __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g,
                             c0 += dg.x;
                             c1 += dg.y;
                         }
-                        g.out[oi] = f32_to_bf16_bits(swiglu_act<k_softcap>(c0, c1));
+                        g.out[oi] =
+                            f32_to_bf16_bits(swiglu_act<k_softcap>(c0, c1, g.w.shape.swiglu_limit));
                     } else {
                         const int hidden_ep = kH > 0 ? kH : g.hidden;
                         const int dst = g.w.pair_dst[pb + row];
@@ -666,6 +668,12 @@ void run_wgemm_bf16(const void* codes, const void* scales, const float* factors,
         SEPPIA_CHECK(scales != nullptr && factors != nullptr, tag);
     } else if (fmt == ExpertFormat::mxfp8) {
         SEPPIA_CHECK(scales != nullptr, tag);
+    } else if (fmt == ExpertFormat::mxfp8_block32) {
+        SEPPIA_CHECK(scales != nullptr, tag);
+        SEPPIA_CHECK((work.shape.hidden % 32) == 0 && (work.shape.inter % 32) == 0, tag);
+        if constexpr (k_is_up) {
+            SEPPIA_CHECK(layout == GateUpLayout::split, tag);
+        }
     } else if (fmt == ExpertFormat::fp8_block) {
         SEPPIA_CHECK(scales != nullptr, tag);
         SEPPIA_CHECK((work.shape.hidden % 128) == 0 && (work.shape.inter % 128) == 0, tag);
@@ -781,6 +789,44 @@ void wgemm_gate_up_nvfp4(const Expert&, const uint8_t*, const uint8_t*, const fl
 void wgemm_down_nvfp4(const Expert&, const uint8_t*, const uint8_t*, const float*, int,
                       const RouteWork&, uint16_t*, const LaunchPolicy&, cudaStream_t) {
     SEPPIA_CHECK(false, "moe::wgemm_down_nvfp4: requires sm_120a/sm_120f build");
+}
+
+bool wgemm_mxfp4_supported(ExpertFormat, GateUpLayout, bool, const LaunchPolicy&,
+                           const Shape&) noexcept {
+    return false;
+}
+
+void quantize_mxfp4(const uint16_t*, int, int, uint8_t*, uint8_t*, cudaStream_t) {
+    SEPPIA_CHECK(false, "moe::quantize_mxfp4: requires sm_120a/sm_120f build");
+}
+
+void wgemm_gate_up_mxfp4(const Expert&, const uint8_t*, const uint8_t*, int, const RouteWork&,
+                         uint16_t*, const LaunchPolicy&, cudaStream_t) {
+    SEPPIA_CHECK(false, "moe::wgemm_gate_up_mxfp4: requires sm_120a/sm_120f build");
+}
+
+void wgemm_down_mxfp4(const Expert&, const uint8_t*, const uint8_t*, int, const RouteWork&,
+                      uint16_t*, const LaunchPolicy&, cudaStream_t) {
+    SEPPIA_CHECK(false, "moe::wgemm_down_mxfp4: requires sm_120a/sm_120f build");
+}
+
+bool wgemm_mxfp8_120a_supported(ExpertFormat, GateUpLayout, bool, const LaunchPolicy&,
+                                const Shape&) noexcept {
+    return false;
+}
+
+void quantize_mxfp8(const uint16_t*, int, int, uint8_t*, uint8_t*, cudaStream_t) {
+    SEPPIA_CHECK(false, "moe::quantize_mxfp8: requires sm_120a/sm_120f build");
+}
+
+void wgemm_gate_up_mxfp8_120a(const Expert&, const uint8_t*, const uint8_t*, int, const RouteWork&,
+                              uint16_t*, const LaunchPolicy&, cudaStream_t) {
+    SEPPIA_CHECK(false, "moe::wgemm_gate_up_mxfp8_120a: requires sm_120a/sm_120f build");
+}
+
+void wgemm_down_mxfp8_120a(const Expert&, const uint8_t*, const uint8_t*, int, const RouteWork&,
+                           uint16_t*, const LaunchPolicy&, cudaStream_t) {
+    SEPPIA_CHECK(false, "moe::wgemm_down_mxfp8_120a: requires sm_120a/sm_120f build");
 }
 #endif
 

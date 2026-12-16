@@ -26,6 +26,96 @@ bool is_stop_id(int32_t tok, std::span<const int32_t> stops) noexcept {
 
 }  // namespace
 
+void Loop::release_idle_slot0() noexcept {
+    if (!idle_slot0_.active) return;
+    idle_slot0_ = {};
+    try {
+        kv_pool_.release_slot(0);
+    } catch (...) {
+    }
+    reset_slot_and_drafter(0);
+}
+
+bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
+                                std::vector<int32_t>& full_tokens) {
+    if (!idle_slot0_.active) return false;
+    if (!active_.empty() || cfg_.cache_isolation == tier::CacheIsolation::off) {
+        release_idle_slot0();
+        return false;
+    }
+    const uint64_t eff_tenant =
+        cfg_.cache_isolation == tier::CacheIsolation::tenant ? req->tenant_ns : 0ULL;
+    const std::size_t n_cached = idle_slot0_.tokens.size();
+    bool matches = (eff_tenant == idle_slot0_.tenant_ns) && (full_tokens.size() > n_cached) &&
+                   std::equal(idle_slot0_.tokens.begin(), idle_slot0_.tokens.end(),
+                              full_tokens.begin());
+    if (matches && (!idle_slot0_.image_digests.empty() || !req->image_digests.empty())) {
+        std::size_t prefix_imgs = 0;
+        for (const auto& img : req->image_digests) {
+            if (img.start_token >= static_cast<int>(n_cached)) break;
+            if (img.start_token + img.token_count > static_cast<int>(n_cached) ||
+                prefix_imgs >= idle_slot0_.image_digests.size()) {
+                matches = false;
+                break;
+            }
+            if (!(idle_slot0_.image_digests[prefix_imgs++] == img)) {
+                matches = false;
+                break;
+            }
+        }
+        if (prefix_imgs != idle_slot0_.image_digests.size()) matches = false;
+    }
+    if (!matches) {
+        release_idle_slot0();
+        return false;
+    }
+
+    const int start_pos = static_cast<int>(n_cached);
+    const int page_tokens = kv_pool_.config().page_tokens;
+    const bool drafter_synced = idle_slot0_.drafter_synced;
+    idle_slot0_ = {};
+
+    kv_pool_.rebind_slot_request(0, req->id);
+    sync_slot_pages(0);
+    if (drafter_ != nullptr && !drafter_synced) drafter_->reset_slot(0, runtime_.stream());
+
+    const std::vector<int32_t> pen_hist =
+        plan::resume_penalties(req->prompt_ids, req->committed_gen, req->sampling.repeat_last_n);
+    runtime_.set_slot_modifiers(0, req->sampling, pen_hist);
+    if (static_cast<int>(req->prompt_ids.size()) >= 2048) {
+        slot0_is_active_chat_ = true;
+        slot0_last_used_ = now();
+    }
+
+    auto ar = std::make_unique<ActiveReq>();
+    ar->req = req;
+    ar->slot_id = 0;
+    ar->all_tokens = std::move(full_tokens);
+    ar->target_prefill_tokens = static_cast<int>(ar->all_tokens.size());
+    ar->prefill_pos = start_pos;
+    ar->seq_tokens = start_pos;
+    ar->kv_synced_tokens = start_pos;
+    ar->highest_saved_split = (start_pos / page_tokens) * page_tokens;
+    ar->neural_synced_pos = drafter_synced ? start_pos : -1;
+    ar->suffix_synced_pos = start_pos;
+    ar->is_prefilling = true;
+
+    if (!req->billing_frozen) {
+        req->stats.reused_tokens = start_pos;
+        req->stats.reuse = ReuseMode::extend;
+        req->billing_frozen = true;
+    }
+    if (drafter_ != nullptr && !drafter_synced && start_pos > 0) {
+        drafter_->observe_slot(
+            0, 0,
+            std::span<const int32_t>(ar->all_tokens.data(), static_cast<std::size_t>(start_pos)),
+            nullptr, runtime_.stream());
+    }
+    active_.push_back(std::move(ar));
+    active_request_count_.store(static_cast<int>(active_.size()), std::memory_order_relaxed);
+    return true;
+}
+
 bool Loop::step_solo_spec(ActiveReq& ar) {
     ar.solo_spec_tried = true;
     const int page_tokens = kv_pool_.config().page_tokens;
@@ -55,13 +145,18 @@ bool Loop::step_solo_spec(ActiveReq& ar) {
                 return false;
             }
             sync_slot_pages(ar.slot_id);
+            if (!runtime_.supports_paged_solo_spec() &&
+                !is_identity_pages(kv_pool_.slot_pages(ar.slot_id))) {
+                handoff_to_batch = true;
+                return false;
+            }
         }
+        ensure_sealkv_private_page(ar);
         return true;
     };
     hook.after_round = [&](int new_pos_tokens, std::span<const int32_t> committed) -> bool {
         if (!committed.empty()) {
-            ar.all_tokens.insert(ar.all_tokens.end(), committed.begin(), committed.end());
-            ar.seq_tokens = new_pos_tokens;
+            ar.seq_tokens = static_cast<int>(ar.all_tokens.size());
             used_ctx_tokens_.store(new_pos_tokens, std::memory_order_relaxed);
             seal_and_sync(ar);
         }
@@ -88,6 +183,8 @@ bool Loop::step_solo_spec(ActiveReq& ar) {
             ar.req->saw_first_token = true;
         }
         ar.req->committed_gen.insert(ar.req->committed_gen.end(), chunk.begin(), chunk.end());
+        ar.all_tokens.insert(ar.all_tokens.end(), chunk.begin(), chunk.end());
+        ar.seq_tokens = static_cast<int>(ar.all_tokens.size());
         ar.req->rng_counter += chunk.size();
         return ar.req->on_tokens ? ar.req->on_tokens(chunk) : true;
     };
@@ -99,6 +196,7 @@ bool Loop::step_solo_spec(ActiveReq& ar) {
     ar.req->stats.spec_rounds += dec.rounds;
     ar.req->stats.spec_accepted_tokens += dec.accepted_tokens;
     ar.req->stats.generated_tokens = static_cast<int>(ar.req->committed_gen.size());
+    ar.kv_synced_tokens = std::max(0, ar.seq_tokens - 1);
     ar.neural_synced_pos = dec.drafter_synced ? ar.seq_tokens : -1;
 
     if (handoff_to_batch && !ar.req->cancel.is_requested() &&
@@ -132,8 +230,9 @@ bool Loop::commit_tokens(ActiveReq& ar, std::span<const int32_t> tokens,
             break;
         }
         const int32_t tok = tokens[i];
-        if (ar.req->sampling.constraint != nullptr && ar.req->sampling.constraint->is_active()) {
+        if (ar.req->sampling.constraint != nullptr) {
             (void)ar.req->sampling.constraint->try_accept(tok);
+            ar.req->sampling.constraint->commit();
         }
         valid.push_back(tok);
         if (i < logprobs.size()) valid_lp.push_back(logprobs[i]);
@@ -212,7 +311,8 @@ void Loop::step_batched_decode() {
             .expected_accept = 1.0f,
             .has_logprobs = ar.req->sampling.logprobs,
             .has_constraint = (ar.req->sampling.constraint != nullptr &&
-                               ar.req->sampling.constraint->is_active()),
+                               (ar.req->sampling.constraint->is_active() ||
+                                ar.req->sampling.constraint->may_activate_mid_round())),
         };
     }
 
@@ -424,6 +524,7 @@ void Loop::step_batched_decode() {
         }
         const int committed_n = ar.seq_tokens - start_pos;
         ar.req->rng_counter += static_cast<uint64_t>(committed_n);
+        ar.kv_synced_tokens = (committed_n == safe_acc) ? std::max(0, ar.seq_tokens - 1) : -1;
 
         const int after_pages = static_cast<int>(kv_pool_.slot_pages(ar.slot_id).size());
         const int keep_pages = math::ceil_div(std::max(1, ar.seq_tokens), page_tokens);
@@ -431,13 +532,13 @@ void Loop::step_batched_decode() {
             kv_pool_.trim_tail_pages(ar.slot_id, keep_pages);
             sync_slot_pages_trimmed(ar.slot_id, after_pages);
         }
+        if (drafter_ != nullptr && committed_n > 0 && (keep_going || committed_n == safe_acc)) {
+            obs_slots.push_back(draft::ObserveSlot{ar.slot_id, start_pos, off, committed_n});
+            ar.suffix_synced_pos = ar.seq_tokens;
+            if (record_taps) ar.neural_synced_pos = ar.seq_tokens;
+        }
         if (keep_going) {
             seal_and_sync(ar);
-            if (drafter_ != nullptr && committed_n > 0) {
-                obs_slots.push_back(draft::ObserveSlot{ar.slot_id, start_pos, off, committed_n});
-                ar.suffix_synced_pos = ar.seq_tokens;
-                if (record_taps) ar.neural_synced_pos = ar.seq_tokens;
-            }
         } else {
             to_finish.emplace_back(aidx, reason);
         }

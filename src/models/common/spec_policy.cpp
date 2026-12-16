@@ -29,7 +29,8 @@ void CostLearner::reset() noexcept { buckets_ = {}; }
 
 void CostLearner::record_step(int bucket_idx, Source source, double step_ms, int active_slots,
                               int total_accepted_tokens, bool was_graph_capture) noexcept {
-    if (bucket_idx < 0 || bucket_idx >= k_cost_buckets) return;
+    if (bucket_idx <= 0 || bucket_idx >= k_cost_buckets) return;
+    if (active_slots <= 1) return;
     if (was_graph_capture) return;
     if (!std::isfinite(step_ms) || step_ms <= 0.0 || active_slots <= 0 || total_accepted_tokens <= 0) {
         return;
@@ -101,7 +102,7 @@ void CostLearner::record_step(int bucket_idx, Source source, double step_ms, int
 }
 
 bool CostLearner::needs_plain_calibration(int bucket_idx) const noexcept {
-    if (bucket_idx < 0 || bucket_idx >= k_cost_buckets) return false;
+    if (bucket_idx <= 0 || bucket_idx >= k_cost_buckets) return false;
     return buckets_[static_cast<std::size_t>(bucket_idx)].plain_warmup_remaining > 0;
 }
 
@@ -109,6 +110,7 @@ bool CostLearner::is_enabled(int bucket_idx, Source source) const noexcept {
     if (bucket_idx < 0 || bucket_idx >= k_cost_buckets) return false;
     const int si = source_index(source);
     if (si < 0) return false;
+    if (bucket_idx == 0) return true;
     const SourceState& ss = buckets_[static_cast<std::size_t>(bucket_idx)].sources[static_cast<std::size_t>(si)];
     return !ss.disabled || ss.reprobe_remaining > 0;
 }
@@ -209,12 +211,14 @@ Plan Planner::build(const models::BatchSpec& spec, const SlotCaps& caps,
         return a < b;
     });
 
+    const int slot_draft_cap = active >= 8 ? 2 : (active >= 4 ? 3 : (active == 3 ? 4 : 16));
     int rem_extra = extra_budget;
     int assigned_extra = 0;
     for (int k = 0; k < eligible_n && rem_extra > 0; ++k) {
         const int idx = order[static_cast<std::size_t>(k)];
         const SlotPlanInput& s = slots[static_cast<std::size_t>(idx)];
-        const int cap = std::min({s.max_draft_tokens, s.rem_tokens - 1, s.rem_ctx_tokens - 1, rem_extra});
+        const int cap =
+            std::min({slot_draft_cap, s.max_draft_tokens, s.rem_tokens - 1, s.rem_ctx_tokens - 1, rem_extra});
         if (cap <= 0) continue;
         out.draft_tokens[static_cast<std::size_t>(idx)] = cap;
         rem_extra -= cap;

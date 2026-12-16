@@ -58,11 +58,14 @@ class LayerStreamer {
     const std::byte* acquire_epilogue(const WeightStorage& st, int num_layers,
                                       std::byte* stage_base, std::size_t ep_off,
                                       std::size_t ep_bytes, Stream compute_stream);
+    void finish_epilogue(const WeightStorage& st, Stream compute_stream);
 
   private:
     cuda::OwnedStream copy_stream_;
     std::array<cuda::Event, 2> h2d_done_;
     std::array<cuda::Event, 2> compute_done_;
+    cuda::Event epilogue_done_;
+    bool epilogue_recorded_ = false;
 };
 
 std::size_t matrix_bytes(std::size_t rows, std::size_t cols, gpu::VisionFormat fmt) noexcept;

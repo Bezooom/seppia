@@ -2,6 +2,7 @@
 
 #include "core/convert.h"
 #include "core/memory.h"
+#include "kernels/common/slot_input.h"
 #include "models/common/nvfp4_reorder.h"
 #include "models/qwen4/kernels/vision/vision.h"
 #include "models/qwen4/kernels.h"
@@ -800,6 +801,35 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
     ctx.sync();
 
     bool ok = OracleCheck{"ple_uva_gather_dequant", rel_bar, abs_bar, 0.0}(bf16_download(d_out), ref);
+    if (tokens == 8) {
+        const int n_prev = static_cast<int>(prev_h.size());
+        std::vector<int32_t> slot_prev(static_cast<std::size_t>(2 * n_prev), -1);
+        for (int i = 0; i < n_prev; ++i) {
+            slot_prev[static_cast<std::size_t>(i)] = prev_h[static_cast<std::size_t>(i)];
+            slot_prev[static_cast<std::size_t>(n_prev + i)] =
+                tok_h[static_cast<std::size_t>(4 - n_prev + i)];
+        }
+        std::array<kernels::SlotInput, 2> h_slots{};
+        h_slots[0].slot_id = 0;
+        h_slots[0].token_id = tok_h[0];
+        h_slots[0].offset_rows = 0;
+        h_slots[0].draft_tokens = 3;
+        h_slots[1].slot_id = 1;
+        h_slots[1].token_id = tok_h[4];
+        h_slots[1].offset_rows = 4;
+        h_slots[1].draft_tokens = 3;
+        DeviceArray<int32_t> d_slot_prev(slot_prev);
+        DeviceArray<kernels::SlotInput> d_slots(
+            std::vector<kernels::SlotInput>(h_slots.begin(), h_slots.end()));
+        DeviceArray<uint16_t> d_slots_out(out_elems);
+        CUDA_CHECK(cudaMemsetAsync(d_slots_out.get(), 0xFF, d_slots_out.bytes(), ctx.stream.get()));
+        q4k::ple_uva_gather_dequant_slots(
+            storage, d_table.get(), dp, d_tok.get(), d_slot_prev.get(), n_prev, d_slots.get(), 2,
+            tokens, reinterpret_cast<__nv_bfloat16*>(d_slots_out.get()), ctx.stream.get());
+        ctx.sync();
+        ok &= OracleCheck{"ple_uva_gather_dequant_slots", rel_bar, abs_bar, 0.0}(
+            bf16_download(d_slots_out), ref);
+    }
     if (storage == weights::Storage::q4_1 || is_fp8) {
         DeviceArray<uint8_t> d_staged(staged_raw);
         DeviceArray<uint16_t> d_scalar_out(out_elems);

@@ -30,6 +30,8 @@ constexpr std::string_view k_qwen2_split_pattern =
     "|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*"
     "|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
+constexpr std::string_view k_cjk_num_stage0_pattern = "\\p{N}{1,3}";
+
 constexpr std::int32_t k_gguf_token_control = 3;
 constexpr std::int32_t k_gguf_token_user_defined = 4;
 constexpr std::int32_t k_gguf_token_unused = 5;
@@ -45,21 +47,41 @@ bool has_type(const Json& v, const char* name) {
 Tokenizer::SplitRule validate_pipeline(const Json& root, const Json& model) {
     require(!root.contains("normalizer") || root["normalizer"].is_null(), "normalizer (expected none)");
     const Json& pre = root.at("pre_tokenizer");
-    require(has_type(pre, "Sequence") && pre.contains("pretokenizers") && pre["pretokenizers"].is_array() &&
-                pre["pretokenizers"].size() == 2,
+    require(has_type(pre, "Sequence") && pre.contains("pretokenizers") && pre["pretokenizers"].is_array(),
             "pre_tokenizer");
-    const Json& split = pre["pretokenizers"][0];
-    const Json& bytes = pre["pretokenizers"][1];
-    require(has_type(split, "Split") && split.contains("pattern") && split["pattern"].is_object() &&
-                split.value("behavior", std::string{}) == "Isolated" && split.value("invert", Json(false)) == false,
-            "pre_tokenizer.Split");
-    const std::string regex = split["pattern"].value("Regex", std::string{});
+    const auto& pts = pre["pretokenizers"];
     Tokenizer::SplitRule rule = Tokenizer::SplitRule::gpt4_o200k;
-    if (regex == k_qwen2_split_pattern) {
-        rule = Tokenizer::SplitRule::qwen2;
+    std::size_t bytes_idx = 1;
+    if (pts.size() == 2) {
+        const Json& split = pts[0];
+        require(has_type(split, "Split") && split.contains("pattern") && split["pattern"].is_object() &&
+                    split.value("behavior", std::string{}) == "Isolated" &&
+                    split.value("invert", Json(false)) == false,
+                "pre_tokenizer.Split");
+        const std::string regex = split["pattern"].value("Regex", std::string{});
+        if (regex == k_qwen2_split_pattern) {
+            rule = Tokenizer::SplitRule::qwen2;
+        } else {
+            require(regex == k_o200k_split_pattern, "pre_tokenizer.Split");
+        }
+    } else if (pts.size() == 4) {
+        for (std::size_t i = 0; i < 3; ++i) {
+            const Json& split = pts[i];
+            require(has_type(split, "Split") && split.contains("pattern") &&
+                        split["pattern"].is_object() &&
+                        split.value("behavior", std::string{}) == "Isolated" &&
+                        split.value("invert", Json(false)) == false &&
+                        split["pattern"].contains("Regex") && split["pattern"]["Regex"].is_string(),
+                    "pre_tokenizer.Split");
+        }
+        const std::string regex0 = pts[0]["pattern"].value("Regex", std::string{});
+        require(regex0 == k_cjk_num_stage0_pattern, "pre_tokenizer.Split");
+        rule = Tokenizer::SplitRule::cjk_numeric_v1;
+        bytes_idx = 3;
     } else {
-        require(regex == k_o200k_split_pattern, "pre_tokenizer.Split");
+        require(false, "pre_tokenizer");
     }
+    const Json& bytes = pts[bytes_idx];
     require(has_type(bytes, "ByteLevel") && bytes.value("add_prefix_space", Json(true)) == false &&
                 bytes.value("use_regex", Json(true)) == false,
             "pre_tokenizer.ByteLevel");
@@ -129,8 +151,22 @@ enum : std::uint16_t {
     k_crlf = 256,
     k_blank = 512,
     k_slash = 1024,
+    k_punct_sym = 2048,
+    k_ascii_punct = 4096,
+    k_ascii_alpha = 8192,
+    k_cjk_kana = 16384,
 };
 constexpr std::uint16_t k_letter = k_lu | k_ll | k_lt | k_lm | k_lo;
+
+bool is_cjk_or_kana(std::int32_t cp) noexcept {
+    return (cp >= 0x4E00 && cp <= 0x9FA5) || (cp >= 0x3040 && cp <= 0x309F) ||
+           (cp >= 0x30A0 && cp <= 0x30FF);
+}
+
+bool is_ascii_punct(std::int32_t cp) noexcept {
+    return (cp >= 0x21 && cp <= 0x2F) || (cp >= 0x3A && cp <= 0x40) ||
+           (cp >= 0x5B && cp <= 0x60) || (cp >= 0x7B && cp <= 0x7E);
+}
 
 std::uint16_t classify(std::int32_t cp) noexcept {
     std::uint16_t m = 0;
@@ -146,12 +182,26 @@ std::uint16_t classify(std::int32_t cp) noexcept {
         case UTF8PROC_CATEGORY_ND:
         case UTF8PROC_CATEGORY_NL:
         case UTF8PROC_CATEGORY_NO: m |= k_n; break;
+        case UTF8PROC_CATEGORY_PC:
+        case UTF8PROC_CATEGORY_PD:
+        case UTF8PROC_CATEGORY_PS:
+        case UTF8PROC_CATEGORY_PE:
+        case UTF8PROC_CATEGORY_PI:
+        case UTF8PROC_CATEGORY_PF:
+        case UTF8PROC_CATEGORY_PO:
+        case UTF8PROC_CATEGORY_SM:
+        case UTF8PROC_CATEGORY_SC:
+        case UTF8PROC_CATEGORY_SK:
+        case UTF8PROC_CATEGORY_SO: m |= k_punct_sym; break;
         default: break;
     }
     if (uni::is_regex_space(cp)) m |= k_space;
     if (cp == '\r' || cp == '\n') m |= k_crlf;
     if (cp == ' ') m |= k_blank;
     if (cp == '/') m |= k_slash;
+    if (is_ascii_punct(cp)) m |= k_ascii_punct;
+    if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) m |= k_ascii_alpha;
+    if (is_cjk_or_kana(cp)) m |= k_cjk_kana;
     return m;
 }
 
@@ -167,6 +217,11 @@ bool c_symbol_no_mark(std::uint16_t m) noexcept { return !(m & (k_space | k_lett
 bool c_crlf_slash(std::uint16_t m) noexcept { return (m & (k_crlf | k_slash)) != 0; }
 bool c_crlf(std::uint16_t m) noexcept { return (m & k_crlf) != 0; }
 bool c_space(std::uint16_t m) noexcept { return (m & k_space) != 0; }
+bool c_punct_sym(std::uint16_t m) noexcept { return (m & k_punct_sym) != 0; }
+bool c_ascii_punct(std::uint16_t m) noexcept { return (m & k_ascii_punct) != 0; }
+bool c_ascii_alpha(std::uint16_t m) noexcept { return (m & k_ascii_alpha) != 0; }
+bool c_cjk_kana(std::uint16_t m) noexcept { return (m & k_cjk_kana) != 0; }
+bool c_non_crlf_l_p_s(std::uint16_t m) noexcept { return !(m & (k_crlf | k_letter | k_punct_sym)); }
 
 struct Element {
     ClassPred pred;
@@ -211,6 +266,43 @@ std::size_t contraction(const TextView& t, std::size_t pos) noexcept {
     if (is(pos + 1, 'v') && is(pos + 2, 'e')) return pos + 3;
     if (is(pos + 1, 'l') && is(pos + 2, 'l')) return pos + 3;
     return pos;
+}
+
+bool match_elements_bounded(const TextView& t, std::span<const Element> elems, std::size_t pos,
+                            std::size_t limit, bool not_followed_by_nonspace,
+                            std::size_t& end) noexcept {
+    if (elems.empty()) {
+        if (not_followed_by_nonspace && pos < limit && !c_space(t.cls[pos])) return false;
+        end = pos;
+        return true;
+    }
+    const Element& e = elems.front();
+    std::size_t n = 0;
+    while (n < e.max && pos + n < limit && e.pred(t.cls[pos + n])) ++n;
+    if (n < e.min) return false;
+    for (std::size_t k = n + 1; k-- > e.min;) {
+        if (match_elements_bounded(t, elems.subspan(1), pos + k, limit, not_followed_by_nonspace,
+                                   end)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::size_t cjk_stage3_end(const TextView& t, std::size_t pos, std::size_t limit) noexcept {
+    static constexpr Element k_p1[] = {{c_ascii_punct, 1, 1}, {c_ascii_alpha, 1, k_many}};
+    static constexpr Element k_p2[] = {{c_non_crlf_l_p_s, 0, 1}, {c_letter_mark, 1, k_many}};
+    static constexpr Element k_p3[] = {{c_blank, 0, 1}, {c_punct_sym, 1, k_many}, {c_crlf, 0, k_many}};
+    static constexpr Element k_p4[] = {{c_space, 0, k_many}, {c_crlf, 1, k_many}};
+    static constexpr Element k_p5[] = {{c_space, 1, k_many}};
+    std::size_t end = pos;
+    if (match_elements_bounded(t, k_p1, pos, limit, false, end)) return end;
+    if (match_elements_bounded(t, k_p2, pos, limit, false, end)) return end;
+    if (match_elements_bounded(t, k_p3, pos, limit, false, end)) return end;
+    if (match_elements_bounded(t, k_p4, pos, limit, false, end)) return end;
+    if (match_elements_bounded(t, k_p5, pos, limit, true, end)) return end;
+    if (match_elements_bounded(t, k_p5, pos, limit, false, end)) return end;
+    return pos + 1;
 }
 
 std::size_t piece_end(const TextView& t, std::size_t pos, Tokenizer::SplitRule rule) noexcept {
@@ -642,6 +734,8 @@ Tokenizer Tokenizer::from_gguf(const gguf::File& file) {
         tok.pre_tokenizer_ = std::string(*pre);
         if (pre->starts_with("qwen")) {
             tok.split_rule_ = SplitRule::qwen2;
+        } else if (*pre == "joyai-llm") {
+            tok.split_rule_ = SplitRule::cjk_numeric_v1;
         }
     }
 
@@ -786,11 +880,52 @@ void Tokenizer::encode_ordinary(std::string_view text, std::vector<int32_t>& ids
         cls[i] = classify(spans[i].value);
     }
     const TextView t{cps, cls};
+    auto emit_span = [&](std::size_t p_begin, std::size_t p_end) {
+        if (p_begin >= p_end) return;
+        const std::size_t b = spans[p_begin].offset;
+        const std::size_t e = p_end < spans.size() ? spans[p_end].offset : text.size();
+        encode_piece(text.substr(b, e - b), ids);
+    };
+    if (split_rule_ == SplitRule::cjk_numeric_v1) {
+        auto run_stage2_3 = [&](std::size_t seg_begin, std::size_t seg_end) {
+            std::size_t cur = seg_begin;
+            while (cur < seg_end) {
+                if (c_cjk_kana(cls[cur])) {
+                    std::size_t end = cur + 1;
+                    while (end < seg_end && c_cjk_kana(cls[end])) ++end;
+                    emit_span(cur, end);
+                    cur = end;
+                    continue;
+                }
+                std::size_t gap_end = cur + 1;
+                while (gap_end < seg_end && !c_cjk_kana(cls[gap_end])) ++gap_end;
+                for (std::size_t p = cur; p < gap_end;) {
+                    const std::size_t next = cjk_stage3_end(t, p, gap_end);
+                    emit_span(p, next);
+                    p = next;
+                }
+                cur = gap_end;
+            }
+        };
+        std::size_t pos = 0;
+        while (pos < cps.size()) {
+            if (c_number(cls[pos])) {
+                std::size_t end = pos + 1;
+                while (end < cps.size() && end - pos < 3 && c_number(cls[end])) ++end;
+                emit_span(pos, end);
+                pos = end;
+                continue;
+            }
+            std::size_t gap_end = pos + 1;
+            while (gap_end < cps.size() && !c_number(cls[gap_end])) ++gap_end;
+            run_stage2_3(pos, gap_end);
+            pos = gap_end;
+        }
+        return;
+    }
     for (std::size_t pos = 0; pos < cps.size();) {
         const std::size_t end = piece_end(t, pos, split_rule_);
-        const std::size_t b = spans[pos].offset;
-        const std::size_t e = end < spans.size() ? spans[end].offset : text.size();
-        encode_piece(text.substr(b, e - b), ids);
+        emit_span(pos, end);
         pos = end;
     }
 }

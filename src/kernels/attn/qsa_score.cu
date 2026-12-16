@@ -51,11 +51,22 @@ __device__ __forceinline__ float subwarp8_reduce_sum(float v) {
     return v;
 }
 
+__device__ __forceinline__ int qsa_map_pool_block(const int32_t* __restrict__ block_table,
+                                                  int max_pages, int bpp_shift, int bpp_mask,
+                                                  int b) {
+    if (block_table == nullptr) return b;
+    const int lp = b >> bpp_shift;
+    const int phys_page = (lp >= 0 && lp < max_pages) ? __ldg(block_table + lp) : 0;
+    return (phys_page << bpp_shift) | (b & bpp_mask);
+}
+
 __global__ void __launch_bounds__(k_score_nt, 4)
 qsa_score_blocks_kernel(const uint16_t* __restrict__ q_idx, const uint8_t* __restrict__ k_pool_fp8,
                         int q_heads, int compress_ratio, int64_t pos0_val,
                         const int64_t* __restrict__ pos_dev, int max_blocks,
-                        float* __restrict__ scores, char* __restrict__ aux_base, bool tree_mode) {
+                        float* __restrict__ scores, char* __restrict__ aux_base, bool tree_mode,
+                        const int32_t* __restrict__ block_table, int max_pages, int bpp_shift,
+                        int bpp_mask) {
     __shared__ float s_q[k_max_qsa_heads][k_qsa_head_dim];
 
     const int mi = static_cast<int>(blockIdx.y);
@@ -94,8 +105,9 @@ qsa_score_blocks_kernel(const uint16_t* __restrict__ q_idx, const uint8_t* __res
             const bool valid = (b < n_blocks);
             uint4 pk = make_uint4(0u, 0u, 0u, 0u);
             if (valid) {
+                const int pb = qsa_map_pool_block(block_table, max_pages, bpp_shift, bpp_mask, b);
                 pk = __ldg(reinterpret_cast<const uint4*>(
-                    k_pool_fp8 + static_cast<std::size_t>(b) * k_qsa_head_dim + off16));
+                    k_pool_fp8 + static_cast<std::size_t>(pb) * k_qsa_head_dim + off16));
             }
             float k16[16];
             fp8x::unpack_e4m3x16(pk, k16);
@@ -129,8 +141,9 @@ qsa_score_blocks_kernel(const uint16_t* __restrict__ q_idx, const uint8_t* __res
         for (int step = 0; step < k_score_blocks_per_warp; ++step) {
             const int b = b_base + step * k_score_nw + warp;
             if (b >= n_blocks) break;
+            const int pb = qsa_map_pool_block(block_table, max_pages, bpp_shift, bpp_mask, b);
             const uint32_t pk = __ldg(reinterpret_cast<const uint32_t*>(
-                k_pool_fp8 + static_cast<std::size_t>(b) * k_qsa_head_dim + 4 * lane));
+                k_pool_fp8 + static_cast<std::size_t>(pb) * k_qsa_head_dim + 4 * lane));
             float k4[4];
             fp8x::unpack_e4m3x4(pk, k4);
             float total = 0.0f;
@@ -168,7 +181,8 @@ qsa_score_blocks_tc_kernel(const uint16_t* __restrict__ q_idx,
                            int compress_ratio, int64_t pos0_val,
                            const int64_t* __restrict__ pos_dev, int max_blocks,
                            float* __restrict__ scores, char* __restrict__ aux_base,
-                           bool tree_mode) {
+                           bool tree_mode, const int32_t* __restrict__ block_table, int max_pages,
+                           int bpp_shift, int bpp_mask) {
     __shared__ __align__(128) uint16_t s_k[k_score_tc_bn * k_qsa_head_dim];
     __shared__ __align__(128) uint16_t s_q[k_score_tc_q_slots][k_score_tc_bm * k_qsa_head_dim];
 
@@ -223,8 +237,9 @@ qsa_score_blocks_tc_kernel(const uint16_t* __restrict__ q_idx,
             const int b = b_base + r;
             uint4 raw = make_uint4(0u, 0u, 0u, 0u);
             if (b < n_blocks_max) {
+                const int pb = qsa_map_pool_block(block_table, max_pages, bpp_shift, bpp_mask, b);
                 raw = __ldg(reinterpret_cast<const uint4*>(
-                    k_pool_fp8 + static_cast<std::size_t>(b) * k_qsa_head_dim + c * 16));
+                    k_pool_fp8 + static_cast<std::size_t>(pb) * k_qsa_head_dim + c * 16));
             }
             *reinterpret_cast<uint4*>(s_k + swizzle_chunk<k_score_tc_dch>(r, 2 * c)) =
                 make_uint4(fp8x::e4m3x2_to_bf16x2(raw.x & 0xFFFFu),
@@ -336,7 +351,9 @@ qsa_score_blocks_tc_prefill_kernel(const uint16_t* __restrict__ q_idx,
                                    const uint8_t* __restrict__ k_pool_fp8, int m, int q_heads,
                                    int compress_ratio, int64_t pos0_val,
                                    const int64_t* __restrict__ pos_dev, int max_blocks,
-                                   float* __restrict__ scores) {
+                                   float* __restrict__ scores,
+                                   const int32_t* __restrict__ block_table, int max_pages,
+                                   int bpp_shift, int bpp_mask) {
     __shared__ __align__(128) uint16_t s_k[k_score_pf_bn * k_qsa_head_dim];
     __shared__ __align__(128) uint16_t s_q[2][k_score_pf_bm * k_qsa_head_dim];
 
@@ -380,8 +397,9 @@ qsa_score_blocks_tc_prefill_kernel(const uint16_t* __restrict__ q_idx,
         const int b = b_base + r;
         uint4 raw = make_uint4(0u, 0u, 0u, 0u);
         if (b < n_blocks_max) {
+            const int pb = qsa_map_pool_block(block_table, max_pages, bpp_shift, bpp_mask, b);
             raw = __ldg(reinterpret_cast<const uint4*>(
-                k_pool_fp8 + static_cast<std::size_t>(b) * k_qsa_head_dim + c * 16));
+                k_pool_fp8 + static_cast<std::size_t>(pb) * k_qsa_head_dim + c * 16));
         }
         *reinterpret_cast<uint4*>(s_k + swizzle_chunk<k_score_tc_dch>(r, 2 * c)) =
             make_uint4(fp8x::e4m3x2_to_bf16x2(raw.x & 0xFFFFu),
@@ -456,13 +474,24 @@ qsa_score_blocks_tc_prefill_kernel(const uint16_t* __restrict__ q_idx,
 
 void launch_qsa_score_blocks(const QsaIndexSelect& args, int max_blocks, int grid_blocks, int sms,
                              float* scores, char* fused_aux_base, cudaStream_t stream) {
+    int bpp_shift = 0;
+    int bpp_mask = 0;
+    if (args.block_table != nullptr) {
+        const int bpp = k_kv_page_tokens / args.compress_ratio;
+        SEPPIA_CHECK(args.max_pages > 0 && (k_kv_page_tokens % args.compress_ratio) == 0 &&
+                         bpp > 0 && (bpp & (bpp - 1)) == 0,
+                     "qsa_index_select: invalid paged block_table config");
+        while ((1 << bpp_shift) < bpp) ++bpp_shift;
+        bpp_mask = bpp - 1;
+    }
     if (args.m >= k_score_pf_min_m) {
         const int grid_y = (args.m + k_score_pf_bm - 1) / k_score_pf_bm;
         const int raw_x = (grid_blocks + k_score_pf_bn - 1) / k_score_pf_bn;
         const dim3 grid(static_cast<unsigned>(raw_x), static_cast<unsigned>(grid_y));
         qsa_score_blocks_tc_prefill_kernel<<<grid, k_score_pf_nt, 0, stream>>>(
             static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8, args.m, args.q_heads,
-            args.compress_ratio, args.pos0, args.pos_dev, max_blocks, scores);
+            args.compress_ratio, args.pos0, args.pos_dev, max_blocks, scores, args.block_table,
+            args.max_pages, bpp_shift, bpp_mask);
         CUDA_CHECK(cudaGetLastError());
     } else if (args.m >= k_score_tc_min_m) {
         const int grid_y = (args.m + k_score_tc_bm - 1) / k_score_tc_bm;
@@ -473,7 +502,7 @@ void launch_qsa_score_blocks(const QsaIndexSelect& args, int max_blocks, int gri
         qsa_score_blocks_tc_kernel<<<grid, k_score_tc_nt, 0, stream>>>(
             static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8, args.m, args.q_heads,
             args.compress_ratio, args.pos0, args.pos_dev, max_blocks, scores, fused_aux_base,
-            args.tree_mode);
+            args.tree_mode, args.block_table, args.max_pages, bpp_shift, bpp_mask);
         CUDA_CHECK(cudaGetLastError());
     } else {
         const int raw_x = (grid_blocks + k_score_blocks_per_cta - 1) / k_score_blocks_per_cta;
@@ -483,7 +512,7 @@ void launch_qsa_score_blocks(const QsaIndexSelect& args, int max_blocks, int gri
         qsa_score_blocks_kernel<<<grid, k_score_nt, 0, stream>>>(
             static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8, args.q_heads,
             args.compress_ratio, args.pos0, args.pos_dev, max_blocks, scores, fused_aux_base,
-            args.tree_mode);
+            args.tree_mode, args.block_table, args.max_pages, bpp_shift, bpp_mask);
         CUDA_CHECK(cudaGetLastError());
     }
 }

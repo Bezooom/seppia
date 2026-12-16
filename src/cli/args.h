@@ -128,6 +128,9 @@ struct EngineFlags {
     std::string suffix_corpus;
     double min_confidence = 0.8;
     int draft_tokens = 7;
+    int draft_experts = 0;
+    std::string draft_profile;
+    bool no_prompt_skip = false;
     std::string embed_host;
     std::string kv_grow;
     std::string vision;
