@@ -7,7 +7,36 @@
 namespace seppia::serve {
 namespace {
 
-void convert_anthropic_user_blocks(const Json& blocks, Json& out_messages) {
+bool check_cache_control(const Json& obj, int& total_breakpoints) {
+    if (!obj.is_object()) return false;
+    const auto it = obj.find("cache_control");
+    if (it == obj.end() || it->is_null()) return false;
+    if (!it->is_object()) {
+        throw BadRequest("'cache_control' must be an object", "cache_control");
+    }
+    const std::string* type = str_at(*it, "type");
+    if (type == nullptr || *type != "ephemeral") {
+        throw BadRequest("unsupported 'cache_control.type': expected 'ephemeral'", "cache_control");
+    }
+    ++total_breakpoints;
+    if (total_breakpoints > 4) {
+        throw BadRequest("at most 4 'cache_control' breakpoints are supported", "cache_control");
+    }
+    return true;
+}
+
+void push_breakpoint(CacheBreakpointPlan* plan, int msg_index) {
+    if (plan == nullptr || msg_index < 0) return;
+    if (plan->count > 0 && plan->message_indices[static_cast<std::size_t>(plan->count - 1)] == msg_index) {
+        return;
+    }
+    if (plan->count < 4) {
+        plan->message_indices[static_cast<std::size_t>(plan->count++)] = msg_index;
+    }
+}
+
+bool convert_anthropic_user_blocks(const Json& blocks, Json& out_messages, int& total_breakpoints) {
+    bool has_bp = false;
     Json user_parts = Json::array();
     Json tool_images = Json::array();
     auto flush_user = [&] {
@@ -32,6 +61,7 @@ void convert_anthropic_user_blocks(const Json& blocks, Json& out_messages) {
         if (!block.is_object()) {
             throw BadRequest("user content block must be a string or an object", "messages");
         }
+        if (check_cache_control(block, total_breakpoints)) has_bp = true;
         const std::string* type = str_at(block, "type");
         if (type && *type == "tool_result") {
             flush_user();
@@ -56,6 +86,7 @@ void convert_anthropic_user_blocks(const Json& blocks, Json& out_messages) {
                         throw BadRequest("tool_result content block must be a string or an object",
                                          "messages");
                     }
+                    if (check_cache_control(sub, total_breakpoints)) has_bp = true;
                     const std::string* sub_type = str_at(sub, "type");
                     if (sub_type && *sub_type == "image") {
                         tool_images.push_back(sub);
@@ -83,9 +114,12 @@ void convert_anthropic_user_blocks(const Json& blocks, Json& out_messages) {
     }
     flush_tool_images();
     flush_user();
+    return has_bp;
 }
 
-void convert_anthropic_assistant_blocks(const Json& blocks, Json& out_messages) {
+bool convert_anthropic_assistant_blocks(const Json& blocks, Json& out_messages,
+                                        int& total_breakpoints) {
+    bool has_bp = false;
     std::string text;
     std::string thinking;
     Json tool_calls = Json::array();
@@ -97,6 +131,7 @@ void convert_anthropic_assistant_blocks(const Json& blocks, Json& out_messages) 
         if (!block.is_object()) {
             throw BadRequest("assistant content block must be a string or an object", "messages");
         }
+        if (check_cache_control(block, total_breakpoints)) has_bp = true;
         const std::string* type = str_at(block, "type");
         if (type && *type == "text") {
             const std::string* t = str_at(block, "text");
@@ -127,17 +162,21 @@ void convert_anthropic_assistant_blocks(const Json& blocks, Json& out_messages) 
     if (!thinking.empty()) msg["reasoning_content"] = std::move(thinking);
     if (!tool_calls.empty()) msg["tool_calls"] = std::move(tool_calls);
     out_messages.push_back(std::move(msg));
+    return has_bp;
 }
 
 struct AnthropicInputUsage {
     int input_tokens = 0;
     int cache_read_input_tokens = 0;
+    int cache_creation_input_tokens = 0;
 };
 
-AnthropicInputUsage split_anthropic_input(int prompt_tokens, int cached_tokens) noexcept {
+AnthropicInputUsage split_anthropic_input(int prompt_tokens, int cached_tokens,
+                                          int cache_created_tokens) noexcept {
     const int total = std::max(0, prompt_tokens);
     const int cache_read = std::clamp(cached_tokens, 0, total);
-    return {total - cache_read, cache_read};
+    const int cache_creation = std::clamp(cache_created_tokens, 0, total - cache_read);
+    return {total - cache_read - cache_creation, cache_read, cache_creation};
 }
 
 class AnthropicSseWriter final : public SseWriter {
@@ -146,10 +185,18 @@ class AnthropicSseWriter final : public SseWriter {
                        int input_tokens)
         : sink_(sink), job_id_(job_id), model_id_(model_id), prompt_tokens_(input_tokens) {}
 
-    void set_cached_tokens(int cached_tokens) override { cached_tokens_ = cached_tokens; }
+    void on_prefill_ready(int cached_tokens, int cache_created_tokens) override {
+        set_cache_usage(cached_tokens, cache_created_tokens);
+        ensure_started(cached_tokens_, cache_created_tokens_);
+    }
+
+    void set_cache_usage(int cached_tokens, int cache_created_tokens) override {
+        cached_tokens_ = cached_tokens;
+        cache_created_tokens_ = cache_created_tokens;
+    }
 
     void write_delta(const text::Delta& d, int) override {
-        ensure_started(cached_tokens_);
+        ensure_started(cached_tokens_, cache_created_tokens_);
         if (!d.reasoning_content.empty()) {
             if (block_ != Block::thinking) {
                 close_block();
@@ -217,8 +264,9 @@ class AnthropicSseWriter final : public SseWriter {
 
     void finish(const std::optional<std::string>& finish_reason,
                 const std::optional<std::string>& stop_sequence, int output_tokens,
-                int cached_tokens, int, const std::optional<GenerateStats>&) override {
-        ensure_started(cached_tokens);
+                int cached_tokens, int, const std::optional<GenerateStats>&,
+                int cache_created_tokens) override {
+        ensure_started(cached_tokens, cache_created_tokens);
         if (!emitted_any_block_) {
             ++block_index_;
             block_ = Block::text;
@@ -230,7 +278,8 @@ class AnthropicSseWriter final : public SseWriter {
                      {"content_block", {{"type", "text"}, {"text", ""}}}}));
         }
         close_block();
-        const AnthropicInputUsage u = split_anthropic_input(prompt_tokens_, cached_tokens);
+        const AnthropicInputUsage u =
+            split_anthropic_input(prompt_tokens_, cached_tokens, cache_created_tokens);
         sink_.write(sse_event_frame(
             "message_delta",
             Json{{"type", "message_delta"},
@@ -241,7 +290,8 @@ class AnthropicSseWriter final : public SseWriter {
                  {"usage",
                   {{"input_tokens", u.input_tokens},
                    {"output_tokens", output_tokens},
-                   {"cache_read_input_tokens", u.cache_read_input_tokens}}}}));
+                   {"cache_read_input_tokens", u.cache_read_input_tokens},
+                   {"cache_creation_input_tokens", u.cache_creation_input_tokens}}}}));
         sink_.write(sse_event_frame("message_stop", Json{{"type", "message_stop"}}));
     }
 
@@ -253,10 +303,11 @@ class AnthropicSseWriter final : public SseWriter {
   private:
     enum class Block { none, thinking, text, tool };
 
-    void ensure_started(int cached_tokens) {
+    void ensure_started(int cached_tokens, int cache_created_tokens) {
         if (started_) return;
         started_ = true;
-        const AnthropicInputUsage u = split_anthropic_input(prompt_tokens_, cached_tokens);
+        const AnthropicInputUsage u =
+            split_anthropic_input(prompt_tokens_, cached_tokens, cache_created_tokens);
         sink_.write(sse_event_frame(
             "message_start",
             Json{{"type", "message_start"},
@@ -271,7 +322,8 @@ class AnthropicSseWriter final : public SseWriter {
                    {"usage",
                     {{"input_tokens", u.input_tokens},
                      {"output_tokens", 0},
-                     {"cache_read_input_tokens", u.cache_read_input_tokens}}}}}}));
+                     {"cache_read_input_tokens", u.cache_read_input_tokens},
+                     {"cache_creation_input_tokens", u.cache_creation_input_tokens}}}}}}));
     }
 
     void close_block() {
@@ -286,6 +338,7 @@ class AnthropicSseWriter final : public SseWriter {
     std::string model_id_;
     int prompt_tokens_ = 0;
     int cached_tokens_ = 0;
+    int cache_created_tokens_ = 0;
     bool started_ = false;
     Block block_ = Block::none;
     bool emitted_any_block_ = false;
@@ -295,10 +348,16 @@ class AnthropicSseWriter final : public SseWriter {
 
 }  // namespace
 
-Json anthropic_to_chat_body(const Json& body, bool require_max_tokens) {
+Json anthropic_to_chat_body(const Json& body, bool require_max_tokens,
+                            CacheBreakpointPlan* cache_plan_out) {
     if (!body.is_object()) throw BadRequest("request body must be a JSON object");
+    if (cache_plan_out != nullptr) *cache_plan_out = CacheBreakpointPlan{};
+    int total_breakpoints = 0;
 
     Json out = Json::object();
+    if (const auto model = body.find("model"); model != body.end() && !model->is_null()) {
+        out["model"] = *model;
+    }
     if (const auto max_tok = body.find("max_tokens"); max_tok != body.end() && !max_tok->is_null()) {
         out["max_tokens"] = *max_tok;
     } else if (require_max_tokens) {
@@ -306,9 +365,37 @@ Json anthropic_to_chat_body(const Json& body, bool require_max_tokens) {
     }
 
     Json messages = Json::array();
+    bool sys_bp = false;
     if (const auto sys = body.find("system"); sys != body.end() && !sys->is_null()) {
+        if (sys->is_array()) {
+            for (const Json& block : *sys) {
+                if (check_cache_control(block, total_breakpoints)) sys_bp = true;
+            }
+        }
         const std::string sys_text = flatten_text_blocks(*sys, "system");
-        if (!sys_text.empty()) messages.push_back(Json{{"role", "system"}, {"content", sys_text}});
+        if (!sys_text.empty()) {
+            messages.push_back(Json{{"role", "system"}, {"content", sys_text}});
+            if (sys_bp) push_breakpoint(cache_plan_out, static_cast<int>(messages.size()) - 1);
+        }
+    }
+
+    if (const auto tools = body.find("tools"); tools != body.end() && !tools->is_null()) {
+        if (!tools->is_array()) throw BadRequest("'tools' must be an array", "tools");
+        Json mapped = Json::array();
+        bool tool_bp = false;
+        for (const Json& t : *tools) {
+            if (!t.is_object()) continue;
+            if (check_cache_control(t, total_breakpoints)) tool_bp = true;
+            if (t.contains("function")) {
+                mapped.push_back(t);
+                continue;
+            }
+            mapped.push_back(make_function_tool(t, "input_schema", "tools"));
+        }
+        if (tool_bp && !messages.empty()) {
+            push_breakpoint(cache_plan_out, static_cast<int>(messages.size()) - 1);
+        }
+        out["tools"] = std::move(mapped);
     }
 
     const auto msgs_it = body.find("messages");
@@ -319,42 +406,34 @@ Json anthropic_to_chat_body(const Json& body, bool require_max_tokens) {
         if (!m.is_object()) throw BadRequest("each message must be an object", "messages");
         const std::string* role = str_at(m, "role");
         if (!role) throw BadRequest("each message must have a string 'role'", "messages");
+        bool msg_bp = check_cache_control(m, total_breakpoints);
         const auto content_it = m.find("content");
         if (content_it == m.end() || content_it->is_null()) {
             messages.push_back(Json{{"role", *role}, {"content", ""}});
-            continue;
-        }
-        if (content_it->is_string()) {
+        } else if (content_it->is_string()) {
             messages.push_back(Json{{"role", *role}, {"content", *content_it}});
-            continue;
-        }
-        if (!content_it->is_array()) {
+        } else if (!content_it->is_array()) {
             throw BadRequest("'content' must be a string or an array", "messages");
-        }
-        if (*role == "user") {
-            convert_anthropic_user_blocks(*content_it, messages);
+        } else if (*role == "user") {
+            if (convert_anthropic_user_blocks(*content_it, messages, total_breakpoints)) {
+                msg_bp = true;
+            }
         } else if (*role == "assistant") {
-            convert_anthropic_assistant_blocks(*content_it, messages);
+            if (convert_anthropic_assistant_blocks(*content_it, messages, total_breakpoints)) {
+                msg_bp = true;
+            }
         } else {
+            for (const Json& b : *content_it) {
+                if (check_cache_control(b, total_breakpoints)) msg_bp = true;
+            }
             messages.push_back(
                 Json{{"role", *role}, {"content", flatten_text_blocks(*content_it, "messages")}});
         }
+        if (msg_bp && !messages.empty()) {
+            push_breakpoint(cache_plan_out, static_cast<int>(messages.size()) - 1);
+        }
     }
     out["messages"] = std::move(messages);
-
-    if (const auto tools = body.find("tools"); tools != body.end() && !tools->is_null()) {
-        if (!tools->is_array()) throw BadRequest("'tools' must be an array", "tools");
-        Json mapped = Json::array();
-        for (const Json& t : *tools) {
-            if (!t.is_object()) continue;
-            if (t.contains("function")) {
-                mapped.push_back(t);
-                continue;
-            }
-            mapped.push_back(make_function_tool(t, "input_schema", "tools"));
-        }
-        out["tools"] = std::move(mapped);
-    }
 
     if (const auto tc = body.find("tool_choice"); tc != body.end() && !tc->is_null()) {
         if (tc->is_string()) {
@@ -456,7 +535,7 @@ std::string anthropic_stop_reason(const std::optional<std::string>& finish_reaso
 
 Json anthropic_message_json(std::string_view id, std::string_view model_id,
                             const text::Completion& result, int input_tokens,
-                            int output_tokens, int cached_tokens) {
+                            int output_tokens, int cached_tokens, int cache_created_tokens) {
     Json content = Json::array();
     if (!result.reasoning_content.empty()) {
         content.push_back(Json{
@@ -481,7 +560,8 @@ Json anthropic_message_json(std::string_view id, std::string_view model_id,
                                {"input", std::move(parsed_input)}});
     }
 
-    const AnthropicInputUsage u = split_anthropic_input(input_tokens, cached_tokens);
+    const AnthropicInputUsage u =
+        split_anthropic_input(input_tokens, cached_tokens, cache_created_tokens);
     return Json{{"id", std::string("msg_") + std::string(id)},
                 {"type", "message"},
                 {"role", "assistant"},
@@ -494,7 +574,8 @@ Json anthropic_message_json(std::string_view id, std::string_view model_id,
                 {"usage",
                  {{"input_tokens", u.input_tokens},
                   {"output_tokens", output_tokens},
-                  {"cache_read_input_tokens", u.cache_read_input_tokens}}}};
+                  {"cache_read_input_tokens", u.cache_read_input_tokens},
+                  {"cache_creation_input_tokens", u.cache_creation_input_tokens}}}};
 }
 
 Json anthropic_error_body(int status, std::string_view message) {

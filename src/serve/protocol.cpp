@@ -41,7 +41,7 @@ class OpenAiSseWriter final : public SseWriter {
 
     void finish(const std::optional<std::string>& finish_reason,
                 const std::optional<std::string>&, int output_tokens, int cached_tokens,
-                int reasoning_tokens, const std::optional<GenerateStats>& timings) override {
+                int reasoning_tokens, const std::optional<GenerateStats>& timings, int) override {
         const std::vector<TokenLogprob>* lp =
             lp_pending_.empty() ? nullptr : &lp_pending_;
         sink_.write(sse_frame(dump(chunk_json(
@@ -69,6 +69,77 @@ class OpenAiSseWriter final : public SseWriter {
     int input_tokens_ = 0;
     bool include_usage_ = false;
     const text::Tokenizer* tok_ = nullptr;
+    std::vector<TokenLogprob> lp_pending_;
+};
+
+class LegacyCompletionsSseWriter final : public SseWriter {
+  public:
+    LegacyCompletionsSseWriter(SseSink& sink, std::string_view job_id, int64_t created,
+                               std::string_view model_id, int input_tokens, bool include_usage,
+                               const text::Tokenizer* tok, std::string_view echo_prefix,
+                               std::string_view suffix)
+        : sink_(sink),
+          job_id_(job_id),
+          created_(created),
+          model_id_(model_id),
+          input_tokens_(input_tokens),
+          include_usage_(include_usage),
+          tok_(tok),
+          suffix_(suffix) {
+        if (!echo_prefix.empty()) {
+            sink_.write(sse_frame(dump(legacy_chunk_json(job_id_, created_, model_id_, echo_prefix,
+                                                         std::nullopt, include_usage_,
+                                                         std::nullopt, nullptr, tok_, 0))));
+            text_offset_ = echo_prefix.size();
+        }
+    }
+
+    void write_delta(const text::Delta& delta, int) override {
+        std::string piece = delta.reasoning_content + delta.content;
+        if (piece.empty() && lp_pending_.empty()) return;
+        const std::vector<TokenLogprob>* lp = lp_pending_.empty() ? nullptr : &lp_pending_;
+        sink_.write(sse_frame(dump(legacy_chunk_json(job_id_, created_, model_id_, piece,
+                                                     std::nullopt, include_usage_, std::nullopt,
+                                                     lp, tok_, text_offset_))));
+        text_offset_ += piece.size();
+        lp_pending_.clear();
+    }
+
+    void push_logprobs(const std::vector<TokenLogprob>& rows) override {
+        lp_pending_.insert(lp_pending_.end(), rows.begin(), rows.end());
+    }
+
+    void finish(const std::optional<std::string>& finish_reason,
+                const std::optional<std::string>&, int output_tokens, int cached_tokens, int,
+                const std::optional<GenerateStats>& timings, int) override {
+        const std::vector<TokenLogprob>* lp = lp_pending_.empty() ? nullptr : &lp_pending_;
+        sink_.write(sse_frame(dump(legacy_chunk_json(
+            job_id_, created_, model_id_, suffix_, finish_reason, include_usage_,
+            include_usage_ ? std::nullopt : timings, lp, tok_, text_offset_))));
+        lp_pending_.clear();
+        if (include_usage_) {
+            sink_.write(sse_frame(dump(legacy_usage_chunk_json(
+                job_id_, created_, model_id_, input_tokens_, output_tokens, cached_tokens,
+                timings))));
+        }
+        sink_.write(sse_frame("[DONE]"));
+    }
+
+    void fail(std::string_view message, int) override {
+        sink_.write(sse_frame(dump(error_body(500, message))));
+        sink_.write(sse_frame("[DONE]"));
+    }
+
+  private:
+    SseSink& sink_;
+    std::string job_id_;
+    int64_t created_ = 0;
+    std::string model_id_;
+    int input_tokens_ = 0;
+    bool include_usage_ = false;
+    const text::Tokenizer* tok_ = nullptr;
+    std::string suffix_;
+    std::size_t text_offset_ = 0;
     std::vector<TokenLogprob> lp_pending_;
 };
 
@@ -172,10 +243,23 @@ Json protocol_completion_json(ApiProtocol protocol, std::string_view id, int64_t
                               int input_tokens, int output_tokens, int cached_tokens,
                               const std::optional<GenerateStats>& timings,
                               const std::vector<TokenLogprob>* logprobs,
-                              const text::Tokenizer* tok) {
+                              const text::Tokenizer* tok, int cache_created_tokens,
+                              std::string_view echo_prefix, std::string_view suffix) {
+    if (protocol == ApiProtocol::legacy_completions) {
+        std::string full_text;
+        full_text.reserve(echo_prefix.size() + result.reasoning_content.size() +
+                          result.content.size() + suffix.size());
+        full_text.append(echo_prefix);
+        full_text.append(result.reasoning_content);
+        full_text.append(result.content);
+        full_text.append(suffix);
+        return legacy_completion_json(id, created, model_id, full_text, result.finish_reason,
+                                      input_tokens, output_tokens, cached_tokens, timings,
+                                      logprobs, tok, echo_prefix.size());
+    }
     if (protocol == ApiProtocol::anthropic_messages) {
         return anthropic_message_json(id, model_id, result, input_tokens, output_tokens,
-                                      cached_tokens);
+                                      cached_tokens, cache_created_tokens);
     }
     if (protocol == ApiProtocol::openai_responses) {
         return responses_object_json(id, created, model_id, result, input_tokens, output_tokens,
@@ -188,8 +272,12 @@ Json protocol_completion_json(ApiProtocol protocol, std::string_view id, int64_t
 std::unique_ptr<SseWriter> make_sse_writer(ApiProtocol protocol, SseSink& sink,
                                            std::string_view job_id, int64_t created,
                                            std::string_view model_id, int input_tokens,
-                                           bool include_usage,
-                                           const text::Tokenizer* tok) {
+                                           bool include_usage, const text::Tokenizer* tok,
+                                           std::string_view echo_prefix, std::string_view suffix) {
+    if (protocol == ApiProtocol::legacy_completions) {
+        return std::make_unique<LegacyCompletionsSseWriter>(
+            sink, job_id, created, model_id, input_tokens, include_usage, tok, echo_prefix, suffix);
+    }
     if (protocol == ApiProtocol::anthropic_messages) {
         return make_anthropic_sse_writer(sink, job_id, model_id, input_tokens);
     }

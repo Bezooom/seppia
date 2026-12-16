@@ -31,6 +31,8 @@ inline std::string_view presented_key(std::string_view x_api_key,
     return parse::trim_ascii(rest);
 }
 
-inline bool route_needs_key(std::string_view path) noexcept { return path.starts_with("/v1/"); }
+inline bool route_needs_key(std::string_view path) noexcept {
+    return path.starts_with("/v1/") || path == "/sleep" || path == "/wake" || path == "/metrics";
+}
 
 }  // namespace seppia::serve
