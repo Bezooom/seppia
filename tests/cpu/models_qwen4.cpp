@@ -728,15 +728,12 @@ void test_mtp_window() {
 
     constexpr int k_chunk = 128;
     const auto probes = q4::mtp_kv_scratch_probe_tokens(k_chunk);
-    auto has_probe = [&](int target) {
-        return std::find(probes.begin(), probes.end(), target) != probes.end();
-    };
-    SEPPIA_TEST_CHECK(has_probe(128));
-    SEPPIA_TEST_CHECK(has_probe(63));
-    SEPPIA_TEST_CHECK(has_probe(17));
-    SEPPIA_TEST_CHECK(has_probe(16));
-    SEPPIA_TEST_CHECK(has_probe(15));
-    SEPPIA_TEST_CHECK(has_probe(8));
+    const std::vector<int> widths(probes.begin(), probes.end());
+    SEPPIA_TEST_EQ(widths.size(), static_cast<std::size_t>(k_chunk));
+    for (int n = 1; n <= k_chunk; ++n) {
+        SEPPIA_TEST_EQ(widths[static_cast<std::size_t>(n - 1)], n);
+    }
+    SEPPIA_TEST_CHECK(q4::mtp_kv_scratch_probe_tokens(0).empty());
     auto fp8_kv_scratch_bytes = [](int m) -> std::size_t {
         const std::size_t k_blas_ws = std::size_t{32} << 20;
         const std::size_t m_pad = static_cast<std::size_t>((m + 15) & ~15);
@@ -755,6 +752,13 @@ void test_mtp_window() {
         if (p > 0) probed_peak = std::max(probed_peak, fp8_kv_scratch_bytes(p));
     }
     SEPPIA_TEST_CHECK(probed_peak > fp8_kv_scratch_bytes(k_chunk));
+    // A backend can have an isolated workspace peak at an intermediate KV tail width.
+    constexpr auto short_kv_tail_bytes = [](int m) -> std::size_t {
+        return m == 27 ? 52322304 : 51585024;
+    };
+    std::size_t short_tail_peak = 0;
+    for (int m : probes) short_tail_peak = std::max(short_tail_peak, short_kv_tail_bytes(m));
+    SEPPIA_TEST_EQ(short_tail_peak, std::size_t{52322304});
     for (int m = 1; m <= k_chunk; ++m) {
         SEPPIA_TEST_CHECK(probed_peak >= fp8_kv_scratch_bytes(m));
     }

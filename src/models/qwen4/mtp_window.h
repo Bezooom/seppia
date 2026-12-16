@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <ranges>
 #include <span>
 
 namespace seppia::models::qwen4 {
@@ -62,15 +63,8 @@ struct MtpWindow {
     }
 };
 
-constexpr std::array<int, 6> mtp_kv_scratch_probe_tokens(int chunk_cap) noexcept {
-    return {
-        chunk_cap,
-        chunk_cap > 63 ? 63 : 0,
-        chunk_cap > 17 ? 17 : 0,
-        chunk_cap > 16 ? 16 : 0,
-        chunk_cap > 15 ? 15 : 0,
-        chunk_cap > 8 ? 8 : 0,
-    };
+constexpr auto mtp_kv_scratch_probe_tokens(int chunk_cap) noexcept {
+    return std::views::iota(1, std::max(0, chunk_cap) + 1);
 }
 
 }

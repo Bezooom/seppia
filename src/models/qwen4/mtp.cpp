@@ -262,7 +262,6 @@ void MtpDrafter::allocate_scratch() {
     std::size_t bytes =
         std::max({m_greedy.total_bytes(), m_stoch.total_bytes(), std::size_t{4096}});
     for (int kv_m : mtp_kv_scratch_probe_tokens(k_mtp_kv_chunk)) {
-        if (kv_m <= 0) continue;
         nn::Ctx m_kv = nn::Ctx::measure();
         emit_kv_only(m_kv, kv_m, nullptr, {}, {nullptr, kv_m, hc_dim}, 0, 0, nullptr);
         bytes = std::max(bytes, m_kv.total_bytes());

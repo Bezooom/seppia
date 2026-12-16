@@ -7,7 +7,7 @@
 #include "kernels/common/mma.cuh"
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/common/topk.cuh"
-#include "kernels/dense/weight_tile.cuh"
+#include "kernels/dense/weight_tile_dp4a.cuh"
 #include "kernels/head/head_device.cuh"
 
 #include <cuda_bf16.h>
@@ -864,11 +864,11 @@ q6k_topk_mma_cpasync_kernel(const uint8_t* __restrict__ w_data, const int32_t* _
 
         auto issue_stage = [&](int step, int st) {
             const std::size_t step_off = static_cast<std::size_t>(step) * k_step_bytes;
-            seppia::kernels::dense::detail::cp_async16_slice<Evict>(
+            seppia::kernels::l2::cp_async16_slice<Evict>(
                 &sm.q.raw[st][r_a][o_a], &sm.q.off[st][r_a], base_a + step_off, k_step_bytes, o_a,
                 wpol);
             if (has_b) {
-                seppia::kernels::dense::detail::cp_async16_slice<Evict>(
+                seppia::kernels::l2::cp_async16_slice<Evict>(
                     &sm.q.raw[st][r_b][o_b], &sm.q.off[st][r_b], base_b + step_off, k_step_bytes,
                     o_b, wpol);
             }
