@@ -181,6 +181,7 @@ seppia_static_library(seppia_core_host
   src/core/checkpoint.cpp
   src/core/gguf.cpp
   src/core/layout.cpp
+  src/core/load_plan.cpp
   src/core/log.cpp
   src/core/os/fs.cpp
   src/core/os/mem.cpp
@@ -623,6 +624,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu core_pack_v3 tests/cpu/core_pack_v3.cpp seppia_core_host)
   seppia_add_test(cpu core_checkpoint_multipart tests/cpu/core_checkpoint_multipart.cpp
                   seppia_models_common_host seppia_text seppia_core_host)
+  seppia_add_test(cpu core_load_plan_cpu tests/cpu/core_load_plan.cpp seppia_core_host)
   seppia_add_test(cpu core_layout_pack tests/cpu/core_layout_pack.cpp seppia_core_host)
   seppia_add_test(cpu core_os_memory tests/cpu/core_os_memory.cpp seppia_core_host)
   seppia_add_test(cpu weights_policy tests/cpu/weights_policy.cpp seppia_weights)
@@ -683,6 +685,7 @@ if(SEPPIA_BUILD_TESTS)
 
   set_tests_properties(
     concurrency
+    core_load_plan_cpu
     serve_stats_http
     serve_openai_spec
     serve_http_torture
@@ -699,6 +702,7 @@ if(SEPPIA_BUILD_TESTS)
     endif()
 
     seppia_add_test(cpu core_cuda_memory tests/cpu/core_cuda_memory.cpp seppia_core_cuda)
+    seppia_add_test(l0 core_load_plan_gpu tests/l0/core_load_plan.cpp seppia_core_cuda seppia_gpu_cuda)
     seppia_add_test(cpu tier_auto_pin_note tests/cpu/tier_auto_pin_note.cpp seppia_tier_cuda)
     seppia_add_test(cpu nn_ctx tests/cpu/nn_ctx.cpp seppia_nn)
     seppia_add_test(l0 tier_disk_pinned tests/l0/tier_disk_pinned.cpp seppia_tier_cuda)
@@ -739,6 +743,7 @@ if(SEPPIA_BUILD_TESTS)
 
     set_tests_properties(
       residency_and_graph_parity
+      core_load_plan_gpu
       nn_primitives
       models_lora_fold
       models_logprob_capture_gpu
