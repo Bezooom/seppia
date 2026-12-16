@@ -51,6 +51,10 @@ Loop::Loop(models::ModelRuntime& runtime, draft::Drafter* drafter, tier::Store* 
       clock_(std::move(clock)),
       batch_spec_(runtime.batch_spec()),
       kv_pool_(make_pool_config(batch_spec_, runtime.kv_format(), config.cache_isolation)) {
+    reload_tier_index();
+    if (store_ != nullptr && ops_.snapshot_pages_to_bytes != nullptr) {
+        bg_park_worker_ = std::thread([this] { bg_park_main(); });
+    }
     worker_ = std::thread([this] { worker_main(); });
 }
 
@@ -64,6 +68,7 @@ void Loop::stop() noexcept {
     }
     cv_.notify_all();
     if (worker_.joinable()) worker_.join();
+    stop_bg_park();
 }
 
 std::chrono::steady_clock::time_point Loop::now() const {
@@ -125,16 +130,29 @@ WarmStats Loop::warm_prefix(std::span<const int32_t> prefix, uint64_t tenant_ns)
     if (static_cast<int>(prefix.size()) >= runtime_.max_ctx_tokens()) {
         throw std::invalid_argument("engine::Loop::warm_prefix: prefix exceeds max_ctx_tokens");
     }
-    Prompt p{};
-    p.ids = prefix;
-    p.tenant_ns = tenant_ns;
-    const GenerateStats st = generate(p, 0, Sampling{}, {}, {}, {}, {}, {});
-    WarmStats out{};
-    out.prefix_tokens = st.prompt_tokens;
-    out.reused_tokens = st.reused_tokens;
-    out.reuse = st.reuse;
-    out.prefill_s = st.prefill_s;
-    out.parked = (store_ != nullptr && ops_.park_pages != nullptr);
+    auto req = std::make_shared<Request>();
+    req->prompt_ids.assign(prefix.begin(), prefix.end());
+    req->tenant_ns = tenant_ns;
+    req->max_new_tokens = 0;
+    req->resolved_seed = models::resolve_seed(std::nullopt);
+    req->is_warm_only = true;
+    req->stats.prompt_tokens = static_cast<int>(req->prompt_ids.size());
+    req->submitted_at = now();
+    {
+        std::lock_guard lock(mu_);
+        if (stopping_) throw std::runtime_error("engine::Loop: loop stopped");
+        req->id = next_req_id_++;
+        waiting_.push_back(req);
+    }
+    cv_.notify_one();
+    std::unique_lock done_lock(req->done_mu);
+    req->done_cv.wait(done_lock, [&] { return req->done; });
+    if (req->error) std::rethrow_exception(req->error);
+    WarmStats out = req->warm_stats;
+    out.prefix_tokens = req->stats.prompt_tokens;
+    out.reused_tokens = req->stats.reused_tokens;
+    out.reuse = req->stats.reuse;
+    out.prefill_s = req->stats.prefill_s;
     if (store_ != nullptr) out.parking = store_->stats();
     return out;
 }
@@ -194,7 +212,9 @@ void Loop::sync_slot_pages_trimmed(int32_t slot_id, int prev_pages) {
 }
 
 void Loop::seal_and_sync(ActiveReq& ar, bool force_seal_tail) {
-    const int kv_tokens = ar.is_prefilling ? ar.seq_tokens : std::max(0, ar.seq_tokens - 1);
+    const int kv_tokens = (ar.is_prefilling || ar.req->committed_gen.empty())
+                              ? ar.seq_tokens
+                              : std::max(0, ar.seq_tokens - 1);
     const KvSealResult sr = kv_pool_.seal_pages(
         ar.slot_id,
         std::span<const int32_t>(ar.all_tokens.data(), static_cast<std::size_t>(kv_tokens)),
@@ -267,6 +287,14 @@ void Loop::worker_main() noexcept {
                 return stopping_ || !waiting_.empty() || !control_cmds_.empty() || !active_.empty();
             });
             if (stopping_ && active_.empty()) {
+                lock.unlock();
+                if (store_ != nullptr && store_->stats().disk.has_value()) {
+                    try {
+                        (void)run_force_park_on_worker();
+                    } catch (...) {
+                    }
+                }
+                lock.lock();
                 while (!waiting_.empty()) {
                     auto req = std::move(waiting_.front());
                     waiting_.pop_front();
@@ -313,19 +341,31 @@ void Loop::handle_control_cmds() {
     }
     try {
         if (ops_.drain_stream) ops_.drain_stream();
-        if (tier::has_tier(cmd->mask, tier::TierMask::l1_vram)) {
-            kv_pool_.evict_cached_above(0);
-            cost_learner_.reset();
-            runtime_.reset_state();
-            runtime_.clear_caches();
-            if (drafter_ != nullptr) {
-                drafter_->reset(runtime_.stream());
-                drafter_->clear_caches();
+        if (cmd->kind == ControlCmd::Kind::force_park) {
+            cmd->parked_count = run_force_park_on_worker();
+        } else {
+            if (tier::has_tier(cmd->mask, tier::TierMask::l1_vram)) {
+                kv_pool_.evict_cached_above(0);
+                cost_learner_.reset();
+                runtime_.reset_state();
+                runtime_.clear_caches();
+                if (drafter_ != nullptr) {
+                    drafter_->reset(runtime_.stream());
+                    drafter_->clear_caches();
+                }
             }
-        }
-        if (store_ != nullptr && (tier::has_tier(cmd->mask, tier::TierMask::l2_ram) ||
-                                  tier::has_tier(cmd->mask, tier::TierMask::l3_disk))) {
-            store_->clear(cmd->mask);
+            if (tier::has_tier(cmd->mask, tier::TierMask::l2_ram) ||
+                tier::has_tier(cmd->mask, tier::TierMask::l3_disk)) {
+                drain_bg_park();
+                if (store_ != nullptr) store_->clear(cmd->mask);
+                if (tier::has_tier(cmd->mask, tier::TierMask::l2_ram) &&
+                    tier::has_tier(cmd->mask, tier::TierMask::l3_disk)) {
+                    kv_pool_.clear_tier_entries();
+                } else {
+                    kv_pool_.clear_tier_entries();
+                    reload_tier_index();
+                }
+            }
         }
     } catch (...) {
         cmd->error = std::current_exception();
@@ -374,20 +414,31 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
 
     const int page_tokens = kv_pool_.config().page_tokens;
     KvMatchResult match = kv_pool_.match_prefix(full_tokens, req->image_digests, req->tenant_ns);
-    ReuseMode reuse = match.reused_tokens > 0
+    const bool radix_tier_hit = match.page_ids.empty() && match.tier_store_id != 0;
+    ReuseMode reuse = (!radix_tier_hit && match.reused_tokens > 0)
                           ? (match.checkpoint_slot >= 0 ? ReuseMode::checkpoint : ReuseMode::extend)
                           : ReuseMode::none;
 
     std::optional<tier::PrefixMatch> tier_hit;
-    if (store_ != nullptr && ops_.restore_pages != nullptr &&
+    if (radix_tier_hit && store_ != nullptr && ops_.restore_pages != nullptr &&
         cfg_.cache_isolation != tier::CacheIsolation::off) {
+        tier_hit = tier::PrefixMatch{match.tier_store_id, match.reused_tokens,
+                                     tier::Location::host_ram};
+    } else if (store_ != nullptr && ops_.restore_pages != nullptr &&
+               cfg_.cache_isolation != tier::CacheIsolation::off) {
         const uint64_t eff_tenant =
             cfg_.cache_isolation == tier::CacheIsolation::tenant ? req->tenant_ns : 0ULL;
         const int min_toks = std::max(cfg_.min_park_tokens, match.reused_tokens + 1);
-        tier_hit = store_->find_prefix(full_tokens, min_toks, eff_tenant, req->image_digests);
+        const auto fallback =
+            store_->find_prefix(full_tokens, min_toks, eff_tenant, req->image_digests);
+        if (fallback.has_value() &&
+            fallback->matched_tokens < static_cast<int>(full_tokens.size())) {
+            tier_hit = fallback;
+        }
     }
 
-    const int target_reused = tier_hit ? tier_hit->matched_tokens : match.reused_tokens;
+    const int l1_reused = radix_tier_hit ? 0 : match.reused_tokens;
+    const int target_reused = tier_hit ? tier_hit->matched_tokens : l1_reused;
     const int unmatched = static_cast<int>(full_tokens.size()) - target_reused;
     const int initial_extra_pages =
         tier_hit ? math::ceil_div(target_reused, page_tokens) : 1;
@@ -423,7 +474,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
         kv_pool_.admit_slot(req->id, admit_match, initial_extra_pages, req->tenant_ns, pref_slot);
     if (slot_id < 0) return false;
 
-    int start_pos = match.reused_tokens;
+    int start_pos = l1_reused;
     if (tier_hit) {
         const std::vector<int32_t> restore_pids = kv_pool_.slot_pages(slot_id);
         const bool ok = ops_.restore_pages(
@@ -432,6 +483,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
             start_pos = tier_hit->matched_tokens;
             reuse = ReuseMode::parked;
         } else {
+            kv_pool_.detach_tier_entry(tier_hit->id);
             kv_pool_.trim_tail_pages(slot_id, 0);
             std::vector<int32_t> fresh;
             (void)kv_pool_.reserve_slot_pages(slot_id, 1, fresh);
@@ -547,14 +599,24 @@ void Loop::step_prefill(ActiveReq& ar) {
     }
     if (split_to_save == 0 && batch_spec_.branch_mode == models::BranchMode::checkpointed &&
         batch_spec_.checkpoint_slots > 0) {
-        const int aligned_end = (ar.target_prefill_tokens / page_tokens) * page_tokens;
-        if (aligned_end > ar.prefill_pos && aligned_end > ar.highest_saved_split &&
-            !splits_any_image(aligned_end)) {
-            const int end_next = ar.prefill_pos + std::min(chunk, rem);
-            if (aligned_end <= end_next) {
-                if (aligned_end < end_next) chunk = aligned_end - ar.prefill_pos;
-                split_to_save = aligned_end;
-                split_is_intermediate = false;
+        constexpr int k_periodic_checkpoint_tokens = 4096;
+        const int end_next = ar.prefill_pos + std::min(chunk, rem);
+        const int periodic_sp =
+            ((ar.highest_saved_split + k_periodic_checkpoint_tokens) / page_tokens) * page_tokens;
+        if (periodic_sp > ar.prefill_pos && periodic_sp < ar.target_prefill_tokens &&
+            periodic_sp <= end_next && !splits_any_image(periodic_sp)) {
+            if (periodic_sp < end_next) chunk = periodic_sp - ar.prefill_pos;
+            split_to_save = periodic_sp;
+            split_is_intermediate = true;
+        } else {
+            const int aligned_end = (ar.target_prefill_tokens / page_tokens) * page_tokens;
+            if (aligned_end > ar.prefill_pos && aligned_end > ar.highest_saved_split &&
+                !splits_any_image(aligned_end)) {
+                if (aligned_end <= end_next) {
+                    if (aligned_end < end_next) chunk = aligned_end - ar.prefill_pos;
+                    split_to_save = aligned_end;
+                    split_is_intermediate = false;
+                }
             }
         }
     }
@@ -643,6 +705,7 @@ void Loop::step_prefill(ActiveReq& ar) {
             ar.slot_id,
             std::span<const int32_t>(ar.all_tokens.data(), static_cast<std::size_t>(split_to_save)),
             ar.req->image_digests, split_is_intermediate);
+        if (ck.evicted.has_value()) park_evicted_checkpoint(*ck.evicted);
         if (ck.checkpoint_slot >= 0) {
             runtime_.copy_slot(models::SlotRef{ck.checkpoint_slot, models::SlotKind::checkpoint},
                                models::SlotRef{ar.slot_id, models::SlotKind::active});
@@ -767,7 +830,14 @@ void Loop::finish_active(std::size_t idx, FinishReason reason, bool allow_seal) 
     std::unique_ptr<ActiveReq> ar = std::move(active_[idx]);
     active_.erase(active_.begin() + static_cast<std::ptrdiff_t>(idx));
 
-    if (allow_seal) seal_and_sync(*ar);
+    if (allow_seal) {
+        seal_and_sync(*ar);
+        if (ar->req->is_warm_only) {
+            ar->req->warm_stats.parked = park_active_to_tier(*ar, true);
+        } else {
+            (void)park_active_to_tier(*ar, false);
+        }
+    }
     if (ar->slot_id == 0 && static_cast<int>(ar->req->prompt_ids.size()) >= 2048) {
         slot0_last_used_ = now();
     }

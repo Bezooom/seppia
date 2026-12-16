@@ -605,225 +605,101 @@ SlotSampleResult Qwen4Runtime::sample_slot_logits(int32_t slot_id, const SlotSam
                                                       stream_.get());
 }
 
-std::size_t Qwen4Runtime::pack_pages(std::span<const int32_t> page_ids,
-                                     std::optional<SlotRef> state_slot, void* dst_dev,
-                                     std::size_t dst_cap_bytes) {
-    const PageBytes pb = single_layer_page_bytes(state_->kv_fmt, model_);
-    const std::size_t pages_b = page_ids.size() * kv_page_bytes_total();
-    std::size_t rec_b = 0;
-    if (state_slot.has_value()) {
-        rec_b = static_cast<std::size_t>(state_->num_gdn) *
-                    (static_cast<std::size_t>(state_->gdn_conv_slot_stride) +
-                     static_cast<std::size_t>(state_->gdn_rec_slot_stride)) *
-                    sizeof(float) +
-                (state_->has_ple
-                     ? static_cast<std::size_t>(state_->ple_conv_slot_stride) * sizeof(float)
-                     : 0) +
-                static_cast<std::size_t>(state_->num_full) *
-                    (static_cast<std::size_t>(state_->qsa_tail_slot_stride) * sizeof(float) +
-                     2u * static_cast<std::size_t>(state_->sink_slot_stride) +
-                     2u * static_cast<std::size_t>(state_->win_slot_stride));
-    }
-    const std::size_t total = pages_b + rec_b;
-    if (dst_dev == nullptr || dst_cap_bytes < total) return total;
+namespace {
 
-    Stream s = stream_.get();
-    auto* out = static_cast<std::byte*>(dst_dev);
+std::vector<cuda::DeviceSegment> build_qwen4_pack_segments(const State& st, const ModelConfig& model,
+                                                           std::span<const int32_t> page_ids,
+                                                           std::optional<SlotRef> state_slot) {
+    const PageBytes pb = single_layer_page_bytes(st.kv_fmt, model);
+    std::vector<cuda::DeviceSegment> segs;
+    segs.reserve(page_ids.size() * static_cast<std::size_t>(st.num_full) * 4u + 64u);
     for (int32_t pid : page_ids) {
-        SEPPIA_CHECK(pid >= 0 && pid < state_->mapped_kv_pages,
-                     "qwen4::pack_pages: page_id out of range");
-        for (int f = 0; f < state_->num_full; ++f) {
+        SEPPIA_CHECK(pid >= 0 && pid < st.mapped_kv_pages, "qwen4::pack_pages: page_id out of range");
+        for (int f = 0; f < st.num_full; ++f) {
             if (pb.k > 0) {
-                CUDA_CHECK(cudaMemcpyAsync(
-                    out, static_cast<const std::byte*>(state_->kv_k[f]) +
-                             static_cast<std::size_t>(pid) * pb.k,
-                    pb.k, cudaMemcpyDeviceToDevice, s));
-                out += pb.k;
+                segs.push_back(
+                    {static_cast<std::byte*>(st.kv_k[f]) + static_cast<std::size_t>(pid) * pb.k,
+                     pb.k});
             }
             if (pb.v > 0) {
-                CUDA_CHECK(cudaMemcpyAsync(
-                    out, static_cast<const std::byte*>(state_->kv_v[f]) +
-                             static_cast<std::size_t>(pid) * pb.v,
-                    pb.v, cudaMemcpyDeviceToDevice, s));
-                out += pb.v;
+                segs.push_back(
+                    {static_cast<std::byte*>(st.kv_v[f]) + static_cast<std::size_t>(pid) * pb.v,
+                     pb.v});
             }
-            if (pb.aux > 0 && state_->kv_aux[f] != nullptr) {
-                CUDA_CHECK(cudaMemcpyAsync(
-                    out, static_cast<const std::byte*>(state_->kv_aux[f]) +
-                             static_cast<std::size_t>(pid) * pb.aux,
-                    pb.aux, cudaMemcpyDeviceToDevice, s));
-                out += pb.aux;
+            if (pb.aux > 0 && st.kv_aux[f] != nullptr) {
+                segs.push_back(
+                    {static_cast<std::byte*>(st.kv_aux[f]) + static_cast<std::size_t>(pid) * pb.aux,
+                     pb.aux});
             }
             if (pb.pool > 0) {
-                CUDA_CHECK(cudaMemcpyAsync(
-                    out, state_->qsa_k_pool[f] + static_cast<std::size_t>(pid) * pb.pool, pb.pool,
-                    cudaMemcpyDeviceToDevice, s));
-                out += pb.pool;
+                segs.push_back(
+                    {st.qsa_k_pool[f] + static_cast<std::size_t>(pid) * pb.pool, pb.pool});
             }
         }
     }
     if (state_slot.has_value()) {
-        const int slot = resolve_phys_slot(*state_, *state_slot);
-        for (int g = 0; g < state_->num_gdn; ++g) {
+        const int slot = resolve_phys_slot(st, *state_slot);
+        for (int g = 0; g < st.num_gdn; ++g) {
             const auto gi = static_cast<std::size_t>(g);
-            const std::size_t cb =
-                static_cast<std::size_t>(state_->gdn_conv_slot_stride) * sizeof(float);
-            const std::size_t rb =
-                static_cast<std::size_t>(state_->gdn_rec_slot_stride) * sizeof(float);
-            CUDA_CHECK(cudaMemcpyAsync(
-                out, state_->gdn_conv[gi] + static_cast<std::size_t>(slot) *
-                                                static_cast<std::size_t>(state_->gdn_conv_slot_stride),
-                cb, cudaMemcpyDeviceToDevice, s));
-            out += cb;
-            CUDA_CHECK(cudaMemcpyAsync(
-                out, state_->gdn_rec[gi] + static_cast<std::size_t>(slot) *
-                                               static_cast<std::size_t>(state_->gdn_rec_slot_stride),
-                rb, cudaMemcpyDeviceToDevice, s));
-            out += rb;
+            const std::size_t cb = static_cast<std::size_t>(st.gdn_conv_slot_stride) * sizeof(float);
+            const std::size_t rb = static_cast<std::size_t>(st.gdn_rec_slot_stride) * sizeof(float);
+            segs.push_back({st.gdn_conv[gi] + static_cast<std::size_t>(slot) *
+                                                  static_cast<std::size_t>(st.gdn_conv_slot_stride),
+                            cb});
+            segs.push_back({st.gdn_rec[gi] + static_cast<std::size_t>(slot) *
+                                                 static_cast<std::size_t>(st.gdn_rec_slot_stride),
+                            rb});
         }
-        if (state_->has_ple && state_->ple_conv != nullptr) {
+        if (st.has_ple && st.ple_conv != nullptr) {
             const std::size_t plb =
-                static_cast<std::size_t>(state_->ple_conv_slot_stride) * sizeof(float);
-            CUDA_CHECK(cudaMemcpyAsync(
-                out, state_->ple_conv + static_cast<std::size_t>(slot) *
-                                            static_cast<std::size_t>(state_->ple_conv_slot_stride),
-                plb, cudaMemcpyDeviceToDevice, s));
-            out += plb;
+                static_cast<std::size_t>(st.ple_conv_slot_stride) * sizeof(float);
+            segs.push_back({st.ple_conv + static_cast<std::size_t>(slot) *
+                                              static_cast<std::size_t>(st.ple_conv_slot_stride),
+                            plb});
         }
-        for (int f = 0; f < state_->num_full; ++f) {
+        for (int f = 0; f < st.num_full; ++f) {
             const std::size_t tb =
-                static_cast<std::size_t>(state_->qsa_tail_slot_stride) * sizeof(float);
-            CUDA_CHECK(cudaMemcpyAsync(
-                out, state_->qsa_k_tail[f] + static_cast<std::size_t>(slot) *
-                                                 static_cast<std::size_t>(state_->qsa_tail_slot_stride),
-                tb, cudaMemcpyDeviceToDevice, s));
-            out += tb;
-            if (state_->sink_slot_stride > 0 && state_->kv_k_sink[f] != nullptr) {
-                const auto sb = static_cast<std::size_t>(state_->sink_slot_stride);
-                CUDA_CHECK(cudaMemcpyAsync(out, byte_offset_const(state_->kv_k_sink[f], slot,
-                                                                  state_->sink_slot_stride),
-                                           sb, cudaMemcpyDeviceToDevice, s));
-                out += sb;
-                CUDA_CHECK(cudaMemcpyAsync(out, byte_offset_const(state_->kv_v_sink[f], slot,
-                                                                  state_->sink_slot_stride),
-                                           sb, cudaMemcpyDeviceToDevice, s));
-                out += sb;
+                static_cast<std::size_t>(st.qsa_tail_slot_stride) * sizeof(float);
+            segs.push_back({st.qsa_k_tail[f] + static_cast<std::size_t>(slot) *
+                                                   static_cast<std::size_t>(st.qsa_tail_slot_stride),
+                            tb});
+            if (st.sink_slot_stride > 0 && st.kv_k_sink[f] != nullptr) {
+                const auto sb = static_cast<std::size_t>(st.sink_slot_stride);
+                segs.push_back({byte_offset(st.kv_k_sink[f], slot, st.sink_slot_stride), sb});
+                segs.push_back({byte_offset(st.kv_v_sink[f], slot, st.sink_slot_stride), sb});
             }
-            if (state_->win_slot_stride > 0 && state_->kv_k_win[f] != nullptr) {
-                const auto wb = static_cast<std::size_t>(state_->win_slot_stride);
-                CUDA_CHECK(cudaMemcpyAsync(out, byte_offset_const(state_->kv_k_win[f], slot,
-                                                                  state_->win_slot_stride),
-                                           wb, cudaMemcpyDeviceToDevice, s));
-                out += wb;
-                CUDA_CHECK(cudaMemcpyAsync(out, byte_offset_const(state_->kv_v_win[f], slot,
-                                                                  state_->win_slot_stride),
-                                           wb, cudaMemcpyDeviceToDevice, s));
-                out += wb;
+            if (st.win_slot_stride > 0 && st.kv_k_win[f] != nullptr) {
+                const auto wb = static_cast<std::size_t>(st.win_slot_stride);
+                segs.push_back({byte_offset(st.kv_k_win[f], slot, st.win_slot_stride), wb});
+                segs.push_back({byte_offset(st.kv_v_win[f], slot, st.win_slot_stride), wb});
             }
         }
     }
-    return total;
+    return segs;
+}
+
+}  // namespace
+
+std::size_t Qwen4Runtime::pack_pages(std::span<const int32_t> page_ids,
+                                     std::optional<SlotRef> state_slot, void* dst_dev,
+                                     std::size_t dst_cap_bytes, std::size_t byte_offset,
+                                     Stream aux_stream) {
+    const std::vector<cuda::DeviceSegment> segs =
+        build_qwen4_pack_segments(*state_, model_, page_ids, state_slot);
+    const std::size_t total = cuda::total_segment_bytes(segs);
+    if (dst_dev == nullptr || dst_cap_bytes == 0) return total;
+    Stream s = aux_stream != nullptr ? aux_stream : stream_.get();
+    return cuda::pack_segments_window(state_->park_dma, segs, dst_dev, dst_cap_bytes, byte_offset,
+                                      s);
 }
 
 void Qwen4Runtime::unpack_pages(std::span<const int32_t> page_ids,
                                 std::optional<SlotRef> state_slot, const void* src_dev,
-                                std::size_t src_bytes) {
-    const std::size_t need = pack_pages(page_ids, state_slot, nullptr, 0);
-    SEPPIA_CHECK(src_dev != nullptr && src_bytes >= need, "qwen4::unpack_pages: buffer too small");
-    const PageBytes pb = single_layer_page_bytes(state_->kv_fmt, model_);
-    Stream s = stream_.get();
-    const auto* in = static_cast<const std::byte*>(src_dev);
-    for (int32_t pid : page_ids) {
-        SEPPIA_CHECK(pid >= 0 && pid < state_->mapped_kv_pages,
-                     "qwen4::unpack_pages: page_id out of range");
-        for (int f = 0; f < state_->num_full; ++f) {
-            if (pb.k > 0) {
-                CUDA_CHECK(cudaMemcpyAsync(
-                    static_cast<std::byte*>(state_->kv_k[f]) + static_cast<std::size_t>(pid) * pb.k,
-                    in, pb.k, cudaMemcpyDeviceToDevice, s));
-                in += pb.k;
-            }
-            if (pb.v > 0) {
-                CUDA_CHECK(cudaMemcpyAsync(
-                    static_cast<std::byte*>(state_->kv_v[f]) + static_cast<std::size_t>(pid) * pb.v,
-                    in, pb.v, cudaMemcpyDeviceToDevice, s));
-                in += pb.v;
-            }
-            if (pb.aux > 0 && state_->kv_aux[f] != nullptr) {
-                CUDA_CHECK(cudaMemcpyAsync(
-                    static_cast<std::byte*>(state_->kv_aux[f]) +
-                        static_cast<std::size_t>(pid) * pb.aux,
-                    in, pb.aux, cudaMemcpyDeviceToDevice, s));
-                in += pb.aux;
-            }
-            if (pb.pool > 0) {
-                CUDA_CHECK(cudaMemcpyAsync(
-                    state_->qsa_k_pool[f] + static_cast<std::size_t>(pid) * pb.pool, in, pb.pool,
-                    cudaMemcpyDeviceToDevice, s));
-                in += pb.pool;
-            }
-        }
-    }
-    if (state_slot.has_value()) {
-        const int slot = resolve_phys_slot(*state_, *state_slot);
-        for (int g = 0; g < state_->num_gdn; ++g) {
-            const auto gi = static_cast<std::size_t>(g);
-            const std::size_t cb =
-                static_cast<std::size_t>(state_->gdn_conv_slot_stride) * sizeof(float);
-            const std::size_t rb =
-                static_cast<std::size_t>(state_->gdn_rec_slot_stride) * sizeof(float);
-            CUDA_CHECK(cudaMemcpyAsync(
-                state_->gdn_conv[gi] + static_cast<std::size_t>(slot) *
-                                           static_cast<std::size_t>(state_->gdn_conv_slot_stride),
-                in, cb, cudaMemcpyDeviceToDevice, s));
-            in += cb;
-            CUDA_CHECK(cudaMemcpyAsync(
-                state_->gdn_rec[gi] + static_cast<std::size_t>(slot) *
-                                          static_cast<std::size_t>(state_->gdn_rec_slot_stride),
-                in, rb, cudaMemcpyDeviceToDevice, s));
-            in += rb;
-        }
-        if (state_->has_ple && state_->ple_conv != nullptr) {
-            const std::size_t plb =
-                static_cast<std::size_t>(state_->ple_conv_slot_stride) * sizeof(float);
-            CUDA_CHECK(cudaMemcpyAsync(
-                state_->ple_conv + static_cast<std::size_t>(slot) *
-                                       static_cast<std::size_t>(state_->ple_conv_slot_stride),
-                in, plb, cudaMemcpyDeviceToDevice, s));
-            in += plb;
-        }
-        for (int f = 0; f < state_->num_full; ++f) {
-            const std::size_t tb =
-                static_cast<std::size_t>(state_->qsa_tail_slot_stride) * sizeof(float);
-            CUDA_CHECK(cudaMemcpyAsync(
-                state_->qsa_k_tail[f] + static_cast<std::size_t>(slot) *
-                                            static_cast<std::size_t>(state_->qsa_tail_slot_stride),
-                in, tb, cudaMemcpyDeviceToDevice, s));
-            in += tb;
-            if (state_->sink_slot_stride > 0 && state_->kv_k_sink[f] != nullptr) {
-                const auto sb = static_cast<std::size_t>(state_->sink_slot_stride);
-                CUDA_CHECK(cudaMemcpyAsync(byte_offset(state_->kv_k_sink[f], slot,
-                                                       state_->sink_slot_stride),
-                                           in, sb, cudaMemcpyDeviceToDevice, s));
-                in += sb;
-                CUDA_CHECK(cudaMemcpyAsync(byte_offset(state_->kv_v_sink[f], slot,
-                                                       state_->sink_slot_stride),
-                                           in, sb, cudaMemcpyDeviceToDevice, s));
-                in += sb;
-            }
-            if (state_->win_slot_stride > 0 && state_->kv_k_win[f] != nullptr) {
-                const auto wb = static_cast<std::size_t>(state_->win_slot_stride);
-                CUDA_CHECK(cudaMemcpyAsync(byte_offset(state_->kv_k_win[f], slot,
-                                                       state_->win_slot_stride),
-                                           in, wb, cudaMemcpyDeviceToDevice, s));
-                in += wb;
-                CUDA_CHECK(cudaMemcpyAsync(byte_offset(state_->kv_v_win[f], slot,
-                                                       state_->win_slot_stride),
-                                           in, wb, cudaMemcpyDeviceToDevice, s));
-                in += wb;
-            }
-        }
-    }
+                                std::size_t src_bytes, std::size_t byte_offset, Stream aux_stream) {
+    const std::vector<cuda::DeviceSegment> segs =
+        build_qwen4_pack_segments(*state_, model_, page_ids, state_slot);
+    Stream s = aux_stream != nullptr ? aux_stream : stream_.get();
+    cuda::unpack_segments_window(state_->park_dma, segs, src_dev, src_bytes, byte_offset, s);
 }
 
 

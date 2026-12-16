@@ -175,6 +175,7 @@ class ModelRouter {
     RouterResult sleep(std::string_view id);
     RouterResult wake(std::string_view id);
     RouterResult clear_caches(std::string_view id = {}, tier::TierMask mask = tier::TierMask::all);
+    RouterResult force_park_caches(std::string_view id = {}, std::size_t* parked_out = nullptr);
     RouterResult reload_with_loras(std::string_view id, std::vector<LoraAdapterSpec> loras);
     std::vector<LoraAdapterSpec> configured_loras(std::string_view id) const;
 
@@ -207,6 +208,8 @@ class ModelRouter {
     void evict_or_park_victim(const std::shared_ptr<ModelSlot>& victim, bool force_unload);
     void watchdog_loop();
     std::size_t current_mem_avail_bytes() const noexcept;
+    RouterResult for_each_ready_engine(std::string_view id,
+                                       const std::function<void(Engine&)>& fn);
 
     RouterOptions opts_;
     ModelFactory factory_;

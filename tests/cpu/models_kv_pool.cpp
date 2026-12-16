@@ -726,6 +726,68 @@ void test_concurrent_readers_and_writers_tsan() {
     pool.verify_invariants();
 }
 
+void test_cold_tier_radix_index_and_recent_branches() {
+    KvPoolConfig cfg{};
+    cfg.page_tokens = 16;
+    cfg.min_prefix_align_tokens = 16;
+    cfg.max_slots = 4;
+    cfg.reserved_max_pages = 32;
+    cfg.mapped_pages = 32;
+    cfg.grow_step_pages = 16;
+    cfg.checkpoint_slots = 2;
+    cfg.branch_mode = models::BranchMode::checkpointed;
+    cfg.isolation = tier::CacheIsolation::tenant;
+    KvPool pool(cfg);
+
+    const auto p32 = make_tokens(32, 300);
+    const auto p48 = make_tokens(48, 300);
+    const auto q49 = make_tokens(49, 300);
+
+    SEPPIA_TEST_CHECK(pool.attach_tier_entry(p48, {}, 42, 9001));
+    const KvMatchResult cold_hit = pool.match_prefix(q49, {}, 42);
+    SEPPIA_TEST_EQ(cold_hit.reused_tokens, 48);
+    SEPPIA_TEST_EQ(cold_hit.tier_store_id, uint64_t{9001});
+    SEPPIA_TEST_CHECK(cold_hit.page_ids.empty());
+    SEPPIA_TEST_EQ(pool.match_prefix(q49, {}, 99).reused_tokens, 0);
+
+    tier::ImageDigest img_a{0, 16, {1ULL, 2ULL, 3ULL, 4ULL}};
+    tier::ImageDigest img_b{0, 16, {5ULL, 6ULL, 7ULL, 8ULL}};
+    const std::array<tier::ImageDigest, 1> ia{img_a};
+    const std::array<tier::ImageDigest, 1> ib{img_b};
+    SEPPIA_TEST_CHECK(pool.attach_tier_entry(p32, ia, 42, 9002));
+    const KvMatchResult img_hit = pool.match_prefix(q49, ia, 42);
+    SEPPIA_TEST_EQ(img_hit.reused_tokens, 32);
+    SEPPIA_TEST_EQ(img_hit.tier_store_id, uint64_t{9002});
+    SEPPIA_TEST_EQ(pool.match_prefix(q49, ib, 42).reused_tokens, 0);
+
+    const int32_t s0 = pool.admit_slot(1, {}, 2, 42);
+    SEPPIA_TEST_CHECK(s0 >= 0);
+    (void)pool.seal_pages(s0, p32);
+    const auto ck = pool.attach_checkpoint(s0, p32);
+    SEPPIA_TEST_CHECK(ck.checkpoint_slot >= 0);
+    pool.release_slot(s0);
+
+    const auto unparked = pool.recent_unparked_branches(16, 4);
+    SEPPIA_TEST_EQ(unparked.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(unparked[0].tokens.size(), std::size_t{32});
+    SEPPIA_TEST_EQ(unparked[0].checkpoint_slot, ck.checkpoint_slot);
+
+    const KvMatchResult deeper_tier = pool.match_prefix(q49, {}, 42);
+    SEPPIA_TEST_EQ(deeper_tier.reused_tokens, 48);
+    SEPPIA_TEST_EQ(deeper_tier.tier_store_id, uint64_t{9001});
+    SEPPIA_TEST_CHECK(deeper_tier.page_ids.empty());
+
+    pool.detach_tier_entry(9001);
+    const KvMatchResult l1_hit = pool.match_prefix(q49, {}, 42);
+    SEPPIA_TEST_EQ(l1_hit.reused_tokens, 32);
+    SEPPIA_TEST_EQ(l1_hit.checkpoint_slot, ck.checkpoint_slot);
+    SEPPIA_TEST_EQ(l1_hit.page_ids.size(), std::size_t{2});
+
+    pool.clear_tier_entries();
+    SEPPIA_TEST_EQ(pool.match_prefix(q49, ia, 42).reused_tokens, 0);
+    pool.verify_invariants();
+}
+
 }  // namespace
 
 int main() {
@@ -741,5 +803,6 @@ int main() {
         test_min_heap_lowest_page_allocation_and_tail_trim();
         test_50k_op_fuzz_cow_lifo_preempt_and_monotonic_shrink();
         test_concurrent_readers_and_writers_tsan();
+        test_cold_tier_radix_index_and_recent_branches();
     });
 }

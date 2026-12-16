@@ -340,6 +340,7 @@ class Engine {
     virtual bool wake_from_ram() { return false; }
     virtual bool is_parked() const noexcept { return false; }
     virtual void clear_caches(tier::TierMask /*mask*/ = tier::TierMask::all) {}
+    virtual std::size_t flush_kv_to_disk() { return 0; }
     virtual int max_batch() const noexcept { return 1; }
     virtual bool set_max_batch_limit(int max_batch) noexcept { return max_batch == 1; }
     virtual LiveStats live_stats() const = 0;

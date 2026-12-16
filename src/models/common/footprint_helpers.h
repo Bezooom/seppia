@@ -46,6 +46,29 @@ inline void fill_gqa_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
     }
 }
 
+inline void fill_mla_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& fp,
+                                   kv::Format default_fmt = kv::Format::fp8,
+                                   bool allow_low_bit = true) noexcept {
+    fp.default_kv_format = default_fmt;
+    for (std::size_t i = 0; i < kv::k_format_count; ++i) {
+        const auto fmt = static_cast<kv::Format>(i);
+        fp.kv_fallback[i] = default_fmt;
+        const kv::Spec sp = kv::spec(fmt, cfg.head_dim > 0 ? cfg.head_dim : 128);
+        if (!allow_low_bit && sp.is_low_bit) {
+            fp.kv_by_format[i] = gpu::KvFormatFootprint{};
+            continue;
+        }
+        const kv::MlaSpec mla = kv::mla_spec(fmt, cfg);
+        const std::size_t page_bytes =
+            static_cast<std::size_t>(cfg.effective_full_visits()) * mla.page_bytes();
+        fp.kv_by_format[i] = gpu::KvFormatFootprint{
+            .page_tokens = mla.page_tokens,
+            .bytes_per_page = page_bytes,
+            .fixed_bytes = 0,
+        };
+    }
+}
+
 inline std::size_t sum_lora_bytes(
     std::span<const std::pair<std::filesystem::path, float>> loras) noexcept {
     std::size_t total = 0;
@@ -135,7 +158,11 @@ inline gpu::ModelFootprint probe_standard_footprint(
     const std::optional<std::filesystem::path>& vision_path = std::nullopt,
     const std::optional<std::filesystem::path>& ple_path = std::nullopt) {
     gpu::ModelFootprint fp{};
-    fill_gqa_kv_footprints(cfg, fp, kv::Format::fp8, true);
+    if (cfg.is_mla()) {
+        fill_mla_kv_footprints(cfg, fp, kv::Format::fp8, true);
+    } else {
+        fill_gqa_kv_footprints(cfg, fp, kv::Format::fp8, true);
+    }
     fp.lora_bytes = sum_lora_bytes(loras);
 
     const std::size_t hidden = static_cast<std::size_t>(std::max(1, cfg.hidden));

@@ -29,6 +29,7 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -340,6 +341,103 @@ fs::path unique_temp_path(const fs::path& target) {
     fs::path out = target;
     out += ".tmp." + std::to_string(process_id()) + "." + std::to_string(tag);
     return out;
+}
+
+DirLock::~DirLock() noexcept { unlock(); }
+
+DirLock::DirLock(DirLock&& other) noexcept
+#ifdef _WIN32
+    : handle_(std::exchange(other.handle_, nullptr)) {}
+#else
+    : fd_(std::exchange(other.fd_, -1)) {}
+#endif
+
+DirLock& DirLock::operator=(DirLock&& other) noexcept {
+    if (this != &other) {
+        unlock();
+#ifdef _WIN32
+        handle_ = std::exchange(other.handle_, nullptr);
+#else
+        fd_ = std::exchange(other.fd_, -1);
+#endif
+    }
+    return *this;
+}
+
+bool DirLock::is_locked() const noexcept {
+#ifdef _WIN32
+    return handle_ != nullptr;
+#else
+    return fd_ >= 0;
+#endif
+}
+
+void DirLock::unlock() noexcept {
+#ifdef _WIN32
+    if (handle_ != nullptr) {
+        (void)ReleaseMutex(static_cast<HANDLE>(handle_));
+        (void)CloseHandle(static_cast<HANDLE>(handle_));
+        handle_ = nullptr;
+    }
+#else
+    if (fd_ >= 0) {
+        (void)::flock(fd_, LOCK_UN);
+        (void)::close(fd_);
+        fd_ = -1;
+    }
+#endif
+}
+
+std::optional<DirLock> DirLock::acquire(const fs::path& dir, bool blocking) {
+    if (dir.empty()) throw std::invalid_argument("os::DirLock: directory path is empty");
+#ifdef _WIN32
+    std::error_code ec;
+    const fs::path canon = fs::weakly_canonical(dir, ec);
+    const std::string key = path_utf8(ec ? dir : canon);
+    const std::string suffix = hex_u64(math::fnv1a64(key.data(), key.size()));
+    std::wstring name = L"Local\\seppia_dir_";
+    name.reserve(name.size() + suffix.size());
+    for (char c : suffix) name.push_back(static_cast<wchar_t>(c));
+    HANDLE h = CreateMutexW(nullptr, FALSE, name.c_str());
+    if (h == nullptr) {
+        throw std::runtime_error("os::DirLock: CreateMutexW failed (win32 error " +
+                                 std::to_string(GetLastError()) + ")");
+    }
+    const DWORD wait_res = WaitForSingleObject(h, blocking ? INFINITE : 0);
+    if (wait_res == WAIT_OBJECT_0 || wait_res == WAIT_ABANDONED) {
+        return DirLock(static_cast<void*>(h));
+    }
+    (void)CloseHandle(h);
+    if (!blocking && wait_res == WAIT_TIMEOUT) return std::nullopt;
+    throw std::runtime_error("os::DirLock: WaitForSingleObject failed (win32 error " +
+                             std::to_string(GetLastError()) + ")");
+#else
+    const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        throw std::runtime_error("os::DirLock: cannot open directory " + path_utf8(dir) + ": " +
+                                 std::generic_category().message(errno));
+    }
+    const int op = blocking ? LOCK_EX : (LOCK_EX | LOCK_NB);
+    for (;;) {
+        if (::flock(fd, op) == 0) return DirLock(fd);
+        if (errno == EINTR) continue;
+        const int err = errno;
+        (void)::close(fd);
+        if (!blocking && (err == EWOULDBLOCK || err == EAGAIN)) return std::nullopt;
+        throw std::runtime_error("os::DirLock: flock failed on " + path_utf8(dir) + ": " +
+                                 std::generic_category().message(err));
+    }
+#endif
+}
+
+DirLock DirLock::lock_exclusive(const fs::path& dir) {
+    auto lk = acquire(dir, true);
+    if (!lk.has_value()) throw std::runtime_error("os::DirLock: failed to acquire lock");
+    return std::move(*lk);
+}
+
+std::optional<DirLock> DirLock::try_lock_exclusive(const fs::path& dir) {
+    return acquire(dir, false);
 }
 
 }  // namespace seppia::os

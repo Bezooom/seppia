@@ -48,6 +48,7 @@ class Slab {
                                            uint64_t tenant_ns = 0,
                                            std::span<const ImageDigest> images = {}) const;
     std::optional<SlabAllocation> lookup(uint64_t id) const;
+    std::vector<SlabAllocation> list_mru() const;
     std::shared_ptr<const Meta> meta(uint64_t id) const;
     void touch(uint64_t id);
 

@@ -196,12 +196,15 @@ class ModelRuntime {
     virtual BatchResult step_batch(const BatchRequest& /*req*/) { return {}; }
     virtual std::size_t pack_pages(std::span<const int32_t> /*page_ids*/,
                                    std::optional<SlotRef> /*state_slot*/, void* /*dst_dev*/,
-                                   std::size_t /*dst_cap_bytes*/) {
+                                   std::size_t /*dst_cap_bytes*/,
+                                   std::size_t /*byte_offset*/ = 0,
+                                   Stream /*aux_stream*/ = nullptr) {
         return 0;
     }
     virtual void unpack_pages(std::span<const int32_t> /*page_ids*/,
                               std::optional<SlotRef> /*state_slot*/, const void* /*src_dev*/,
-                              std::size_t /*src_bytes*/) {}
+                              std::size_t /*src_bytes*/, std::size_t /*byte_offset*/ = 0,
+                              Stream /*aux_stream*/ = nullptr) {}
 
     virtual void set_inputs(std::span<const int32_t> tokens, int position) = 0;
     virtual const float* run_step(int m) = 0;

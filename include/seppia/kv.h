@@ -71,6 +71,77 @@ struct Spec {
 };
 static_assert(std::is_trivially_copyable_v<Spec>);
 
+struct MlaSpec {
+    Format format = Format::fp8;
+    int page_tokens = 64;
+    std::size_t latent_pos_bytes = 0;
+    std::size_t compressed_pos_bytes = 0;
+    std::size_t indexer_pos_bytes = 0;
+
+    constexpr std::size_t pos_bytes() const noexcept {
+        return latent_pos_bytes + compressed_pos_bytes + indexer_pos_bytes;
+    }
+    constexpr std::size_t page_bytes() const noexcept {
+        return static_cast<std::size_t>(page_tokens) * pos_bytes();
+    }
+};
+static_assert(std::is_trivially_copyable_v<MlaSpec>);
+
+constexpr MlaSpec mla_spec(Format fmt, const ModelConfig& cfg) noexcept {
+    const std::size_t rank =
+        cfg.kv_lora_rank > 0 ? static_cast<std::size_t>(cfg.kv_lora_rank) : std::size_t{0};
+    const std::size_t rope =
+        cfg.qk_rope_head_dim > 0 ? static_cast<std::size_t>(cfg.qk_rope_head_dim) : std::size_t{0};
+    const std::size_t idx =
+        cfg.indexer_head_dim > 0 ? static_cast<std::size_t>(cfg.indexer_head_dim) : std::size_t{0};
+    const int page_tok = cfg.effective_mla_page_tokens();
+    if (rank == 0) return MlaSpec{fmt, page_tok, 0, 0, 0};
+
+    const auto ceil_div = [](std::size_t n, std::size_t d) constexpr noexcept {
+        return (n + d - 1) / d;
+    };
+    switch (fmt) {
+        case Format::bf16: {
+            const std::size_t lat = (rank + rope) * sizeof(uint16_t);
+            const std::size_t idx_b = idx * sizeof(uint16_t);
+            return MlaSpec{fmt, page_tok, lat, 0, idx_b};
+        }
+        case Format::fp8: {
+            const std::size_t lat = rank + rope + ceil_div(rank, 128);
+            const std::size_t comp = ceil_div(rank, 2) + ceil_div(rank, 32);
+            const std::size_t idx_b = idx > 0 ? (ceil_div(idx, 2) + ceil_div(idx, 32)) : 0;
+            return MlaSpec{fmt, page_tok, lat, comp, idx_b};
+        }
+        case Format::int8:
+        case Format::k8v4: {
+            const std::size_t lat = rank + rope + ceil_div(rank, 32);
+            const std::size_t idx_b = idx > 0 ? (idx + ceil_div(idx, 32)) : 0;
+            return MlaSpec{fmt, page_tok, lat, 0, idx_b};
+        }
+        case Format::int4:
+        case Format::fp4:
+        case Format::tq4:
+        case Format::seal4:
+        case Format::seal42: {
+            const std::size_t lat = ceil_div(rank, 2) + rope + ceil_div(rank, 32);
+            const std::size_t idx_b = idx > 0 ? (ceil_div(idx, 2) + ceil_div(idx, 32)) : 0;
+            return MlaSpec{fmt, page_tok, lat, 0, idx_b};
+        }
+        case Format::tq3:
+        case Format::seal3: {
+            const std::size_t lat = ceil_div(rank * 3, 8) + rope + ceil_div(rank, 32);
+            const std::size_t idx_b = idx > 0 ? (ceil_div(idx, 2) + ceil_div(idx, 32)) : 0;
+            return MlaSpec{fmt, page_tok, lat, 0, idx_b};
+        }
+        case Format::seal2: {
+            const std::size_t lat = ceil_div(rank, 4) + rope + ceil_div(rank, 32);
+            const std::size_t idx_b = idx > 0 ? (ceil_div(idx, 2) + ceil_div(idx, 32)) : 0;
+            return MlaSpec{fmt, page_tok, lat, 0, idx_b};
+        }
+    }
+    return MlaSpec{fmt, page_tok, 0, 0, 0};
+}
+
 constexpr Spec spec(Format fmt, int head_dim = 128) noexcept {
     const std::size_t d = head_dim > 0 ? static_cast<std::size_t>(head_dim) : std::size_t{0};
     const std::size_t h = head_dim >= 128 ? static_cast<std::size_t>(head_dim / 128) : std::size_t{1};
@@ -164,8 +235,17 @@ constexpr std::size_t aux_bytes(Format fmt, int tokens,
            spec(fmt, cfg.head_dim).aux_block_bytes;
 }
 
+constexpr std::size_t mla_visit_bytes(Format fmt, int tokens, const ModelConfig& cfg) noexcept {
+    if (tokens <= 0 || !cfg.is_mla()) return 0;
+    const MlaSpec ms = mla_spec(fmt, cfg);
+    const auto pt = static_cast<std::size_t>(ms.page_tokens);
+    const std::size_t pages = (static_cast<std::size_t>(tokens) + pt - 1) / pt;
+    return pages * ms.page_bytes();
+}
+
 constexpr std::size_t visit_bytes(Format fmt, int tokens,
                                   const ModelConfig& cfg = ModelConfig::inkling2_mini()) noexcept {
+    if (cfg.is_mla()) return mla_visit_bytes(fmt, tokens, cfg);
     return k_bytes(fmt, tokens, cfg) + v_bytes(fmt, tokens, cfg) + aux_bytes(fmt, tokens, cfg);
 }
 

@@ -400,140 +400,87 @@ SlotSampleResult Inkling2Runtime::sample_slot_logits(int32_t slot_id, const Slot
                                                       stream_.get());
 }
 
-std::size_t Inkling2Runtime::pack_pages(std::span<const int32_t> page_ids,
-                                        std::optional<SlotRef> state_slot, void* dst_dev,
-                                        std::size_t dst_cap_bytes) {
-    const std::size_t kp = static_cast<std::size_t>(state_->k_page_stride_bytes);
-    const std::size_t vp = static_cast<std::size_t>(state_->v_page_stride_bytes);
-    const std::size_t ap = static_cast<std::size_t>(state_->aux_page_stride_bytes);
-    const std::size_t pages_b =
-        page_ids.size() * static_cast<std::size_t>(k_full_visits) * (kp + vp + ap);
-    const std::size_t rec_b = state_slot.has_value() ? state_->per_slot_recurrent_bytes() : 0u;
-    const std::size_t total = pages_b + rec_b;
-    if (dst_dev == nullptr || dst_cap_bytes < total) return total;
+namespace {
 
-    Stream s = stream_.get();
-    auto* out = static_cast<std::byte*>(dst_dev);
+std::vector<cuda::DeviceSegment> build_inkling2_pack_segments(const State& st,
+                                                              std::span<const int32_t> page_ids,
+                                                              std::optional<SlotRef> state_slot) {
+    const std::size_t kp = static_cast<std::size_t>(st.k_page_stride_bytes);
+    const std::size_t vp = static_cast<std::size_t>(st.v_page_stride_bytes);
+    const std::size_t ap = static_cast<std::size_t>(st.aux_page_stride_bytes);
+    std::vector<cuda::DeviceSegment> segs;
+    segs.reserve(page_ids.size() * static_cast<std::size_t>(k_full_visits) * 3u + 16u);
     for (int32_t pid : page_ids) {
-        SEPPIA_CHECK(pid >= 0 && pid < state_->mapped_kv_pages,
+        SEPPIA_CHECK(pid >= 0 && pid < st.mapped_kv_pages,
                      "inkling2::pack_pages: page_id out of range");
         for (int f = 0; f < k_full_visits; ++f) {
             const auto fi = static_cast<std::size_t>(f);
-            CUDA_CHECK(cudaMemcpyAsync(out, static_cast<const std::byte*>(state_->k_full[fi]) +
-                                                static_cast<std::size_t>(pid) * kp,
-                                       kp, cudaMemcpyDeviceToDevice, s));
-            out += kp;
-            CUDA_CHECK(cudaMemcpyAsync(out, static_cast<const std::byte*>(state_->v_full[fi]) +
-                                                static_cast<std::size_t>(pid) * vp,
-                                       vp, cudaMemcpyDeviceToDevice, s));
-            out += vp;
-            if (ap > 0 && state_->aux_full[fi] != nullptr) {
-                CUDA_CHECK(cudaMemcpyAsync(out,
-                                           static_cast<const std::byte*>(state_->aux_full[fi]) +
-                                               static_cast<std::size_t>(pid) * ap,
-                                           ap, cudaMemcpyDeviceToDevice, s));
-                out += ap;
+            segs.push_back(
+                {static_cast<std::byte*>(st.k_full[fi]) + static_cast<std::size_t>(pid) * kp, kp});
+            segs.push_back(
+                {static_cast<std::byte*>(st.v_full[fi]) + static_cast<std::size_t>(pid) * vp, vp});
+            if (ap > 0 && st.aux_full[fi] != nullptr) {
+                segs.push_back(
+                    {static_cast<std::byte*>(st.aux_full[fi]) + static_cast<std::size_t>(pid) * ap,
+                     ap});
             }
         }
     }
     if (state_slot.has_value()) {
-        const int slot = resolve_phys_slot(*state_, *state_slot);
-        auto emit_part = [&](const void* src, std::size_t bytes) {
-            if (bytes == 0 || src == nullptr) return;
-            CUDA_CHECK(cudaMemcpyAsync(out, src, bytes, cudaMemcpyDeviceToDevice, s));
-            out += bytes;
+        const int slot = resolve_phys_slot(st, *state_slot);
+        auto push_part = [&](void* ptr, std::size_t bytes) {
+            if (bytes > 0 && ptr != nullptr) segs.push_back({ptr, bytes});
         };
-        emit_part(state_->k_ring_at(0, slot),
-                  static_cast<std::size_t>(state_->ring_slot_stride_elems) * sizeof(uint16_t));
-        emit_part(state_->v_ring_at(0, slot),
-                  static_cast<std::size_t>(state_->ring_slot_stride_elems) * sizeof(uint16_t));
-        emit_part(state_->ring_pos_at(0, slot),
-                  static_cast<std::size_t>(state_->ring_pos_slot_stride_elems) * sizeof(int64_t));
-        emit_part(state_->conv_k_at(0, slot),
-                  static_cast<std::size_t>(state_->conv_kv_slot_stride_elems) * sizeof(float));
-        emit_part(state_->conv_v_at(0, slot),
-                  static_cast<std::size_t>(state_->conv_kv_slot_stride_elems) * sizeof(float));
-        emit_part(state_->conv_attn_at(0, slot),
-                  static_cast<std::size_t>(state_->conv_h_slot_stride_elems) * sizeof(float));
-        emit_part(state_->conv_mlp_at(0, slot),
-                  static_cast<std::size_t>(state_->conv_h_slot_stride_elems) * sizeof(float));
-        if (state_->k_sink_full != nullptr) {
+        push_part(st.k_ring_at(0, slot),
+                  static_cast<std::size_t>(st.ring_slot_stride_elems) * sizeof(uint16_t));
+        push_part(st.v_ring_at(0, slot),
+                  static_cast<std::size_t>(st.ring_slot_stride_elems) * sizeof(uint16_t));
+        push_part(st.ring_pos_at(0, slot),
+                  static_cast<std::size_t>(st.ring_pos_slot_stride_elems) * sizeof(int64_t));
+        push_part(st.conv_k_at(0, slot),
+                  static_cast<std::size_t>(st.conv_kv_slot_stride_elems) * sizeof(float));
+        push_part(st.conv_v_at(0, slot),
+                  static_cast<std::size_t>(st.conv_kv_slot_stride_elems) * sizeof(float));
+        push_part(st.conv_attn_at(0, slot),
+                  static_cast<std::size_t>(st.conv_h_slot_stride_elems) * sizeof(float));
+        push_part(st.conv_mlp_at(0, slot),
+                  static_cast<std::size_t>(st.conv_h_slot_stride_elems) * sizeof(float));
+        if (st.k_sink_full != nullptr) {
             const std::size_t sb =
-                static_cast<std::size_t>(state_->seal_sink_slot_stride_elems) * sizeof(uint16_t);
+                static_cast<std::size_t>(st.seal_sink_slot_stride_elems) * sizeof(uint16_t);
             const std::size_t wb =
-                static_cast<std::size_t>(state_->seal_win_slot_stride_elems) * sizeof(uint16_t);
-            emit_part(state_->k_sink_at(0, slot), sb);
-            emit_part(state_->v_sink_at(0, slot), sb);
-            emit_part(state_->k_win_at(0, slot), wb);
-            emit_part(state_->v_win_at(0, slot), wb);
+                static_cast<std::size_t>(st.seal_win_slot_stride_elems) * sizeof(uint16_t);
+            push_part(st.k_sink_at(0, slot), sb);
+            push_part(st.v_sink_at(0, slot), sb);
+            push_part(st.k_win_at(0, slot), wb);
+            push_part(st.v_win_at(0, slot), wb);
         }
     }
-    return total;
+    return segs;
+}
+
+}  // namespace
+
+std::size_t Inkling2Runtime::pack_pages(std::span<const int32_t> page_ids,
+                                        std::optional<SlotRef> state_slot, void* dst_dev,
+                                        std::size_t dst_cap_bytes, std::size_t byte_offset,
+                                        Stream aux_stream) {
+    const std::vector<cuda::DeviceSegment> segs =
+        build_inkling2_pack_segments(*state_, page_ids, state_slot);
+    const std::size_t total = cuda::total_segment_bytes(segs);
+    if (dst_dev == nullptr || dst_cap_bytes == 0) return total;
+    Stream s = aux_stream != nullptr ? aux_stream : stream_.get();
+    return cuda::pack_segments_window(park_dma_, segs, dst_dev, dst_cap_bytes, byte_offset, s);
 }
 
 void Inkling2Runtime::unpack_pages(std::span<const int32_t> page_ids,
                                    std::optional<SlotRef> state_slot, const void* src_dev,
-                                   std::size_t src_bytes) {
-    const std::size_t need = pack_pages(page_ids, state_slot, nullptr, 0);
-    SEPPIA_CHECK(src_dev != nullptr && src_bytes >= need, "inkling2::unpack_pages: buffer too small");
-    const std::size_t kp = static_cast<std::size_t>(state_->k_page_stride_bytes);
-    const std::size_t vp = static_cast<std::size_t>(state_->v_page_stride_bytes);
-    const std::size_t ap = static_cast<std::size_t>(state_->aux_page_stride_bytes);
-    Stream s = stream_.get();
-    const auto* in = static_cast<const std::byte*>(src_dev);
-    for (int32_t pid : page_ids) {
-        SEPPIA_CHECK(pid >= 0 && pid < state_->mapped_kv_pages,
-                     "inkling2::unpack_pages: page_id out of range");
-        for (int f = 0; f < k_full_visits; ++f) {
-            const auto fi = static_cast<std::size_t>(f);
-            CUDA_CHECK(cudaMemcpyAsync(
-                static_cast<std::byte*>(state_->k_full[fi]) + static_cast<std::size_t>(pid) * kp,
-                in, kp, cudaMemcpyDeviceToDevice, s));
-            in += kp;
-            CUDA_CHECK(cudaMemcpyAsync(
-                static_cast<std::byte*>(state_->v_full[fi]) + static_cast<std::size_t>(pid) * vp,
-                in, vp, cudaMemcpyDeviceToDevice, s));
-            in += vp;
-            if (ap > 0 && state_->aux_full[fi] != nullptr) {
-                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(state_->aux_full[fi]) +
-                                               static_cast<std::size_t>(pid) * ap,
-                                           in, ap, cudaMemcpyDeviceToDevice, s));
-                in += ap;
-            }
-        }
-    }
-    if (state_slot.has_value()) {
-        const int slot = resolve_phys_slot(*state_, *state_slot);
-        auto load_part = [&](void* dst, std::size_t bytes) {
-            if (bytes == 0 || dst == nullptr) return;
-            CUDA_CHECK(cudaMemcpyAsync(dst, in, bytes, cudaMemcpyDeviceToDevice, s));
-            in += bytes;
-        };
-        load_part(state_->k_ring_at(0, slot),
-                  static_cast<std::size_t>(state_->ring_slot_stride_elems) * sizeof(uint16_t));
-        load_part(state_->v_ring_at(0, slot),
-                  static_cast<std::size_t>(state_->ring_slot_stride_elems) * sizeof(uint16_t));
-        load_part(state_->ring_pos_at(0, slot),
-                  static_cast<std::size_t>(state_->ring_pos_slot_stride_elems) * sizeof(int64_t));
-        load_part(state_->conv_k_at(0, slot),
-                  static_cast<std::size_t>(state_->conv_kv_slot_stride_elems) * sizeof(float));
-        load_part(state_->conv_v_at(0, slot),
-                  static_cast<std::size_t>(state_->conv_kv_slot_stride_elems) * sizeof(float));
-        load_part(state_->conv_attn_at(0, slot),
-                  static_cast<std::size_t>(state_->conv_h_slot_stride_elems) * sizeof(float));
-        load_part(state_->conv_mlp_at(0, slot),
-                  static_cast<std::size_t>(state_->conv_h_slot_stride_elems) * sizeof(float));
-        if (state_->k_sink_full != nullptr) {
-            const std::size_t sb =
-                static_cast<std::size_t>(state_->seal_sink_slot_stride_elems) * sizeof(uint16_t);
-            const std::size_t wb =
-                static_cast<std::size_t>(state_->seal_win_slot_stride_elems) * sizeof(uint16_t);
-            load_part(state_->k_sink_at(0, slot), sb);
-            load_part(state_->v_sink_at(0, slot), sb);
-            load_part(state_->k_win_at(0, slot), wb);
-            load_part(state_->v_win_at(0, slot), wb);
-        }
-    }
+                                   std::size_t src_bytes, std::size_t byte_offset,
+                                   Stream aux_stream) {
+    const std::vector<cuda::DeviceSegment> segs =
+        build_inkling2_pack_segments(*state_, page_ids, state_slot);
+    Stream s = aux_stream != nullptr ? aux_stream : stream_.get();
+    cuda::unpack_segments_window(park_dma_, segs, src_dev, src_bytes, byte_offset, s);
 }
 
 std::size_t Inkling2Runtime::measure_batch_scratch_bytes(int max_rows) {

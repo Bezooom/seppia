@@ -233,6 +233,41 @@ class HostRam final : public Store {
         return s;
     }
 
+    std::vector<std::shared_ptr<const Meta>> list_entries() const override {
+        std::lock_guard lock(mu_);
+        std::vector<std::shared_ptr<const Meta>> out;
+        for (const SlabAllocation& a : slab_.list_mru()) {
+            if (a.meta) out.push_back(a.meta);
+        }
+        if (spill_tier_) {
+            for (const auto& m : spill_tier_->list_entries()) {
+                if (!m) continue;
+                auto tagged = std::make_shared<Meta>(*m);
+                tagged->id = wrap_spill_id(m->id);
+                out.push_back(std::move(tagged));
+            }
+        }
+        return out;
+    }
+
+    std::size_t flush_to_disk() override {
+        std::lock_guard lock(mu_);
+        if (!spill_tier_) return 0;
+        std::size_t persisted = 0;
+        for (const SlabAllocation& a : slab_.list_mru()) {
+            if (!a.meta) continue;
+            if (auto it = events_.find(a.id); it != events_.end()) {
+                cuda::sync_download(it->second);
+            }
+            const std::span<const std::byte> slice(pinned_.data() + a.offset_bytes,
+                                                   a.payload_bytes);
+            if (spill_tier_->park_bytes(a.meta->entry, slice).has_value()) {
+                ++persisted;
+            }
+        }
+        return persisted;
+    }
+
   private:
     void drain_and_spill_locked(const std::vector<SlabEvicted>& evicted,
                                 uint64_t disk_protected = 0) {

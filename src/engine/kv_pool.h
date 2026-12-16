@@ -66,6 +66,17 @@ struct KvEvictedCheckpoint {
     uint64_t tenant_ns = 0;
     int matched_tokens = 0;
     std::vector<int32_t> page_ids;
+    std::vector<int32_t> tokens;
+    std::vector<tier::ImageDigest> image_digests;
+};
+
+struct KvCachedBranch {
+    int32_t checkpoint_slot = -1;
+    uint64_t tenant_ns = 0;
+    uint64_t last_used_tick = 0;
+    std::vector<int32_t> page_ids;
+    std::vector<int32_t> tokens;
+    std::vector<tier::ImageDigest> image_digests;
 };
 
 struct KvCheckpointResult {
@@ -154,6 +165,10 @@ class KvPool {
                            uint64_t tier_store_id);
 
     void detach_tier_entry(uint64_t tier_store_id);
+    void clear_tier_entries();
+
+    std::vector<KvCachedBranch> recent_unparked_branches(int min_tokens,
+                                                         std::size_t max_branches = 8) const;
 
     std::optional<KvPreemptedSlot> preempt_slot(int32_t slot_id);
     void release_slot(int32_t slot_id);
@@ -199,7 +214,19 @@ class KvPool {
         std::vector<uint64_t> page_chain_hashes;
         std::vector<uint8_t> page_has_image;
         std::vector<std::array<uint64_t, 4>> page_image_digests;
+        std::vector<tier::ImageDigest> checkpoint_images;
         std::unordered_map<uint64_t, int32_t> children;
+    };
+
+    struct TierNode {
+        int32_t parent = k_invalid_node;
+        uint64_t tenant_ns = 0;
+        uint64_t chain_hash = 0;
+        uint64_t tier_store_id = 0;
+        bool has_image = false;
+        std::array<uint64_t, 4> image_digest{};
+        std::vector<int32_t> tokens;
+        std::unordered_map<uint64_t, std::vector<int32_t>> children;
     };
 
     struct ActiveSlot {
@@ -250,6 +277,10 @@ class KvPool {
                                                 std::span<const tier::ImageDigest> images,
                                                 uint64_t tenant_ns);
     std::vector<int32_t> collect_path_pages_locked(int32_t node_id) const;
+    std::vector<int32_t> collect_path_tokens_locked(int32_t node_id) const;
+    std::pair<int32_t, uint64_t> match_tier_prefix_locked(
+        std::span<const int32_t> prompt, std::span<const tier::ImageDigest> images,
+        uint64_t eff_tenant, int32_t max_match_pages) const noexcept;
     void release_slot_locked(int32_t slot_id);
     int highest_live_page_id_locked() const noexcept;
     bool has_free_slot_locked() const noexcept;
@@ -282,6 +313,7 @@ class KvPool {
     std::priority_queue<EvictEntry, std::vector<EvictEntry>, std::greater<EvictEntry>> evict_heap_;
     std::vector<int32_t> free_checkpoint_slots_;
     std::vector<int32_t> checkpoint_owner_node_;
+    std::vector<TierNode> tier_nodes_;
 };
 
 }  // namespace seppia

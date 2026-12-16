@@ -159,6 +159,27 @@ std::optional<SlabAllocation> Slab::lookup(uint64_t id) const {
     return std::nullopt;
 }
 
+std::vector<SlabAllocation> Slab::list_mru() const {
+    std::vector<const Slot*> ordered;
+    ordered.reserve(slots_.size());
+    for (const Slot& s : slots_) ordered.push_back(&s);
+    std::sort(ordered.begin(), ordered.end(), [](const Slot* a, const Slot* b) noexcept {
+        return a->last_used_tick > b->last_used_tick;
+    });
+    std::vector<SlabAllocation> out;
+    out.reserve(ordered.size());
+    for (const Slot* s : ordered) {
+        out.push_back(SlabAllocation{
+            s->id,
+            s->offset_bytes,
+            s->meta ? s->meta->payload_bytes : 0,
+            s->aligned_bytes,
+            s->meta,
+        });
+    }
+    return out;
+}
+
 std::shared_ptr<const Meta> Slab::meta(uint64_t id) const {
     for (const Slot& s : slots_) {
         if (s.id == id) return s.meta;

@@ -183,6 +183,10 @@ class CudaDisk final : public Store {
     void remove(uint64_t id) override { inner_->remove(id); }
     void clear(TierMask mask = TierMask::all) override { inner_->clear(mask); }
     Stats stats() const override { return inner_->stats(); }
+    std::vector<std::shared_ptr<const Meta>> list_entries() const override {
+        return inner_->list_entries();
+    }
+    std::size_t flush_to_disk() override { return inner_->flush_to_disk(); }
 
   private:
     std::unique_ptr<Store> inner_;

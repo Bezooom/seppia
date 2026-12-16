@@ -367,6 +367,7 @@ HttpResponse Admin::handle(const HttpRequest& req,
         if (p == "/admin/drain") return handle_drain(req, std::move(hdrs));
         if (p == "/admin/resume") return handle_resume(std::move(hdrs));
         if (p == "/admin/cache/flush") return handle_cache_flush(req, std::move(hdrs));
+        if (p == "/admin/cache/park") return handle_cache_park(req, std::move(hdrs));
         if (p == "/admin/models/load" || p == "/admin/models/unload" ||
             p == "/admin/models/sleep" || p == "/admin/models/wake") {
             return handle_model_op(req, std::move(hdrs));
@@ -467,6 +468,34 @@ HttpResponse Admin::handle_cache_flush(const HttpRequest& req,
         Json{{"status", "ok"},
              {"model", model.empty() ? "all" : model},
              {"tier", tier_str}},
+        std::move(hdrs));
+}
+
+HttpResponse Admin::handle_cache_park(const HttpRequest& req,
+                                      std::vector<std::pair<std::string, std::string>> hdrs) {
+    Json body;
+    std::string err;
+    if (!parse_json_body(req.body, true, body, err, deps_.zdr)) {
+        return fail(400, err, std::move(hdrs));
+    }
+    std::string model;
+    if (const Json* m = find_non_null(body, "model")) {
+        if (!m->is_string()) return fail(400, "'model' must be a string", std::move(hdrs));
+        model = m->get<std::string>();
+    }
+    std::size_t parked = 0;
+    const RouterResult r = deps_.router->force_park_caches(model, &parked);
+    if (!r.ok()) {
+        const int code = map_router_status(r.error);
+        const RejectReason rr =
+            code == 404 ? RejectReason::unknown_model : RejectReason::internal_error;
+        return fail(code, r.detail, std::move(hdrs), rr);
+    }
+    return make_json_response(
+        200,
+        Json{{"status", "ok"},
+             {"model", model.empty() ? "all" : model},
+             {"parked", parked}},
         std::move(hdrs));
 }
 

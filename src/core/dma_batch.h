@@ -13,6 +13,11 @@ struct DmaCopy {
     std::size_t bytes = 0;
 };
 
+struct DeviceSegment {
+    void* ptr = nullptr;
+    std::size_t bytes = 0;
+};
+
 class DmaBatch {
   public:
     static constexpr std::size_t k_max_wave_ops = 128;
@@ -36,5 +41,15 @@ class DmaBatch {
     bool batch_disabled_ = false;
     bool force_fail_ = false;
 };
+
+std::size_t total_segment_bytes(std::span<const DeviceSegment> segments) noexcept;
+
+std::size_t pack_segments_window(DmaBatch& batch, std::span<const DeviceSegment> segments,
+                                 void* stage_dev, std::size_t stage_bytes, std::size_t byte_offset,
+                                 Stream stream);
+
+void unpack_segments_window(DmaBatch& batch, std::span<const DeviceSegment> segments,
+                            const void* stage_dev, std::size_t chunk_bytes, std::size_t byte_offset,
+                            Stream stream);
 
 }  // namespace seppia::cuda

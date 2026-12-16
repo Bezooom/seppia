@@ -1,9 +1,11 @@
 #pragma once
 
 #include "core/arena.h"
+#include "core/dma_batch.h"
 #include "core/heap.h"
 #include "core/memory.h"
 #include "core/stream.h"
+#include "core/vmm.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/dense/dense.h"
 #include "kernels/gdn/gdn.h"
@@ -199,7 +201,8 @@ struct Weights {
     int moe_host_layers = 0;
     std::size_t moe_host_bytes = 0;
 
-    bool set_moe_cache_slots(int target_slots, Stream stream);
+    bool set_moe_cache_slots(int target_slots, Stream stream,
+                             cuda::VmmReservoir* reservoir = nullptr);
     weights::Dense embed{};
     bool embed_on_host = false;
 
@@ -280,6 +283,8 @@ struct State {
     bool kv_grow_active = false;
 
     cuda::Arena kv_fixed_arena;
+    cuda::VmmReservoir kv_reservoir;
+    cuda::DmaBatch park_dma;
     std::array<cuda::Heap, kv::k_max_full_visits> kv_k_heaps;
     std::array<cuda::Heap, kv::k_max_full_visits> kv_v_heaps;
     std::array<cuda::Heap, kv::k_max_full_visits> kv_aux_heaps;
@@ -494,9 +499,11 @@ class Qwen4Runtime final : public ModelRuntime {
                                         int bitmask_stride_words = 0) override;
     BatchResult step_batch(const BatchRequest& req) override;
     std::size_t pack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
-                           void* dst_dev, std::size_t dst_cap_bytes) override;
+                           void* dst_dev, std::size_t dst_cap_bytes,
+                           std::size_t byte_offset = 0, Stream aux_stream = nullptr) override;
     void unpack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
-                      const void* src_dev, std::size_t src_bytes) override;
+                      const void* src_dev, std::size_t src_bytes, std::size_t byte_offset = 0,
+                      Stream aux_stream = nullptr) override;
 
     void set_inputs(std::span<const int32_t> tokens, int position) override;
     const float* run_step(int m) override;

@@ -1,3 +1,4 @@
+#include "models/common/footprint_helpers.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
 #include "seppia/memory_plan.h"
@@ -200,6 +201,59 @@ void test_sealkv_specs_and_geometry() {
     SEPPIA_TEST_CHECK(fitted >= 1200000);
     SEPPIA_TEST_CHECK(kv::total_bytes(kv::Format::seal2, fitted) + kv::fixed_bytes(kv::Format::seal2) <=
                       free_bytes - margin_bytes);
+}
+
+void test_mla_compressed_latent_kv_sizing() {
+    static_assert(std::is_trivially_copyable_v<kv::MlaSpec>);
+
+    ModelConfig mla{};
+    mla.num_layers = 61;
+    mla.full_visits = 61;
+    mla.q_heads = 128;
+    mla.kv_heads = 1;
+    mla.head_dim = 128;
+    mla.indexer_head_dim = 128;
+    mla.kv_lora_rank = 512;
+    mla.qk_rope_head_dim = 64;
+    mla.mla_page_tokens = 64;
+
+    SEPPIA_TEST_CHECK(mla.is_mla());
+    SEPPIA_TEST_EQ(mla.effective_mla_page_tokens(), 64);
+
+    const kv::MlaSpec fp8 = kv::mla_spec(kv::Format::fp8, mla);
+    SEPPIA_TEST_EQ(fp8.page_tokens, 64);
+    SEPPIA_TEST_EQ(fp8.latent_pos_bytes, std::size_t{580});
+    SEPPIA_TEST_EQ(fp8.compressed_pos_bytes, std::size_t{272});
+    SEPPIA_TEST_EQ(fp8.indexer_pos_bytes, std::size_t{68});
+    SEPPIA_TEST_EQ(fp8.pos_bytes(), std::size_t{920});
+    SEPPIA_TEST_EQ(fp8.page_bytes(), std::size_t{920 * 64});
+    SEPPIA_TEST_EQ(fp8.page_bytes() % 256, std::size_t{0});
+
+    const std::size_t one_layer_1m = kv::visit_bytes(kv::Format::fp8, 1048576, mla);
+    SEPPIA_TEST_EQ(one_layer_1m, std::size_t{920} * std::size_t{1048576});
+    SEPPIA_TEST_EQ(kv::total_bytes(kv::Format::fp8, 64, mla),
+                   std::size_t{61} * std::size_t{920 * 64});
+    SEPPIA_TEST_EQ(kv::visit_bytes(kv::Format::fp8, 1, mla), fp8.page_bytes());
+    SEPPIA_TEST_EQ(kv::visit_bytes(kv::Format::fp8, 65, mla), fp8.page_bytes() * 2u);
+
+    const kv::MlaSpec bf16 = kv::mla_spec(kv::Format::bf16, mla);
+    const kv::MlaSpec fp4 = kv::mla_spec(kv::Format::fp4, mla);
+    SEPPIA_TEST_CHECK(bf16.pos_bytes() > fp8.pos_bytes());
+    SEPPIA_TEST_CHECK(fp8.pos_bytes() > fp4.pos_bytes());
+
+    gpu::ModelFootprint fp{};
+    models::fill_mla_kv_footprints(mla, fp, kv::Format::fp8, true);
+    const auto& fp8_slot = fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)];
+    SEPPIA_TEST_EQ(fp8_slot.page_tokens, 64);
+    SEPPIA_TEST_EQ(fp8_slot.bytes_per_page, std::size_t{61} * std::size_t{920 * 64});
+    SEPPIA_TEST_EQ(fp8_slot.fixed_bytes, std::size_t{0});
+
+    const std::size_t vram_56g = std::size_t{56} << 30;
+    const int max_ctx = gpu::largest_context(vram_56g, fp8_slot, 2000000);
+    SEPPIA_TEST_CHECK(max_ctx >= 1048576);
+}
+
+void test_sealkv_boundary_invariants() {
 
     constexpr int k_sink = kv::k_seal_sink_tokens;
     constexpr int k_ring = kv::k_seal_ring_tokens;
@@ -242,5 +296,7 @@ int main() {
         test_512k_and_1m_context_sizing();
         test_multi_model_config_sizing();
         test_sealkv_specs_and_geometry();
+        test_sealkv_boundary_invariants();
+        test_mla_compressed_latent_kv_sizing();
     });
 }

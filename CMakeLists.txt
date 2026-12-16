@@ -285,9 +285,11 @@ seppia_static_library(seppia_engine_host
   src/engine/fake.cpp
   src/engine/kv_hash.cpp
   src/engine/kv_pool.cpp
+  src/engine/kv_pool_tier.cpp
   src/engine/kv_pool_vmm.cpp
   src/engine/loop.cpp
   src/engine/loop_decode.cpp
+  src/engine/loop_tier.cpp
   src/engine/options.cpp
   src/engine/plan.cpp
   src/engine/scheduler.cpp
@@ -383,6 +385,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/core/heap.cpp
     src/core/memory.cpp
     src/core/uploader.cpp
+    src/core/vmm.cpp
   )
   seppia_link(seppia_core_cuda PUBLIC seppia_core_host CUDA::cudart)
   if(SEPPIA_HAS_SM120A_ENABLED)
@@ -871,6 +874,7 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 core_dma_batch tests/l0/core_dma_batch.cpp seppia_core_cuda seppia_kernels_blas seppia_gpu_cuda)
     seppia_add_test(l0 models_expert_tier tests/l0/models_expert_tier.cpp seppia_models_common seppia_gpu_cuda)
     seppia_add_test(l0 vmm_ram_park tests/l0/vmm_ram_park.cpp seppia_core_cuda)
+    seppia_add_test(l0 vmm_elastic_kv tests/l0/vmm_elastic_kv.cpp seppia_tier_cuda seppia_gpu_cuda)
     seppia_add_test(l0 nn_primitives tests/l0/nn_primitives.cpp seppia_models_common seppia_gpu_cuda)
     seppia_add_test(l0 models_lora_fold tests/l0/models_lora_fold.cpp seppia_lora seppia_gpu_cuda)
     seppia_add_test(l0 kernels_dense_gemv tests/l0/kernels_dense_gemv.cpp seppia_kernels_dense seppia_gpu_cuda seppia_models_common_host)
@@ -914,6 +918,7 @@ if(SEPPIA_BUILD_TESTS)
       models_lora_fold
       models_logprob_capture_gpu
       tier_disk_pinned
+      vmm_elastic_kv
       core_dma_batch
       models_expert_tier
       kernels_moe_cache

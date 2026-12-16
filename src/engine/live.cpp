@@ -29,6 +29,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -153,6 +154,8 @@ gpu::MemoryPlan plan_engine_memory(const Options& options, bool enable_spec,
 }
 
 namespace {
+
+constexpr std::size_t k_max_park_bounce_bytes = std::size_t{16} << 20;
 
 double seconds_since(std::chrono::steady_clock::time_point t0) noexcept {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -370,38 +373,134 @@ class LiveEngine final : public Engine {
             }
             return {f, t};
         };
-        host_ops.park_pages = [this](const tier::Entry& entry, std::span<const int32_t> page_ids,
+        aux_park_stream_ = cuda::OwnedStream::create(true);
+        park_handoff_ev_ = cuda::Event::create(cudaEventDisableTiming);
+
+        auto ensure_park_bounce = [this](std::size_t need) -> std::size_t {
+            const std::size_t cap = std::min(need, k_max_park_bounce_bytes);
+            if (cap > 0 && park_bounce_.bytes() < cap) {
+                park_bounce_ = cuda::DeviceBuffer(cap);
+            }
+            return std::min(park_bounce_.bytes(), need);
+        };
+
+        auto snapshot_to_bytes = [this, ensure_park_bounce](
+                                     std::span<const int32_t> page_ids,
                                      std::optional<models::SlotRef> state_slot,
-                                     uint64_t protected_id, uint64_t& out_store_id) -> bool {
+                                     std::vector<std::byte>& out_blob) -> bool {
+            if (!runtime_) return false;
+            const std::size_t need = runtime_->pack_pages(page_ids, state_slot, nullptr, 0);
+            if (need == 0) return false;
+            const std::size_t chunk_cap = ensure_park_bounce(need);
+            if (chunk_cap == 0) return false;
+
+            out_blob.resize(need);
+            park_handoff_ev_.record(runtime_->stream());
+            park_handoff_ev_.wait(aux_park_stream_.get());
+
+            auto pinned = cuda::try_pin(chunk_cap);
+            if (!pinned) {
+                perf::state().note("kv_park_pageable_stage",
+                                   "KV park chunk staging fell back to pageable host RAM");
+            }
+            std::size_t offset = 0;
+            while (offset < need) {
+                const std::size_t take = std::min(chunk_cap, need - offset);
+                const std::size_t wrote = runtime_->pack_pages(
+                    page_ids, state_slot, park_bounce_.data(), take, offset,
+                    aux_park_stream_.get());
+                if (wrote == 0) return false;
+                if (pinned) {
+                    CUDA_CHECK(cudaMemcpyAsync(pinned->data(), park_bounce_.data(), wrote,
+                                               cudaMemcpyDeviceToHost, aux_park_stream_.get()));
+                    cuda::sync_download(aux_park_stream_.get());
+                    std::memcpy(out_blob.data() + offset, pinned->data(), wrote);
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(out_blob.data() + offset, park_bounce_.data(), wrote,
+                                               cudaMemcpyDeviceToHost, aux_park_stream_.get()));
+                    cuda::sync_download(aux_park_stream_.get());
+                }
+                offset += wrote;
+            }
+            return true;
+        };
+
+        host_ops.snapshot_pages_to_bytes = snapshot_to_bytes;
+        host_ops.park_pages = [this, ensure_park_bounce, snapshot_to_bytes](
+                                  const tier::Entry& entry, std::span<const int32_t> page_ids,
+                                  std::optional<models::SlotRef> state_slot, uint64_t protected_id,
+                                  uint64_t& out_store_id) -> bool {
             if (!store_ || !runtime_) return false;
             const std::size_t need = runtime_->pack_pages(page_ids, state_slot, nullptr, 0);
             if (need == 0) return false;
-            if (park_bounce_.bytes() < need) {
-                park_bounce_ = cuda::DeviceBuffer(need);
+            if (need <= k_max_park_bounce_bytes) {
+                const std::size_t cap = ensure_park_bounce(need);
+                if (cap < need) return false;
+                park_handoff_ev_.record(runtime_->stream());
+                park_handoff_ev_.wait(aux_park_stream_.get());
+                (void)runtime_->pack_pages(page_ids, state_slot, park_bounce_.data(), need, 0,
+                                           aux_park_stream_.get());
+                const ConstDeviceSpan span{park_bounce_.data(), need, 0, 1};
+                const auto id = store_->park(entry, std::span<const ConstDeviceSpan>(&span, 1),
+                                             aux_park_stream_.get(), protected_id);
+                if (!id.has_value()) return false;
+                out_store_id = *id;
+                return true;
             }
-            (void)runtime_->pack_pages(page_ids, state_slot, park_bounce_.data(),
-                                       park_bounce_.bytes());
-            const ConstDeviceSpan span{park_bounce_.data(), need, 0, 1};
-            const auto id = store_->park(entry, std::span<const ConstDeviceSpan>(&span, 1),
-                                         runtime_->stream(), protected_id);
+            std::vector<std::byte> blob;
+            if (!snapshot_to_bytes(page_ids, state_slot, blob)) return false;
+            const auto id = store_->park_bytes(entry, blob, protected_id);
             if (!id.has_value()) return false;
             out_store_id = *id;
             return true;
         };
-        host_ops.restore_pages = [this](uint64_t store_id, std::span<const int32_t> page_ids,
-                                        std::optional<models::SlotRef> state_slot) -> bool {
+        host_ops.restore_pages = [this, ensure_park_bounce](
+                                     uint64_t store_id, std::span<const int32_t> page_ids,
+                                     std::optional<models::SlotRef> state_slot) -> bool {
             if (!store_ || !runtime_) return false;
             const std::size_t need = runtime_->pack_pages(page_ids, state_slot, nullptr, 0);
             if (need == 0) return false;
-            if (park_bounce_.bytes() < need) {
-                park_bounce_ = cuda::DeviceBuffer(need);
+            if (need <= k_max_park_bounce_bytes) {
+                const std::size_t cap = ensure_park_bounce(need);
+                if (cap < need) return false;
+                const DeviceSpan span{park_bounce_.data(), need, 0, 1};
+                if (!store_->restore(store_id, std::span<const DeviceSpan>(&span, 1),
+                                     aux_park_stream_.get())) {
+                    return false;
+                }
+                runtime_->unpack_pages(page_ids, state_slot, park_bounce_.data(), need, 0,
+                                       aux_park_stream_.get());
+                park_handoff_ev_.record(aux_park_stream_.get());
+                park_handoff_ev_.wait(runtime_->stream());
+                return true;
             }
-            const DeviceSpan span{park_bounce_.data(), need, 0, 1};
-            if (!store_->restore(store_id, std::span<const DeviceSpan>(&span, 1),
-                                 runtime_->stream())) {
-                return false;
+            std::vector<std::byte> blob(need);
+            if (!store_->restore_bytes(store_id, blob)) return false;
+            const std::size_t chunk_cap = ensure_park_bounce(need);
+            if (chunk_cap == 0) return false;
+            auto pinned = cuda::try_pin(chunk_cap);
+            if (!pinned) {
+                perf::state().note("kv_restore_pageable_stage",
+                                   "KV restore chunk staging fell back to pageable host RAM");
             }
-            runtime_->unpack_pages(page_ids, state_slot, park_bounce_.data(), need);
+            std::size_t offset = 0;
+            while (offset < need) {
+                const std::size_t take = std::min(chunk_cap, need - offset);
+                if (pinned) {
+                    std::memcpy(pinned->data(), blob.data() + offset, take);
+                    CUDA_CHECK(cudaMemcpyAsync(park_bounce_.data(), pinned->data(), take,
+                                               cudaMemcpyHostToDevice, aux_park_stream_.get()));
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(park_bounce_.data(), blob.data() + offset, take,
+                                               cudaMemcpyHostToDevice, aux_park_stream_.get()));
+                }
+                runtime_->unpack_pages(page_ids, state_slot, park_bounce_.data(), take, offset,
+                                       aux_park_stream_.get());
+                cuda::sync_setup(aux_park_stream_.get());
+                offset += take;
+            }
+            park_handoff_ev_.record(aux_park_stream_.get());
+            park_handoff_ev_.wait(runtime_->stream());
             return true;
         };
 
@@ -469,6 +568,7 @@ class LiveEngine final : public Engine {
             loop_.reset();
         }
         (void)cudaSetDevice(device_index_);
+        if (aux_park_stream_.get() != nullptr) cuda::drain_teardown(aux_park_stream_.get());
         if (runtime_) cuda::drain_teardown(runtime_->stream());
     }
 
@@ -554,6 +654,14 @@ class LiveEngine final : public Engine {
             }
         }
         refresh_vram_cache();
+    }
+
+    std::size_t flush_kv_to_disk() override {
+        CUDA_CHECK(cudaSetDevice(device_index_));
+        const std::size_t parked = loop_ ? loop_->force_park_to_disk()
+                                         : (store_ ? store_->flush_to_disk() : std::size_t{0});
+        refresh_vram_cache();
+        return parked;
     }
 
     LiveStats live_stats() const override {
@@ -682,6 +790,8 @@ class LiveEngine final : public Engine {
     std::unique_ptr<models::ModelRuntime> runtime_;
     std::unique_ptr<draft::Drafter> drafter_;
     std::unique_ptr<tier::Store> store_;
+    cuda::OwnedStream aux_park_stream_;
+    cuda::Event park_handoff_ev_;
     cuda::DeviceBuffer park_bounce_;
 
     mutable std::mutex stats_mu_;

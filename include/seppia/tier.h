@@ -186,6 +186,8 @@ class Store {
     virtual void remove(uint64_t id) = 0;
     virtual void clear(TierMask mask = TierMask::all) = 0;
     virtual Stats stats() const = 0;
+    virtual std::vector<std::shared_ptr<const Meta>> list_entries() const { return {}; }
+    virtual std::size_t flush_to_disk() { return 0; }
 };
 
 inline constexpr std::size_t k_default_disk_budget_bytes = std::size_t{16} << 30;

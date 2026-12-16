@@ -116,6 +116,8 @@ class Admin {
     HttpResponse handle_resume(std::vector<std::pair<std::string, std::string>> hdrs);
     HttpResponse handle_cache_flush(const HttpRequest& req,
                                     std::vector<std::pair<std::string, std::string>> hdrs);
+    HttpResponse handle_cache_park(const HttpRequest& req,
+                                   std::vector<std::pair<std::string, std::string>> hdrs);
     HttpResponse handle_model_op(const HttpRequest& req,
                                  std::vector<std::pair<std::string, std::string>> hdrs);
     HttpResponse handle_lora_load(const HttpRequest& req,

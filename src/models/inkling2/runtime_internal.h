@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/dma_batch.h"
 #include "core/graph.h"
 #include "core/memory.h"
 #include "core/stream.h"
@@ -245,9 +246,11 @@ class Inkling2Runtime final : public ModelRuntime {
                                         int bitmask_stride_words = 0) override;
     BatchResult step_batch(const BatchRequest& req) override;
     std::size_t pack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
-                           void* dst_dev, std::size_t dst_cap_bytes) override;
+                           void* dst_dev, std::size_t dst_cap_bytes,
+                           std::size_t byte_offset = 0, Stream aux_stream = nullptr) override;
     void unpack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
-                      const void* src_dev, std::size_t src_bytes) override;
+                      const void* src_dev, std::size_t src_bytes, std::size_t byte_offset = 0,
+                      Stream aux_stream = nullptr) override;
     void set_inputs(std::span<const int32_t> tokens, int position) override;
 
     const float* run_step(int m) override;
@@ -409,6 +412,7 @@ class Inkling2Runtime final : public ModelRuntime {
     std::unique_ptr<State> state_;
     std::unique_ptr<ScratchArena> scratch_;
     std::unique_ptr<VisionEncoder> vision_;
+    cuda::DmaBatch park_dma_;
     draft::Drafter* drafter_ = nullptr;
     model::PrunedHead pruned_unembed_{};
 

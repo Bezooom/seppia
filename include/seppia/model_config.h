@@ -61,11 +61,18 @@ struct ModelConfig {
     RopeKind rope_kind = RopeKind::neox;
     bool has_vision = false;
     bool has_mtp = false;
+    int kv_lora_rank = 0;
+    int qk_rope_head_dim = 0;
+    int mla_page_tokens = 0;
 
     constexpr int gqa() const noexcept { return kv_heads > 0 ? q_heads / kv_heads : 0; }
     constexpr int kv_dim() const noexcept { return kv_heads * head_dim; }
     constexpr bool is_moe() const noexcept { return experts > 0 && top_k > 0; }
+    constexpr bool is_mla() const noexcept { return kv_lora_rank > 0; }
     constexpr bool is_looped() const noexcept { return loop_passes > 1 && loop_end > loop_start; }
+    constexpr int effective_mla_page_tokens() const noexcept {
+        return mla_page_tokens > 0 ? mla_page_tokens : 64;
+    }
     constexpr int effective_visits() const noexcept {
         return num_visits > 0 ? num_visits : num_layers;
     }

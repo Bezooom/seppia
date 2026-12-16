@@ -74,6 +74,7 @@ KvPool::KvPool(const KvPoolConfig& config) : cfg_(config) {
     nodes_.emplace_back();
     nodes_[0].is_alive = true;
     alive_radix_nodes_ = 1;
+    tier_nodes_.emplace_back();
 
     checkpoint_owner_node_.assign(static_cast<std::size_t>(cfg_.checkpoint_slots), k_invalid_node);
     free_checkpoint_slots_.reserve(static_cast<std::size_t>(cfg_.checkpoint_slots));
@@ -479,7 +480,24 @@ KvMatchResult KvPool::match_prefix(std::span<const int32_t> prompt,
         cur = child_id;
         cur_hash = child.page_chain_hashes.back();
     }
-    if (best_pages <= 0) return {};
+    if (best_pages <= 0) {
+        const auto [tier_pages, tier_id] =
+            match_tier_prefix_locked(prompt, images, eff_tenant, max_match_pages);
+        if (tier_id != 0 && tier_pages > 0) {
+            const int reused_tokens = tier_pages * cfg_.page_tokens;
+            prefix_hit_tokens_ += static_cast<uint64_t>(reused_tokens);
+            return KvMatchResult{reused_tokens, -1, tier_id, {}};
+        }
+        return {};
+    }
+
+    const auto [tier_pages, tier_id] =
+        match_tier_prefix_locked(prompt, images, eff_tenant, max_match_pages);
+    if (tier_id != 0 && tier_pages > best_pages) {
+        const int reused_tokens = tier_pages * cfg_.page_tokens;
+        prefix_hit_tokens_ += static_cast<uint64_t>(reused_tokens);
+        return KvMatchResult{reused_tokens, -1, tier_id, {}};
+    }
 
     const uint64_t tick = ++lru_clock_;
     for (std::size_t i = 0; i < path_nodes.size(); ++i) {
@@ -824,9 +842,15 @@ KvCheckpointResult KvPool::attach_checkpoint(int32_t slot_id,
         const int32_t owner_id = checkpoint_owner_node_[static_cast<std::size_t>(victim_ckpt)];
         RadixNode& owner = nodes_[static_cast<std::size_t>(owner_id)];
         std::vector<int32_t> evicted_pages = collect_path_pages_locked(owner_id);
-        res.evicted = KvEvictedCheckpoint{victim_ckpt, owner.tenant_ns,
+        std::vector<int32_t> evicted_tokens = collect_path_tokens_locked(owner_id);
+        std::vector<tier::ImageDigest> evicted_images = std::move(owner.checkpoint_images);
+        owner.checkpoint_images.clear();
+        res.evicted = KvEvictedCheckpoint{victim_ckpt,
+                                          owner.tenant_ns,
                                           static_cast<int>(evicted_pages.size()) * cfg_.page_tokens,
-                                          std::move(evicted_pages)};
+                                          std::move(evicted_pages),
+                                          std::move(evicted_tokens),
+                                          std::move(evicted_images)};
         owner.checkpoint_slot = -1;
         owner.is_intermediate_checkpoint = false;
         checkpoint_owner_node_[static_cast<std::size_t>(victim_ckpt)] = k_invalid_node;
@@ -835,33 +859,15 @@ KvCheckpointResult KvPool::attach_checkpoint(int32_t slot_id,
 
     target.checkpoint_slot = ckpt_id;
     target.is_intermediate_checkpoint = is_intermediate;
+    target.checkpoint_images.clear();
+    const int32_t prefix_len = static_cast<int32_t>(prefix_tokens.size());
+    for (const tier::ImageDigest& img : images) {
+        if (img.start_token < prefix_len) target.checkpoint_images.push_back(img);
+    }
     checkpoint_owner_node_[static_cast<std::size_t>(ckpt_id)] = target_id;
     res.checkpoint_slot = ckpt_id;
     res.is_newly_attached = true;
     return res;
-}
-
-bool KvPool::attach_tier_entry(std::span<const int32_t> prefix_tokens,
-                               std::span<const tier::ImageDigest> images, uint64_t tenant_ns,
-                               uint64_t tier_store_id) {
-    if (tier_store_id == 0) return false;
-    std::lock_guard lock(mu_);
-    if (cfg_.isolation == tier::CacheIsolation::off) return false;
-    const int32_t target_id =
-        find_or_split_node_at_prefix_locked(prefix_tokens, images, effective_tenant(tenant_ns));
-    if (target_id <= 0) return false;
-    RadixNode& node = nodes_[static_cast<std::size_t>(target_id)];
-    node.tier_store_id = tier_store_id;
-    node.last_used_tick = ++lru_clock_;
-    return true;
-}
-
-void KvPool::detach_tier_entry(uint64_t tier_store_id) {
-    if (tier_store_id == 0) return;
-    std::lock_guard lock(mu_);
-    for (RadixNode& node : nodes_) {
-        if (node.is_alive && node.tier_store_id == tier_store_id) node.tier_store_id = 0;
-    }
 }
 
 void KvPool::release_slot_locked(int32_t slot_id) {

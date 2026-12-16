@@ -180,6 +180,7 @@ class DirectWriter {
 
     void write_at(std::size_t aligned_offset, const void* src, std::size_t bytes);
     void flush_range(std::size_t aligned_offset, std::size_t aligned_bytes) noexcept;
+    void truncate_and_close(std::size_t exact_bytes);
     void close() noexcept;
     bool is_direct() const noexcept { return is_direct_.load(std::memory_order_acquire); }
 
@@ -234,6 +235,33 @@ void pread_all(FileHandle handle, uint64_t offset_bytes, std::size_t size_bytes,
 
 void atomic_replace(const std::filesystem::path& tmp, const std::filesystem::path& final_path,
                     bool accept_existing_on_race = false);
+
+class DirLock {
+  public:
+    DirLock() noexcept = default;
+    ~DirLock() noexcept;
+
+    DirLock(const DirLock&) = delete;
+    DirLock& operator=(const DirLock&) = delete;
+    DirLock(DirLock&& other) noexcept;
+    DirLock& operator=(DirLock&& other) noexcept;
+
+    static DirLock lock_exclusive(const std::filesystem::path& dir);
+    static std::optional<DirLock> try_lock_exclusive(const std::filesystem::path& dir);
+
+    void unlock() noexcept;
+    bool is_locked() const noexcept;
+
+  private:
+#ifdef _WIN32
+    explicit DirLock(void* handle) noexcept : handle_(handle) {}
+    void* handle_ = nullptr;
+#else
+    explicit DirLock(int fd) noexcept : fd_(fd) {}
+    int fd_ = -1;
+#endif
+    static std::optional<DirLock> acquire(const std::filesystem::path& dir, bool blocking);
+};
 
 void* open_library(std::initializer_list<const char*> names) noexcept;
 void* library_symbol(void* lib, const char* symbol) noexcept;

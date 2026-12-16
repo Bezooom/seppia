@@ -37,6 +37,10 @@ struct LoopHostOps {
                        std::optional<models::SlotRef> state_slot, uint64_t protected_id,
                        uint64_t& out_store_id)>
         park_pages;
+    std::function<bool(std::span<const int32_t> page_ids,
+                       std::optional<models::SlotRef> state_slot,
+                       std::vector<std::byte>& out_blob)>
+        snapshot_pages_to_bytes;
     std::function<bool(uint64_t store_id, std::span<const int32_t> page_ids,
                        std::optional<models::SlotRef> state_slot)>
         restore_pages;
@@ -80,6 +84,7 @@ class Loop {
     WarmStats warm_prefix(std::span<const int32_t> prefix, uint64_t tenant_ns = 0);
 
     void clear_caches(tier::TierMask mask = tier::TierMask::all);
+    std::size_t force_park_to_disk();
 
     LoopStats stats() const;
     const KvPool& kv_pool() const noexcept { return kv_pool_; }
@@ -142,13 +147,20 @@ class Loop {
     };
 
     struct ControlCmd {
-        enum class Kind : uint8_t { clear_caches };
+        enum class Kind : uint8_t { clear_caches, force_park };
         Kind kind = Kind::clear_caches;
         tier::TierMask mask = tier::TierMask::all;
+        std::size_t parked_count = 0;
         std::mutex mu;
         std::condition_variable cv;
         bool done = false;
         std::exception_ptr error;
+    };
+
+    struct BgParkJob {
+        tier::Entry entry;
+        std::vector<std::byte> blob;
+        uint64_t key_hash = 0;
     };
 
     void worker_main() noexcept;
@@ -172,6 +184,16 @@ class Loop {
     models::SlotSampling build_slot_sampling(const ActiveReq& ar, bool has_gumbel) const noexcept;
     bool commit_tokens(ActiveReq& ar, std::span<const int32_t> tokens,
                        std::span<const TokenLogprob> logprobs, FinishReason& out_reason);
+    void reload_tier_index();
+    bool park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> page_ids,
+                               std::optional<models::SlotRef> state_slot, bool sync_disk);
+    void park_evicted_checkpoint(const KvEvictedCheckpoint& evicted);
+    bool park_active_to_tier(const ActiveReq& ar, bool warmed_prefix);
+    std::size_t run_force_park_on_worker();
+    void enqueue_bg_park(tier::Entry entry, std::vector<std::byte> blob);
+    void drain_bg_park() noexcept;
+    void stop_bg_park() noexcept;
+    void bg_park_main() noexcept;
     std::chrono::steady_clock::time_point now() const;
 
     models::ModelRuntime& runtime_;
@@ -200,6 +222,15 @@ class Loop {
 
     std::atomic<int> used_ctx_tokens_{0};
     std::thread worker_;
+
+    std::mutex bg_park_mu_;
+    std::condition_variable bg_park_cv_;
+    std::condition_variable bg_park_idle_cv_;
+    std::deque<BgParkJob> bg_park_queue_;
+    std::size_t bg_park_queued_bytes_ = 0;
+    bool bg_park_busy_ = false;
+    bool bg_park_stopping_ = false;
+    std::thread bg_park_worker_;
 };
 
 }  // namespace seppia::engine

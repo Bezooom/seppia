@@ -310,6 +310,16 @@ void test_admin_cancel_inflight_sync_and_sse() {
     SEPPIA_TEST_CHECK(prom.body.find("seppia_requests_cancelled_total{model=\"cancel-m1\",source=\"admin\"} 1") !=
                       std::string::npos);
 
+    const auto park_ok =
+        test::post_json(adm, "/admin/cache/park", Json{{"model", "cancel-m1"}}, 200, adm_hdr);
+    SEPPIA_TEST_EQ(park_ok.at("status").get<std::string>(), std::string("ok"));
+    SEPPIA_TEST_EQ(park_ok.at("model").get<std::string>(), std::string("cancel-m1"));
+    SEPPIA_TEST_CHECK(park_ok.contains("parked"));
+
+    const auto park_bad =
+        test::post_json(adm, "/admin/cache/park", Json{{"model", "no-such-model"}}, 404, adm_hdr);
+    SEPPIA_TEST_CHECK(park_bad.contains("error"));
+
     server.stop();
 }
 

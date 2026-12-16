@@ -652,7 +652,8 @@ RouterResult ModelRouter::sleep(std::string_view id) {
 
 RouterResult ModelRouter::wake(std::string_view id) { return load(id); }
 
-RouterResult ModelRouter::clear_caches(std::string_view id, tier::TierMask mask) {
+RouterResult ModelRouter::for_each_ready_engine(std::string_view id,
+                                                const std::function<void(Engine&)>& fn) {
     std::vector<std::shared_ptr<ModelSlot>> targets;
     {
         std::lock_guard lk(router_mu_);
@@ -672,22 +673,33 @@ RouterResult ModelRouter::clear_caches(std::string_view id, tier::TierMask mask)
             s->state = ModelState::draining;
             handle = s->handle;
         }
+        struct Restore {
+            ModelRouter& self;
+            const std::shared_ptr<ModelSlot>& slot;
+            ~Restore() noexcept {
+                {
+                    std::lock_guard lk(self.router_mu_);
+                    if (slot->state == ModelState::draining && !self.closed_) slot->state = ModelState::ready;
+                }
+                self.router_cv_.notify_all();
+            }
+        } guard{*this, s};
         wait_slot_drained(s);
-        try {
-            if (handle && handle->engine) handle->engine->clear_caches(mask);
-        } catch (...) {
-            std::lock_guard lk(router_mu_);
-            if (s->state == ModelState::draining && !closed_) s->state = ModelState::ready;
-            router_cv_.notify_all();
-            throw;
-        }
-        {
-            std::lock_guard lk(router_mu_);
-            if (s->state == ModelState::draining && !closed_) s->state = ModelState::ready;
-        }
-        router_cv_.notify_all();
+        if (handle && handle->engine) fn(*handle->engine);
     }
     return {RouterError::none, {}};
+}
+
+RouterResult ModelRouter::clear_caches(std::string_view id, tier::TierMask mask) {
+    return for_each_ready_engine(id, [mask](Engine& eng) { eng.clear_caches(mask); });
+}
+
+RouterResult ModelRouter::force_park_caches(std::string_view id, std::size_t* parked_out) {
+    std::size_t total = 0;
+    const RouterResult r =
+        for_each_ready_engine(id, [&](Engine& eng) { total += eng.flush_kv_to_disk(); });
+    if (parked_out != nullptr) *parked_out = total;
+    return r;
 }
 
 std::vector<LoraAdapterSpec> ModelRouter::configured_loras(std::string_view id) const {
@@ -905,9 +917,7 @@ void ModelRouter::close() noexcept {
         draining_ = true;
         closed_ = true;
         for (const auto& s : catalog_) {
-            if (s->handle) {
-                handles.push_back(std::move(s->handle));
-            }
+            if (s->handle) handles.push_back(std::move(s->handle));
             s->parked_bytes = 0;
             s->state = ModelState::unloaded;
         }
@@ -917,17 +927,16 @@ void ModelRouter::close() noexcept {
     router_cv_.notify_all();
     for (auto& h : handles) {
         if (h && h->scheduler) h->scheduler->close();
+        if (h && h->engine) {
+            try { (void)h->engine->flush_kv_to_disk(); } catch (...) {}
+        }
     }
     handles.clear();
 }
 
 std::size_t ModelRouter::current_mem_avail_bytes() const noexcept {
     if (opts_.mem_avail_fn) {
-        try {
-            return opts_.mem_avail_fn();
-        } catch (...) {
-            return 0;
-        }
+        try { return opts_.mem_avail_fn(); } catch (...) { return 0; }
     }
     return os::host_mem_info().effective_available_bytes();
 }

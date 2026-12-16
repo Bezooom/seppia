@@ -550,6 +550,61 @@ void test_tenant_ns_isolation_and_v3_persistence() {
     }
 }
 
+void test_direct_io_large_blob_image_isolation_and_dir_lock() {
+    test::TempDir tmp("disk_direct_io_lock");
+    const auto fp = make_fp(0x55AA123456789ABFULL);
+
+    const auto big_a = make_blob((std::size_t{192} << 10) + 137u, 13);
+    const auto big_b = make_blob((std::size_t{192} << 10) + 137u, 91);
+
+    ImageDigest img_a{1, 2, {0x1111ULL, 0x2222ULL, 0x3333ULL, 0x4444ULL}};
+    ImageDigest img_b{1, 2, {0xAAAAULL, 0xBBBBULL, 0xCCCCULL, 0xDDDDULL}};
+
+    {
+        auto lk1 = os::DirLock::try_lock_exclusive(tmp.path());
+        SEPPIA_TEST_CHECK(lk1.has_value() && lk1->is_locked());
+        auto lk2 = os::DirLock::try_lock_exclusive(tmp.path());
+        if (!os::k_is_windows) {
+            SEPPIA_TEST_CHECK(!lk2.has_value());
+        }
+        lk1->unlock();
+        SEPPIA_TEST_CHECK(!lk1->is_locked());
+    }
+
+    {
+        auto store = disk::open(tmp.path(), std::size_t{4} << 20, fp);
+        Entry e_a = make_entry({10, 20, 30, 40});
+        e_a.tenant_ns = 77;
+        e_a.image_digests = {img_a};
+        Entry e_b = make_entry({10, 20, 30, 40});
+        e_b.tenant_ns = 77;
+        e_b.image_digests = {img_b};
+
+        const auto id_a = disk::put(*store, e_a, big_a);
+        const auto id_b = disk::put(*store, e_b, big_b);
+        SEPPIA_TEST_CHECK(id_a.has_value() && id_b.has_value() && *id_a != *id_b);
+
+        const auto entries = store->list_entries();
+        SEPPIA_TEST_EQ(entries.size(), std::size_t{2});
+        SEPPIA_TEST_EQ(store->flush_to_disk(), std::size_t{2});
+    }
+
+    {
+        auto reopened = disk::open(tmp.path(), std::size_t{4} << 20, fp);
+        SEPPIA_TEST_EQ(reopened->list_entries().size(), std::size_t{2});
+
+        const std::vector<int32_t> q{10, 20, 30, 40, 50};
+        const std::array<ImageDigest, 1> qa{img_a};
+        const std::array<ImageDigest, 1> qb{img_b};
+        SEPPIA_TEST_CHECK(!reopened->find_prefix(q, 2, 77).has_value());
+        const auto ha = reopened->find_prefix(q, 2, 77, qa);
+        const auto hb = reopened->find_prefix(q, 2, 77, qb);
+        SEPPIA_TEST_CHECK(ha.has_value() && hb.has_value() && ha->id != hb->id);
+        expect_blob(*reopened, ha->id, big_a);
+        expect_blob(*reopened, hb->id, big_b);
+    }
+}
+
 }
 
 int main() {
@@ -566,5 +621,6 @@ int main() {
         test_layout_v3_metadata_and_corruption();
         test_protected_id_survives_park();
         test_tenant_ns_isolation_and_v3_persistence();
+        test_direct_io_large_blob_image_isolation_and_dir_lock();
     });
 }
