@@ -225,6 +225,7 @@ int serve(int argc, char** argv) {
         if (f.zdr) {
             base_options.tier.disk_dir.reset();
             base_options.tier.disk_budget_bytes.reset();
+            base_options.cache_isolation = tier::CacheIsolation::off;
         }
 
         const bool multi_model_cli = !f.models.empty() || !f.models_config.empty();
@@ -286,7 +287,7 @@ int serve(int argc, char** argv) {
 
         std::unique_ptr<serve::ModelRouter> router;
         LiveStats initial_stats{};
-        int tile_px = 40;
+        image::GridSpec vision_grid{};
         bool has_vision = false;
 
         if (!multi_model_cli) {
@@ -299,7 +300,7 @@ int serve(int argc, char** argv) {
                 engine = open_engine(base_options);
             }
             initial_stats = engine->live_stats();
-            tile_px = engine->vision_tile_px();
+            vision_grid = engine->vision_grid();
             has_vision = engine->has_vision();
 
             serve::ModelSpec spec;
@@ -339,7 +340,8 @@ int serve(int argc, char** argv) {
         srv_opts.sampling = default_sampling;
         srv_opts.images.enabled = has_vision;
         srv_opts.images.limits.max_tokens = f.image_max_tokens;
-        srv_opts.images.limits.tile_px = tile_px;
+        srv_opts.images.limits.tile_px = vision_grid.tile_px;
+        srv_opts.images.limits.grid = vision_grid;
         srv_opts.images.max_images = f.max_images;
         srv_opts.images.max_total_tokens = f.max_image_tokens;
         srv_opts.zdr = f.zdr;

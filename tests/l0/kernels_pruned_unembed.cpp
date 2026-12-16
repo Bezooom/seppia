@@ -838,6 +838,49 @@ void run_all_formats_bench(const GpuContext& ctx) {
     }
 }
 
+void run_multi_width_suite(GpuContext& ctx) {
+    VramScope vram;
+    Rng rng(0x51208192ULL);
+    const int rows = 512;
+    for (int cols : {512, 1280, 2048, 2304, 5120, 8192}) {
+        SEPPIA_TEST_CHECK(head::pruned::is_supported_cols(cols));
+        std::vector<float> w_f32 = randn(rng, sz(rows, cols), 0.04);
+        DeviceArray<uint16_t> w_bf16(to_bf16(w_f32));
+        WeightBundle wb = make_native_weights(w_bf16, rows, cols, weights::DenseFormat::bf16,
+                                              ctx.stream.get());
+        PrunedHarness h(rows, cols, true);
+        auto idx = h.idx();
+        head::pruned::build(wb.desc, idx, ctx.stream.get());
+
+        std::vector<float> x_f32(sz(1, cols), 0.0f);
+        if (cols >= 5120) {
+            for (int c = 4096; c < 5120; ++c) x_f32[sz(c)] = static_cast<float>(rng.normal());
+        } else {
+            x_f32 = randn(rng, sz(1, cols), 1.0);
+        }
+        DeviceArray<uint16_t> x_bf16(to_bf16(x_f32));
+        head::pruned::argmax(x_bf16.get(), 1, wb.desc, idx, h.got_out.get(), h.ws(),
+                             ctx.stream.get(), h.stats_dev.get());
+        ctx.sync();
+
+        int best_ref = 0;
+        double best_dot = -1e300;
+        for (int r = 0; r < rows; ++r) {
+            double dot = 0.0;
+            for (int c = 0; c < cols; ++c) {
+                dot += static_cast<double>(bf16_to_f32(f32_to_bf16(w_f32[sz(r, cols) + c]))) *
+                       static_cast<double>(bf16_to_f32(f32_to_bf16(x_f32[sz(c)])));
+            }
+            if (dot > best_dot) {
+                best_dot = dot;
+                best_ref = r;
+            }
+        }
+        SEPPIA_TEST_EQ(h.got_out.download()[0], best_ref);
+    }
+    vram.check_clean("pruned_multi_width");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -852,6 +895,7 @@ int main(int argc, char** argv) {
         run_synthetic_suite(ctx);
         run_synthetic_q6k_2048_suite(ctx);
         run_synthetic_all_formats_suite(ctx);
+        run_multi_width_suite(ctx);
         run_real_inkling_suite(ctx);
     });
 }

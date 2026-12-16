@@ -55,12 +55,14 @@ template <bool k_softcap>
 __device__ __forceinline__ void store_up_slot_val(uint64_t mask, int mi, int top_k, int inter,
                                                   int out_col, float g_val, float u_val,
                                                   uint16_t* __restrict__ out,
-                                                  const float2* __restrict__ delta_gu) {
+                                                  const float2* __restrict__ delta_gu,
+                                                  float swiglu_limit) {
     const int sl_lo = mi * top_k;
     const uint64_t tok_mask = (top_k >= 64) ? mask : ((mask >> sl_lo) & ((1ull << top_k) - 1ull));
     if (tok_mask == 0ull) return;
     if (delta_gu == nullptr) {
-        const uint16_t bits = f32_to_bf16_bits(swiglu_act<k_softcap>(g_val, u_val));
+        const uint16_t bits =
+            f32_to_bf16_bits(swiglu_act<k_softcap>(g_val, u_val, swiglu_limit));
         uint64_t rem = tok_mask;
         while (rem != 0ull) {
             const int k = __ffsll(static_cast<long long>(rem)) - 1;
@@ -74,7 +76,8 @@ __device__ __forceinline__ void store_up_slot_val(uint64_t mask, int mi, int top
             rem &= rem - 1ull;
             const std::size_t oi = static_cast<std::size_t>(sl_lo + k) * inter + out_col;
             const float2 dg = delta_gu[oi];
-            out[oi] = f32_to_bf16_bits(swiglu_act<k_softcap>(g_val + dg.x, u_val + dg.y));
+            out[oi] = f32_to_bf16_bits(
+                swiglu_act<k_softcap>(g_val + dg.x, u_val + dg.y, swiglu_limit));
         }
     }
 }
@@ -83,7 +86,8 @@ template <ExpertFormat k_fmt, bool k_split, bool k_softcap, l2::Evict E>
 __global__ void __launch_bounds__(256, 2)
 moe_up_s8tc_m1_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,
                       const uint8_t* __restrict__ w, int hidden, int inter, int top_k,
-                      uint16_t* __restrict__ out, const float2* __restrict__ delta_gu) {
+                      uint16_t* __restrict__ out, const float2* __restrict__ delta_gu,
+                      float swiglu_limit) {
     constexpr int k_warps = 8;
     constexpr std::size_t k_tile_bytes = moe_s8tc_tile_bytes(k_fmt);
 
@@ -189,7 +193,7 @@ moe_up_s8tc_m1_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
                 }
             }
             store_up_slot_val<k_softcap>(mask, 0, top_k, inter, t_row * k_out_ch + tid, g_val,
-                                         u_val, out, delta_gu);
+                                         u_val, out, delta_gu, swiglu_limit);
         }
         if (task + static_cast<int>(gridDim.x) < total_tasks) __syncthreads();
     }
@@ -202,7 +206,8 @@ moe_up_s8tc_persistent_kernel(const S8tcWorklist* __restrict__ wl,
                               const uint32_t* __restrict__ x_qs, const float2* __restrict__ x_ds,
                               const uint8_t* __restrict__ w, int hidden, int inter,
                               uint16_t* __restrict__ out_bf16, uint32_t* __restrict__ inter_qs,
-                              float2* __restrict__ inter_ds, const float2* __restrict__ delta_gu) {
+                              float2* __restrict__ inter_ds, const float2* __restrict__ delta_gu,
+                              float swiglu_limit) {
     constexpr std::size_t k_tile_bytes = moe_s8tc_tile_bytes(k_fmt);
 
     __shared__ int s_tok[8];
@@ -327,7 +332,7 @@ moe_up_s8tc_persistent_kernel(const S8tcWorklist* __restrict__ wl,
                 g_val += dg.x;
                 u_val += dg.y;
             }
-            const float v = round_bf16(swiglu_act<k_softcap>(g_val, u_val));
+            const float v = round_bf16(swiglu_act<k_softcap>(g_val, u_val, swiglu_limit));
             if constexpr (k_emit_q8) {
                 (void)out_bf16;
                 const float amax = warp_reduce_max(fabsf(v));
@@ -396,7 +401,7 @@ void launch_up_s8tc_persistent_fmt(const S8tcScratch& s, const uint32_t* x_qs, c
             constexpr auto k_fn = moe_up_s8tc_persistent_kernel<k_fmt, k_sp, k_sc, k_emit_q8, k_ev>;
             CUDA_CHECK(pdl_launch(k_fn, grid, dim3(256), 0, stream, enable_pdl, s.wl, x_qs, x_ds, w,
                                   shape.hidden, shape.inter, out_bf16, s.inter_qs, s.inter_ds,
-                                  delta_gu));
+                                  delta_gu, shape.swiglu_limit));
         },
         split, softcap, evict_first);
 }
@@ -422,7 +427,8 @@ void launch_up_s8tc_fmt(const uint16_t* x_bf16, int m, const int32_t* idx, const
                 set_dynamic_smem_once(k_fn, dyn_smem, true);
                 CUDA_CHECK(pdl_launch(k_fn, dim3(static_cast<unsigned>(grid_x)), dim3(256),
                                       dyn_smem, stream, enable_pdl, x_bf16, idx, w, shape.hidden,
-                                      shape.inter, shape.top_k, out_bf16, delta_gu));
+                                      shape.inter, shape.top_k, out_bf16, delta_gu,
+                                      shape.swiglu_limit));
             },
             split, softcap, evict_first);
         return;

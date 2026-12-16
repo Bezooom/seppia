@@ -22,36 +22,30 @@ inline constexpr int k_fast_warps = k_fast / 32;
 inline constexpr double k_mass_one = 1099511627776.0;
 
 struct WorkspaceView {
-    SelectPartials* select = nullptr;
-    SoftmaxPartials* softmax = nullptr;
-    TruncState* trunc = nullptr;
-    VerifyInternal* verify = nullptr;
+    SelectPartialsView select{};
+    SoftmaxPartialsView softmax{};
+    TruncStateView trunc{};
+    VerifyInternalView verify{};
     uint32_t* select_done = nullptr;
     uint32_t* softmax_done = nullptr;
     uint32_t* trunc_done = nullptr;
 };
 
-inline WorkspaceView bind_workspace(const Workspace& ws, int rows) {
+inline WorkspaceView bind_workspace_view(const Workspace& ws, int rows) {
     const WorkspaceBytes need = workspace_bytes(rows);
     SEPPIA_CHECK(ws.scratch != nullptr && ws.scratch_bytes >= need.scratch_bytes,
                  "head: insufficient workspace scratch");
     SEPPIA_CHECK(ws.counters != nullptr && ws.counter_bytes >= need.counter_bytes,
                  "head: insufficient workspace counters");
-    auto* base = static_cast<uint8_t*>(ws.scratch);
-    std::size_t off = 0;
-    auto take = [&](std::size_t bytes) -> void* {
-        void* p = base + off;
-        off += math::align_up(bytes, k_workspace_align_bytes);
-        return p;
-    };
+    const BoundWorkspace bw = bind_workspace(ws, rows);
     WorkspaceView v{};
-    v.select = static_cast<SelectPartials*>(take(sizeof(SelectPartials)));
-    v.softmax = static_cast<SoftmaxPartials*>(take(sizeof(SoftmaxPartials)));
-    v.trunc = static_cast<TruncState*>(take(sizeof(TruncState)));
-    v.verify = static_cast<VerifyInternal*>(take(sizeof(VerifyInternal)));
+    v.select = bw.sel;
+    v.softmax = bw.sm;
+    v.trunc = bw.tr;
+    v.verify = bw.vi;
     v.select_done = ws.counters;
-    v.softmax_done = ws.counters + k_fast_max_rows;
-    v.trunc_done = ws.counters + 2 * k_fast_max_rows;
+    v.softmax_done = ws.counters + rows;
+    v.trunc_done = ws.counters + 2 * rows;
     return v;
 }
 

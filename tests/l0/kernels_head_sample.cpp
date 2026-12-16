@@ -1,6 +1,7 @@
 #include "test_gpu_utils.h"
 
 #include "kernels/head/head.h"
+#include "models/common/sampler.h"
 #include "models/common/spec_helpers.h"
 #include "models/inkling2/arch.h"
 
@@ -1039,6 +1040,104 @@ bool test_verify_accept_oob_draft_rejected(const GpuContext& ctx) {
     return ok;
 }
 
+bool test_sample_slots_and_verify_coupled(GpuContext& ctx) {
+    constexpr int k_v = 64;
+    constexpr int k_slots = 4;
+    HeadWs hws(16);
+
+    std::vector<float> h_logits(sz(k_slots, k_v), 0.0f);
+    h_logits[0 * k_v + 11] = 10.0f;
+    h_logits[1 * k_v + 22] = std::numeric_limits<float>::quiet_NaN();
+    h_logits[2 * k_v + 33] = 10.0f;
+    h_logits[3 * k_v + 44] = 10.0f;
+
+    std::vector<kernels::SlotInput> h_slots(k_slots);
+    std::vector<head::SlotSampling> h_samp(k_slots);
+    for (int b = 0; b < k_slots; ++b) {
+        h_slots[sz(b)].slot_id = b;
+        h_slots[sz(b)].seq_tokens = 16;
+        h_slots[sz(b)].offset_rows = b;
+        h_slots[sz(b)].draft_tokens = 0;
+        h_samp[sz(b)].params.temperature = 0.0f;
+        h_samp[sz(b)].params.top_p = 1.0f;
+        h_samp[sz(b)].rng_seed = 42;
+        h_samp[sz(b)].rng_counter = static_cast<uint64_t>(b);
+        h_samp[sz(b)].has_bitmask = true;
+    }
+
+    const int bm_stride = head::bitmask_stride_words(k_v);
+    std::vector<uint32_t> h_bm(sz(k_slots, bm_stride), 0xFFFFFFFFu);
+    h_bm[2 * bm_stride + 0] = 0u;
+    h_bm[2 * bm_stride + 1] = 0u;
+
+    DeviceArray<float> d_logits(h_logits);
+    DeviceArray<kernels::SlotInput> d_slots(h_slots);
+    DeviceArray<head::SlotSampling> d_samp(h_samp);
+    DeviceArray<uint32_t> d_bm(h_bm);
+    DeviceArray<int32_t> d_tok(k_slots), d_acc(k_slots);
+    DeviceArray<kernels::SlotError> d_err(k_slots);
+
+    head::sample_slots(d_logits.get(), k_slots, k_v, k_v, d_slots.get(), d_samp.get(), d_bm.get(),
+                       bm_stride, d_tok.get(), d_acc.get(), d_err.get(), hws.view(),
+                       ctx.stream.get());
+    ctx.sync();
+
+    const auto got_tok = d_tok.download();
+    const auto got_err = d_err.download();
+    bool ok = true;
+    ok &= (got_tok[0] == 11 && got_err[0] == kernels::SlotError::none);
+    ok &= (got_err[1] == kernels::SlotError::invalid_logits);
+    ok &= (got_err[2] == kernels::SlotError::invalid_logits);
+    ok &= (got_tok[3] == 44 && got_err[3] == kernels::SlotError::none);
+
+    constexpr int k_rows = 7;
+    std::vector<float> v_logits(sz(k_rows, k_v), 0.0f);
+    v_logits[0 * k_v + 5] = 12.0f;
+    v_logits[1 * k_v + 6] = 12.0f;
+    v_logits[2 * k_v + 7] = 12.0f;
+    v_logits[3 * k_v + 8] = 12.0f;
+    v_logits[4 * k_v + 9] = 12.0f;
+    v_logits[5 * k_v + 10] = 12.0f;
+    v_logits[6 * k_v + 12] = 12.0f;
+
+    std::vector<kernels::SlotInput> v_slots(2);
+    v_slots[0].slot_id = 0;
+    v_slots[0].seq_tokens = 32;
+    v_slots[0].offset_rows = 0;
+    v_slots[0].draft_tokens = 2;
+    v_slots[1].slot_id = 1;
+    v_slots[1].seq_tokens = 40;
+    v_slots[1].offset_rows = 3;
+    v_slots[1].draft_tokens = 3;
+
+    std::vector<head::SlotSampling> v_samp(2);
+    v_samp[0].params.temperature = 0.0f;
+    v_samp[0].params.top_p = 1.0f;
+    v_samp[1].params.temperature = 0.0f;
+    v_samp[1].params.top_p = 1.0f;
+
+    const std::vector<int32_t> h_draft = {5, 6, 8, 99, 10};
+    DeviceArray<float> d_vlogits(v_logits);
+    DeviceArray<kernels::SlotInput> d_vslots(v_slots);
+    DeviceArray<head::SlotSampling> d_vsamp(v_samp);
+    DeviceArray<int32_t> d_vdraft(h_draft), d_vtok(k_rows), d_vacc(2);
+    DeviceArray<kernels::SlotError> d_verr(2);
+
+    head::verify_coupled(d_vlogits.get(), 2, k_rows, k_v, k_v, d_vslots.get(), d_vsamp.get(),
+                         d_vdraft.get(), nullptr, 0, d_vtok.get(), d_vacc.get(), d_verr.get(),
+                         hws.view(), ctx.stream.get());
+    ctx.sync();
+
+    const auto vtok = d_vtok.download();
+    const auto vacc = d_vacc.download();
+    const auto verr = d_verr.download();
+    ok &= (verr[0] == kernels::SlotError::none && vacc[0] == 3 && vtok[0] == 5 && vtok[1] == 6 &&
+           vtok[2] == 7);
+    ok &= (verr[1] == kernels::SlotError::none && vacc[1] == 2 && vtok[3] == 8 && vtok[4] == 9);
+    std::printf("%s sample_slots (NaN/bitmask isolation) + verify_coupled\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1058,6 +1157,7 @@ int main() {
         ok &= test_wide_verify_policy();
         ok &= test_rejection_sampling_invariance(ctx, rng);
         ok &= test_verify_accept_oob_draft_rejected(ctx);
+        ok &= test_sample_slots_and_verify_coupled(ctx);
         SEPPIA_TEST_CHECK(ok);
     });
 }

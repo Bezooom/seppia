@@ -37,7 +37,7 @@ void copy_unpad_bf16(__nv_bfloat16* dst, const __nv_bfloat16* src, int rows, int
 bool can_native_fp8(const weights::Dense& w, int step, const gpu::Facts& facts) noexcept {
     return facts.has_fp8 && w.format == weights::DenseFormat::fp8 &&
            w.layout == weights::DenseLayout::row_major && w.row_map == nullptr &&
-           w.scales != nullptr && w.zeros == nullptr && w.group_elems == 0 && step >= 64 &&
+           w.scales != nullptr && w.zeros == nullptr && w.group_elems == 0 && step >= 16 &&
            w.rows >= 64 && w.cols >= 256 && (w.cols % 16) == 0;
 }
 
@@ -258,7 +258,7 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
                          ? c.alloc_ws(kernels::dense::block_gemm_120a_scratch_bytes(lin.w, n))
                          : Workspace{};
         auto y_tmp = need_y_tmp ? c.alloc<__nv_bfloat16>(n, out_cols) : Tensor<__nv_bfloat16>{};
-        const bool run_fp8 = use_native_fp8 && n >= 64;
+        const bool run_fp8 = use_native_fp8 && n >= 16;
         const int m_pad = run_fp8 ? math::align_up(n, 16) : 0;
         const bool pad_y_fp8 = run_fp8 && (m_pad != n || pad_fp8_n);
         auto y_bf16_pad =

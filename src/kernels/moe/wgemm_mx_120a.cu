@@ -178,7 +178,7 @@ __device__ __forceinline__ void store_wgemm_mx_epilogue(unsigned char* smem,
                 const float c1 = acc[mt][nt][2 * half + 1];
                 if constexpr (k_is_up) {
                     epi[row * k_epi_stride + (cl >> 1)] =
-                        f32_to_bf16_bits(swiglu_act<k_softcap>(c0, c1));
+                        f32_to_bf16_bits(swiglu_act<k_softcap>(c0, c1, g.w.shape.swiglu_limit));
                 } else {
                     *reinterpret_cast<uint32_t*>(epi + row * k_epi_stride + cl) =
                         pack_bf16x2(c0, c1);

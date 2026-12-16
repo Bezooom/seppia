@@ -596,7 +596,7 @@ bool test_router(const GpuContext& ctx, Rng& rng, int m, int hidden, int experts
     args.hidden = hidden;
     args.experts = experts;
     args.top_k = top_k;
-    args.use_softmax = use_softmax;
+    args.score = use_softmax ? RouterScore::softmax : RouterScore::sigmoid;
     args.workspace = ws.view();
     if (with_extra) { args.extra_row_w_bf16 = dew.get(); args.extra_row_out_bf16 = dex.get(); }
     dense::router(args, ws.facts, ws.paths, ctx.stream.get());
@@ -688,7 +688,7 @@ bool test_router_softmax_nonfinite(const GpuContext& ctx) {
         args.hidden = tc.hidden;
         args.experts = tc.experts;
         args.top_k = tc.top_k;
-        args.use_softmax = true;
+        args.score = RouterScore::softmax;
         args.workspace = ws.view();
         dense::router(args, ws.facts, ws.paths, ctx.stream.get());
         SEPPIA_TEST_EQ(cudaStreamSynchronize(ctx.stream.get()), cudaSuccess);
@@ -1244,7 +1244,7 @@ void run_dense_bench(const GpuContext& ctx, bool s8tc) {
                     ra.bias = rc.softmax ? nullptr : bias.get();
                     ra.idx = idx.get(); ra.wts = wts.get();
                     ra.hidden = rc.hidden; ra.experts = rc.experts; ra.top_k = 8;
-                    ra.use_softmax = rc.softmax; ra.workspace = rws.view();
+                    ra.score = rc.softmax ? RouterScore::softmax : RouterScore::sigmoid; ra.workspace = rws.view();
                     if (rc.extra) {
                         ra.extra_row_w_bf16 = wp + sz(rc.experts, rc.hidden) * sizeof(uint16_t);
                         ra.extra_row_out_bf16 = ex_out.get();

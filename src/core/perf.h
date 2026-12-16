@@ -200,6 +200,7 @@ struct State {
     void reset_request();
     void note(const char* tag, const char* reason);
     void note_engine(const char* tag, const char* reason);
+    std::size_t engine_note_count(std::string_view tag) const;
     std::vector<std::pair<std::string, uint64_t>> snapshot_notes() const;
     std::string format_summary(const Summary& summary) const;
     std::string format_warnings() const;

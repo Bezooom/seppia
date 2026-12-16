@@ -68,7 +68,8 @@ bool WeightStorage::try_promote_resident(Stream stream, std::size_t headroom_byt
 LayerStreamer::LayerStreamer()
     : copy_stream_(cuda::OwnedStream::create()),
       h2d_done_{cuda::Event::create(), cuda::Event::create()},
-      compute_done_{cuda::Event::create(), cuda::Event::create()} {}
+      compute_done_{cuda::Event::create(), cuda::Event::create()},
+      epilogue_done_(cuda::Event::create()) {}
 
 void LayerStreamer::begin_prologue_and_layer0(const WeightStorage& st, std::byte* slot_pro,
                                               std::byte* slot_l0, std::size_t pro_off,
@@ -76,6 +77,10 @@ void LayerStreamer::begin_prologue_and_layer0(const WeightStorage& st, std::byte
                                               std::size_t layer_stride_bytes,
                                               Stream compute_stream) {
     if (st.is_resident()) return;
+    if (epilogue_recorded_) {
+        epilogue_done_.wait(copy_stream_.get());
+        epilogue_recorded_ = false;
+    }
     CUDA_CHECK(cudaMemcpyAsync(slot_pro, st.host_base() + pro_off, pro_bytes,
                                cudaMemcpyHostToDevice, copy_stream_.get()));
     h2d_done_[1].record(copy_stream_.get());
@@ -124,6 +129,12 @@ const std::byte* LayerStreamer::acquire_epilogue(const WeightStorage& st, int nu
     h2d_done_[0].record(copy_stream_.get());
     h2d_done_[0].wait(compute_stream);
     return stage_base;
+}
+
+void LayerStreamer::finish_epilogue(const WeightStorage& st, Stream compute_stream) {
+    if (st.is_resident()) return;
+    epilogue_done_.record(compute_stream);
+    epilogue_recorded_ = true;
 }
 
 std::size_t matrix_bytes(std::size_t rows, std::size_t cols, gpu::VisionFormat fmt) noexcept {

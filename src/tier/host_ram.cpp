@@ -45,13 +45,13 @@ class HostRam final : public Store {
         return spill_tier_ ? Kind::host_and_disk : Kind::host_ram;
     }
 
-    std::optional<PrefixMatch> find_prefix(std::span<const int32_t> prompt,
-                                           int min_tokens,
-                                           uint64_t tenant_ns = 0) const override {
+    std::optional<PrefixMatch> find_prefix(std::span<const int32_t> prompt, int min_tokens,
+                                           uint64_t tenant_ns = 0,
+                                           std::span<const ImageDigest> images = {}) const override {
         std::lock_guard lock(mu_);
-        std::optional<PrefixMatch> best = slab_.find_prefix(prompt, min_tokens, tenant_ns);
+        std::optional<PrefixMatch> best = slab_.find_prefix(prompt, min_tokens, tenant_ns, images);
         if (spill_tier_) {
-            if (auto disk = spill_tier_->find_prefix(prompt, min_tokens, tenant_ns)) {
+            if (auto disk = spill_tier_->find_prefix(prompt, min_tokens, tenant_ns, images)) {
                 disk->id = wrap_spill_id(disk->id);
                 if (!best || disk->matched_tokens > best->matched_tokens) {
                     best = disk;

@@ -38,28 +38,6 @@ constexpr std::size_t k_seal_sink_bytes =
 constexpr std::size_t k_seal_win_bytes =
     static_cast<std::size_t>(k_full_visits) * kv::seal_win_visit_bytes();
 
-struct CheckpointPart {
-    void* ptr = nullptr;
-    std::size_t bytes = 0;
-};
-
-std::array<CheckpointPart, 11> checkpoint_parts(const State& st) noexcept {
-    const bool sealed = kv::is_sealed(st.kv_format);
-    return {{
-        {st.k_ring, k_ring_bytes},
-        {st.v_ring, k_ring_bytes},
-        {st.ring_pos, k_pos_bytes},
-        {st.conv_k, k_conv_kv_bytes},
-        {st.conv_v, k_conv_kv_bytes},
-        {st.conv_attn, k_conv_h_bytes},
-        {st.conv_mlp, k_conv_h_bytes},
-        {st.k_sink_full, sealed ? k_seal_sink_bytes : 0},
-        {st.v_sink_full, sealed ? k_seal_sink_bytes : 0},
-        {st.k_win_full, sealed ? k_seal_win_bytes : 0},
-        {st.v_win_full, sealed ? k_seal_win_bytes : 0},
-    }};
-}
-
 void grow_and_zero(cuda::Heap& heap, void* base, std::size_t target_bytes, Stream stream) {
     const std::size_t prev = heap.mapped_bytes();
     heap.grow(target_bytes);
@@ -67,30 +45,6 @@ void grow_and_zero(cuda::Heap& heap, void* base, std::size_t target_bytes, Strea
         CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(base) + prev, 0,
                                    heap.mapped_bytes() - prev, stream));
     }
-}
-
-template <class SpanT, class CkptPtr>
-std::vector<SpanT> build_park_spans(const State& st, CkptPtr ckpt_dev, int tokens,
-                                    const char* op) {
-    SEPPIA_CHECK(ckpt_dev != nullptr, std::string(op) + ": null checkpoint");
-    if (tokens < 0 || tokens > st.max_ctx_tokens) {
-        throw std::invalid_argument(std::string(op) + ": tokens out of range");
-    }
-    std::vector<SpanT> spans;
-    spans.reserve(1 + static_cast<std::size_t>(k_full_visits) * 3);
-    spans.emplace_back(ckpt_dev, st.checkpoint_bytes(), 0, 1);
-    if (tokens > 0) {
-        const std::size_t kb = kv::k_bytes(st.kv_format, tokens);
-        const std::size_t vb = kv::v_bytes(st.kv_format, tokens);
-        const std::size_t ab = kv::aux_bytes(st.kv_format, tokens);
-        for (int i = 0; i < k_full_visits; ++i) {
-            const auto idx = static_cast<std::size_t>(i);
-            spans.emplace_back(st.k_full[idx], kb, 0, 1);
-            spans.emplace_back(st.v_full[idx], vb, 0, 1);
-            if (ab > 0) spans.emplace_back(st.aux_full[idx], ab, 0, 1);
-        }
-    }
-    return spans;
 }
 
 DecodeOut layout_decode_out(Bump& b, int m, bool has_history) {
@@ -245,6 +199,57 @@ kv::CacheView State::kv_cache_view() const noexcept {
     return view;
 }
 
+void State::reallocate_fixed(int total_slots, Stream stream) {
+    const int slots = std::max(1, total_slots);
+    const bool sealed = kv::is_sealed(kv_format);
+    const std::size_t rb = static_cast<std::size_t>(slots) * k_ring_bytes;
+    const std::size_t pb = static_cast<std::size_t>(slots) * k_pos_bytes;
+    const std::size_t ckb = static_cast<std::size_t>(slots) * k_conv_kv_bytes;
+    const std::size_t chb = static_cast<std::size_t>(slots) * k_conv_h_bytes;
+    const std::size_t sb = sealed ? static_cast<std::size_t>(slots) * k_seal_sink_bytes : 0;
+    const std::size_t wb = sealed ? static_cast<std::size_t>(slots) * k_seal_win_bytes : 0;
+    const std::size_t fixed_total =
+        math::align_up(rb, 256) * 2 + math::align_up(pb, 256) +
+        math::align_up(ckb, 256) * 2 + math::align_up(chb, 256) * 2 +
+        (sealed ? (math::align_up(sb, 256) * 2 + math::align_up(wb, 256) * 2) : 0);
+
+    cuda::sync_setup(stream);
+    fixed_heap.release();
+    fixed_heap.reserve(fixed_total);
+    k_ring = static_cast<uint16_t*>(fixed_heap.alloc(rb, 256));
+    v_ring = static_cast<uint16_t*>(fixed_heap.alloc(rb, 256));
+    ring_pos = static_cast<int64_t*>(fixed_heap.alloc(pb, 256));
+    conv_k = static_cast<float*>(fixed_heap.alloc(ckb, 256));
+    conv_v = static_cast<float*>(fixed_heap.alloc(ckb, 256));
+    conv_attn = static_cast<float*>(fixed_heap.alloc(chb, 256));
+    conv_mlp = static_cast<float*>(fixed_heap.alloc(chb, 256));
+    if (sealed) {
+        k_sink_full = static_cast<uint16_t*>(fixed_heap.alloc(sb, 256));
+        v_sink_full = static_cast<uint16_t*>(fixed_heap.alloc(sb, 256));
+        k_win_full = static_cast<uint16_t*>(fixed_heap.alloc(wb, 256));
+        v_win_full = static_cast<uint16_t*>(fixed_heap.alloc(wb, 256));
+    } else {
+        k_sink_full = nullptr;
+        v_sink_full = nullptr;
+        k_win_full = nullptr;
+        v_win_full = nullptr;
+    }
+    CUDA_CHECK(cudaMemsetAsync(k_ring, 0, rb, stream));
+    CUDA_CHECK(cudaMemsetAsync(v_ring, 0, rb, stream));
+    CUDA_CHECK(cudaMemsetAsync(ring_pos, 0xFF, pb, stream));
+    CUDA_CHECK(cudaMemsetAsync(conv_k, 0, ckb, stream));
+    CUDA_CHECK(cudaMemsetAsync(conv_v, 0, ckb, stream));
+    CUDA_CHECK(cudaMemsetAsync(conv_attn, 0, chb, stream));
+    CUDA_CHECK(cudaMemsetAsync(conv_mlp, 0, chb, stream));
+    if (sealed) {
+        CUDA_CHECK(cudaMemsetAsync(k_sink_full, 0, sb, stream));
+        CUDA_CHECK(cudaMemsetAsync(v_sink_full, 0, sb, stream));
+        CUDA_CHECK(cudaMemsetAsync(k_win_full, 0, wb, stream));
+        CUDA_CHECK(cudaMemsetAsync(v_win_full, 0, wb, stream));
+    }
+    length = 0;
+}
+
 void State::map_ctx(int fitted_ctx_tokens, Stream stream) {
     SEPPIA_CHECK(fitted_ctx_tokens >= 16 && fitted_ctx_tokens <= cap_ctx_tokens,
                  "State::map_ctx: fitted_ctx_tokens out of [16, cap_ctx_tokens]");
@@ -271,47 +276,31 @@ void State::map_ctx(int fitted_ctx_tokens, Stream stream) {
         if (ab > 0) map_plane(aux_heaps[idx], aux_full[idx], ab);
     }
     max_ctx_tokens = fitted_ctx_tokens;
+    k_page_stride_bytes = static_cast<int64_t>(kv::k_bytes(kv_format, 16));
+    v_page_stride_bytes = static_cast<int64_t>(kv::v_bytes(kv_format, 16));
+    aux_page_stride_bytes = static_cast<int64_t>(kv::aux_bytes(kv_format, 16));
 }
 
-std::size_t State::checkpoint_bytes() const noexcept {
-    std::size_t total = 0;
-    for (const CheckpointPart& part : checkpoint_parts(*this)) {
-        if (part.bytes == 0) continue;
-        total = math::align_up(total, k_ckpt_align_bytes) + part.bytes;
+void State::shrink_ctx(int target_tokens, Stream stream) {
+    const int clamped = std::clamp(target_tokens, 16, std::max(16, cap_ctx_tokens));
+    if (clamped >= max_ctx_tokens) return;
+    const std::size_t kb = kv::k_bytes(kv_format, clamped);
+    const std::size_t vb = kv::v_bytes(kv_format, clamped);
+    const std::size_t ab = kv::aux_bytes(kv_format, clamped);
+    cuda::sync_setup(stream);
+    for (int i = 0; i < k_full_visits; ++i) {
+        const auto idx = static_cast<std::size_t>(i);
+        k_heaps[idx].shrink(kb);
+        v_heaps[idx].shrink(vb);
+        if (ab > 0) aux_heaps[idx].shrink(ab);
     }
-    return math::align_up(total, k_ckpt_align_bytes);
+    max_ctx_tokens = clamped;
 }
 
-void State::save_checkpoint(void* dst_dev, Stream stream) const {
-    SEPPIA_CHECK(dst_dev != nullptr, "State::save_checkpoint: null destination");
-    auto* dst = static_cast<std::byte*>(dst_dev);
-    std::size_t off = 0;
-    for (const CheckpointPart& part : checkpoint_parts(*this)) {
-        if (part.bytes == 0) continue;
-        off = math::align_up(off, k_ckpt_align_bytes);
-        CUDA_CHECK(cudaMemcpyAsync(dst + off, part.ptr, part.bytes, cudaMemcpyDeviceToDevice, stream));
-        off += part.bytes;
-    }
-}
-
-void State::restore_checkpoint(const void* src_dev, Stream stream) {
-    SEPPIA_CHECK(src_dev != nullptr, "State::restore_checkpoint: null source");
-    const auto* src = static_cast<const std::byte*>(src_dev);
-    std::size_t off = 0;
-    for (const CheckpointPart& part : checkpoint_parts(*this)) {
-        if (part.bytes == 0) continue;
-        off = math::align_up(off, k_ckpt_align_bytes);
-        CUDA_CHECK(cudaMemcpyAsync(part.ptr, src + off, part.bytes, cudaMemcpyDeviceToDevice, stream));
-        off += part.bytes;
-    }
-}
-
-std::vector<ConstDeviceSpan> State::park_read_spans(const void* ckpt_dev, int tokens) const {
-    return build_park_spans<ConstDeviceSpan>(*this, ckpt_dev, tokens, "State::park_read_spans");
-}
-
-std::vector<DeviceSpan> State::park_write_spans(void* ckpt_dev, int tokens) {
-    return build_park_spans<DeviceSpan>(*this, ckpt_dev, tokens, "State::park_write_spans");
+std::size_t State::per_slot_recurrent_bytes() const noexcept {
+    const bool sealed = kv::is_sealed(kv_format);
+    return 2u * k_ring_bytes + k_pos_bytes + 2u * k_conv_kv_bytes + 2u * k_conv_h_bytes +
+           (sealed ? (2u * k_seal_sink_bytes + 2u * k_seal_win_bytes) : 0u);
 }
 
 void State::compact_tree(int pos0, int m, const uint8_t* path, int path_len,
@@ -433,18 +422,37 @@ std::unique_ptr<State> State::create(int cap_ctx_tokens, kv::Format kv_format, S
 }
 
 void State::reset(Stream stream) {
-    CUDA_CHECK(cudaMemsetAsync(ring_pos, 0xFF, k_pos_bytes, stream));
-    CUDA_CHECK(cudaMemsetAsync(conv_k, 0, k_conv_kv_bytes, stream));
-    CUDA_CHECK(cudaMemsetAsync(conv_v, 0, k_conv_kv_bytes, stream));
-    CUDA_CHECK(cudaMemsetAsync(conv_attn, 0, k_conv_h_bytes, stream));
-    CUDA_CHECK(cudaMemsetAsync(conv_mlp, 0, k_conv_h_bytes, stream));
+    const int slots = std::max(1, max_slots + checkpoint_slots);
+    CUDA_CHECK(cudaMemsetAsync(ring_pos, 0xFF, static_cast<std::size_t>(slots) * k_pos_bytes, stream));
+    CUDA_CHECK(cudaMemsetAsync(conv_k, 0, static_cast<std::size_t>(slots) * k_conv_kv_bytes, stream));
+    CUDA_CHECK(cudaMemsetAsync(conv_v, 0, static_cast<std::size_t>(slots) * k_conv_kv_bytes, stream));
+    CUDA_CHECK(cudaMemsetAsync(conv_attn, 0, static_cast<std::size_t>(slots) * k_conv_h_bytes, stream));
+    CUDA_CHECK(cudaMemsetAsync(conv_mlp, 0, static_cast<std::size_t>(slots) * k_conv_h_bytes, stream));
     if (k_sink_full != nullptr) {
-        CUDA_CHECK(cudaMemsetAsync(k_sink_full, 0, k_seal_sink_bytes, stream));
-        CUDA_CHECK(cudaMemsetAsync(v_sink_full, 0, k_seal_sink_bytes, stream));
-        CUDA_CHECK(cudaMemsetAsync(k_win_full, 0, k_seal_win_bytes, stream));
-        CUDA_CHECK(cudaMemsetAsync(v_win_full, 0, k_seal_win_bytes, stream));
+        CUDA_CHECK(cudaMemsetAsync(k_sink_full, 0, static_cast<std::size_t>(slots) * k_seal_sink_bytes,
+                                   stream));
+        CUDA_CHECK(cudaMemsetAsync(v_sink_full, 0, static_cast<std::size_t>(slots) * k_seal_sink_bytes,
+                                   stream));
+        CUDA_CHECK(cudaMemsetAsync(k_win_full, 0, static_cast<std::size_t>(slots) * k_seal_win_bytes,
+                                   stream));
+        CUDA_CHECK(cudaMemsetAsync(v_win_full, 0, static_cast<std::size_t>(slots) * k_seal_win_bytes,
+                                   stream));
     }
     length = 0;
+}
+
+void State::reset_slot_state(int slot, Stream stream) {
+    CUDA_CHECK(cudaMemsetAsync(ring_pos_at(0, slot), 0xFF, k_pos_bytes, stream));
+    CUDA_CHECK(cudaMemsetAsync(conv_k_at(0, slot), 0, k_conv_kv_bytes, stream));
+    CUDA_CHECK(cudaMemsetAsync(conv_v_at(0, slot), 0, k_conv_kv_bytes, stream));
+    CUDA_CHECK(cudaMemsetAsync(conv_attn_at(0, slot), 0, k_conv_h_bytes, stream));
+    CUDA_CHECK(cudaMemsetAsync(conv_mlp_at(0, slot), 0, k_conv_h_bytes, stream));
+    if (k_sink_full != nullptr) {
+        CUDA_CHECK(cudaMemsetAsync(k_sink_at(0, slot), 0, k_seal_sink_bytes, stream));
+        CUDA_CHECK(cudaMemsetAsync(v_sink_at(0, slot), 0, k_seal_sink_bytes, stream));
+        CUDA_CHECK(cudaMemsetAsync(k_win_at(0, slot), 0, k_seal_win_bytes, stream));
+        CUDA_CHECK(cudaMemsetAsync(v_win_at(0, slot), 0, k_seal_win_bytes, stream));
+    }
 }
 
 std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
@@ -502,11 +510,9 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
     }
 
     const std::size_t pf_bytes = math::align_up(prefill_scratch_bytes, k_align_bytes);
-    const std::size_t ckpt_bytes = math::align_up(state.checkpoint_bytes(), k_align_bytes);
     const std::size_t dec_bytes = math::align_up(decode_scratch_bytes, k_align_bytes);
 
     constexpr int k_life_prefill_end = 10;
-    constexpr int k_life_ckpt_start = 10;
     constexpr int k_life_decode_start = 20;
     constexpr int k_life_decode_end = 30;
     constexpr int k_life_inf = 100;
@@ -515,7 +521,7 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
         counters = 0,
         ctrl,
         ptrs,
-        ckpt_logits,
+        last_logits,
         bitmask,
         penalty,
         out0,
@@ -524,7 +530,6 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
         out3,
         out4,
         prefill,
-        ckpt,
         decode,
         slot_count,
     };
@@ -533,7 +538,7 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
     slots[counters] = {sc->counters_total_bytes, 0, k_life_inf, k_align_bytes};
     slots[ctrl] = {ctrl_bytes, 0, k_life_inf, k_align_bytes};
     slots[ptrs] = {ptr_pool_bytes, 0, k_life_inf, k_align_bytes};
-    slots[ckpt_logits] = {ckpt_logits_bytes, 0, k_life_inf, k_align_bytes};
+    slots[last_logits] = {ckpt_logits_bytes, 0, k_life_inf, k_align_bytes};
     slots[bitmask] = {bitmask_bytes, 0, k_life_inf, k_align_bytes};
     slots[penalty] = {penalty_bytes, 0, k_life_inf, k_align_bytes};
     slots[out0] = {dec_out_bytes[0], 0, k_life_inf, k_align_bytes};
@@ -542,7 +547,6 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
     slots[out3] = {dec_out_bytes[3], 0, k_life_inf, k_align_bytes};
     slots[out4] = {dec_out_bytes[4], 0, k_life_inf, k_align_bytes};
     slots[prefill] = {pf_bytes, 0, k_life_prefill_end, k_align_bytes};
-    slots[ckpt] = {ckpt_bytes, k_life_ckpt_start, k_life_decode_end, k_align_bytes};
     slots[decode] = {dec_bytes, k_life_decode_start, k_life_decode_end, k_align_bytes};
 
     const layout::Placement placed = layout::pack_slots(slots, k_align_bytes);
@@ -599,14 +603,12 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
         }
     }
 
-    sc->checkpoint_logits_dev = static_cast<float*>(slot_ptr(ckpt_logits));
+    sc->last_logits_dev = static_cast<float*>(slot_ptr(last_logits));
     sc->bitmask_dev = static_cast<uint32_t*>(slot_ptr(bitmask));
     bind_penalty_dev(slot_ptr(penalty), k_vocab_unpadded, sc->penalty_buf);
     sc->block_ptr_pool_dev = static_cast<const float**>(slot_ptr(ptrs));
     sc->prefill_base = slot_ptr(prefill);
     sc->prefill_bytes = pf_bytes;
-    sc->checkpoint_ptr = slot_ptr(ckpt);
-    sc->checkpoint_bytes = state.checkpoint_bytes();
     sc->decode_base = slot_ptr(decode);
     sc->decode_bytes = dec_bytes;
 
@@ -671,19 +673,11 @@ void ScratchArena::reset_counters(Stream stream) {
 void ScratchArena::assert_invariants() const {
     SEPPIA_CHECK(!math::overlaps(prefill_base, prefill_bytes, counters_base, counters_total_bytes),
                  "ScratchArena: prefill overlaps persistent counters");
-    SEPPIA_CHECK(!math::overlaps(checkpoint_ptr, checkpoint_bytes, counters_base,
-                                 counters_total_bytes),
-                 "ScratchArena: checkpoint overlaps persistent counters");
     SEPPIA_CHECK(!math::overlaps(decode_base, decode_bytes, counters_base, counters_total_bytes),
                  "ScratchArena: decode scratch overlaps persistent counters");
-    SEPPIA_CHECK(!math::overlaps(checkpoint_ptr, checkpoint_bytes, decode_base, decode_bytes),
-                 "ScratchArena: checkpoint overlaps decode scratch");
-    SEPPIA_CHECK(!math::overlaps(prefill_base, prefill_bytes, checkpoint_logits_dev,
+    SEPPIA_CHECK(!math::overlaps(prefill_base, prefill_bytes, last_logits_dev,
                                  static_cast<std::size_t>(k_logits_stride) * sizeof(float)),
-                 "ScratchArena: prefill overlaps checkpoint logits");
-    SEPPIA_CHECK(!math::overlaps(checkpoint_ptr, checkpoint_bytes, checkpoint_logits_dev,
-                                 static_cast<std::size_t>(k_logits_stride) * sizeof(float)),
-                 "ScratchArena: checkpoint overlaps checkpoint logits");
+                 "ScratchArena: prefill overlaps last logits");
 }
 
 const DecodeOut& ScratchArena::out(int m) const {

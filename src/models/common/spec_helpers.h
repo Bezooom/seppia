@@ -5,6 +5,7 @@
 #include "core/math.h"
 #include "kernels/head/head.h"
 #include "models/common/model.h"
+#include "models/common/sampler.h"
 #include "models/common/suffix.h"
 #include "seppia/draft.h"
 #include "seppia/engine.h"
@@ -40,205 +41,6 @@ inline kernels::head::SamplingParams to_sampling_params(const Sampling& s) noexc
     p.min_p = s.min_p;
     return p;
 }
-
-inline constexpr int k_penalty_chunk_tokens = 1024;
-inline constexpr std::size_t k_penalty_align_bytes = 256;
-
-struct PenaltyBuf {
-    uint32_t* counts_dev = nullptr;
-    int32_t* tokens_dev = nullptr;
-    int32_t* bias_ids_dev = nullptr;
-    float* bias_vals_dev = nullptr;
-    int32_t* tokens_host = nullptr;
-    int32_t* bias_ids_host = nullptr;
-    float* bias_vals_host = nullptr;
-    int vocab = 0;
-};
-
-constexpr std::size_t penalty_dev_bytes(int vocab) noexcept {
-    if (vocab <= 0) return 0;
-    return math::align_up(static_cast<std::size_t>(vocab) * sizeof(uint32_t), k_penalty_align_bytes) +
-           math::align_up(static_cast<std::size_t>(k_penalty_chunk_tokens) * sizeof(int32_t),
-                          k_penalty_align_bytes) +
-           math::align_up(static_cast<std::size_t>(k_max_logit_bias) * sizeof(int32_t),
-                          k_penalty_align_bytes) +
-           math::align_up(static_cast<std::size_t>(k_max_logit_bias) * sizeof(float),
-                          k_penalty_align_bytes);
-}
-
-constexpr std::size_t penalty_host_bytes() noexcept {
-    return math::align_up(static_cast<std::size_t>(k_penalty_chunk_tokens) * sizeof(int32_t),
-                          k_penalty_align_bytes) +
-           math::align_up(static_cast<std::size_t>(k_max_logit_bias) * sizeof(int32_t),
-                          k_penalty_align_bytes) +
-           math::align_up(static_cast<std::size_t>(k_max_logit_bias) * sizeof(float),
-                          k_penalty_align_bytes);
-}
-
-inline void bind_penalty_dev(void* base, int vocab, PenaltyBuf& out) noexcept {
-    auto* p = static_cast<std::byte*>(base);
-    out.vocab = vocab;
-    out.counts_dev = reinterpret_cast<uint32_t*>(p);
-    p += math::align_up(static_cast<std::size_t>(vocab) * sizeof(uint32_t), k_penalty_align_bytes);
-    out.tokens_dev = reinterpret_cast<int32_t*>(p);
-    p += math::align_up(static_cast<std::size_t>(k_penalty_chunk_tokens) * sizeof(int32_t),
-                        k_penalty_align_bytes);
-    out.bias_ids_dev = reinterpret_cast<int32_t*>(p);
-    p += math::align_up(static_cast<std::size_t>(k_max_logit_bias) * sizeof(int32_t),
-                        k_penalty_align_bytes);
-    out.bias_vals_dev = reinterpret_cast<float*>(p);
-}
-
-inline void bind_penalty_host(void* base, PenaltyBuf& out) noexcept {
-    auto* p = static_cast<std::byte*>(base);
-    out.tokens_host = reinterpret_cast<int32_t*>(p);
-    p += math::align_up(static_cast<std::size_t>(k_penalty_chunk_tokens) * sizeof(int32_t),
-                        k_penalty_align_bytes);
-    out.bias_ids_host = reinterpret_cast<int32_t*>(p);
-    p += math::align_up(static_cast<std::size_t>(k_max_logit_bias) * sizeof(int32_t),
-                        k_penalty_align_bytes);
-    out.bias_vals_host = reinterpret_cast<float*>(p);
-}
-
-class LogitModifier {
-  public:
-    void begin(const PenaltyBuf& buf, const Sampling& sampling,
-               std::span<const int32_t> prompt_ids, Stream stream) {
-        buf_ = buf;
-        params_ = kernels::head::PenaltyParams{sampling.presence_penalty,
-                                               sampling.frequency_penalty,
-                                               sampling.repeat_penalty};
-        has_penalties_ = sampling.has_penalties();
-        repeat_last_n_ = sampling.repeat_last_n;
-        ring_.clear();
-        ring_head_ = 0;
-        tokens_host_pos_ = 0;
-        num_biases_ = 0;
-
-        if (!sampling.logit_bias.empty()) {
-            SEPPIA_CHECK(buf_.bias_ids_host != nullptr && buf_.bias_ids_dev != nullptr &&
-                             buf_.bias_vals_host != nullptr && buf_.bias_vals_dev != nullptr,
-                         "LogitModifier::begin: penalty bias buffers not bound");
-            for (const auto& [id, bias] : sampling.logit_bias) {
-                if (num_biases_ >= k_max_logit_bias) break;
-                if (id < 0 || id >= buf_.vocab || bias == 0.0f || !std::isfinite(bias)) continue;
-                buf_.bias_ids_host[num_biases_] = id;
-                buf_.bias_vals_host[num_biases_] = bias;
-                ++num_biases_;
-            }
-            if (num_biases_ > 0) {
-                CUDA_CHECK(cudaMemcpyAsync(buf_.bias_ids_dev, buf_.bias_ids_host,
-                                           static_cast<std::size_t>(num_biases_) * sizeof(int32_t),
-                                           cudaMemcpyHostToDevice, stream));
-                CUDA_CHECK(cudaMemcpyAsync(buf_.bias_vals_dev, buf_.bias_vals_host,
-                                           static_cast<std::size_t>(num_biases_) * sizeof(float),
-                                           cudaMemcpyHostToDevice, stream));
-            }
-        }
-
-        if (!has_penalties_) return;
-        SEPPIA_CHECK(buf_.counts_dev != nullptr && buf_.tokens_dev != nullptr &&
-                         buf_.tokens_host != nullptr && buf_.vocab > 0,
-                     "LogitModifier::begin: penalty count buffers not bound");
-        CUDA_CHECK(cudaMemsetAsync(buf_.counts_dev, 0,
-                                   static_cast<std::size_t>(buf_.vocab) * sizeof(uint32_t),
-                                   stream));
-        if (repeat_last_n_ > 0) {
-            ring_.reserve(static_cast<std::size_t>(repeat_last_n_));
-        }
-        if (repeat_last_n_ == -1 && !prompt_ids.empty()) {
-            std::size_t off = 0;
-            while (off < prompt_ids.size()) {
-                const std::size_t chunk =
-                    std::min<std::size_t>(prompt_ids.size() - off,
-                                          static_cast<std::size_t>(k_penalty_chunk_tokens));
-                std::memcpy(buf_.tokens_host, prompt_ids.data() + off, chunk * sizeof(int32_t));
-                CUDA_CHECK(cudaMemcpyAsync(buf_.tokens_dev, buf_.tokens_host,
-                                           chunk * sizeof(int32_t), cudaMemcpyHostToDevice,
-                                           stream));
-                kernels::head::update_token_counts(buf_.counts_dev, buf_.tokens_dev,
-                                                   static_cast<int>(chunk), 1, buf_.vocab, stream);
-                off += chunk;
-                cuda::sync_download(stream);
-            }
-        }
-    }
-
-    bool is_active() const noexcept { return has_penalties_ || num_biases_ > 0; }
-    bool has_penalties() const noexcept { return has_penalties_; }
-
-    const float* apply(const float* logits_dev, float* dst_logits_dev,
-                       const int32_t* draft_tokens_dev, int rows, int64_t logits_stride_elems,
-                       Stream stream) const {
-        if (!is_active() || rows <= 0) return logits_dev;
-        if (logits_dev != dst_logits_dev) {
-            const std::size_t copy_elems =
-                rows == 1 ? static_cast<std::size_t>(buf_.vocab)
-                          : static_cast<std::size_t>(rows - 1) *
-                                    static_cast<std::size_t>(logits_stride_elems) +
-                                static_cast<std::size_t>(buf_.vocab);
-            CUDA_CHECK(cudaMemcpyAsync(dst_logits_dev, logits_dev, copy_elems * sizeof(float),
-                                       cudaMemcpyDeviceToDevice, stream));
-        }
-        if (has_penalties_) {
-            kernels::head::apply_penalties(dst_logits_dev, buf_.counts_dev, draft_tokens_dev, rows,
-                                           buf_.vocab, logits_stride_elems, params_, stream);
-        }
-        if (num_biases_ > 0) {
-            kernels::head::apply_logit_bias(dst_logits_dev, buf_.bias_ids_dev, buf_.bias_vals_dev,
-                                            num_biases_, rows, buf_.vocab, logits_stride_elems,
-                                            stream);
-        }
-        return dst_logits_dev;
-    }
-
-    void commit(std::span<const int32_t> tokens, Stream stream) {
-        if (!has_penalties_ || tokens.empty()) return;
-        const int n = static_cast<int>(tokens.size());
-        SEPPIA_CHECK(n * 2 <= k_penalty_chunk_tokens, "LogitModifier::commit: batch too large");
-        if (tokens_host_pos_ + n * 2 > k_penalty_chunk_tokens) {
-            cuda::sync_download(stream);
-            tokens_host_pos_ = 0;
-        }
-        int32_t* dst = buf_.tokens_host + tokens_host_pos_;
-        std::memcpy(dst, tokens.data(), static_cast<std::size_t>(n) * sizeof(int32_t));
-        int evicted = 0;
-        if (repeat_last_n_ > 0) {
-            const auto cap = static_cast<std::size_t>(repeat_last_n_);
-            for (const int32_t tok : tokens) {
-                if (ring_.size() < cap) {
-                    ring_.push_back(tok);
-                } else {
-                    dst[n + evicted] = ring_[ring_head_];
-                    ++evicted;
-                    ring_[ring_head_] = tok;
-                    ring_head_ = (ring_head_ + 1) % cap;
-                }
-            }
-        }
-        const int total = n + evicted;
-        tokens_host_pos_ += total;
-        CUDA_CHECK(cudaMemcpyAsync(buf_.tokens_dev, dst,
-                                   static_cast<std::size_t>(total) * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, stream));
-        kernels::head::update_token_counts(buf_.counts_dev, buf_.tokens_dev, n, 1, buf_.vocab,
-                                           stream);
-        if (evicted > 0) {
-            kernels::head::update_token_counts(buf_.counts_dev, buf_.tokens_dev + n, evicted, -1,
-                                               buf_.vocab, stream);
-        }
-    }
-
-  private:
-    PenaltyBuf buf_{};
-    kernels::head::PenaltyParams params_{};
-    bool has_penalties_ = false;
-    int repeat_last_n_ = 0;
-    int tokens_host_pos_ = 0;
-    int num_biases_ = 0;
-    std::vector<int32_t> ring_;
-    std::size_t ring_head_ = 0;
-};
 
 inline int clip_constrained_draft(TokenConstraint* constraint,
                                   std::span<const int32_t> draft_tokens) {
@@ -320,79 +122,6 @@ struct TreeModeGuard {
     draft::Drafter& drafter;
     ~TreeModeGuard() noexcept { drafter.set_tree_mode(false, 0.0f, 0.95f, 4); }
 };
-
-struct BitmaskBuf {
-    uint32_t* host_words = nullptr;
-    uint32_t* dev_words = nullptr;
-    int words = 0;
-    int stride_words = 0;
-};
-
-inline bool fill_constrained_bitmasks(TokenConstraint* constraint,
-                                      std::span<const int32_t> draft_tokens, uint32_t* host_dst,
-                                      int words, int stride_words) {
-    if (constraint == nullptr) return false;
-    const int rows = static_cast<int>(draft_tokens.size()) + 1;
-    SEPPIA_CHECK(rows <= 32, "fill_constrained_bitmasks: rows exceed 32");
-    const int mark = constraint->checkpoint();
-    bool any_masked = false;
-    uint32_t unmasked_bits = 0u;
-    for (int r = 0; r < rows; ++r) {
-        uint32_t* row_dst = host_dst + static_cast<std::size_t>(r) * stride_words;
-        if (constraint->is_active() && constraint->fill_bitmask(row_dst, words)) {
-            any_masked = true;
-        } else {
-            unmasked_bits |= (uint32_t{1} << r);
-        }
-        if (r < static_cast<int>(draft_tokens.size())) {
-            constraint->accept(draft_tokens[static_cast<std::size_t>(r)]);
-        }
-    }
-    constraint->rollback_to(mark);
-    if (!any_masked) return false;
-    for (int r = 0; r < rows; ++r) {
-        if ((unmasked_bits & (uint32_t{1} << r)) != 0u) {
-            std::memset(host_dst + static_cast<std::size_t>(r) * stride_words, 0xFF,
-                        static_cast<std::size_t>(words) * sizeof(uint32_t));
-        }
-    }
-    return true;
-}
-
-inline const float* apply_single_bitmask(const BitmaskBuf& bm, const float* logits_dev,
-                                         float* dst_logits_dev, int vocab,
-                                         int64_t logits_stride_elems,
-                                         TokenConstraint* constraint, Stream stream) {
-    if (constraint == nullptr || !constraint->is_active()) return logits_dev;
-    if (!constraint->fill_bitmask(bm.host_words, bm.words)) return logits_dev;
-    if (logits_dev != dst_logits_dev) {
-        CUDA_CHECK(cudaMemcpyAsync(dst_logits_dev, logits_dev,
-                                   static_cast<std::size_t>(vocab) * sizeof(float),
-                                   cudaMemcpyDeviceToDevice, stream));
-    }
-    CUDA_CHECK(cudaMemcpyAsync(bm.dev_words, bm.host_words,
-                               static_cast<std::size_t>(bm.words) * sizeof(uint32_t),
-                               cudaMemcpyHostToDevice, stream));
-    kernels::head::apply_bitmask(dst_logits_dev, bm.dev_words, 1, vocab, logits_stride_elems,
-                                 bm.stride_words, stream);
-    return dst_logits_dev;
-}
-
-inline void apply_batch_bitmask(const BitmaskBuf& bm, float* logits_dev, int vocab,
-                                int64_t logits_stride_elems,
-                                std::span<const int32_t> draft_tokens,
-                                TokenConstraint* constraint, Stream stream) {
-    if (!fill_constrained_bitmasks(constraint, draft_tokens, bm.host_words, bm.words,
-                                   bm.stride_words)) {
-        return;
-    }
-    const int rows = static_cast<int>(draft_tokens.size()) + 1;
-    const std::size_t bytes = static_cast<std::size_t>(rows) *
-                              static_cast<std::size_t>(bm.stride_words) * sizeof(uint32_t);
-    CUDA_CHECK(cudaMemcpyAsync(bm.dev_words, bm.host_words, bytes, cudaMemcpyHostToDevice, stream));
-    kernels::head::apply_bitmask(logits_dev, bm.dev_words, rows, vocab, logits_stride_elems,
-                                 bm.stride_words, stream);
-}
 
 inline int download_draft_tokens(const draft::Proposal& prop, int max_tokens,
                                  int32_t* host_count_pinned, int32_t* host_tokens_pinned,
@@ -509,12 +238,86 @@ class SuffixHybridMixin : public Base {
         return true;
     }
 
+    draft::SlotCaps slot_caps() const noexcept override {
+        draft::SlotCaps caps = inner_.slot_caps();
+        caps.max_suffix_slots =
+            suffix_pool_initialized_ ? suffix_pool_.slot_count() : kernels::k_max_active_slots;
+        return caps;
+    }
+
+    void init_slots(int neural_slots, int suffix_slots, Stream stream) override {
+        inner_.init_slots(neural_slots, 0, stream);
+        (void)suffix_pool_.init(suffix_slots, &suffix_);
+        suffix_pool_initialized_ = true;
+    }
+
+    void reset_slot(int32_t slot_id, Stream stream) override {
+        inner_.reset_slot(slot_id, stream);
+        if (slot_id == 0) {
+            suffix_.reset();
+            aimd_.reset();
+        }
+        if (suffix_pool_initialized_) suffix_pool_.reset_slot(slot_id);
+    }
+
+    void observe_slot(int32_t slot_id, int start_token_pos, std::span<const int32_t> tokens,
+                      const uint16_t* taps_bf16_dev, Stream stream) override {
+        if (suffix_pool_initialized_) {
+            suffix_pool_.observe_slot(slot_id, start_token_pos, tokens);
+        } else if (slot_id == 0 && !tokens.empty()) {
+            suffix_.append(start_token_pos, tokens);
+        }
+        inner_.observe_slot(slot_id, start_token_pos, tokens, taps_bf16_dev, stream);
+    }
+
+    void observe_slots(std::span<const draft::ObserveSlot> slots,
+                       std::span<const int32_t> accepted_token_ids,
+                       const uint16_t* taps_bf16_dev, int tap_row_stride_elems,
+                       Stream stream) override {
+        for (const auto& s : slots) {
+            if (s.slot_id < 0 || s.accepted_tokens <= 0) continue;
+            const auto off = static_cast<std::size_t>(s.offset_rows);
+            const auto cnt = static_cast<std::size_t>(s.accepted_tokens);
+            if (off + cnt > accepted_token_ids.size()) continue;
+            const auto tok_span = accepted_token_ids.subspan(off, cnt);
+            if (suffix_pool_initialized_) {
+                suffix_pool_.observe_slot(s.slot_id, s.start_pos, tok_span);
+            } else if (s.slot_id == 0) {
+                suffix_.append(s.start_pos, tok_span);
+            }
+        }
+        inner_.observe_slots(slots, accepted_token_ids, taps_bf16_dev, tap_row_stride_elems,
+                             stream);
+    }
+
+    void propose_slots(draft::Source source, std::span<const draft::ProposeSlot> slots,
+                       std::span<int32_t> out_tokens, std::span<float> out_confs,
+                       std::span<int32_t> out_counts, int slot_stride_tokens,
+                       Stream stream) override {
+        if (source == draft::Source::suffix) {
+            if (suffix_pool_initialized_) {
+                suffix_pool_.propose_slots(slots, out_tokens, out_confs, out_counts,
+                                           slot_stride_tokens);
+            } else {
+                std::fill(out_counts.begin(), out_counts.end(), 0);
+            }
+            return;
+        }
+        if (source == draft::Source::neural) {
+            inner_.propose_slots(source, slots, out_tokens, out_confs, out_counts,
+                                 slot_stride_tokens, stream);
+            return;
+        }
+        std::fill(out_counts.begin(), out_counts.end(), 0);
+    }
+
   protected:
     template <class... Args>
     SuffixHybridMixin(std::string_view fp_tag, const draft::Settings& settings, int max_ctx_tokens,
                       int32_t placeholder_id, Args&&... inner_args)
         : inner_(std::forward<Args>(inner_args)...),
           suffix_(std::max(max_ctx_tokens, draft::k_suffix_hist_cap), placeholder_id),
+          suffix_pool_(placeholder_id),
           placeholder_id_(placeholder_id),
           wide_max_tokens_(draft::wide_max_tokens(settings.max_tokens_explicit,
                                                   settings.max_tokens)) {
@@ -537,6 +340,8 @@ class SuffixHybridMixin : public Base {
 
     Inner inner_;
     draft::SuffixIndex suffix_;
+    draft::SuffixSlotPool suffix_pool_;
+    bool suffix_pool_initialized_ = false;
     draft::SuffixAimd aimd_{};
     int32_t placeholder_id_ = 0;
     int wide_max_tokens_ = draft::k_suffix_wide_max_tokens;

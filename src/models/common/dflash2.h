@@ -384,6 +384,20 @@ class DFlash2 final : public draft::Drafter {
                        int max_width) noexcept override;
     void set_suffix_hint(int match_len, std::span<const int32_t> tokens) noexcept override;
 
+    draft::SlotCaps slot_caps() const noexcept override;
+    void init_slots(int neural_slots, int suffix_slots, Stream stream) override;
+    void reset_slot(int32_t slot_id, Stream stream) override;
+    void observe_slot(int32_t slot_id, int start_token_pos, std::span<const int32_t> tokens,
+                      const uint16_t* taps_bf16_dev, Stream stream) override;
+    void observe_slots(std::span<const draft::ObserveSlot> slots,
+                       std::span<const int32_t> accepted_token_ids,
+                       const uint16_t* taps_bf16_dev, int tap_row_stride_elems,
+                       Stream stream) override;
+    void propose_slots(draft::Source source, std::span<const draft::ProposeSlot> slots,
+                       std::span<int32_t> out_tokens, std::span<float> out_confs,
+                       std::span<int32_t> out_counts, int slot_stride_tokens,
+                       Stream stream) override;
+
   private:
     struct ShortlistTier {
         int vocab = 0;
@@ -498,6 +512,13 @@ class DFlash2 final : public draft::Drafter {
 
     cuda::DeviceBuffer compact_q4_buf_;
     int compact_q4_vocab_ = 0;
+
+    void bind_slot_bank(int32_t slot_id) noexcept;
+    int slot_count_ = 1;
+    bool slots_initialized_ = false;
+    int active_slot_ = 0;
+    std::vector<cuda::DeviceBuffer> extra_kv_rings_;
+    std::vector<int> slot_lengths_;
 };
 
 std::unique_ptr<draft::Drafter> make_dflash2(const draft::Settings& settings,

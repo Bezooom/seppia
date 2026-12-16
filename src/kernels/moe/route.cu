@@ -444,25 +444,21 @@ combine_vec_generic_kernel(const uint4* __restrict__ down, const float* __restri
     }
 }
 
-template <bool UseSoftmax>
+template <RouterScore Score>
 __global__ void __launch_bounds__(256)
-topk_generic_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int tokens,
-                    int experts, int top_k, int32_t* __restrict__ idx, float* __restrict__ wts,
+topk_generic_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
+                    const float* __restrict__ bias_alt, const uint8_t* __restrict__ alt_bias_mask,
+                    int tokens, int experts, int top_k, float routed_scaling_factor,
+                    int32_t* __restrict__ idx, float* __restrict__ wts,
                     int32_t* __restrict__ counts) {
     const int t = static_cast<int>(blockIdx.x);
     if (t >= tokens) return;
-    if constexpr (UseSoftmax) {
-        (void)bias;
-        common::block_softmax_topk_256<true>(
-            logits + static_cast<std::size_t>(t) * experts, experts, top_k,
-            idx + static_cast<std::size_t>(t) * top_k,
-            wts + static_cast<std::size_t>(t) * top_k, counts);
-    } else {
-        common::block_sigmoid_topk_256<true>(
-            logits + static_cast<std::size_t>(t) * experts, bias, experts, top_k,
-            idx + static_cast<std::size_t>(t) * top_k,
-            wts + static_cast<std::size_t>(t) * top_k, counts);
-    }
+    const float* active_bias =
+        (alt_bias_mask != nullptr && alt_bias_mask[t] != 0u) ? bias_alt : bias;
+    common::block_topk_256<Score, true>(
+        logits + static_cast<std::size_t>(t) * experts, active_bias, experts, top_k,
+        idx + static_cast<std::size_t>(t) * top_k, wts + static_cast<std::size_t>(t) * top_k,
+        counts, routed_scaling_factor);
 }
 
 __global__ void __launch_bounds__(256)
@@ -485,7 +481,8 @@ combine_generic_kernel(const uint16_t* __restrict__ down, const float* __restric
 }  // namespace
 
 void topk(const float* logits_f32, const float* bias_f32, int tokens, int32_t* idx, float* wts,
-          int32_t* counts, cudaStream_t stream, const Shape& shape, bool use_softmax) {
+          int32_t* counts, cudaStream_t stream, const Shape& shape, RouterScore score,
+          float routed_scaling_factor, const float* bias_alt_f32, const uint8_t* alt_bias_mask) {
     SEPPIA_CHECK(tokens >= 0, "moe::topk: negative tokens");
     if (tokens == 0) return;
     SEPPIA_CHECK(shape.experts > 0 && shape.experts <= common::k_max_generic_topk_experts &&
@@ -494,21 +491,30 @@ void topk(const float* logits_f32, const float* bias_f32, int tokens, int32_t* i
                  "moe::topk: invalid shape");
     SEPPIA_CHECK(logits_f32 != nullptr && idx != nullptr && wts != nullptr,
                  "moe::topk: null pointer");
-    SEPPIA_CHECK(!use_softmax || bias_f32 == nullptr,
+    SEPPIA_CHECK(score != RouterScore::softmax || (bias_f32 == nullptr && bias_alt_f32 == nullptr),
                  "moe::topk: softmax routing does not support bias");
     if (counts != nullptr) {
         CUDA_CHECK(cudaMemsetAsync(
             counts, 0, static_cast<std::size_t>(shape.experts) * sizeof(int32_t), stream));
     }
-    if (!use_softmax && shape.experts == k_experts && shape.top_k == k_topk && bias_f32 != nullptr) {
+    if (score == RouterScore::sigmoid && routed_scaling_factor == 1.0f &&
+        shape.experts == k_experts && shape.top_k == k_topk && bias_f32 != nullptr &&
+        alt_bias_mask == nullptr) {
         topk_kernel<<<static_cast<unsigned>((tokens + 7) / 8), 256, 0, stream>>>(
             logits_f32, bias_f32, tokens, idx, wts, counts);
-    } else if (use_softmax) {
-        topk_generic_kernel<true><<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
-            logits_f32, bias_f32, tokens, shape.experts, shape.top_k, idx, wts, counts);
+    } else if (score == RouterScore::softmax) {
+        topk_generic_kernel<RouterScore::softmax><<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
+            logits_f32, nullptr, nullptr, nullptr, tokens, shape.experts, shape.top_k,
+            routed_scaling_factor, idx, wts, counts);
+    } else if (score == RouterScore::sigmoid) {
+        topk_generic_kernel<RouterScore::sigmoid><<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
+            logits_f32, bias_f32, bias_alt_f32, alt_bias_mask, tokens, shape.experts, shape.top_k,
+            routed_scaling_factor, idx, wts, counts);
     } else {
-        topk_generic_kernel<false><<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
-            logits_f32, bias_f32, tokens, shape.experts, shape.top_k, idx, wts, counts);
+        topk_generic_kernel<RouterScore::softplus_sqrt>
+            <<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
+                logits_f32, bias_f32, bias_alt_f32, alt_bias_mask, tokens, shape.experts,
+                shape.top_k, routed_scaling_factor, idx, wts, counts);
     }
     CUDA_CHECK(cudaGetLastError());
 }

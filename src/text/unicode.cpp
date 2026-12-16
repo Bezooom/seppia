@@ -2,6 +2,8 @@
 
 #include <utf8proc/utf8proc.h>
 
+#include <cstdlib>
+#include <memory>
 #include <stdexcept>
 
 namespace seppia::text::unicode {
@@ -237,6 +239,64 @@ std::string py_lower(std::string_view text) {
         append_utf8(out, utf8proc_tolower(cp.value));
     }
     return out;
+}
+
+std::string normalize_ngram_key(std::string_view raw_utf8) {
+    if (raw_utf8.empty()) return {};
+    if (!is_valid_utf8(raw_utf8) || raw_utf8.find(k_replacement) != std::string_view::npos) {
+        return std::string(raw_utf8);
+    }
+
+    auto map_utf8 = [](std::string_view src, utf8proc_option_t opts) -> std::string {
+        utf8proc_uint8_t* raw = nullptr;
+        const utf8proc_ssize_t len = utf8proc_map(
+            reinterpret_cast<const utf8proc_uint8_t*>(src.data()),
+            static_cast<utf8proc_ssize_t>(src.size()), &raw, opts);
+        std::unique_ptr<utf8proc_uint8_t, decltype(&std::free)> guard(raw, &std::free);
+        if (len < 0 || raw == nullptr) return std::string(src);
+        return std::string(reinterpret_cast<const char*>(raw), static_cast<std::size_t>(len));
+    };
+
+    const std::string nfkc =
+        map_utf8(raw_utf8, static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPAT |
+                                                          UTF8PROC_COMPOSE));
+    const std::string nfd =
+        map_utf8(nfkc, static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_DECOMPOSE));
+
+    std::string stripped_lower;
+    stripped_lower.reserve(nfd.size());
+    for (std::size_t off = 0; off < nfd.size();) {
+        const CodepointSpan cp = utf8_codepoint_at(nfd, off, "normalize_ngram_key");
+        off += cp.length;
+        const auto cat = utf8proc_category(cp.value);
+        if (cat == UTF8PROC_CATEGORY_MN || cat == UTF8PROC_CATEGORY_MC ||
+            cat == UTF8PROC_CATEGORY_ME) {
+            continue;
+        }
+        append_utf8(stripped_lower, utf8proc_tolower(cp.value));
+    }
+
+    std::string collapsed;
+    collapsed.reserve(stripped_lower.size());
+    bool in_ws = false;
+    for (const char ch : stripped_lower) {
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            if (!in_ws) {
+                collapsed.push_back(' ');
+                in_ws = true;
+            }
+        } else {
+            collapsed.push_back(ch);
+            in_ws = false;
+        }
+    }
+
+    constexpr std::string_view k_sentinel = "\xEE\x80\x80";
+    if (collapsed == " ") collapsed = std::string(k_sentinel);
+
+    const std::string_view trimmed = py_strip(collapsed);
+    if (trimmed == k_sentinel) return " ";
+    return std::string(trimmed);
 }
 
 }  // namespace seppia::text::unicode

@@ -17,7 +17,7 @@ __global__ void __launch_bounds__((kH / 128) * 32, 1)
 moe_up_generic_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,
                       const uint8_t* __restrict__ w, const void* __restrict__ ws,
                       const float* __restrict__ wfactor, int m, uint16_t* __restrict__ out,
-                      const float2* __restrict__ delta_gu = nullptr) {
+                      const float2* __restrict__ delta_gu = nullptr, float swiglu_limit = 0.0f) {
     using D = MoeDims<kH, kI, kExperts>;
     constexpr int k_k = kH;
     constexpr std::size_t k_rb = expert_row_bytes(k_fmt, k_k);
@@ -60,7 +60,8 @@ moe_up_generic_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
             mma_m16n8k16_bf16(d, am1, qx.z, qx.w);
         }
         store_up_tile<D::k_up_warps, k_split, kI, k_softcap>(warp, lane, g, t, tile, m, mask, d,
-                                                             red, tile_out, out, delta_gu);
+                                                             red, tile_out, out, delta_gu,
+                                                             swiglu_limit);
         if constexpr (k_loop) __syncthreads();
     });
 }
@@ -104,7 +105,7 @@ void validate_up_args(const uint16_t* x_bf16, int m, const int32_t* idx, const E
 template <int kH, int kI, int kExperts, bool k_softcap>
 void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
              uint16_t* out_bf16, const LaunchPolicy& policy, cudaStream_t stream,
-             const float2* delta_gu) {
+             const float2* delta_gu, float swiglu_limit) {
     using D = MoeDims<kH, kI, kExperts>;
     const ExpertFormat fmt = expert.w13_format;
 
@@ -118,7 +119,7 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& ex
 #ifdef SEPPIA_HAS_SM120A
     if (policy.block_scaled_mma && is_fast_expert_format(fmt)) {
         detail::up_120a(x_bf16, m, idx, expert, out_bf16, policy, split, evict_first, enable_pdl,
-                        Shape{kH, kI, kExperts, k_topk, k_softcap}, stream, delta_gu);
+                        Shape{kH, kI, kExperts, k_topk, k_softcap, swiglu_limit}, stream, delta_gu);
         return;
     }
 #endif
@@ -126,12 +127,12 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& ex
         dispatch_fast_fmt(fmt, [&](auto fmt_c) {
             launch_up_fast_impl<kH, kI, kExperts, std::decay_t<decltype(fmt_c)>::value, k_softcap>(
                 x_bf16, m, idx, expert, out_bf16, policy, split, evict_first, enable_pdl, stream,
-                delta_gu);
+                delta_gu, swiglu_limit);
         });
         return;
     }
     if constexpr (kH == 2048 && kI == 512 && kExperts == 256) {
-        if (is_kquant_fast_format(fmt) && delta_gu == nullptr) {
+        if (is_kquant_fast_format(fmt) && delta_gu == nullptr && swiglu_limit <= 0.0f) {
             detail::up_kquant(x_bf16, m, idx, expert, out_bf16, policy, split, k_softcap,
                               evict_first, enable_pdl, stream);
             return;
@@ -150,7 +151,7 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& ex
                                               std::decay_t<decltype(split_c)>::value,
                                               std::decay_t<decltype(loop_c)>::value, k_softcap>,
                         grid, dim3(D::k_up_warps * 32), 0, stream, enable_pdl, x_bf16, idx, w,
-                        expert.w13_scale, expert.w13_factor, m, out_bf16, delta_gu));
+                        expert.w13_scale, expert.w13_factor, m, out_bf16, delta_gu, swiglu_limit));
                 });
             });
         } else {
@@ -254,7 +255,8 @@ __global__ void __launch_bounds__(256, 1)
 moe_up_runtime_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,
                       const uint8_t* __restrict__ w, const void* __restrict__ ws,
                       const float* __restrict__ wfactor, int hidden, int inter, int top_k,
-                      uint16_t* __restrict__ out, const float2* __restrict__ delta_gu = nullptr) {
+                      uint16_t* __restrict__ out, const float2* __restrict__ delta_gu = nullptr,
+                      float swiglu_limit = 0.0f) {
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
     const int warp = tid >> 5;
@@ -301,7 +303,7 @@ moe_up_runtime_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
             gate += dg.x;
             up += dg.y;
         }
-        out[oi] = f32_to_bf16_bits(swiglu_act<k_softcap>(gate, up));
+        out[oi] = f32_to_bf16_bits(swiglu_act<k_softcap>(gate, up, swiglu_limit));
     }
     pdl_trigger();
 }
@@ -316,7 +318,7 @@ void launch_up_runtime_s8tc(dim3 grid, const uint16_t* x_bf16, const int32_t* id
                 moe_up_runtime_kernel<k_f, std::decay_t<decltype(split_c)>::value,
                                       std::decay_t<decltype(soft_c)>::value, true>,
                 grid, dim3(256), 0, stream, enable_pdl, x_bf16, idx, w, nullptr, nullptr,
-                shape.hidden, shape.inter, shape.top_k, out_bf16, delta_gu));
+                shape.hidden, shape.inter, shape.top_k, out_bf16, delta_gu, shape.swiglu_limit));
         },
         split, softcap);
 }
@@ -345,7 +347,8 @@ void up_runtime(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert&
                                           std::decay_t<decltype(split_c)>::value,
                                           std::decay_t<decltype(soft_c)>::value, false>,
                     grid, dim3(256), 0, stream, policy.pdl, x_bf16, idx, w, expert.w13_scale,
-                    expert.w13_factor, shape.hidden, shape.inter, shape.top_k, out_bf16, delta_gu));
+                    expert.w13_factor, shape.hidden, shape.inter, shape.top_k, out_bf16, delta_gu,
+                    shape.swiglu_limit));
             });
         });
     });
@@ -370,7 +373,7 @@ void up(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
             using D = decltype(dims);
             dispatch_bool(shape.softcap_act, [&](auto soft_c) {
                 up_impl<D::k_h, D::k_i, D::k_experts, decltype(soft_c)::value>(
-                    x_bf16, m, idx, expert, out_bf16, policy, stream, delta_gu);
+                    x_bf16, m, idx, expert, out_bf16, policy, stream, delta_gu, shape.swiglu_limit);
             });
         });
         return;

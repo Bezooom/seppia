@@ -1,9 +1,11 @@
 #pragma once
 
 #include "kernels/common/convert.cuh"
+#include "seppia/model_config.h"
 
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -62,74 +64,6 @@ __device__ __forceinline__ void warp_bitonic_sort32_asc(float& v, int32_t& id, i
     }
 }
 
-template <bool CountExperts>
-__device__ __forceinline__ void block_sigmoid_topk_256(const float* __restrict__ lrow,
-                                                       const float* __restrict__ bias, int experts,
-                                                       int top_k, int32_t* __restrict__ irow,
-                                                       float* __restrict__ wrow,
-                                                       int32_t* __restrict__ counts) {
-    const int tid = static_cast<int>(threadIdx.x);
-
-    __shared__ uint64_t sh_key[256];
-    __shared__ float sh_sig[256];
-    __shared__ int picked[k_max_generic_topk];
-    __shared__ float picked_s[k_max_generic_topk];
-
-    for (int r = 0; r < top_k; ++r) {
-        uint64_t best_key = 0ULL;
-        float best_sig = 0.0f;
-        for (int e = tid; e < experts; e += 256) {
-            bool used = false;
-            for (int p = 0; p < r; ++p) {
-                if (picked[p] == e) {
-                    used = true;
-                    break;
-                }
-            }
-            if (used) continue;
-            const float raw_s = sigmoid_f32(lrow[e]);
-            const float s = isfinite(raw_s) ? raw_s : 0.0f;
-            const float b = bias ? bias[e] : 0.0f;
-            const float score = s + b + 0.0f;
-            const uint32_t o = (isfinite(raw_s) && !isnan(score)) ? float_order_key(score) : 0u;
-            const uint64_t key =
-                (static_cast<uint64_t>(o) << 16) | static_cast<uint64_t>(experts - 1 - e);
-            if (key > best_key) {
-                best_key = key;
-                best_sig = s;
-            }
-        }
-        sh_key[tid] = best_key;
-        sh_sig[tid] = best_sig;
-        __syncthreads();
-        for (int s = 128; s > 0; s >>= 1) {
-            if (tid < s && sh_key[tid + s] > sh_key[tid]) {
-                sh_key[tid] = sh_key[tid + s];
-                sh_sig[tid] = sh_sig[tid + s];
-            }
-            __syncthreads();
-        }
-        if (tid == 0) {
-            picked[r] = (experts - 1) - static_cast<int>(sh_key[0] & 0xFFFFu);
-            picked_s[r] = sh_sig[0];
-        }
-        __syncthreads();
-    }
-    if (tid == 0) {
-        float sum = 0.0f;
-        for (int r = 0; r < top_k; ++r) sum += picked_s[r];
-        const float scale = static_cast<float>(top_k) / (sum + 1e-20f);
-        for (int r = 0; r < top_k; ++r) {
-            irow[r] = picked[r];
-            wrow[r] = picked_s[r] * scale;
-            if constexpr (CountExperts) {
-                if (counts != nullptr) atomicAdd(&counts[picked[r]], 1);
-            }
-        }
-    }
-}
-
-
 __device__ __forceinline__ void warp_argmax_id(float& val, int32_t& id) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -142,13 +76,85 @@ __device__ __forceinline__ void warp_argmax_id(float& val, int32_t& id) {
     }
 }
 
-template <bool CountExperts>
-__device__ __forceinline__ void block_softmax_topk_256(const float* __restrict__ lrow,
-                                                       int experts, int top_k,
-                                                       int32_t* __restrict__ irow,
-                                                       float* __restrict__ wrow,
-                                                       int32_t* __restrict__ counts) {
+__device__ __forceinline__ float softplus_sqrt_f32(float z) {
+    const float sp = (z > 20.0f) ? z : log1pf(expf(z));
+    return sqrtf(fmaxf(sp, 0.0f));
+}
+
+template <RouterScore Score, bool CountExperts>
+__device__ __forceinline__ void block_topk_256(const float* __restrict__ lrow,
+                                               const float* __restrict__ bias, int experts,
+                                               int top_k, int32_t* __restrict__ irow,
+                                               float* __restrict__ wrow,
+                                               int32_t* __restrict__ counts,
+                                               float routed_scaling_factor = 1.0f) {
     const int tid = static_cast<int>(threadIdx.x);
+    if constexpr (Score == RouterScore::sigmoid || Score == RouterScore::softplus_sqrt) {
+        __shared__ uint64_t sh_key[256];
+        __shared__ float sh_val[256];
+        __shared__ int picked[k_max_generic_topk];
+        __shared__ float picked_s[k_max_generic_topk];
+
+        for (int r = 0; r < top_k; ++r) {
+            uint64_t best_key = 0ULL;
+            float best_val = 0.0f;
+            for (int e = tid; e < experts; e += 256) {
+                bool used = false;
+                for (int p = 0; p < r; ++p) {
+                    if (picked[p] == e) {
+                        used = true;
+                        break;
+                    }
+                }
+                if (used) continue;
+                const float raw_s = (Score == RouterScore::sigmoid) ? sigmoid_f32(lrow[e])
+                                                                    : softplus_sqrt_f32(lrow[e]);
+                const float s = isfinite(raw_s) ? raw_s : 0.0f;
+                const float b = bias ? bias[e] : 0.0f;
+                const float score = s + b + 0.0f;
+                const uint32_t o = (isfinite(raw_s) && !isnan(score)) ? float_order_key(score) : 0u;
+                const uint64_t key =
+                    (static_cast<uint64_t>(o) << 16) | static_cast<uint64_t>(experts - 1 - e);
+                if (key > best_key) {
+                    best_key = key;
+                    best_val = s;
+                }
+            }
+            sh_key[tid] = best_key;
+            sh_val[tid] = best_val;
+            __syncthreads();
+            for (int s = 128; s > 0; s >>= 1) {
+                if (tid < s && sh_key[tid + s] > sh_key[tid]) {
+                    sh_key[tid] = sh_key[tid + s];
+                    sh_val[tid] = sh_val[tid + s];
+                }
+                __syncthreads();
+            }
+            if (tid == 0) {
+                picked[r] = (experts - 1) - static_cast<int>(sh_key[0] & 0xFFFFu);
+                picked_s[r] = sh_val[0];
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            float sum = 0.0f;
+            for (int r = 0; r < top_k; ++r) sum += picked_s[r];
+            const float denom = sum + 1e-20f;
+            const float scale = (Score == RouterScore::sigmoid)
+                                    ? ((static_cast<float>(top_k) * routed_scaling_factor) / denom)
+                                    : (routed_scaling_factor / denom);
+            for (int r = 0; r < top_k; ++r) {
+                irow[r] = picked[r];
+                wrow[r] = picked_s[r] * scale;
+                if constexpr (CountExperts) {
+                    if (counts != nullptr) atomicAdd(&counts[picked[r]], 1);
+                }
+            }
+        }
+        return;
+    }
+
+    (void)bias;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const float neg_inf = __int_as_float(0xFF800000u);
@@ -245,7 +251,7 @@ __device__ __forceinline__ void block_softmax_topk_256(const float* __restrict__
                     sum_top += bv;
                 }
             }
-            const float scale = sum_top > 0.0f ? (1.0f / sum_top) : 0.0f;
+            const float scale = sum_top > 0.0f ? (routed_scaling_factor / sum_top) : 0.0f;
             if (lane < top_k) {
                 irow[lane] = out_i;
                 wrow[lane] = out_v * scale;
@@ -307,7 +313,7 @@ __device__ __forceinline__ void block_softmax_topk_256(const float* __restrict__
     if (tid == 0) {
         float sum = 0.0f;
         for (int r = 0; r < top_k; ++r) sum += picked_p[r];
-        const float scale = sum > 0.0f ? (1.0f / sum) : 0.0f;
+        const float scale = sum > 0.0f ? (routed_scaling_factor / sum) : 0.0f;
         for (int r = 0; r < top_k; ++r) {
             irow[r] = picked[r];
             wrow[r] = picked_p[r] * scale;

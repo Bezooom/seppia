@@ -148,14 +148,19 @@ __device__ __forceinline__ uint64_t slot_mask(int e, int lo, int hi) {
 }
 
 template <bool k_softcap = true>
-__device__ __forceinline__ float swiglu_act(float gate_f32, float up_f32) {
+__device__ __forceinline__ float swiglu_act(float gate_f32, float up_f32,
+                                            float swiglu_limit = 0.0f) {
     const float gate = round_bf16(gate_f32);
     const float up = round_bf16(up_f32);
-    const float sig = 1.0f / (1.0f + expf(-gate));
     if constexpr (k_softcap) {
+        const float sig = 1.0f / (1.0f + expf(-gate));
         return __fmul_rn(__fmul_rn(tanhf(gate * 0.25f) * 4.0f, sig), tanhf(up * 0.04f) * 25.0f);
     } else {
-        return __fmul_rn(__fmul_rn(gate, sig), up);
+        const float g = swiglu_limit > 0.0f ? fminf(gate, swiglu_limit) : gate;
+        const float u =
+            swiglu_limit > 0.0f ? fmaxf(-swiglu_limit, fminf(up, swiglu_limit)) : up;
+        const float sig = 1.0f / (1.0f + expf(-g));
+        return __fmul_rn(__fmul_rn(g, sig), u);
     }
 }
 
@@ -307,7 +312,8 @@ __device__ __forceinline__ void store_up_tile(int warp, int lane, int g, int t, 
                                               float (&red)[k_warps][32][4],
                                               float (&tile_out)[k_tile][k_max_m + 1],
                                               uint16_t* __restrict__ out,
-                                              const float2* __restrict__ delta_gu = nullptr) {
+                                              const float2* __restrict__ delta_gu = nullptr,
+                                              float swiglu_limit = 0.0f) {
 #pragma unroll
     for (int v = 0; v < 4; ++v) red[warp][lane][v] = d[v];
     __syncthreads();
@@ -331,7 +337,7 @@ __device__ __forceinline__ void store_up_tile(int warp, int lane, int g, int t, 
             const float gate = k_split ? tile_out[p][n] : tile_out[2 * p][n];
             const float up = k_split ? tile_out[p + 8][n] : tile_out[2 * p + 1][n];
             if (delta_gu == nullptr) {
-                const uint16_t ab = f32_to_bf16_bits(swiglu_act<k_softcap>(gate, up));
+                const uint16_t ab = f32_to_bf16_bits(swiglu_act<k_softcap>(gate, up, swiglu_limit));
                 while (kmask != 0u) {
                     const int k = __ffs(kmask) - 1;
                     kmask &= kmask - 1u;
@@ -344,7 +350,8 @@ __device__ __forceinline__ void store_up_tile(int warp, int lane, int g, int t, 
                     const std::size_t oi =
                         (static_cast<std::size_t>(n) * k_topk + k) * kI + tile * 8 + p;
                     const float2 dg = delta_gu[oi];
-                    out[oi] = f32_to_bf16_bits(swiglu_act<k_softcap>(gate + dg.x, up + dg.y));
+                    out[oi] = f32_to_bf16_bits(
+                        swiglu_act<k_softcap>(gate + dg.x, up + dg.y, swiglu_limit));
                 }
             }
         }

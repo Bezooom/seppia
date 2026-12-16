@@ -2,7 +2,7 @@
 
 #include "core/cuda_check.h"
 #include "core/stream.h"
-#include "engine/session.h"
+#include "engine/live.h"
 #include "engine/options.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"

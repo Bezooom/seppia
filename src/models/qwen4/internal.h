@@ -220,17 +220,11 @@ struct Weights {
     bool exl3_mtp_disabled = false;
 };
 
-enum class HeadMode : uint8_t {
-    full_logits = 0,
-    pruned_argmax = 1,
-    pruned_topk = 2,
-};
-
 struct GraphKey {
     int m = 1;
     bool snapshots = false;
     bool sparse_qsa = false;
-    HeadMode head_mode = HeadMode::full_logits;
+    models::HeadPath head_mode = models::HeadPath::dense_logits;
     int pruned_top_k = 0;
     bool tree_mode = false;
     bool operator==(const GraphKey&) const noexcept = default;
@@ -240,8 +234,20 @@ struct WideGraphKey {
     int n = 16;
     bool sparse_qsa = false;
     bool record_taps = false;
-    HeadMode head_mode = HeadMode::full_logits;
+    models::HeadPath head_mode = models::HeadPath::dense_logits;
     bool operator==(const WideGraphKey&) const noexcept = default;
+};
+
+struct BatchGraphKey {
+    models::SamplerGraphKey sampler{};
+    int bucket_slots = 1;
+    int verify_bucket_rows = 0;
+    bool record_taps = false;
+    kv::Format kv_format = kv::Format::fp8;
+    bool sparse_qsa = false;
+    bool moe_cache_active = false;
+    bool use_uva_ple = false;
+    constexpr bool operator==(const BatchGraphKey&) const noexcept = default;
 };
 
 struct WideGraphPayload {
@@ -312,15 +318,48 @@ struct State {
     int32_t* dev_emitted = nullptr;
     bool spec_deferred_ready = false;
 
-    cuda::Arena checkpoint_arena;
-    void* ckpt_gdn = nullptr;
-    void* ckpt_ple = nullptr;
-    void* ckpt_qsa_tail = nullptr;
-    float* ckpt_logits = nullptr;
-    void* ckpt_kv_k_win[kv::k_max_full_visits]{};
-    void* ckpt_kv_v_win[kv::k_max_full_visits]{};
-    std::size_t ckpt_kv_win_bytes = 0;
-    std::size_t ckpt_bytes = 0;
+    int max_slots = 1;
+    int max_kv_pages = 0;
+    int mapped_kv_pages = 0;
+    int max_pages_per_slot = 0;
+    int fitted_spec_verify_rows = 0;
+    int checkpoint_slots = 0;
+    bool batch_pool_initialized = false;
+    int64_t kv_k_page_stride = 0;
+    int64_t kv_v_page_stride = 0;
+    int64_t kv_aux_page_stride = 0;
+    int64_t sink_slot_stride = 0;
+    int64_t win_slot_stride = 0;
+    int64_t qsa_tail_slot_stride = 0;
+    int64_t gdn_conv_slot_stride = 0;
+    int64_t gdn_rec_slot_stride = 0;
+    int64_t ple_conv_slot_stride = 0;
+
+    cuda::Arena slot_meta_arena;
+    cuda::PinnedHost batch_io_pinned;
+    int32_t* host_batch_tokens_pinned = nullptr;
+    int32_t* host_slot_ple_prev_pinned = nullptr;
+    int32_t* dev_block_tables = nullptr;
+    int32_t* dev_slot_ple_prev = nullptr;
+    int32_t* dev_batch_tokens = nullptr;
+    __nv_bfloat16* dev_batch_embed_stage = nullptr;
+    float* dev_batch_logits = nullptr;
+    uint16_t* dev_batch_taps = nullptr;
+    int batch_logits_rows = 0;
+
+    cuda::Arena batch_spec_arena;
+    std::vector<__nv_bfloat16*> batch_gdn_qkv_stash;
+    std::vector<__nv_bfloat16*> batch_gdn_conv_in_stash;
+    std::vector<__nv_bfloat16*> batch_gdn_ba_stash;
+    __nv_bfloat16* batch_ple_conv_in_stash = nullptr;
+    std::array<__nv_bfloat16*, kv::k_max_full_visits> batch_qsa_k_idx_stash{};
+    std::array<void*, kv::k_max_full_visits> batch_seal_kv_stash{};
+    kernels::gdn::CommitLayerDesc* dev_batch_gdn_commit_descs = nullptr;
+
+    std::vector<std::vector<int32_t>> host_slot_pages;
+    std::vector<std::array<int32_t, k_max_ple_ngram - 1>> host_slot_ple_prev;
+    std::vector<int> host_slot_pos;
+    models::Sampler batch_sampler;
 
     cuda::Arena fixed_io_arena;
     int32_t* dev_tokens = nullptr;
@@ -355,6 +394,7 @@ struct State {
     std::size_t router_counter_bytes = 0;
     int32_t* gdn_norm_counters = nullptr;
     std::size_t gdn_norm_counter_bytes = 0;
+    int32_t* batch_gdn_norm_counters = nullptr;
 
     cuda::Arena decode_scratch;
     cuda::Arena prefill_scratch;
@@ -399,11 +439,8 @@ struct State {
     model::PrunedHead pruned_unembed;
 
     std::vector<int32_t> token_history;
-    std::vector<int32_t> ckpt_token_history;
     int cur_pos = 0;
-    int ckpt_pos = 0;
     int64_t rope_pos_delta = 0;
-    int64_t ckpt_rope_pos_delta = 0;
     int last_set_m = 1;
     std::array<int32_t, k_max_decode_m> last_set_tokens{};
 };
@@ -426,11 +463,17 @@ class Qwen4Runtime final : public ModelRuntime {
     }
     uint64_t model_hash() const noexcept override { return weights_->hash; }
     std::string_view family_name() const noexcept override { return "qwen4"; }
+    std::string_view default_model_id() const noexcept override { return "qwen4-35b-a3b"; }
+    draft::Kind default_drafter_kind() const noexcept override {
+        return has_native_mtp() ? draft::Kind::mtp : draft::Kind::none;
+    }
     int vocab_size() const noexcept override { return model_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return state_->max_ctx; }
     kv::Format kv_format() const noexcept override { return state_->kv_fmt; }
     bool has_vision() const noexcept override { return vision_ != nullptr; }
-    int vision_tile_px() const noexcept override { return vk::k_tile_px; }
+    image::GridSpec vision_grid() const noexcept override {
+        return image::GridSpec{.tile_px = vk::k_tile_px};
+    }
     bool has_drafter() const noexcept override { return drafter_ != nullptr; }
     bool has_native_mtp() const noexcept override;
     bool has_width(int m) const noexcept override { return m >= 1 && m <= k_max_decode_m; }
@@ -441,8 +484,25 @@ class Qwen4Runtime final : public ModelRuntime {
         draft::Kind kind, const draft::Settings& settings, int max_ctx_tokens) override;
     void bind_drafter(draft::Drafter* drafter) override;
     std::size_t finalize_reserve_bytes() const noexcept override;
-    void finalize_ctx_and_graphs(int fitted_ctx_tokens) override;
     void reset_state() override;
+    void reset_slot(int32_t slot_id) override;
+
+    BatchSpec batch_spec() const noexcept override;
+    void init_batch_pool(const PoolConfig& cfg) override;
+    int grow_kv_pages(int target_pages) override;
+    int shrink_kv_pages(int target_pages) override;
+    void set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) override;
+    void set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
+                            std::span<const int32_t> history_tokens) override;
+    void copy_slot(SlotRef dst, SlotRef src) override;
+    SlotSampleResult sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
+                                        const uint32_t* bitmask_host = nullptr,
+                                        int bitmask_stride_words = 0) override;
+    BatchResult step_batch(const BatchRequest& req) override;
+    std::size_t pack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
+                           void* dst_dev, std::size_t dst_cap_bytes) override;
+    void unpack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
+                      const void* src_dev, std::size_t src_bytes) override;
 
     void set_inputs(std::span<const int32_t> tokens, int position) override;
     const float* run_step(int m) override;
@@ -453,34 +513,13 @@ class Qwen4Runtime final : public ModelRuntime {
     PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr) override;
     bool supports_logprobs() const noexcept override { return true; }
 
-    SpecStats run_plain_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
-                               const Sampling& sampling, std::span<const int32_t> stop_ids,
-                               const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                               CancelToken cancel,
-                               std::span<const int32_t> prompt_ids = {},
-                               const std::function<void(std::span<const TokenLogprob>)>&
-                                   on_token_logprobs = {}) override;
     SpecStats run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
                               const Sampling& sampling, std::span<const int32_t> stop_ids,
                               draft::Drafter& drafter,
                               const std::function<bool(std::span<const int32_t>)>& on_tokens,
                               CancelToken cancel,
-                              std::span<const int32_t> prompt_ids = {}) override;
-
-    std::size_t checkpoint_bytes() const noexcept override { return state_->ckpt_bytes; }
-    std::size_t full_rows_bytes(int tokens) const noexcept override;
-    void save_device_checkpoint() override;
-    void save_drafter_checkpoint(draft::Drafter& drafter) override;
-    void sync_draft_checkpoint() override { sync_pending_draft_prompt(); }
-    void restore_device_checkpoint() override;
-    std::vector<int32_t> checkpoint_metadata() const override;
-    bool can_adopt_device_checkpoint(std::span<const int32_t> metadata,
-                                     std::span<const int32_t> tokens) const override;
-    bool adopt_device_checkpoint(std::span<const int32_t> metadata,
-                                 std::span<const int32_t> tokens) override;
-    std::vector<ConstDeviceSpan> park_read_spans(int tokens) const override;
-    std::vector<DeviceSpan> park_write_spans(int tokens) override;
-    const float* checkpoint_logits_dev() const noexcept override { return state_->ckpt_logits; }
+                              std::span<const int32_t> prompt_ids = {},
+                              const SpecRoundHook* hook = nullptr) override;
 
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
     KvMemoryStats kv_memory_stats() const noexcept override {
@@ -540,13 +579,14 @@ class Qwen4Runtime final : public ModelRuntime {
     bool next_layer_wants_hc_q8(int layer_idx, int end_layer, bool fuse_head_norm,
                                 int tokens) const noexcept;
 
-    void allocate_state(int ctx_tokens);
+    void allocate_state(int ctx_tokens, int initial_ctx_tokens = 0);
     void allocate_scratch();
     void populate_wide_commit_descs();
     void clear_all_graphs() noexcept {
-        graphs_.clear();
-        wide_graphs_.clear();
-        wide_commit_graphs_.clear();
+        graphs_.clear(stream_.get());
+        wide_graphs_.clear(stream_.get());
+        wide_commit_graphs_.clear(stream_.get());
+        batch_graphs_.clear(stream_.get());
     }
     bool can_use_pruned_unembed() const noexcept;
     void init_pruned_unembed();
@@ -560,6 +600,7 @@ class Qwen4Runtime final : public ModelRuntime {
     void submit_ple_prefetch(int slot, std::span<const int32_t> tokens,
                              std::span<const int32_t> prev_tokens);
     void upload_ple_prev_from_history();
+    void upload_ple_prev_from_slot(int slot_id);
     void stage_embed_if_host(std::span<const int32_t> tokens);
 
     nn::Tensor<__nv_bfloat16> run_hc_mix(nn::Ctx& c, const HcWeights& hc,
@@ -580,16 +621,19 @@ class Qwen4Runtime final : public ModelRuntime {
 
     void run_ple_layer(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<__nv_bfloat16> hc_state,
                        int tokens, const DeferredStash* deferred,
-                       const int32_t* ple_tokens_dev = nullptr) const;
+                       const int32_t* ple_tokens_dev = nullptr, int slot_id = 0) const;
     nn::Tensor<__nv_bfloat16> run_gdn_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_idx,
                                             nn::Tensor<const __nv_bfloat16> x, bool x_q8_ready,
-                                            bool is_prefill, const DeferredStash* deferred) const;
+                                            bool is_prefill, const DeferredStash* deferred,
+                                            int slot_id = 0) const;
     nn::Tensor<__nv_bfloat16> run_qsa_layer(nn::Ctx& c, const LayerWeights& lw, int full_idx,
                                             nn::Tensor<const __nv_bfloat16> x, bool x_q8_ready,
                                             int pos0, const int64_t* pos_dev,
                                             const int32_t* mrope_thw, bool is_prefill,
                                             bool sparse_qsa,
-                                            const DeferredStash* deferred = nullptr) const;
+                                            const DeferredStash* deferred = nullptr,
+                                            int slot_id = 0,
+                                            const int32_t* block_table = nullptr) const;
     void run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                              bool x_q8_ready, nn::Tensor<__nv_bfloat16> hc_state,
                              const float* inject_w, const float* next_norm_w,
@@ -601,7 +645,8 @@ class Qwen4Runtime final : public ModelRuntime {
                    const float* next_norm_w, bool want_next_hc_q8, int pos0,
                    const int64_t* pos_dev, const int32_t* mrope_thw, bool is_prefill,
                    bool sparse_qsa, const DeferredStash* deferred, uint16_t* taps_out,
-                   const int32_t* ple_tokens_dev = nullptr) const;
+                   const int32_t* ple_tokens_dev = nullptr, int slot_id = 0,
+                   const int32_t* block_table = nullptr) const;
 
     struct WideDeferredStash {
         void* seal_win_bak = nullptr;
@@ -626,13 +671,22 @@ class Qwen4Runtime final : public ModelRuntime {
     WideDeferredStash layout_wide_stash(nn::Ctx& c, int n) const;
     void emit_wide_greedy_head(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> final_h) const;
     void emit_decode_full(nn::Ctx& c, int m, bool deferred_commit, bool sparse_qsa = true,
-                          HeadMode head_mode = HeadMode::full_logits, int pruned_top_k = 0,
+                          models::HeadPath head_mode = models::HeadPath::dense_logits,
+                          int pruned_top_k = 0,
                           const kernels::TreeSpec* tree_spec_dev = nullptr) const;
     const float* run_decode_impl(int m, bool allow_graph, bool deferred_commit,
-                                 HeadMode head_mode = HeadMode::full_logits, int pruned_top_k = 0,
+                                 models::HeadPath head_mode = models::HeadPath::dense_logits,
+                                 int pruned_top_k = 0,
                                  const kernels::TreeSpec* tree_spec_dev = nullptr);
     WidePassOut run_wide_layers(std::span<const int32_t> tokens, int pos0, bool record_taps,
-                                HeadMode head_mode);
+                                models::HeadPath head_mode);
+    void emit_batch_full(nn::Ctx& c, const BatchRequest& req, const BatchGraphKey& key) const;
+    std::size_t measure_batch_scratch_bytes(int max_rows) const;
+    std::size_t measure_slot_state_bytes() const noexcept;
+    std::size_t measure_spec_verify_row_bytes() const noexcept;
+    std::size_t kv_page_bytes_total() const noexcept;
+    void allocate_batch_state(const PoolConfig& cfg);
+    void populate_batch_gdn_commit_descs();
     WideVerifyOut verify_wide_round(std::span<const int32_t> batch_tokens, int round_pos,
                                     bool need_dflash_taps, const nn::Sampler& sampler,
                                     kernels::head::SamplerRng& rng,
@@ -663,6 +717,7 @@ class Qwen4Runtime final : public ModelRuntime {
     model::GraphCache<GraphKey, std::monostate, 64> graphs_;
     model::GraphCache<WideGraphKey, WideGraphPayload, 32> wide_graphs_;
     model::GraphCache<WideCommitGraphKey, std::monostate, 16> wide_commit_graphs_;
+    model::GraphCache<BatchGraphKey, std::monostate, 64> batch_graphs_;
     std::vector<int> verify_widths_;
     bool graphs_enabled_ = true;
 };

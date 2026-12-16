@@ -12,6 +12,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -40,6 +41,50 @@ enum class Mode : uint8_t {
     greedy_only,
 };
 
+enum class Source : uint8_t {
+    none = 0,
+    suffix = 1,
+    neural = 2,
+};
+
+struct SlotCaps {
+    int max_neural_slots = 0;
+    int max_suffix_slots = 0;
+    std::size_t neural_slot_bytes = 0;
+
+    constexpr int max_slots() const noexcept {
+        return max_neural_slots > max_suffix_slots ? max_neural_slots : max_suffix_slots;
+    }
+};
+static_assert(std::is_trivially_copyable_v<SlotCaps>);
+static_assert(!std::is_polymorphic_v<SlotCaps>);
+
+struct ProposeSlot {
+    int32_t slot_id = -1;
+    int32_t anchor_token_id = 0;
+    int32_t token_pos = 0;
+    int32_t max_draft_tokens = 0;
+    float temperature = 0.0f;
+    int top_k = 0;
+    float top_p = 1.0f;
+    float min_p = 0.0f;
+    float softcap = 0.0f;
+    uint64_t rng_seed = 0;
+    uint64_t rng_counter = 0;
+    bool has_gumbel_coupling = false;
+};
+static_assert(std::is_trivially_copyable_v<ProposeSlot>);
+static_assert(!std::is_polymorphic_v<ProposeSlot>);
+
+struct ObserveSlot {
+    int32_t slot_id = -1;
+    int32_t start_pos = 0;
+    int32_t offset_rows = 0;
+    int32_t accepted_tokens = 0;
+};
+static_assert(std::is_trivially_copyable_v<ObserveSlot>);
+static_assert(!std::is_polymorphic_v<ObserveSlot>);
+
 struct Settings {
     float min_confidence = 0.8f;
     bool min_confidence_explicit = false;
@@ -51,6 +96,8 @@ struct Settings {
     weights::DenseFormat weight_format = weights::DenseFormat::bf16;
     std::optional<bool> host_codebooks;
     bool has_dflash2_suffix = true;
+    int max_active_experts = 0;
+    std::optional<std::filesystem::path> expert_profile_path;
     std::size_t vram_reserve_bytes = 0;
 };
 
@@ -75,6 +122,7 @@ struct SharedWeights {
     const float* embed_norm_dev = nullptr;
     weights::Dense unembed{};
     int valid_vocab_size = 0;
+    int32_t image_placeholder_token_id = 0;
     bool embed_on_host = false;
 };
 
@@ -137,6 +185,38 @@ class Drafter {
 
     virtual int wide_draft_tokens(std::span<int32_t>, float) const noexcept { return 0; }
     virtual void on_wide_round(int, int) noexcept {}
+
+    virtual SlotCaps slot_caps() const noexcept { return {}; }
+    virtual void init_slots(int /*neural_slots*/, int /*suffix_slots*/, Stream /*stream*/) {}
+    virtual void reset_slot(int32_t /*slot_id*/, Stream /*stream*/) {}
+    virtual void observe_slot(int32_t /*slot_id*/, int /*start_pos*/,
+                              std::span<const int32_t> /*tokens*/,
+                              const uint16_t* /*taps_bf16_dev*/ = nullptr,
+                              Stream /*stream*/ = nullptr) {}
+    virtual void observe_slots(std::span<const ObserveSlot> slots,
+                               std::span<const int32_t> accepted_token_ids,
+                               const uint16_t* taps_bf16_dev, int tap_row_stride_elems,
+                               Stream stream) {
+        for (const ObserveSlot& s : slots) {
+            if (s.slot_id < 0 || s.accepted_tokens <= 0) continue;
+            const std::size_t off = static_cast<std::size_t>(s.offset_rows);
+            const std::size_t cnt = static_cast<std::size_t>(s.accepted_tokens);
+            if (off + cnt > accepted_token_ids.size()) continue;
+            const uint16_t* slot_taps =
+                (taps_bf16_dev != nullptr && tap_row_stride_elems > 0)
+                    ? taps_bf16_dev + static_cast<std::size_t>(s.offset_rows) *
+                                          static_cast<std::size_t>(tap_row_stride_elems)
+                    : nullptr;
+            observe_slot(s.slot_id, s.start_pos, accepted_token_ids.subspan(off, cnt), slot_taps,
+                         stream);
+        }
+    }
+    virtual void propose_slots(Source /*source*/, std::span<const ProposeSlot> /*slots*/,
+                               std::span<int32_t> /*out_tokens*/, std::span<float> /*out_confs*/,
+                               std::span<int32_t> out_counts, int /*slot_stride_tokens*/,
+                               Stream /*stream*/) {
+        for (int32_t& c : out_counts) c = 0;
+    }
 
     virtual void save_checkpoint(Stream stream) = 0;
     virtual void restore_checkpoint(Stream stream) = 0;

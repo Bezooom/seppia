@@ -3,6 +3,7 @@
 #include "seppia/kv.h"
 #include "seppia/types.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -10,6 +11,8 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace seppia::tier {
@@ -30,6 +33,54 @@ enum class HostMode : uint8_t {
     fixed_bytes,
     disabled,
 };
+
+enum class CacheIsolation : uint8_t {
+    global = 0,
+    tenant = 1,
+    off = 2,
+};
+
+inline constexpr auto k_cache_isolation_names =
+    std::to_array<std::pair<std::string_view, CacheIsolation>>({
+        {"global", CacheIsolation::global},
+        {"tenant", CacheIsolation::tenant},
+        {"off", CacheIsolation::off},
+    });
+
+constexpr std::string_view name_of(CacheIsolation mode) noexcept {
+    return lookup_name(k_cache_isolation_names, mode);
+}
+
+constexpr std::optional<CacheIsolation> parse_cache_isolation(std::string_view text) noexcept {
+    return lookup_value(k_cache_isolation_names, text);
+}
+
+enum class RecurrentStateDtype : uint8_t {
+    fp32 = 0,
+    fp16 = 1,
+    bf16 = 2,
+};
+
+inline constexpr auto k_recurrent_state_dtype_names =
+    std::to_array<std::pair<std::string_view, RecurrentStateDtype>>({
+        {"fp32", RecurrentStateDtype::fp32},
+        {"fp16", RecurrentStateDtype::fp16},
+        {"bf16", RecurrentStateDtype::bf16},
+    });
+
+constexpr std::string_view name_of(RecurrentStateDtype dtype) noexcept {
+    return lookup_name(k_recurrent_state_dtype_names, dtype);
+}
+
+struct ImageDigest {
+    int32_t start_token = 0;
+    int32_t token_count = 0;
+    std::array<uint64_t, 4> sha256{};
+
+    constexpr bool operator==(const ImageDigest&) const noexcept = default;
+};
+static_assert(std::is_trivially_copyable_v<ImageDigest>);
+static_assert(!std::is_polymorphic_v<ImageDigest>);
 
 enum class TierMask : uint8_t {
     none = 0,
@@ -66,6 +117,8 @@ struct Fingerprint {
     uint64_t drafter_hash = 0;
     kv::Format kv_format = kv::Format::int8;
     uint32_t layout_version = 4;
+    uint32_t kv_page_tokens = 16;
+    RecurrentStateDtype recurrent_state_dtype = RecurrentStateDtype::fp32;
 
     constexpr bool operator==(const Fingerprint&) const noexcept = default;
 };
@@ -76,6 +129,7 @@ struct Entry {
     std::vector<int32_t> runtime_metadata;
     bool warmed_prefix = false;
     uint64_t tenant_ns = 0;
+    std::vector<ImageDigest> image_digests;
 };
 
 struct Meta {
@@ -116,9 +170,9 @@ class Store {
     virtual ~Store() = default;
 
     virtual Kind kind() const noexcept = 0;
-    virtual std::optional<PrefixMatch> find_prefix(std::span<const int32_t> prompt,
-                                                   int min_tokens,
-                                                   uint64_t tenant_ns = 0) const = 0;
+    virtual std::optional<PrefixMatch> find_prefix(
+        std::span<const int32_t> prompt, int min_tokens, uint64_t tenant_ns = 0,
+        std::span<const ImageDigest> images = {}) const = 0;
     virtual std::shared_ptr<const Meta> meta(uint64_t id) const = 0;
 
     virtual std::optional<uint64_t> park(Entry entry, std::span<const ConstDeviceSpan> src,

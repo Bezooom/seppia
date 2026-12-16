@@ -529,6 +529,12 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
                        &f.draft_tokens);
     ap.advanced_option("--draft-shortlist", "PATH", "custom uint32 draft shortlist binary for DSpark",
                        &f.draft_shortlist);
+    ap.advanced_option("--draft-experts", "N",
+                       "active expert subset for native drafter (0 keeps all)", &f.draft_experts);
+    ap.advanced_option("--draft-profile", "PATH",
+                       "expert ID profile list for --draft-experts pruning", &f.draft_profile);
+    ap.advanced_flag("--no-prompt-skip", "disable prefill tail-only prompt skip optimization",
+                     &f.no_prompt_skip);
     ap.advanced_option("--ple-path", "PATH", "external PLE n-gram table checkpoint", &f.ple_path);
     ap.advanced_option("--ple-io", "{" + join_names(k_ple_io_names) + "}",
                        "PLE n-gram table I/O mode (default: auto)", &f.ple_io,
@@ -561,6 +567,12 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
                        &f.control_layer_range);
     ap.advanced_option("--min-park-tokens", "N", "minimum prompt length for KV parking (default: 256)",
                        &f.min_park_tokens);
+    ap.option("--max-batch", "auto|N", "maximum concurrent batch slots (default: auto)", &f.max_batch);
+    ap.option("--cache-isolation", "{global,tenant,off}", "KV prefix cache isolation mode (default: global)",
+              &f.cache_isolation, {"global", "tenant", "off"});
+    ap.advanced_option("--itl-target-ms", "N", "target inter-token latency in ms for chunked prefill (0 = off)",
+                       &f.itl_target_ms);
+    ap.advanced_flag("--no-multi-slot-spec", "disable multi-slot speculative decoding", &f.no_multi_slot_spec);
     ap.advanced_option("--qcache-dir", "DIR", "on-disk quantized dense weight cache directory", &f.qcache_dir);
     ap.advanced_flag("--no-qcache", "disable on-disk quantized dense weight cache", &f.no_qcache);
     ap.advanced_flag("--no-cuda-graphs", "disable CUDA graph capture and replay", &f.no_cuda_graphs);
@@ -630,6 +642,9 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
         opt.drafter.max_tokens = f.draft_tokens;
         opt.drafter.max_tokens_explicit = true;
     }
+    if (ap.given("--draft-experts")) opt.drafter.max_active_experts = f.draft_experts;
+    if (ap.given("--draft-profile")) opt.drafter.expert_profile_path = os::path_from_utf8(f.draft_profile);
+    if (f.no_prompt_skip) opt.allow_prompt_skip = false;
     if (ap.given("--embed-host")) {
         const std::string v = parse::ascii_lower(f.embed_host);
         if (v == "on") opt.overrides.is_embed_host = true;
@@ -734,6 +749,26 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
         opt.tier.disk_budget_bytes = tier::k_default_disk_budget_bytes;
     }
     if (ap.given("--min-park-tokens")) opt.tier.min_park_tokens = f.min_park_tokens;
+    if (ap.given("--max-batch")) {
+        const std::string v = parse::ascii_lower(parse::trim_ascii(f.max_batch));
+        if (v == "auto") {
+            opt.max_batch_slots = 0;
+        } else {
+            opt.max_batch_slots = parse::number<int>("--max-batch", f.max_batch, v);
+            if (opt.max_batch_slots < 1 || opt.max_batch_slots > 64) {
+                parse::fail("--max-batch", f.max_batch, "expected auto or 1..64");
+            }
+        }
+    }
+    if (ap.given("--cache-isolation")) {
+        opt.cache_isolation =
+            parse::named("--cache-isolation", f.cache_isolation, tier::k_cache_isolation_names);
+    }
+    if (ap.given("--itl-target-ms")) {
+        if (f.itl_target_ms < 0) parse::fail("--itl-target-ms", std::to_string(f.itl_target_ms), "must be >= 0");
+        opt.itl_target_ms = f.itl_target_ms;
+    }
+    if (f.no_multi_slot_spec) opt.use_multi_slot_spec = false;
     if (f.no_cuda_graphs) opt.use_cuda_graphs = false;
     if (ap.given("--device")) opt.device_index = f.device;
 
@@ -763,6 +798,10 @@ void add_flags(ArgParser& ap, BenchFlags& f) {
     ap.option("--runs", "N", "repetitions per prompt / window <= 32K (default: 3)", &f.runs);
     ap.option("--effort", "LEVEL", "reasoning effort (default: model default)", &f.effort);
     ap.option("--temperature", "F", "sampling temperature (default: 0.0)", &f.temperature);
+    ap.option("--concurrency", "LIST", "comma-separated concurrency levels (e.g. 1,4,8,16)", &f.concurrency);
+    ap.option("--requests", "N", "total requests per concurrency level (default: C)", &f.requests);
+    ap.flag("--mixed-prefill", "mix staggered long prefills during concurrent decode", &f.mixed_prefill);
+    ap.flag("--par-test", "verify concurrent greedy parity against C=1 reference", &f.par_test);
 }
 
 void check_flags(const BenchFlags& f) {
@@ -770,6 +809,7 @@ void check_flags(const BenchFlags& f) {
     if (f.runs <= 0) throw std::invalid_argument("--runs must be > 0");
     if (f.repeat_long <= 0) throw std::invalid_argument("--repeat-long must be > 0");
     if (f.limit < 0) throw std::invalid_argument("--limit must be >= 0");
+    if (f.requests < 0) throw std::invalid_argument("--requests must be >= 0");
     check_range(f.temperature, 0.0, 2.0, "--temperature must be in [0, 2]");
 }
 

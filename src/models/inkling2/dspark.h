@@ -248,4 +248,10 @@ class Dspark final : public DeviceDrafter {
     cuda::Graph commit_graph_;
 };
 
+std::unique_ptr<Drafter> make_inkling2_drafter(Kind kind, const Settings& settings,
+                                               const gpu::Facts& facts, bool use_cuda_graphs,
+                                               const std::filesystem::path& model_path,
+                                               const SharedWeights& shared_weights,
+                                               int max_ctx_tokens, Stream stream);
+
 }  // namespace seppia::draft

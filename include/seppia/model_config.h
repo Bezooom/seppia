@@ -12,6 +12,12 @@ enum class RopeKind : uint8_t {
     alibi_rel,
 };
 
+enum class RouterScore : uint8_t {
+    softmax = 0,
+    sigmoid,
+    softplus_sqrt,
+};
+
 struct ModelConfig {
     int hidden = 0;
     int num_layers = 0;
@@ -56,9 +62,28 @@ struct ModelConfig {
     int ple_image_token_id = 0;
     int ple_vocab_base = 0;
     int ple_vocab_divisor = 0;
+    int q_lora_rank = 0;
+    int o_lora_rank = 0;
+    int o_groups = 0;
+    int num_nextn_predict_layers = 0;
+    int candidate_topk_blocks = 0;
+    int candidate_block_size = 0;
+    int hc_sinkhorn_iters = 0;
+    int kv_bytes_per_token_fp8 = 0;
+    int kv_bytes_per_token_fp16 = 0;
+    float routed_scaling_factor = 1.0f;
+    float swiglu_limit = 0.0f;
+    float hc_eps = 1e-6f;
+    float yarn_rope_theta = 0.0f;
+    float yarn_factor = 1.0f;
+    float yarn_beta_fast = 32.0f;
+    float yarn_beta_slow = 1.0f;
+    float yarn_mscale = 1.0f;
+    int orig_max_pos = 0;
     float rope_theta = 10000.0f;
     float rms_norm_eps = 1e-6f;
     RopeKind rope_kind = RopeKind::neox;
+    RouterScore router_score = RouterScore::softmax;
     bool has_vision = false;
     bool has_mtp = false;
 

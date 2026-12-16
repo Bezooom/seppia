@@ -303,9 +303,10 @@ __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g,
                     }
                 }
                 uint16_t* dst = g.out + base_idx;
-                dst[0] = f32_to_bf16_bits(swiglu_act<k_softcap>(g0, u0));
+                dst[0] = f32_to_bf16_bits(swiglu_act<k_softcap>(g0, u0, g.w.shape.swiglu_limit));
                 if (kH > 0 || pair_base + 1 < inter_ep) {
-                    dst[1] = f32_to_bf16_bits(swiglu_act<k_softcap>(g1, u1));
+                    dst[1] =
+                        f32_to_bf16_bits(swiglu_act<k_softcap>(g1, u1, g.w.shape.swiglu_limit));
                 }
             } else {
 #pragma unroll
@@ -323,7 +324,8 @@ __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g,
                             c0 += dg.x;
                             c1 += dg.y;
                         }
-                        g.out[oi] = f32_to_bf16_bits(swiglu_act<k_softcap>(c0, c1));
+                        g.out[oi] =
+                            f32_to_bf16_bits(swiglu_act<k_softcap>(c0, c1, g.w.shape.swiglu_limit));
                     } else {
                         const int hidden_ep = kH > 0 ? kH : g.hidden;
                         const int dst = g.w.pair_dst[pb + row];

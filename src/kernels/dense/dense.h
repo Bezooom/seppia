@@ -1,7 +1,9 @@
 #pragma once
 
+#include "kernels/common/slot_input.h"
 #include "seppia/edit_visit.h"
 #include "seppia/gpu_facts.h"
+#include "seppia/model_config.h"
 #include "seppia/types.h"
 #include "seppia/weights.h"
 
@@ -364,7 +366,10 @@ struct Router {
     int experts = 128;
     int top_k = 8;
     Workspace workspace{};
-    bool use_softmax = false;
+    RouterScore score = RouterScore::sigmoid;
+    float routed_scaling_factor = 1.0f;
+    const float* bias_alt = nullptr;
+    const uint8_t* alt_bias_mask = nullptr;
     const void* extra_row_w_bf16 = nullptr;
     void* extra_row_out_bf16 = nullptr;
 };
@@ -394,6 +399,14 @@ void static_conv(const void* x_bf16, int ld, int tokens, int cols, const float* 
 void conv_state_update(float* state, const void* x_bf16, int ld, int tokens, int cols,
                        Stream stream);
 
+void static_conv_slots(const void* x_bf16, int ld, int cols, const float* w, float* state_base,
+                       int64_t state_slot_stride_elems, const SlotInput* slots_dev,
+                       int bucket_slots, bool update_state, float* out, Stream stream);
+
+void conv_state_commit_slots(const void* x_bf16, int ld, int cols, float* state_base,
+                             int64_t state_slot_stride_elems, const SlotInput* slots_dev,
+                             const int32_t* slot_accepted_dev, int bucket_slots, Stream stream);
+
 void gate_inputs(const GateRows& rows, int num_gates, int tokens, void* gin_bf16, Stream stream);
 
 void gate_apply(const float* h, const float* msg, const float* f, const float* g,
@@ -404,6 +417,8 @@ void block_residual_prefill(const Mix& args, Stream stream);
 void widen_ids(const int32_t* in, int tokens, int64_t* out, int32_t negative_as, Stream stream);
 
 void put_rows(const void* src_bf16, int count, float* dst, Stream stream);
+
+void cast_bf16_to_f32(const void* src_bf16, std::size_t elems, float* dst, Stream stream);
 
 void store_tap(const float* x, int tokens, void* out_bf16, int64_t out_stride, Stream stream);
 

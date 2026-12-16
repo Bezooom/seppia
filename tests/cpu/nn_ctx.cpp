@@ -3,6 +3,7 @@
 #include "nn/embedding.h"
 #include "nn/head.h"
 #include "nn/linear.h"
+#include "nn/mla.h"
 #include "nn/mlp.h"
 #include "nn/moe.h"
 #include "nn/norm.h"
@@ -65,6 +66,10 @@ static_assert(std::is_trivially_copyable_v<nn::KvView>);
 static_assert(!std::is_polymorphic_v<nn::KvView>);
 static_assert(std::is_trivially_copyable_v<nn::Attention>);
 static_assert(!std::is_polymorphic_v<nn::Attention>);
+static_assert(std::is_trivially_copyable_v<nn::DualLatentCacheView>);
+static_assert(!std::is_polymorphic_v<nn::DualLatentCacheView>);
+static_assert(std::is_trivially_copyable_v<nn::DualLatentAttention>);
+static_assert(!std::is_polymorphic_v<nn::DualLatentAttention>);
 static_assert(std::is_trivially_copyable_v<nn::MoE>);
 static_assert(!std::is_polymorphic_v<nn::MoE>);
 static_assert(std::is_trivially_copyable_v<nn::LmHead>);

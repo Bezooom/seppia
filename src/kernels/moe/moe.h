@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/common/expert_types.h"
+#include "seppia/model_config.h"
 
 #include <cuda_runtime.h>
 
@@ -42,6 +43,7 @@ struct Shape {
     int experts = 128;
     int top_k = 8;
     bool softcap_act = true;
+    float swiglu_limit = 0.0f;
 
     constexpr bool matches(int h, int i, int e, int k = 8) const noexcept {
         return hidden == h && inter == i && experts == e && top_k == k;
@@ -308,7 +310,9 @@ void repack_s8tc_inplace(void* data, int experts, int rows, int cols, ExpertForm
                          cudaStream_t stream);
 
 void topk(const float* logits_f32, const float* bias_f32, int tokens, int32_t* idx, float* wts,
-          int32_t* counts, cudaStream_t stream, const Shape& shape = {}, bool use_softmax = false);
+          int32_t* counts, cudaStream_t stream, const Shape& shape = {},
+          RouterScore score = RouterScore::sigmoid, float routed_scaling_factor = 1.0f,
+          const float* bias_alt_f32 = nullptr, const uint8_t* alt_bias_mask = nullptr);
 
 void route(const int32_t* idx, int tokens, const RouteWork& work, cudaStream_t stream);
 

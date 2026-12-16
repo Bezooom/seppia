@@ -137,9 +137,32 @@ PrefillResult Inkling2Runtime::prefill(const PrefillRequest& req, draft::Drafter
     if (state_->max_ctx_tokens == 0) finalize_ctx_and_graphs(cfg_.max_ctx_tokens);
     draft::Drafter* active_drafter = drafter != nullptr ? drafter : drafter_;
     const int total = static_cast<int>(req.tokens.size());
-    if (total == 0) return PrefillResult{scratch_->checkpoint_logits_dev, 0, false};
-    SEPPIA_CHECK(req.start_pos >= 0 && req.start_pos + total <= state_->max_ctx_tokens,
-                 "inkling2::prefill: token range exceeds max_ctx_tokens");
+    const int slot_id = req.slot_id;
+    SEPPIA_CHECK(slot_id >= 0 && slot_id < state_->max_slots,
+                 "inkling2::prefill: slot_id out of range");
+    float* const logits_dst =
+        (state_->dev_batch_logits != nullptr && slot_id < state_->batch_logits_rows)
+            ? (state_->dev_batch_logits +
+               static_cast<std::size_t>(slot_id) * static_cast<std::size_t>(k_logits_stride))
+            : scratch_->last_logits_dev;
+    if (total == 0) return PrefillResult{req.wants_logits ? logits_dst : nullptr, 0, false};
+
+    const bool paged = !req.page_ids.empty();
+    if (!paged) {
+        SEPPIA_CHECK(req.start_pos >= 0 && req.start_pos + total <= state_->max_ctx_tokens,
+                     "inkling2::prefill: token range exceeds max_ctx_tokens");
+    } else {
+        SEPPIA_CHECK(req.start_pos >= 0 &&
+                         req.start_pos + total <= static_cast<int>(req.page_ids.size()) * 16,
+                     "inkling2::prefill: prompt exceeds provided page table");
+        set_slot_pages(slot_id, req.page_ids);
+    }
+    const int32_t* const block_table =
+        (paged && state_->dev_block_tables != nullptr && state_->max_pages_per_slot > 0)
+            ? (state_->dev_block_tables +
+               static_cast<std::size_t>(slot_id) *
+                   static_cast<std::size_t>(state_->max_pages_per_slot))
+            : nullptr;
 
     const bool record_taps = req.record_taps && active_drafter != nullptr &&
                              active_drafter->has_taps() && scratch_->enable_spec;
@@ -160,20 +183,22 @@ PrefillResult Inkling2Runtime::prefill(const PrefillRequest& req, draft::Drafter
         const std::span<const int32_t> chunk_tokens =
             req.tokens.subspan(static_cast<std::size_t>(processed),
                                static_cast<std::size_t>(t_len));
-        const bool is_last = (processed + t_len == total);
+        const bool is_last = (processed + t_len == total) && req.wants_logits;
 
         nn::Ctx c = nn::Ctx::over(scratch_->prefill_base, scratch_->prefill_bytes, stream_.get());
         prefill_chunk(c, scratch_->max_prefill_chunk, t_len, pos0, record_taps, chunk_imgs,
-                      chunk_tokens, active_drafter, is_last);
+                      chunk_tokens, active_drafter, is_last, slot_id, block_table, logits_dst);
 
         processed += t_len;
-        state_->length = req.start_pos + processed;
+        if (!paged && slot_id == 0) state_->length = req.start_pos + processed;
+        if (static_cast<std::size_t>(slot_id) < state_->host_slot_pos.size()) {
+            state_->host_slot_pos[static_cast<std::size_t>(slot_id)] = req.start_pos + processed;
+        }
         log::progress("prefill",
                       "done=" + std::to_string(processed) + " total=" + std::to_string(total));
     }
 
-    state_->save_checkpoint(scratch_->checkpoint_ptr, stream_.get());
-    return PrefillResult{scratch_->checkpoint_logits_dev, processed, false};
+    return PrefillResult{req.wants_logits ? logits_dst : nullptr, processed, false};
 }
 
 void Inkling2Runtime::run_dense_prefill(nn::Ctx& c, const weights::Dense& w, const uint16_t* x_bf16,
@@ -376,7 +401,7 @@ void Inkling2Runtime::prefill_visit_attn(
     const float* base, const float* write, const edit::Visit& prev_mlp_edit, bool msgs,
     bool record_taps, int& tap, uint16_t* taps, float* msgs_buf, float* y,
     const nn::Workspace& blas_ws, const gpu::Paths& paths, const gpu::Paths& no_pdl_paths,
-    const WideVerifyRuntime* wide) {
+    const WideVerifyRuntime* wide, int slot_id, const int32_t* block_table) {
     auto attn_scope = c.scope();
     const auto vu = static_cast<std::size_t>(v);
     const std::size_t slab = static_cast<std::size_t>(t_len) * k_hidden;
@@ -452,7 +477,8 @@ void Inkling2Runtime::prefill_visit_attn(
         auto q = c.alloc<uint16_t>(t_len, k_q_heads * k_head_dim);
         auto rel16 = c.alloc<uint16_t>(t_len, k_q_heads * k_d_rel);
         const bool packed_lb = layer.full && kv::is_low_bit(state_->kv_format);
-        const bool need_kv_rows = !layer.full || packed_lb;
+        const bool paged_full = layer.full && block_table != nullptr;
+        const bool need_kv_rows = !layer.full || packed_lb || paged_full;
         const int kv_rows = !layer.full ? kpos_rows : t_len;
         auto krows = need_kv_rows ? c.alloc<uint16_t>(kv_rows, k_kv_dim) : nn::Tensor<uint16_t>{};
         auto vrows = need_kv_rows ? c.alloc<uint16_t>(kv_rows, k_kv_dim) : nn::Tensor<uint16_t>{};
@@ -501,8 +527,8 @@ void Inkling2Runtime::prefill_visit_attn(
             ap.r_scale = layer.r_scale;
             ap.k_conv = layer.full ? layer.k_static : layer.k_conv;
             ap.v_conv = layer.full ? layer.v_static : layer.v_conv;
-            ap.conv_k_state = state_->conv_k_at(v);
-            ap.conv_v_state = state_->conv_v_at(v);
+            ap.conv_k_state = state_->conv_k_at(v, slot_id);
+            ap.conv_v_state = state_->conv_v_at(v, slot_id);
             ap.q_out = q.data;
             ap.rel_out = rel16.data;
 
@@ -514,7 +540,98 @@ void Inkling2Runtime::prefill_visit_attn(
             at.proj_ld = r_rows;
             at.out = attn_out.data;
 
-            if (packed_lb) {
+            if (paged_full) {
+                const int fi = k_full_index[vu];
+                const auto fiu = static_cast<std::size_t>(fi);
+                ap.k_out = krows.data;
+                ap.v_out = vrows.data;
+                ap.out_fp8 = false;
+                attn::prep(ap, c.stream);
+
+                attn::PackKvPaged pkp{};
+                pkp.format = state_->kv_format;
+                pkp.k = krows.data;
+                pkp.v = vrows.data;
+                pkp.tokens = t_len;
+                pkp.pos0 = pos0;
+                pkp.block_table = block_table;
+                pkp.max_pages = state_->max_pages_per_slot;
+                pkp.k_cache = state_->k_full[fiu];
+                pkp.v_cache = state_->v_full[fiu];
+                pkp.aux_cache = state_->aux_full[fiu];
+                pkp.k_page_stride_bytes = state_->k_page_stride_bytes;
+                pkp.v_page_stride_bytes = state_->v_page_stride_bytes;
+                pkp.aux_page_stride_bytes = state_->aux_page_stride_bytes;
+                pkp.k_sink = state_->k_sink_at(fi, slot_id);
+                pkp.v_sink = state_->v_sink_at(fi, slot_id);
+                pkp.k_win = state_->k_win_at(fi, slot_id);
+                pkp.v_win = state_->v_win_at(fi, slot_id);
+                attn::pack_kv_paged(pkp, c.stream);
+
+                if (pos0 == 0) {
+                    at.k = krows.data;
+                    at.v = vrows.data;
+                    at.aux = nullptr;
+                    at.format = kv::Format::bf16;
+                    at.kv_len = t_len;
+                    at.window = 0;
+                } else {
+                    const auto& hp = state_->host_slot_pages[static_cast<std::size_t>(slot_id)];
+                    const int n_pages = math::ceil_div(pos0 + t_len, 16);
+                    bool identity_pages = static_cast<int>(hp.size()) >= n_pages;
+                    for (int pi = 0; pi < n_pages && identity_pages; ++pi) {
+                        if (hp[static_cast<std::size_t>(pi)] != pi) identity_pages = false;
+                    }
+                    if (identity_pages) {
+                        at.k = state_->k_full[fiu];
+                        at.v = state_->v_full[fiu];
+                        at.aux = state_->aux_full[fiu];
+                    } else {
+                        const auto kp = static_cast<std::size_t>(state_->k_page_stride_bytes);
+                        const auto vp = static_cast<std::size_t>(state_->v_page_stride_bytes);
+                        const auto apb = static_cast<std::size_t>(state_->aux_page_stride_bytes);
+                        auto gk = c.alloc_ws(static_cast<std::size_t>(n_pages) * kp);
+                        auto gv = c.alloc_ws(static_cast<std::size_t>(n_pages) * vp);
+                        auto ga = apb > 0 ? c.alloc_ws(static_cast<std::size_t>(n_pages) * apb)
+                                          : nn::Workspace{};
+                        for (int pi = 0; pi < n_pages; ++pi) {
+                            const int32_t phys = hp[static_cast<std::size_t>(pi)];
+                            CUDA_CHECK(cudaMemcpyAsync(
+                                static_cast<std::byte*>(gk.data) +
+                                    static_cast<std::size_t>(pi) * kp,
+                                static_cast<const std::byte*>(state_->k_full[fiu]) +
+                                    static_cast<std::size_t>(phys) * kp,
+                                kp, cudaMemcpyDeviceToDevice, c.stream));
+                            CUDA_CHECK(cudaMemcpyAsync(
+                                static_cast<std::byte*>(gv.data) +
+                                    static_cast<std::size_t>(pi) * vp,
+                                static_cast<const std::byte*>(state_->v_full[fiu]) +
+                                    static_cast<std::size_t>(phys) * vp,
+                                vp, cudaMemcpyDeviceToDevice, c.stream));
+                            if (apb > 0 && state_->aux_full[fiu] != nullptr) {
+                                CUDA_CHECK(cudaMemcpyAsync(
+                                    static_cast<std::byte*>(ga.data) +
+                                        static_cast<std::size_t>(pi) * apb,
+                                    static_cast<const std::byte*>(state_->aux_full[fiu]) +
+                                        static_cast<std::size_t>(phys) * apb,
+                                    apb, cudaMemcpyDeviceToDevice, c.stream));
+                            }
+                        }
+                        at.k = gk.data;
+                        at.v = gv.data;
+                        at.aux = apb > 0 ? ga.data : nullptr;
+                    }
+                    if (kv::is_sealed(state_->kv_format)) {
+                        at.k_sink = state_->k_sink_at(fi, slot_id);
+                        at.v_sink = state_->v_sink_at(fi, slot_id);
+                        at.k_win = state_->k_win_at(fi, slot_id);
+                        at.v_win = state_->v_win_at(fi, slot_id);
+                    }
+                    at.format = state_->kv_format;
+                    at.kv_len = pos0 + t_len;
+                    at.window = 0;
+                }
+            } else if (packed_lb) {
                 const int fi = k_full_index[vu];
                 const auto fiu = static_cast<std::size_t>(fi);
                 ap.k_out = krows.data;
@@ -567,9 +684,9 @@ void Inkling2Runtime::prefill_visit_attn(
                 at.window = 0;
             } else {
                 const int ri = k_ring_index[vu];
-                uint16_t* k_ring = state_->k_ring_at(ri);
-                uint16_t* v_ring = state_->v_ring_at(ri);
-                int64_t* rpos = state_->ring_pos_at(ri);
+                uint16_t* k_ring = state_->k_ring_at(ri, slot_id);
+                uint16_t* v_ring = state_->v_ring_at(ri, slot_id);
+                int64_t* rpos = state_->ring_pos_at(ri, slot_id);
                 attn::ring_gather(k_ring, v_ring, rpos, pos0, t_len, krows.data, vrows.data,
                                   kpos.data, kpos_rows, c.stream);
                 uint16_t* const new_k = krows.data + static_cast<std::size_t>(k_window) * k_kv_dim;
@@ -600,10 +717,10 @@ void Inkling2Runtime::prefill_visit_attn(
             }
 
             if (wide == nullptr) {
-                dense::conv_state_update(state_->conv_k_at(v),
+                dense::conv_state_update(state_->conv_k_at(v, slot_id),
                                          proj.data + k_seg_begin[seg_index(Seg::k)], r_rows, t_len,
                                          k_kv_dim, c.stream);
-                dense::conv_state_update(state_->conv_v_at(v),
+                dense::conv_state_update(state_->conv_v_at(v, slot_id),
                                          proj.data + k_seg_begin[seg_index(Seg::v)], r_rows, t_len,
                                          k_kv_dim, c.stream);
             }
@@ -622,14 +739,14 @@ void Inkling2Runtime::prefill_visit_attn(
                       false, blas_ws.data, blas_ws.bytes);
     if (!c.is_measuring()) {
         dense::static_conv(wo_out.data, k_hidden, t_len, k_hidden, layer.attn_conv,
-                           state_->conv_attn_at(v), y, c.stream);
+                           state_->conv_attn_at(v, slot_id), y, c.stream);
         if (wide != nullptr) {
             CUDA_CHECK(cudaMemcpyAsync(wide->hist_attn(v), wo_out.data,
                                        static_cast<std::size_t>(t_len) * k_hidden * sizeof(uint16_t),
                                        cudaMemcpyDeviceToDevice, c.stream));
         } else {
-            dense::conv_state_update(state_->conv_attn_at(v), wo_out.data, k_hidden, t_len, k_hidden,
-                                     c.stream);
+            dense::conv_state_update(state_->conv_attn_at(v, slot_id), wo_out.data, k_hidden, t_len,
+                                     k_hidden, c.stream);
         }
     }
 }
@@ -638,7 +755,8 @@ void Inkling2Runtime::prefill_visit_moe(nn::Ctx& c, int v, int t_len, const Laye
                                         const BlockTables* bt, const float* hid, bool boundary,
                                         bool msgs, const float* msgs_buf, const float* y,
                                         float* part, float* y2, const nn::Workspace& blas_ws,
-                                        const gpu::Paths& paths, const WideVerifyRuntime* wide) {
+                                        const gpu::Paths& paths, const WideVerifyRuntime* wide,
+                                        int slot_id) {
     auto mlp_scope = c.scope();
     const auto vu = static_cast<std::size_t>(v);
     const std::size_t slab = static_cast<std::size_t>(t_len) * k_hidden;
@@ -682,13 +800,13 @@ void Inkling2Runtime::prefill_visit_moe(nn::Ctx& c, int v, int t_len, const Laye
     moe_layer.prefill(c, xm, router_logits.data, moe_sum);
     if (!c.is_measuring()) {
         dense::static_conv(reinterpret_cast<const uint16_t*>(moe_sum.data), k_hidden, t_len,
-                           k_hidden, layer.mlp_conv, state_->conv_mlp_at(v), y2, c.stream);
+                           k_hidden, layer.mlp_conv, state_->conv_mlp_at(v, slot_id), y2, c.stream);
         if (wide != nullptr) {
             CUDA_CHECK(cudaMemcpyAsync(wide->hist_mlp(v), moe_sum.data,
                                        static_cast<std::size_t>(t_len) * k_hidden * sizeof(uint16_t),
                                        cudaMemcpyDeviceToDevice, c.stream));
         } else {
-            dense::conv_state_update(state_->conv_mlp_at(v),
+            dense::conv_state_update(state_->conv_mlp_at(v, slot_id),
                                      reinterpret_cast<const uint16_t*>(moe_sum.data), k_hidden,
                                      t_len, k_hidden, c.stream);
         }
@@ -699,7 +817,7 @@ void Inkling2Runtime::run_chunk_pass(nn::Ctx& c, int max_chunk, int t_len, int p
                                      bool record_taps, const std::vector<ChunkImageSpan>& chunk_imgs,
                                      std::span<const int32_t> chunk_tokens, const BlockTables* bt,
                                      const WideVerifyRuntime* wide, uint16_t*& taps_io,
-                                     uint16_t*& xf_io) {
+                                     uint16_t*& xf_io, int slot_id, const int32_t* block_table) {
     const ResidualBlocks rb = alloc_residual_blocks(c, max_chunk);
     auto part = c.alloc<float>(t_len, k_hidden);
     auto y = c.alloc<float>(t_len, k_hidden);
@@ -746,9 +864,10 @@ void Inkling2Runtime::run_chunk_pass(nn::Ctx& c, int max_chunk, int t_len, int p
 
         prefill_visit_attn(c, v, l, p, t_len, pos0, kpos_rows, layer, rb, bt, part.data, y2.data,
                            hid, base, write, prev_mlp_edit, msgs, record_taps, tap, taps_io,
-                           msgs_buf.data, y.data, blas_ws, paths, no_pdl_paths, wide);
+                           msgs_buf.data, y.data, blas_ws, paths, no_pdl_paths, wide, slot_id,
+                           block_table);
         prefill_visit_moe(c, v, t_len, layer, bt, hid, boundary, msgs, msgs_buf.data, y.data,
-                          part.data, y2.data, blas_ws, paths, wide);
+                          part.data, y2.data, blas_ws, paths, wide, slot_id);
         prev_v = v;
     }
 
@@ -775,12 +894,13 @@ void Inkling2Runtime::run_chunk_pass(nn::Ctx& c, int max_chunk, int t_len, int p
 void Inkling2Runtime::prefill_chunk(nn::Ctx& c, int max_chunk, int t_len, int pos0,
                                     bool record_taps, const std::vector<ChunkImageSpan>& chunk_imgs,
                                     std::span<const int32_t> chunk_tokens, draft::Drafter* drafter,
-                                    bool emit_last_logits) {
+                                    bool emit_last_logits, int slot_id, const int32_t* block_table,
+                                    float* logits_dst) {
     const BlockTables* bt = c.is_measuring() ? nullptr : &scratch_->prefill_tables;
     uint16_t* taps_ptr = nullptr;
     uint16_t* xf_ptr = nullptr;
     run_chunk_pass(c, max_chunk, t_len, pos0, record_taps, chunk_imgs, chunk_tokens, bt, nullptr,
-                   taps_ptr, xf_ptr);
+                   taps_ptr, xf_ptr, slot_id, block_table);
     if (c.is_measuring()) return;
 
     if (drafter != nullptr) {
@@ -790,14 +910,20 @@ void Inkling2Runtime::prefill_chunk(nn::Ctx& c, int max_chunk, int t_len, int po
             draft::sanitize_tokens(chunk_tokens, sanitized, k_image_placeholder_token_id);
             draft_toks = sanitized;
         }
-        drafter->note_prompt(draft_toks, record_taps ? taps_ptr : nullptr, pos0, c.stream);
+        if (block_table != nullptr || slot_id > 0) {
+            drafter->observe_slot(slot_id, pos0, draft_toks, record_taps ? taps_ptr : nullptr,
+                                  c.stream);
+        } else {
+            drafter->note_prompt(draft_toks, record_taps ? taps_ptr : nullptr, pos0, c.stream);
+        }
     }
 
     if (emit_last_logits) {
         gpu::Paths no_pdl_paths = cfg_.profile.precision.paths;
         no_pdl_paths.pdl = gpu::PdlMode::off;
         dense::head(xf_ptr + static_cast<std::size_t>(t_len - 1) * k_hidden, 1, weights_->unembed,
-                    scratch_->checkpoint_logits_dev, cfg_.facts, no_pdl_paths, c.stream);
+                    logits_dst ? logits_dst : scratch_->last_logits_dev, cfg_.facts, no_pdl_paths,
+                    c.stream);
     }
 }
 

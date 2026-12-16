@@ -334,6 +334,12 @@ std::vector<std::pair<std::string, uint64_t>> State::snapshot_notes() const {
     return out;
 }
 
+std::size_t State::engine_note_count(std::string_view tag) const {
+    std::lock_guard<std::mutex> lk(notes_mu);
+    const auto it = notes.find(std::string(tag));
+    return (it != notes.end() && it->second.persist) ? it->second.count : 0;
+}
+
 void set_sink(Sink sink) {
     auto& st = active_sink();
     std::lock_guard<std::mutex> lk(st.mu);
@@ -469,6 +475,23 @@ std::string format_warnings(const RequestScope& scope) {
             if (g->warn_off.load(std::memory_order_acquire)) {
                 add_warn(std::format("{}=OFF({})", name, g->reason_str()));
             }
+        }
+    }
+    {
+        const State& g = state();
+        std::lock_guard<std::mutex> lk(g.notes_mu);
+        std::vector<const std::pair<const std::string, NoteEntry>*> entries;
+        entries.reserve(g.notes.size());
+        for (const auto& kv : g.notes) {
+            if (kv.second.persist) entries.push_back(&kv);
+        }
+        std::sort(entries.begin(), entries.end(),
+                  [](const auto* a, const auto* b) { return a->first < b->first; });
+        for (const auto* kv : entries) {
+            const NoteEntry& info = kv->second;
+            add_warn(std::format("{}(x{}: {})", kv->first, info.count,
+                                 info.reason.empty() ? std::string_view("fallback")
+                                                     : std::string_view(info.reason)));
         }
     }
     for (int i = 0; i < scope.note_count; ++i) {
