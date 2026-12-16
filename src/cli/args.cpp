@@ -540,6 +540,12 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
                        "GGUF or Safetensors/PEFT LoRA adapter folded into dense weights at load "
                        "(repeatable, default scale 1.0)",
                        &f.lora);
+    ap.advanced_option("--extra-weights", "PATH",
+                       "additional weight overlay file/directory (GGUF, Safetensors, or Pack v3; repeatable)",
+                       &f.extra_weights);
+    ap.advanced_flag("--verify-pack",
+                     "verify SHA-256 checksums of all mounted Pack v3 archives before loading",
+                     &f.verify_pack);
     ap.advanced_option("--layer-policy", "SPEC", "per-layer dense weight policy override", &f.layer_policy);
     ap.advanced_option("--quant-override-dir", "DIR", "directory with GPTQ INT4 safetensors overrides",
                        &f.quant_override_dir);
@@ -650,6 +656,11 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
     if (ap.given("--ple-path")) opt.ple_path = f.ple_path;
     if (ap.given("--ple-io")) opt.ple_io = parse_ple_io("--ple-io", f.ple_io);
     if (ap.given("--ple-cache")) opt.ple_cache_bytes = parse_ple_cache("--ple-cache", f.ple_cache);
+    for (const std::string& raw : f.extra_weights) {
+        if (raw.empty()) parse::fail("--extra-weights", raw, "path must be non-empty");
+        opt.extra_weights.push_back(os::path_from_utf8(raw));
+    }
+    if (f.verify_pack) opt.verify_pack = true;
     for (const std::string& raw : f.lora) {
         std::string path = raw;
         float scale = 1.0f;

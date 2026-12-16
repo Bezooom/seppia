@@ -71,6 +71,7 @@ struct Weights {
 
 std::unique_ptr<Weights> load_weights(
     const std::filesystem::path& model_path, const weights::Policy& policy, Stream stream,
-    std::span<const std::pair<std::filesystem::path, float>> loras = {});
+    std::span<const std::pair<std::filesystem::path, float>> loras = {},
+    std::span<const std::filesystem::path> extra_weights = {}, bool verify_pack = false);
 
 }

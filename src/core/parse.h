@@ -114,6 +114,17 @@ inline std::optional<NumberedShard> numbered_shard(std::string_view filename,
     }
 }
 
+inline std::string format_numbered_shard(const NumberedShard& shard, uint32_t index_1based,
+                                         std::string_view suffix) {
+    auto pad = [](uint32_t v, uint32_t w) {
+        std::string s = std::to_string(v);
+        if (s.size() < w) s.insert(0, w - s.size(), '0');
+        return s;
+    };
+    return shard.prefix + "-" + pad(index_1based, shard.width) + "-of-" +
+           pad(shard.total, shard.width) + std::string(suffix);
+}
+
 inline std::vector<std::string_view> split(std::string_view text, char delim = ',') {
     std::vector<std::string_view> out;
     std::size_t pos = 0;

@@ -412,6 +412,16 @@ void validate_options(const Options& options) {
             throw std::invalid_argument("loras scale must be finite");
         }
     }
+    for (const std::filesystem::path& extra : options.extra_weights) {
+        if (extra.empty()) {
+            throw std::invalid_argument("extra_weights path must be non-empty");
+        }
+        std::error_code ec;
+        if (!std::filesystem::exists(extra, ec)) {
+            throw std::invalid_argument("extra_weights path does not exist: " +
+                                        os::path_utf8(extra));
+        }
+    }
 }
 
 ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts,

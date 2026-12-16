@@ -50,21 +50,9 @@ bool read_gguf_kv(const gguf::File& file, Sampling& s) {
     return found;
 }
 
-bool read_gguf(const std::filesystem::path& path, Sampling& s) {
+bool read_generation_config(std::string_view raw_json, Sampling& s) {
     try {
-        const gguf::File file(path);
-        return read_gguf_kv(file, s);
-    } catch (const std::runtime_error& e) {
-        log::warn(std::string("cannot read GGUF sampling defaults: ") + e.what());
-        return false;
-    }
-}
-
-bool read_generation_config(const std::filesystem::path& dir, Sampling& s) {
-    std::ifstream in(dir / "generation_config.json");
-    if (!in) return false;
-    try {
-        const auto cfg = nlohmann::json::parse(in);
+        const auto cfg = nlohmann::json::parse(raw_json);
         const auto read_f = [&](const char* key, double lo, double hi, float& dst, bool open_lo = false) {
             const auto it = cfg.find(key);
             if (it == cfg.end() || !it->is_number()) return;
@@ -98,11 +86,20 @@ Defaults load(const std::filesystem::path& model_path) {
     } catch (...) {
         return d;
     }
-    std::error_code ec;
-    if (checkpoint::is_gguf_file(resolved)) {
-        if (read_gguf(resolved, d.values)) d.origin = Origin::gguf;
-    } else if (std::filesystem::is_directory(resolved, ec)) {
-        if (read_generation_config(resolved, d.values)) d.origin = Origin::generation_config;
+    try {
+        if (auto pg = checkpoint::open_primary_gguf(resolved)) {
+            if (read_gguf_kv(*pg, d.values)) d.origin = Origin::gguf;
+            return d;
+        }
+    } catch (const std::runtime_error& e) {
+        log::warn(std::string("cannot read GGUF sampling defaults: ") + e.what());
+        return d;
+    }
+    try {
+        if (const auto gen_cfg = checkpoint::read_optional_meta_text(resolved, "generation_config.json")) {
+            if (read_generation_config(*gen_cfg, d.values)) d.origin = Origin::generation_config;
+        }
+    } catch (...) {
     }
     return d;
 }
