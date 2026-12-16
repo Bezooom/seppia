@@ -44,9 +44,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: "sm_86;89 + strict spills"
-            cache_tag: "sm86-sm89"
-            archs: "86;89"
+          - label: "sm_86 + strict spills"
+            cache_tag: "sm86"
+            archs: "86"
+            spill_flag: "--strict-hot"
+          - label: "sm_89 + strict spills"
+            cache_tag: "sm89"
+            archs: "89"
             spill_flag: "--strict-hot"
           - label: "sm_120 + strict spills"
             cache_tag: "sm120"

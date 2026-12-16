@@ -35,9 +35,18 @@ struct Failure : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+struct Skip : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 [[noreturn]] inline void fail_at(const char* file, int line, const std::string& msg) {
     std::fprintf(stderr, "%s:%d: FAIL: %s\n", file, line, msg.c_str());
     throw Failure(msg);
+}
+
+[[noreturn]] inline void skip_at(const char* file, int line, const std::string& msg) {
+    std::fprintf(stderr, "%s:%d: SKIP: %s\n", file, line, msg.c_str());
+    throw Skip(msg);
 }
 
 template <class T>
@@ -191,6 +200,8 @@ int run(const char* suite_name, Fn&& fn) {
         fn();
         std::printf("%s: PASS (%.2f ms)\n", suite_name, t.elapsed_ms());
         return EXIT_SUCCESS;
+    } catch (const Skip&) {
+        return k_skip_code;
     } catch (const Failure&) {
         return EXIT_FAILURE;
     } catch (const std::exception& e) {
@@ -200,6 +211,8 @@ int run(const char* suite_name, Fn&& fn) {
 }
 
 }  // namespace seppia::test
+
+#define SEPPIA_TEST_SKIP(msg) ::seppia::test::skip_at(__FILE__, __LINE__, (msg))
 
 #define SEPPIA_TEST_CHECK(...)                                                                \
     ::seppia::test::check_true(static_cast<bool>(__VA_ARGS__), #__VA_ARGS__, __FILE__, __LINE__)
