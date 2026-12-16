@@ -182,7 +182,9 @@ seppia_static_library(seppia_core_host
   src/core/gguf.cpp
   src/core/layout.cpp
   src/core/log.cpp
+  src/core/os/direct_io.cpp
   src/core/os/fs.cpp
+  src/core/os/mapped.cpp
   src/core/os/mem.cpp
   src/core/os/proc.cpp
   src/core/os/term.cpp
@@ -217,13 +219,22 @@ seppia_static_library(seppia_tier_host
 )
 seppia_link(seppia_tier_host PUBLIC seppia_core_host)
 
-seppia_library(seppia_text src/text)
+seppia_static_library(seppia_text
+  src/text/chat.cpp
+  src/text/chat_stream.cpp
+  src/text/grammar.cpp
+  src/text/jinja.cpp
+  src/text/pyjson.cpp
+  src/text/tokenizer.cpp
+  src/text/unicode.cpp
+)
 seppia_link(seppia_text PUBLIC seppia_core_host nlohmann_json::nlohmann_json)
 seppia_link(seppia_text PRIVATE seppia_utf8proc seppia_jinja seppia_xgrammar)
 
 seppia_static_library(seppia_lora_host
   src/lora/keys.cpp
   src/lora/stack.cpp
+  src/lora/stack_parse.cpp
 )
 target_link_libraries(seppia_lora_host PUBLIC seppia_core_host)
 target_link_libraries(seppia_lora_host PRIVATE nlohmann_json::nlohmann_json)
@@ -688,6 +699,7 @@ if(SEPPIA_BUILD_TESTS)
 
   set_tests_properties(
     concurrency
+    core_os_memory
     serve_stats_http
     serve_openai_spec
     serve_http_torture

@@ -1,4 +1,5 @@
 #include "core/log.h"
+#include "core/os.h"
 #include "core/perf.h"
 #include "engine/fake.h"
 #include "engine/scheduler.h"
@@ -19,11 +20,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <limits>
 #include <map>
@@ -1100,6 +1103,154 @@ void test_ple_prefetch_worker_concurrent_stress() {
     SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
 }
 
+void test_os_direct_io_and_stream_parser_concurrent_stress() {
+    test::TempDir tmp("seppia_conc_os_stream");
+    const std::filesystem::path file_path = tmp.child("direct_stress.bin");
+    constexpr std::size_t k_file_bytes = 256 * 1024;
+    std::vector<std::byte> payload(k_file_bytes);
+    for (std::size_t i = 0; i < k_file_bytes; ++i) {
+        payload[i] = static_cast<std::byte>((i * 131u + 17u) & 0xFFu);
+    }
+    {
+        os::DirectWriter writer(file_path, k_file_bytes);
+        writer.write_at(0, payload.data(), payload.size());
+        writer.flush_range(0, payload.size());
+        writer.close();
+    }
+
+    const os::MappedFile mf(file_path);
+    SEPPIA_TEST_EQ(mf.size(), k_file_bytes);
+
+    const text::ChatFormat qfmt = test::make_qwen4_chat_format();
+    const text::ChatFormat ifmt = make_inkling2_test_format();
+    const std::vector<int32_t> q_tokens = qfmt.tokenizer().encode(
+        "<think>plan</think>\n\nhello<tool_call>\n<function=get_weather>\n"
+        "<parameter=city>\nRome\n</parameter>\n</function>\n</tool_call><|im_end|>",
+        true);
+    const std::vector<int32_t> i_tokens = ifmt.tokenizer().encode(
+        "<|message_model|><|content_thinking|>plan<|end_message|>"
+        "<|message_model|><|content_text|>hello<|end_message|>"
+        "<|message_model|><|content_invoke_tool_json|>{\"name\":\"get_weather\","
+        "\"args\":{\"city\":\"Rome\"}}<|end_message|><|end_sampling|>",
+        true);
+
+    constexpr int k_threads = 8;
+    std::barrier sync_point(k_threads);
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+
+    for (int t = 0; t < k_threads; ++t) {
+        workers.emplace_back([&, t] {
+            struct BarrierGuard {
+                std::barrier<>& b;
+                bool active = true;
+                ~BarrierGuard() noexcept {
+                    if (active) b.arrive_and_drop();
+                }
+            } barrier_guard{sync_point};
+
+            constexpr std::size_t k_buf_bytes = 16 * 1024;
+            void* raw_buf = os::alloc_host(k_buf_bytes);
+            struct BufGuard {
+                void* ptr;
+                std::size_t bytes;
+                ~BufGuard() noexcept { os::free_host(ptr, bytes); }
+            } buf_guard{raw_buf, k_buf_bytes};
+            auto* dst = static_cast<std::byte*>(raw_buf);
+            std::vector<std::byte> cached_buf(4096);
+
+            sync_point.arrive_and_wait();
+            try {
+                for (int iter = 0; iter < 16; ++iter) {
+                    const std::size_t page_slot =
+                        static_cast<std::size_t>((t * 5 + iter * 3) % 12);
+                    const std::size_t off = page_slot * k_buf_bytes;
+                    std::memset(dst, 0, k_buf_bytes);
+                    mf.read_direct(off, dst, k_buf_bytes);
+                    if (std::memcmp(dst, payload.data() + off, k_buf_bytes) != 0) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+
+                    std::array<os::DirectReadOp, 4> batch{};
+                    for (std::size_t k = 0; k < batch.size(); ++k) {
+                        const std::size_t op_off =
+                            ((page_slot * 4 + k * 7) % 60) * std::size_t{4096};
+                        batch[k] = os::DirectReadOp{op_off, dst + k * 4096, 4096};
+                    }
+                    std::memset(dst, 0, k_buf_bytes);
+                    mf.read_direct_batch(batch);
+                    for (std::size_t k = 0; k < batch.size(); ++k) {
+                        if (std::memcmp(dst + k * 4096,
+                                        payload.data() + batch[k].aligned_offset_bytes,
+                                        4096) != 0) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+
+                    const std::size_t cached_off = off + 137;
+                    mf.read_cached(cached_off, cached_buf.data(), cached_buf.size());
+                    if (std::memcmp(cached_buf.data(), payload.data() + cached_off,
+                                    cached_buf.size()) != 0) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                    (void)mf.is_cached(off, k_buf_bytes);
+                }
+
+                sync_point.arrive_and_wait();
+                for (int iter = 0; iter < 4; ++iter) {
+                    os::AsyncPrefaulter pf;
+                    pf.start({os::PrefaultRange{mf.data(), mf.size()}});
+                    (void)pf.active();
+                    (void)pf.prefaulted_bytes();
+                    pf.stop();
+                    if (pf.active()) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+
+                sync_point.arrive_and_wait();
+                barrier_guard.active = false;
+                for (int iter = 0; iter < 12; ++iter) {
+                    const bool use_qwen = ((t + iter) & 1) == 0;
+                    const text::ChatFormat& fmt = use_qwen ? qfmt : ifmt;
+                    const nlohmann::ordered_json msgs = nlohmann::ordered_json::array(
+                        {{{"role", "user"},
+                          {"content", "msg_" + std::to_string(t) + "_" + std::to_string(iter)}}});
+                    const text::RenderedPrompt rp = fmt.render(msgs, nullptr, text::ChatOptions{});
+                    if (rp.ids.empty()) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                    text::StreamParser sp = fmt.parser({});
+                    std::vector<text::Delta> deltas;
+                    const auto& toks = use_qwen ? q_tokens : i_tokens;
+                    for (const int32_t tok : toks) {
+                        if (sp.finished()) break;
+                        sp.feed(tok, deltas);
+                    }
+                    sp.finish(deltas);
+                    const text::Completion comp = sp.result();
+                    if (comp.reasoning_content != "plan" || comp.content != "hello" ||
+                        comp.tool_calls.size() != 1 || comp.tool_calls[0].name != "get_weather" ||
+                        comp.tool_calls[0].arguments.find("Rome") == std::string::npos) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            } catch (...) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    join_all(workers);
+    SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
+}
+
 }  // namespace
 
 int main() {
@@ -1113,5 +1264,6 @@ int main() {
         test_resolve_seed_stress();
         test_disk_tier_concurrent_stress();
         test_ple_prefetch_worker_concurrent_stress();
+        test_os_direct_io_and_stream_parser_concurrent_stress();
     });
 }
