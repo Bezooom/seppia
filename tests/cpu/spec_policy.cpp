@@ -44,17 +44,20 @@ void test_verify_bucket_coarse_and_pro6000() {
 void test_spec_policy_offloaded_moe_guard() {
     SEPPIA_TEST_EQ(dflash2::batch_block_size(1, 32, 8, false), 8);
     SEPPIA_TEST_EQ(dflash2::batch_block_size(2, 32, 8, false), 8);
-    SEPPIA_TEST_EQ(dflash2::batch_block_size(3, 32, 8, false), 8);
-    SEPPIA_TEST_EQ(dflash2::batch_block_size(4, 32, 8, false), 8);
+    SEPPIA_TEST_EQ(dflash2::batch_block_size(2, 32, 8, true), 7);
+    SEPPIA_TEST_EQ(dflash2::batch_block_size(3, 32, 8, false), 6);
+    SEPPIA_TEST_EQ(dflash2::batch_block_size(4, 32, 8, false), 5);
     SEPPIA_TEST_EQ(dflash2::batch_block_size(4, 32, 8, true), 5);
     SEPPIA_TEST_EQ(dflash2::batch_block_size(3, 32, 8, true), 6);
+    SEPPIA_TEST_EQ(dflash2::batch_block_size(5, 32, 8, false), 4);
     SEPPIA_TEST_EQ(dflash2::batch_block_size(5, 32, 8, true), 4);
     SEPPIA_TEST_EQ(dflash2::batch_block_size(8, 32, 8, true), 4);
     SEPPIA_TEST_EQ(dflash2::batch_block_size(9, 32, 8, true), 3);
 
+    SEPPIA_TEST_EQ(effective_verify_row_cap(1, 128, false), 128);
     SEPPIA_TEST_EQ(effective_verify_row_cap(4, 32, false), 32);
     SEPPIA_TEST_EQ(effective_verify_row_cap(4, 32, true), 20);
-    SEPPIA_TEST_EQ(effective_verify_row_cap(4, 128, false), 128);
+    SEPPIA_TEST_EQ(effective_verify_row_cap(4, 128, false), 32);
     SEPPIA_TEST_EQ(effective_verify_row_cap(4, 128, true), 20);
 
     const std::array<float, 7> high_probs = {0.95f, 0.92f, 0.90f, 0.88f, 0.85f, 0.82f, 0.80f};

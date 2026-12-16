@@ -86,18 +86,14 @@ constexpr int q4_hot_tail_blocks(int hot_count) noexcept {
 constexpr int batch_block_size(int active_slots, int verify_row_cap, int max_block,
                                bool has_offloaded_experts = false) noexcept {
     if (active_slots <= 1) return max_block;
-    const int eff_cap_rows =
-        (verify_row_cap > 0) ? verify_row_cap
-                             : (has_offloaded_experts ? 32 : k_max_batch_draft_rows);
+    const int eff_cap_rows = (verify_row_cap > 0) ? verify_row_cap : 32;
     int want = eff_cap_rows / active_slots;
-    if (has_offloaded_experts) {
-        const int offloaded_slot_cap = active_slots >= 9 ? 3
-                                     : active_slots >= 5 ? 4
-                                     : active_slots == 4 ? 5
-                                     : active_slots == 3 ? 6
-                                                         : 7;
-        if (want > offloaded_slot_cap) want = offloaded_slot_cap;
-    }
+    const int slot_cap = active_slots >= 9 ? 3
+                       : active_slots >= 5 ? 4
+                       : active_slots == 4 ? 5
+                       : active_slots == 3 ? 6
+                                           : (has_offloaded_experts ? 7 : 8);
+    if (want > slot_cap) want = slot_cap;
     const int row_cap = k_max_batch_draft_rows / active_slots;
     if (want > row_cap) want = row_cap;
     if (want < 2) want = 2;

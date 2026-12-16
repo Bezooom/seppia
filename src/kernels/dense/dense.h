@@ -16,7 +16,7 @@ namespace seppia::kernels::dense {
 
 inline constexpr int k_max_decode_m = 8;
 inline constexpr int k_max_batch_decode_m = 32;
-inline constexpr int k_small_gemm_max_m = 256;
+inline constexpr int k_small_gemm_max_m = 48;
 inline constexpr int k_max_mix_blocks = 5;
 inline constexpr int k_max_mix_queries = 4;
 inline constexpr int k_max_gates = 3;

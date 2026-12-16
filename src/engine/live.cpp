@@ -358,7 +358,7 @@ class LiveEngine final : public Engine {
                 std::min(4, std::max(1, plan_res.pool.max_slots)), max_verify_rows,
                 bspec.has_offloaded_experts);
             std::vector<int> warm_verify_buckets;
-            for (int rows : {32, 24, 20, 16, 12, 8, 4, 48, 64}) {
+            for (int rows : {20, 32, 24, 16, 12, 8, 6, 4, 2, 48, 64}) {
                 if (rows <= warm_verify_cap) warm_verify_buckets.push_back(rows);
             }
             if (!warm_slot_buckets.empty()) {

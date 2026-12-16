@@ -233,182 +233,165 @@ moe_up_s8tc_persistent_kernel(const S8tcWorklist* __restrict__ wl,
 
     __shared__ int s_tok[8];
     __shared__ int s_slot[8];
-    __shared__ int s_meta[4];
     __shared__ float s_g[2][8][32];
     __shared__ float s_u[2][8][32];
+
+    const int blk = static_cast<int>(blockIdx.x);
+    const int u = static_cast<int>(blockIdx.y);
+    pdl_wait();
+    if (u >= pdl_ldg_dep_i32(&wl->n_active)) {
+        pdl_trigger();
+        return;
+    }
+
+    const int cnt = __ldg(&wl->exp_cnt[u]);
+    if (cnt <= 0) {
+        pdl_trigger();
+        return;
+    }
+    const int e = __ldg(&wl->uexp[u]);
+    const int start = __ldg(&wl->exp_start[u]);
 
     const int tid = static_cast<int>(threadIdx.x);
     const int wid = tid >> 5;
     const int lane = tid & 31;
     const int gid = lane >> 2;
     const int gth = lane & 3;
+    const int n_sb = hidden >> 8;
+    const int n_x_blks = hidden >> 5;
+    const int wid_k = wid >> 2;
+    const int wid_r = k_split ? (wid & 1) : (wid & 3);
+    const int wid_gu = k_split ? ((wid >> 1) & 1) : 0;
 
-    pdl_wait();
-    if (tid == 0) {
-        s_meta[0] = pdl_ldg_dep_i32(&wl->n_active) * ((inter + 31) >> 5);
-    }
-    __syncthreads();
+    const std::size_t strip_bytes = static_cast<std::size_t>(n_sb) * k_tile_bytes;
+    const std::size_t exp_strips = static_cast<std::size_t>(2 * inter) >> 4;
+    const std::size_t base_strip =
+        static_cast<std::size_t>(e) * exp_strips +
+        (k_split ? (static_cast<std::size_t>(blk * 2 + wid_r) +
+                    (wid_gu ? static_cast<std::size_t>(inter >> 4) : std::size_t{0}))
+                 : static_cast<std::size_t>(blk * 4 + wid_r));
+    const uint8_t* w_strip = w + base_strip * strip_bytes;
+
+    const int sb_mid = (n_sb + 1) >> 1;
+    const int sb_begin = (wid_k == 0) ? 0 : sb_mid;
+    const int sb_end = (wid_k == 0) ? sb_mid : n_sb;
+    const bool warp_valid =
+        k_emit_q8 || (blk * 32 + (k_split ? wid_r * 16 : wid_r * 8) < inter);
 
 #pragma unroll 1
-    for (int task = static_cast<int>(blockIdx.x); task < s_meta[0];
-         task += static_cast<int>(gridDim.x)) {
-        const int n_blk = (inter + 31) >> 5;
-        const int u = task / n_blk;
-        const int blk = task - u * n_blk;
-        const int cnt = __ldg(&wl->exp_cnt[u]);
-        if (cnt <= 0) continue;
-        const int e = __ldg(&wl->uexp[u]);
-        const int start = __ldg(&wl->exp_start[u]);
-        if (tid == 0) {
-            s_meta[1] = blk;
-            s_meta[2] = start;
-            s_meta[3] = cnt;
+    for (int chunk = 0; chunk < cnt; chunk += 8) {
+        const int m_chunk = min(8, cnt - chunk);
+        if (tid < m_chunk) {
+            const int pos = start + chunk + tid;
+            s_tok[tid] = __ldg(&wl->sorted_tok[pos]);
+            if (!k_emit_q8 || delta_gu != nullptr) {
+                s_slot[tid] = __ldg(&wl->sorted_slot[pos]);
+            }
         }
         __syncthreads();
 
-        const uint8_t* w_strip;
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (warp_valid) {
+            const int t0 = 2 * gth;
+            const int off_g = (gid < m_chunk) ? (s_tok[gid] * n_x_blks * 8 + gth) : -1;
+            const int off_0 = (t0 < m_chunk) ? (s_tok[t0] * n_x_blks) : -1;
+            const int off_1 = (t0 + 1 < m_chunk) ? (s_tok[t0 + 1] * n_x_blks) : -1;
+
+            auto load_b = [&](int xb, uint32_t& b0, uint32_t& b1) {
+                if (off_g >= 0) {
+                    const int idx_q = off_g + xb * 8;
+                    b0 = __ldg(x_qs + idx_q);
+                    b1 = __ldg(x_qs + idx_q + 4);
+                }
+            };
+            auto load_ds = [&](int xb, float2& xd0, float2& xd1) {
+                xd0 = (off_0 >= 0) ? __ldg(x_ds + off_0 + xb) : make_float2(0.0f, 0.0f);
+                xd1 = (off_1 >= 0) ? __ldg(x_ds + off_1 + xb) : make_float2(0.0f, 0.0f);
+            };
+
+#pragma unroll 1
+            for (int sb = sb_begin; sb < sb_end; ++sb) {
+                s8tc_mma_tile_sb<k_fmt, false, E>(
+                    w_strip + static_cast<std::size_t>(sb) * k_tile_bytes, sb, lane, gid, load_b,
+                    load_ds, acc);
+            }
+        }
+
         {
-            const int n_sb = hidden >> 8;
-            const std::size_t strip_bytes = static_cast<std::size_t>(n_sb) * k_tile_bytes;
-            const std::size_t exp_strips = static_cast<std::size_t>(2 * inter) >> 4;
-            const int wid_r = k_split ? (wid & 1) : (wid & 3);
-            const int wid_gu = k_split ? ((wid >> 1) & 1) : 0;
-            const std::size_t base_strip =
-                static_cast<std::size_t>(e) * exp_strips +
-                (k_split ? (static_cast<std::size_t>(blk * 2 + wid_r) +
-                            (wid_gu ? static_cast<std::size_t>(inter >> 4) : std::size_t{0}))
-                         : static_cast<std::size_t>(blk * 4 + wid_r));
-            w_strip = w + base_strip * strip_bytes;
+            const int t0 = 2 * gth;
+            const int t1 = t0 + 1;
+            if constexpr (k_split) {
+                float (*dst_sm)[32] = wid_gu ? s_u[wid_k] : s_g[wid_k];
+                const int lr0 = wid_r * 16 + gid;
+                const int lr1 = lr0 + 8;
+                if (t0 < m_chunk) {
+                    dst_sm[t0][lr0] = acc[0];
+                    dst_sm[t0][lr1] = acc[2];
+                }
+                if (t1 < m_chunk) {
+                    dst_sm[t1][lr0] = acc[1];
+                    dst_sm[t1][lr1] = acc[3];
+                }
+            } else {
+                float (*dst_sm)[32] = ((gid & 1) != 0) ? s_u[wid_k] : s_g[wid_k];
+                const int lr0 = wid_r * 8 + (gid >> 1);
+                const int lr1 = lr0 + 4;
+                if (t0 < m_chunk) {
+                    dst_sm[t0][lr0] = acc[0];
+                    dst_sm[t0][lr1] = acc[2];
+                }
+                if (t1 < m_chunk) {
+                    dst_sm[t1][lr0] = acc[1];
+                    dst_sm[t1][lr1] = acc[3];
+                }
+            }
         }
+        __syncthreads();
 
-#pragma unroll 1
-        for (int chunk = 0; chunk < s_meta[3]; chunk += 8) {
-            const int m_chunk = min(8, s_meta[3] - chunk);
-            if (tid < m_chunk) {
-                const int pos = s_meta[2] + chunk + tid;
-                s_tok[tid] = __ldg(&wl->sorted_tok[pos]);
-                if (!k_emit_q8 || delta_gu != nullptr) {
-                    s_slot[tid] = __ldg(&wl->sorted_slot[pos]);
-                }
+        const int col = blk * 32 + lane;
+        if (wid < m_chunk && (k_emit_q8 || col < inter)) {
+            float g_val = s_g[0][wid][lane] + s_g[1][wid][lane];
+            float u_val = s_u[0][wid][lane] + s_u[1][wid][lane];
+            if (delta_gu != nullptr) {
+                const std::size_t oi = static_cast<std::size_t>(s_slot[wid]) * inter + col;
+                const float2 dg = delta_gu[oi];
+                g_val += dg.x;
+                u_val += dg.y;
             }
-            __syncthreads();
-
-            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            const bool warp_valid =
-                k_emit_q8 || (s_meta[1] * 32 + (k_split ? (wid & 1) * 16 : (wid & 3) * 8) < inter);
-            if (warp_valid) {
-                const int n_x_blks = hidden >> 5;
-                const int t0 = 2 * gth;
-                const int off_g = (gid < m_chunk) ? (s_tok[gid] * n_x_blks * 8 + gth) : -1;
-                const int off_0 = (t0 < m_chunk) ? (s_tok[t0] * n_x_blks) : -1;
-                const int off_1 = (t0 + 1 < m_chunk) ? (s_tok[t0 + 1] * n_x_blks) : -1;
-
-                auto load_b = [&](int xb, uint32_t& b0, uint32_t& b1) {
-                    if (off_g >= 0) {
-                        const int idx_q = off_g + xb * 8;
-                        b0 = __ldg(x_qs + idx_q);
-                        b1 = __ldg(x_qs + idx_q + 4);
-                    }
-                };
-                auto load_ds = [&](int xb, float2& xd0, float2& xd1) {
-                    xd0 = (off_0 >= 0) ? __ldg(x_ds + off_0 + xb) : make_float2(0.0f, 0.0f);
-                    xd1 = (off_1 >= 0) ? __ldg(x_ds + off_1 + xb) : make_float2(0.0f, 0.0f);
-                };
-
-                const int n_sb = hidden >> 8;
-                const int sb_mid = (n_sb + 1) >> 1;
-                const int sb_begin = (wid >= 4) ? sb_mid : 0;
-                const int sb_end = (wid >= 4) ? n_sb : sb_mid;
-#pragma unroll 1
-                for (int sb = sb_begin; sb < sb_end; ++sb) {
-                    s8tc_mma_tile_sb<k_fmt, false, E>(
-                        w_strip + static_cast<std::size_t>(sb) * k_tile_bytes, sb, lane, gid,
-                        load_b, load_ds, acc);
+            const float v = round_bf16(swiglu_act<k_softcap>(g_val, u_val, swiglu_limit));
+            if constexpr (k_emit_q8) {
+                (void)out_bf16;
+                const float amax = warp_reduce_max(fabsf(v));
+                const float d = amax * (1.0f / 127.0f);
+                const float inv_d = (amax > 0.0f) ? (127.0f * __frcp_rn(amax)) : 0.0f;
+                const int q =
+                    (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * inv_d))) : 0;
+                const uint32_t b0 = static_cast<uint32_t>(q) & 0xFFu;
+                const uint32_t b1 = __shfl_xor_sync(0xFFFFFFFFu, b0, 1);
+                const uint32_t b2 = __shfl_xor_sync(0xFFFFFFFFu, b0, 2);
+                const uint32_t b3 = __shfl_xor_sync(0xFFFFFFFFu, b1, 2);
+                const std::size_t pos_blk =
+                    static_cast<std::size_t>(start + chunk + wid) * (inter >> 5) + blk;
+                if ((lane & 3) == 0) {
+                    inter_qs[pos_blk * 8u + (lane >> 2)] =
+                        b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
                 }
-            }
-
-            {
-                const int wid_k = wid >> 2;
-                const int t0 = 2 * gth;
-                const int t1 = t0 + 1;
-                if constexpr (k_split) {
-                    const int wid_r = wid & 1;
-                    const int wid_gu = (wid >> 1) & 1;
-                    float (*dst_sm)[32] = wid_gu ? s_u[wid_k] : s_g[wid_k];
-                    const int lr0 = wid_r * 16 + gid;
-                    const int lr1 = lr0 + 8;
-                    if (t0 < m_chunk) {
-                        dst_sm[t0][lr0] = acc[0];
-                        dst_sm[t0][lr1] = acc[2];
-                    }
-                    if (t1 < m_chunk) {
-                        dst_sm[t1][lr0] = acc[1];
-                        dst_sm[t1][lr1] = acc[3];
-                    }
-                } else {
-                    const int wid_r = wid & 3;
-                    float (*dst_sm)[32] = ((gid & 1) != 0) ? s_u[wid_k] : s_g[wid_k];
-                    const int lr0 = wid_r * 8 + (gid >> 1);
-                    const int lr1 = lr0 + 4;
-                    if (t0 < m_chunk) {
-                        dst_sm[t0][lr0] = acc[0];
-                        dst_sm[t0][lr1] = acc[2];
-                    }
-                    if (t1 < m_chunk) {
-                        dst_sm[t1][lr0] = acc[1];
-                        dst_sm[t1][lr1] = acc[3];
-                    }
-                }
-            }
-            __syncthreads();
-
-            const int blk_cur = s_meta[1];
-            const int col = blk_cur * 32 + lane;
-            if (wid < m_chunk && (k_emit_q8 || col < inter)) {
-                float g_val = s_g[0][wid][lane] + s_g[1][wid][lane];
-                float u_val = s_u[0][wid][lane] + s_u[1][wid][lane];
-                if (delta_gu != nullptr) {
-                    const std::size_t oi = static_cast<std::size_t>(s_slot[wid]) * inter + col;
-                    const float2 dg = delta_gu[oi];
-                    g_val += dg.x;
-                    u_val += dg.y;
-                }
-                const float v = round_bf16(swiglu_act<k_softcap>(g_val, u_val, swiglu_limit));
-                if constexpr (k_emit_q8) {
-                    (void)out_bf16;
-                    const float amax = warp_reduce_max(fabsf(v));
-                    const float d = amax * (1.0f / 127.0f);
-                    const float inv_d = (amax > 0.0f) ? (127.0f * __frcp_rn(amax)) : 0.0f;
-                    const int q =
-                        (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * inv_d))) : 0;
-                    const uint32_t b0 = static_cast<uint32_t>(q) & 0xFFu;
-                    const uint32_t b1 = __shfl_xor_sync(0xFFFFFFFFu, b0, 1);
-                    const uint32_t b2 = __shfl_xor_sync(0xFFFFFFFFu, b0, 2);
-                    const uint32_t b3 = __shfl_xor_sync(0xFFFFFFFFu, b1, 2);
-                    const std::size_t pos_blk =
-                        static_cast<std::size_t>(s_meta[2] + chunk + wid) * (inter >> 5) + blk_cur;
-                    if ((lane & 3) == 0) {
-                        inter_qs[pos_blk * 8u + (lane >> 2)] =
-                            b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-                    }
-                    int sum_q = q;
+                int sum_q = q;
 #pragma unroll
-                    for (int off = 16; off > 0; off >>= 1) {
-                        sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
-                    }
-                    if (lane == 0) {
-                        inter_ds[pos_blk] = make_float2(d, d * static_cast<float>(sum_q));
-                    }
-                } else {
-                    (void)inter_qs;
-                    (void)inter_ds;
-                    const std::size_t oi = static_cast<std::size_t>(s_slot[wid]) * inter + col;
-                    out_bf16[oi] = f32_to_bf16_bits(v);
+                for (int off = 16; off > 0; off >>= 1) {
+                    sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
                 }
+                if (lane == 0) {
+                    inter_ds[pos_blk] = make_float2(d, d * static_cast<float>(sum_q));
+                }
+            } else {
+                (void)inter_qs;
+                (void)inter_ds;
+                const std::size_t oi = static_cast<std::size_t>(s_slot[wid]) * inter + col;
+                out_bf16[oi] = f32_to_bf16_bits(v);
             }
-            if (chunk + 8 < s_meta[3]) __syncthreads();
         }
-        if (task + static_cast<int>(gridDim.x) < s_meta[0]) __syncthreads();
+        if (chunk + 8 < cnt) __syncthreads();
     }
     pdl_trigger();
 }
@@ -443,11 +426,10 @@ void launch_up_s8tc_persistent_fmt(const S8tcScratch& s, const uint32_t* x_qs, c
                                    bool evict_first, bool enable_pdl, int sms, const Shape& shape,
                                    uint16_t* out_bf16, const float2* delta_gu,
                                    cudaStream_t stream) {
+    (void)sms;
     const int max_active = std::min(m * shape.top_k, shape.experts);
-    const int n_blk = (shape.inter + 31) >> 5;
-    const int max_tasks = std::max(1, max_active * n_blk);
-    const int eff_sms = sms > 0 ? sms : 128;
-    const dim3 grid(static_cast<unsigned>(std::min(max_tasks, eff_sms * 4)));
+    const unsigned n_blk = static_cast<unsigned>((shape.inter + 31) >> 5);
+    const dim3 grid(n_blk, static_cast<unsigned>(max_active));
     for_bools(
         [&](auto split_c, auto soft_c, auto evict_c) {
             constexpr bool k_sp = std::decay_t<decltype(split_c)>::value;

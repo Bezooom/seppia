@@ -12,6 +12,7 @@
 namespace seppia::draft {
 
 inline constexpr int k_spec_min_draft_tokens = 2;
+inline constexpr int k_batch_max_verify_rows = 32;
 inline constexpr int k_offloaded_max_verify_rows = 32;
 
 constexpr int offloaded_slot_block_size(int active_slots) noexcept {
@@ -28,6 +29,9 @@ constexpr int effective_verify_row_cap(int active_slots, int max_verify_rows,
         return std::max(0, active_slots);
     }
     int capped_rows = std::min(max_verify_rows, models::k_max_spec_verify_rows);
+    if (active_slots > 1) {
+        capped_rows = std::min(capped_rows, k_batch_max_verify_rows);
+    }
     if (has_offloaded_experts && active_slots > 1) {
         const int offloaded_cap =
             std::min(k_offloaded_max_verify_rows,

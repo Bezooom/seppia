@@ -75,6 +75,22 @@ moe_down_s8tc_persistent_kernel(const S8tcWorklist* __restrict__ wl,
     __shared__ int s_slot[8];
     __shared__ float s_tw[8];
 
+    const int tile64 = static_cast<int>(blockIdx.x);
+    const int u = static_cast<int>(blockIdx.y);
+    pdl_wait();
+    if (u >= pdl_ldg_dep_i32(&wl->n_active)) {
+        pdl_trigger();
+        return;
+    }
+
+    const int cnt = __ldg(&wl->exp_cnt[u]);
+    if (cnt <= 0) {
+        pdl_trigger();
+        return;
+    }
+    const int e = __ldg(&wl->uexp[u]);
+    const int start = __ldg(&wl->exp_start[u]);
+
     const int tid = static_cast<int>(threadIdx.x);
     const int wid = tid >> 5;
     const int lane = tid & 31;
@@ -82,82 +98,67 @@ moe_down_s8tc_persistent_kernel(const S8tcWorklist* __restrict__ wl,
     const int gth = lane & 3;
     const int n_sb = inter >> 8;
     const int n_blks = inter >> 5;
-    const int n_tile64 = (hidden + 63) >> 6;
+    const int row_base = tile64 * 64 + wid * 16;
+
     const std::size_t strip_bytes = static_cast<std::size_t>(n_sb) * k_tile_bytes;
-    const std::size_t exp_strips = static_cast<std::size_t>(hidden) >> 4;
-
-    pdl_wait();
-    const int n_active = pdl_ldg_dep_i32(&wl->n_active);
-    const int total_tasks = n_active * n_tile64;
-    const int grid_stride = static_cast<int>(gridDim.x);
+    const uint8_t* w_strip =
+        w + (static_cast<std::size_t>(e) * (static_cast<std::size_t>(hidden) >> 4) + tile64 * 4 +
+             wid) *
+                strip_bytes;
 
 #pragma unroll 1
-    for (int task = static_cast<int>(blockIdx.x); task < total_tasks; task += grid_stride) {
-        const int u = task / n_tile64;
-        const int tile64 = task - u * n_tile64;
-        const int cnt = __ldg(&wl->exp_cnt[u]);
-        if (cnt <= 0) continue;
-        const int e = __ldg(&wl->uexp[u]);
-        const int start = __ldg(&wl->exp_start[u]);
-        const int row_base = tile64 * 64 + wid * 16;
-        const uint8_t* w_strip =
-            w + (static_cast<std::size_t>(e) * exp_strips + tile64 * 4 + wid) * strip_bytes;
-
-#pragma unroll 1
-        for (int chunk = 0; chunk < cnt; chunk += 8) {
-            const int m_chunk = min(8, cnt - chunk);
-            if (tid < m_chunk) {
-                const int sl = __ldg(&wl->sorted_slot[start + chunk + tid]);
-                s_slot[tid] = sl;
-                s_tw[tid] = __ldg(wts + sl);
-            }
-            __syncthreads();
-
-            if (row_base < hidden) {
-                const int t0 = 2 * gth;
-                const int t1 = t0 + 1;
-                const int off_g = (gid < m_chunk) ? ((start + chunk + gid) * n_blks * 8 + gth) : -1;
-                const int off_0 = (t0 < m_chunk) ? ((start + chunk + t0) * n_blks) : -1;
-                const int off_1 = (t1 < m_chunk) ? ((start + chunk + t1) * n_blks) : -1;
-
-                auto load_b = [&](int blk, uint32_t& b0, uint32_t& b1) {
-                    if (off_g >= 0) {
-                        const int idx_q = off_g + blk * 8;
-                        b0 = __ldg(inter_qs + idx_q);
-                        b1 = __ldg(inter_qs + idx_q + 4);
-                    }
-                };
-                auto load_ds = [&](int blk, float2& xd0, float2& xd1) {
-                    xd0 = (off_0 >= 0) ? __ldg(inter_ds + off_0 + blk) : make_float2(0.0f, 0.0f);
-                    xd1 = (off_1 >= 0) ? __ldg(inter_ds + off_1 + blk) : make_float2(0.0f, 0.0f);
-                };
-
-                float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll 1
-                for (int sb = 0; sb < n_sb; ++sb) {
-                    s8tc_mma_tile_sb<k_fmt, false, E>(
-                        w_strip + static_cast<std::size_t>(sb) * k_tile_bytes, sb, lane, gid,
-                        load_b, load_ds, acc);
-                }
-
-                const int r0 = row_base + gid;
-                const int r1 = r0 + 8;
-                if (t0 < m_chunk) {
-                    const std::size_t base = static_cast<std::size_t>(s_slot[t0]) * hidden;
-                    const float tw = s_tw[t0];
-                    part_f32[base + r0] = __fmul_rn(tw, round_bf16(acc[0]));
-                    part_f32[base + r1] = __fmul_rn(tw, round_bf16(acc[2]));
-                }
-                if (t1 < m_chunk) {
-                    const std::size_t base = static_cast<std::size_t>(s_slot[t1]) * hidden;
-                    const float tw = s_tw[t1];
-                    part_f32[base + r0] = __fmul_rn(tw, round_bf16(acc[1]));
-                    part_f32[base + r1] = __fmul_rn(tw, round_bf16(acc[3]));
-                }
-            }
-            if (chunk + 8 < cnt) __syncthreads();
+    for (int chunk = 0; chunk < cnt; chunk += 8) {
+        const int m_chunk = min(8, cnt - chunk);
+        if (tid < m_chunk) {
+            const int sl = __ldg(&wl->sorted_slot[start + chunk + tid]);
+            s_slot[tid] = sl;
+            s_tw[tid] = __ldg(wts + sl);
         }
-        if (task + grid_stride < total_tasks) __syncthreads();
+        __syncthreads();
+
+        if (row_base < hidden) {
+            const int t0 = 2 * gth;
+            const int t1 = t0 + 1;
+            const int off_g = (gid < m_chunk) ? ((start + chunk + gid) * n_blks * 8 + gth) : -1;
+            const int off_0 = (t0 < m_chunk) ? ((start + chunk + t0) * n_blks) : -1;
+            const int off_1 = (t1 < m_chunk) ? ((start + chunk + t1) * n_blks) : -1;
+
+            auto load_b = [&](int blk, uint32_t& b0, uint32_t& b1) {
+                if (off_g >= 0) {
+                    const int idx_q = off_g + blk * 8;
+                    b0 = __ldg(inter_qs + idx_q);
+                    b1 = __ldg(inter_qs + idx_q + 4);
+                }
+            };
+            auto load_ds = [&](int blk, float2& xd0, float2& xd1) {
+                xd0 = (off_0 >= 0) ? __ldg(inter_ds + off_0 + blk) : make_float2(0.0f, 0.0f);
+                xd1 = (off_1 >= 0) ? __ldg(inter_ds + off_1 + blk) : make_float2(0.0f, 0.0f);
+            };
+
+            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll 1
+            for (int sb = 0; sb < n_sb; ++sb) {
+                s8tc_mma_tile_sb<k_fmt, false, E>(
+                    w_strip + static_cast<std::size_t>(sb) * k_tile_bytes, sb, lane, gid, load_b,
+                    load_ds, acc);
+            }
+
+            const int r0 = row_base + gid;
+            const int r1 = r0 + 8;
+            if (t0 < m_chunk) {
+                const std::size_t base = static_cast<std::size_t>(s_slot[t0]) * hidden;
+                const float tw = s_tw[t0];
+                part_f32[base + r0] = __fmul_rn(tw, round_bf16(acc[0]));
+                part_f32[base + r1] = __fmul_rn(tw, round_bf16(acc[2]));
+            }
+            if (t1 < m_chunk) {
+                const std::size_t base = static_cast<std::size_t>(s_slot[t1]) * hidden;
+                const float tw = s_tw[t1];
+                part_f32[base + r0] = __fmul_rn(tw, round_bf16(acc[1]));
+                part_f32[base + r1] = __fmul_rn(tw, round_bf16(acc[3]));
+            }
+        }
+        if (chunk + 8 < cnt) __syncthreads();
     }
     pdl_trigger();
 }
@@ -299,9 +300,7 @@ void launch_down_s8tc_slots_fmt(const S8tcScratch& s, int m, const float* wts, c
                                 cudaStream_t stream) {
     const int max_active = std::min(m * shape.top_k, shape.experts);
     const int n_tile64 = (shape.hidden + 63) >> 6;
-    const int max_tasks = std::max(1, max_active * n_tile64);
-    const int eff_sms = policy.sms > 0 ? policy.sms : 128;
-    const dim3 grid(static_cast<unsigned>(std::min(max_tasks, eff_sms * 8)));
+    const dim3 grid(static_cast<unsigned>(n_tile64), static_cast<unsigned>(max_active));
     dispatch_evict(policy.l2_evict_first, [&](auto evict_c) {
         constexpr l2::Evict k_ev = std::decay_t<decltype(evict_c)>::value;
         CUDA_CHECK(pdl_launch(moe_down_s8tc_persistent_kernel<k_fmt, k_ev>, grid, dim3(128), 0,

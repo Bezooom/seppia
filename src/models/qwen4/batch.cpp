@@ -662,6 +662,10 @@ void Qwen4Runtime::emit_batch_full(nn::Ctx& c, const BatchRequest& req,
                                      max_chunk, model_.vocab_size))
                                : nn::Workspace{};
         if (!c.is_measuring()) {
+            if (batch_rows > 1) {
+                kernels_q4::zero_inactive_rows_bf16(final_h.data, slots_dev, bucket_slots,
+                                                    batch_rows, model_.hidden, c.stream);
+            }
             const kernels::head::pruned::Workspace pws =
                 need_wide_ws ? kernels::head::pruned::Workspace{wide_ws_buf.data, wide_ws_buf.bytes}
                              : state_->pruned_unembed.ws;
@@ -687,6 +691,10 @@ void Qwen4Runtime::emit_batch_full(nn::Ctx& c, const BatchRequest& req,
                                      max_chunk, model_.vocab_size))
                                : nn::Workspace{};
         if (!c.is_measuring()) {
+            if (batch_rows > 1) {
+                kernels_q4::zero_inactive_rows_bf16(final_h.data, slots_dev, bucket_slots,
+                                                    batch_rows, model_.hidden, c.stream);
+            }
             const kernels::head::pruned::Workspace pws =
                 need_wide_ws ? kernels::head::pruned::Workspace{wide_ws_buf.data, wide_ws_buf.bytes}
                              : state_->pruned_unembed.ws;
@@ -865,18 +873,23 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
     std::array<SlotInput, k_max_active_slots> dummy_slots{};
     std::array<SlotSampling, k_max_active_slots> greedy_sampling{};
     std::array<SlotSampling, k_max_active_slots> stochastic_sampling{};
+    std::array<SlotSampling, k_max_active_slots> topk_sampling{};
     for (int i = 0; i < k_max_active_slots; ++i) {
         dummy_slots[static_cast<std::size_t>(i)].slot_id = i;
         stochastic_sampling[static_cast<std::size_t>(i)].params.temperature = 0.7f;
         stochastic_sampling[static_cast<std::size_t>(i)].params.top_p = 0.95f;
         stochastic_sampling[static_cast<std::size_t>(i)].has_gumbel_coupling = true;
+        topk_sampling[static_cast<std::size_t>(i)].params.temperature = 0.7f;
+        topk_sampling[static_cast<std::size_t>(i)].params.top_p = 0.95f;
+        topk_sampling[static_cast<std::size_t>(i)].params.top_k = 20;
+        topk_sampling[static_cast<std::size_t>(i)].has_gumbel_coupling = true;
     }
 
-    auto warm_one_forward = [&](int bucket_slots, int verify_rows, bool stochastic,
+    auto warm_one_forward = [&](int bucket_slots, int verify_rows,
+                                const std::array<SlotSampling, k_max_active_slots>& sampling_src,
                                 bool record_taps, uint8_t gdn_parity) -> bool {
         const int batch_rows = verify_rows > 0 ? verify_rows : bucket_slots;
         if (batch_rows > state_->batch_logits_rows) return true;
-        const auto& sampling_src = stochastic ? stochastic_sampling : greedy_sampling;
         BatchRequest dummy_req{};
         dummy_req.bucket_slots = bucket_slots;
         dummy_req.verify_bucket_rows = verify_rows;
@@ -933,21 +946,46 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
         return true;
     };
 
+    constexpr std::size_t k_warm_graph_cap = 120;
+    auto bucket_verify_limit = [&](int bucket_slots) -> int {
+        const int suffix_or_neural_max =
+            bucket_slots > 1 ? std::max(bucket_slots * max_slot_rows, 32) : max_slot_rows;
+        return std::min(state_->fitted_spec_verify_rows, suffix_or_neural_max);
+    };
+
     for (int bucket_slots : slot_buckets) {
         if (bucket_slots < 1 || bucket_slots > state_->max_slots) continue;
         if (state_->fitted_spec_verify_rows > 0) {
             if (!warm_one_commit(bucket_slots, true)) return;
         }
         if (!warm_one_commit(bucket_slots, false)) return;
-        if (!warm_one_forward(bucket_slots, 0, false, has_taps, 0)) return;
-        if (has_taps && !warm_one_forward(bucket_slots, 0, false, false, 0)) return;
+        if (!warm_one_forward(bucket_slots, 0, greedy_sampling, has_taps, 0)) return;
+        if (has_taps && !warm_one_forward(bucket_slots, 0, greedy_sampling, false, 0)) return;
         if (state_->fitted_spec_verify_rows > 0) {
-            const int bucket_max_rows =
-                std::min(state_->fitted_spec_verify_rows, bucket_slots * max_slot_rows);
+            const int bucket_max_rows = bucket_verify_limit(bucket_slots);
             for (int verify_rows : verify_row_buckets) {
                 if (verify_rows < bucket_slots || verify_rows > bucket_max_rows) continue;
                 for (uint8_t parity : {uint8_t{0}, uint8_t{1}}) {
-                    if (!warm_one_forward(bucket_slots, verify_rows, false, has_taps, parity)) {
+                    if (batch_graphs_.entries.size() >= k_warm_graph_cap) return;
+                    if (!warm_one_forward(bucket_slots, verify_rows, greedy_sampling, has_taps,
+                                          parity)) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    if (has_taps && state_->fitted_spec_verify_rows > 0) {
+        for (int bucket_slots : slot_buckets) {
+            if (bucket_slots < 1 || bucket_slots > state_->max_slots) continue;
+            const int bucket_max_rows = bucket_verify_limit(bucket_slots);
+            for (int verify_rows : verify_row_buckets) {
+                if (verify_rows < bucket_slots || verify_rows > bucket_max_rows) continue;
+                for (uint8_t parity : {uint8_t{0}, uint8_t{1}}) {
+                    if (batch_graphs_.entries.size() >= k_warm_graph_cap) return;
+                    if (!warm_one_forward(bucket_slots, verify_rows, greedy_sampling, false,
+                                          parity)) {
                         return;
                     }
                 }
@@ -957,18 +995,28 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
 
     for (int bucket_slots : slot_buckets) {
         if (bucket_slots < 2 || bucket_slots > state_->max_slots) continue;
-        if (batch_graphs_.entries.size() >= 56) break;
-        if (!warm_one_forward(bucket_slots, 0, true, has_taps, 0)) return;
+        if (batch_graphs_.entries.size() >= k_warm_graph_cap) break;
+        if (!warm_one_forward(bucket_slots, 0, stochastic_sampling, has_taps, 0)) return;
+        if (state_->pruned_unembed.ready && batch_graphs_.entries.size() < k_warm_graph_cap) {
+            if (!warm_one_forward(bucket_slots, 0, topk_sampling, has_taps, 0)) return;
+        }
         if (state_->fitted_spec_verify_rows > 0) {
-            const int bucket_max_rows =
-                std::min(state_->fitted_spec_verify_rows, bucket_slots * max_slot_rows);
+            const int bucket_max_rows = bucket_verify_limit(bucket_slots);
             for (int verify_rows : verify_row_buckets) {
-                if (batch_graphs_.entries.size() >= 56) break;
+                if (batch_graphs_.entries.size() >= k_warm_graph_cap) break;
                 if (verify_rows < bucket_slots || verify_rows > bucket_max_rows) continue;
                 for (uint8_t parity : {uint8_t{0}, uint8_t{1}}) {
-                    if (batch_graphs_.entries.size() >= 56) break;
-                    if (!warm_one_forward(bucket_slots, verify_rows, true, has_taps, parity)) {
+                    if (batch_graphs_.entries.size() >= k_warm_graph_cap) break;
+                    if (!warm_one_forward(bucket_slots, verify_rows, stochastic_sampling, has_taps,
+                                          parity)) {
                         return;
+                    }
+                    if (state_->pruned_unembed.ready &&
+                        batch_graphs_.entries.size() < k_warm_graph_cap) {
+                        if (!warm_one_forward(bucket_slots, verify_rows, topk_sampling, has_taps,
+                                              parity)) {
+                            return;
+                        }
                     }
                 }
             }

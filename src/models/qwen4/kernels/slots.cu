@@ -811,6 +811,37 @@ verify_accept_tree_topk_dev_kernel(const int32_t* __restrict__ topk_ids,
     }
 }
 
+__global__ void __launch_bounds__(k_threads)
+zero_inactive_rows_bf16_kernel(__nv_bfloat16* __restrict__ rows_bf16,
+                               const kernels::SlotInput* __restrict__ slots_dev, int bucket_slots,
+                               int cols, uint32_t pdl_tag) {
+    (void)pdl_tag;
+    kernels::pdl_wait();
+    const int row = static_cast<int>(blockIdx.x);
+    bool active = false;
+    for (int b = 0; b < bucket_slots; ++b) {
+        const kernels::SlotInput s = slots_dev[b];
+        if (s.slot_id >= 0 && row >= s.offset_rows && row < s.offset_rows + 1 + s.draft_tokens) {
+            active = true;
+            break;
+        }
+    }
+    if (!active) {
+        __nv_bfloat16* dst = rows_bf16 + static_cast<std::size_t>(row) * cols;
+        const int tid = static_cast<int>(threadIdx.x);
+        if ((cols & 7) == 0) {
+            auto* dst4 = reinterpret_cast<uint4*>(dst);
+            const int n4 = cols >> 3;
+            const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+            for (int i = tid; i < n4; i += k_threads) dst4[i] = z;
+        } else {
+            const __nv_bfloat16 z = __float2bfloat16_rn(0.0f);
+            for (int i = tid; i < cols; i += k_threads) dst[i] = z;
+        }
+    }
+    kernels::pdl_trigger();
+}
+
 }  // namespace
 
 void copy_strided_bf16(const __nv_bfloat16* src, int src_row_stride, __nv_bfloat16* dst,
@@ -824,6 +855,17 @@ void copy_strided_bf16(const __nv_bfloat16* src, int src_row_stride, __nv_bfloat
     CUDA_CHECK(kernels::pdl_launch(copy_strided_bf16_kernel, grid, dim3(k_threads), 0, stream,
                                    kernels::pdl_device_enabled(), src, src_row_stride, dst,
                                    dst_row_stride, rows, cols, 0u));
+}
+
+void zero_inactive_rows_bf16(__nv_bfloat16* rows_bf16, const kernels::SlotInput* slots_dev,
+                             int bucket_slots, int batch_rows, int cols, cudaStream_t stream) {
+    if (batch_rows <= 0 || cols <= 0 || bucket_slots <= 0) return;
+    SEPPIA_CHECK(rows_bf16 != nullptr && slots_dev != nullptr,
+                 "qwen4::zero_inactive_rows_bf16: null pointer");
+    CUDA_CHECK(kernels::pdl_launch(zero_inactive_rows_bf16_kernel,
+                                   dim3(static_cast<unsigned>(batch_rows)), dim3(k_threads), 0,
+                                   stream, kernels::pdl_device_enabled(), rows_bf16, slots_dev,
+                                   bucket_slots, cols, 0u));
 }
 
 void apply_solo_step_args(const SoloStepArgs* args_dev, int64_t* dev_pos, int32_t* dev_ple_prev,

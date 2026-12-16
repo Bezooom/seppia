@@ -197,6 +197,9 @@ void qsa_idx_prep_slots_bf16(const __nv_bfloat16* qk_src, int src_row_stride,
 void copy_strided_bf16(const __nv_bfloat16* src, int src_row_stride, __nv_bfloat16* dst,
                        int dst_row_stride, int rows, int cols, cudaStream_t stream);
 
+void zero_inactive_rows_bf16(__nv_bfloat16* rows_bf16, const kernels::SlotInput* slots_dev,
+                             int bucket_slots, int batch_rows, int cols, cudaStream_t stream);
+
 struct SoloStepArgs {
     int64_t verify_pos[2]{};
     int64_t commit_pos0 = 0;
