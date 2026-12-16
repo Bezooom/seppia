@@ -1,22 +1,27 @@
-#include "seppia/engine.h"
+#include "engine/live.h"
 
 #include "core/cuda_check.h"
 #include "core/heap.h"
 #include "core/log.h"
 #include "core/math.h"
+#include "core/memory.h"
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/perf.h"
 #include "core/stream.h"
-#include "engine/session.h"
+#include "engine/loop.h"
 #include "engine/options.h"
+#include "engine/plan.h"
 #include "image/image.h"
+#include "kernels/blas/blas.h"
 #include "models/common/dflash2.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
 #include "models/deepseek/deepseek.h"
 #include "models/inkling2/inkling2.h"
 #include "models/qwen4/qwen4.h"
+#include "seppia/engine.h"
+#include "seppia/memory_plan.h"
 
 #include <cuda_runtime.h>
 
@@ -47,6 +52,7 @@ void register_builtin_models() {
 }
 
 models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const gpu::Facts& facts,
+                                          const gpu::MemoryPlan& memory_plan,
                                           bool allow_pruned_unembed, bool enable_spec) {
     models::RuntimeConfig cfg{};
     cfg.model_path = resolved.options.model_path;
@@ -54,17 +60,24 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
     cfg.ple_path = resolved.options.ple_path;
     cfg.ple_io = resolved.options.ple_io;
     cfg.ple_cache_bytes = resolved.options.ple_cache_bytes;
-    cfg.loras = resolved.options.loras;
-    cfg.vision_mode = resolved.profile.vision_mode;
-    cfg.vision_disabled = resolved.options.overrides.vision_mode.has_value() &&
-                          *resolved.options.overrides.vision_mode == gpu::VisionMode::off;
+    cfg.loras.reserve(resolved.options.loras.size());
+    for (const LoraAdapterSpec& lora : resolved.options.loras) {
+        cfg.loras.emplace_back(lora.path, lora.strength);
+    }
+    cfg.vision_mode = memory_plan.vision_mode;
     cfg.allow_prompt_skip = resolved.options.allow_prompt_skip;
     cfg.model = ModelConfig{};
     cfg.facts = facts;
     cfg.profile = resolved.profile;
+    cfg.profile.precision.kv = memory_plan.resolved_kv_format;
+    cfg.profile.is_embed_host = memory_plan.is_embed_host;
+    cfg.profile.vision_mode = memory_plan.vision_mode;
     cfg.policy = resolved.weight_policy;
-    cfg.max_ctx_tokens = resolved.profile.ctx.tokens;
-    cfg.cap_ctx_tokens = resolved.profile.ctx.tokens;
+    cfg.memory_plan = memory_plan;
+    const int ctx_tokens =
+        memory_plan.fitted_ctx_tokens > 0 ? memory_plan.fitted_ctx_tokens : resolved.profile.ctx.tokens;
+    cfg.max_ctx_tokens = ctx_tokens;
+    cfg.cap_ctx_tokens = ctx_tokens;
     cfg.use_cuda_graphs = resolved.options.use_cuda_graphs;
     cfg.use_pruned_unembed = allow_pruned_unembed;
     cfg.kv_grow = resolved.options.kv_grow;
@@ -79,83 +92,73 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
                            "cuda: VMM unavailable on device; disabled --kv-grow");
     }
     cfg.enable_spec = enable_spec;
-    cfg.vram_budget_bytes = resolved.vram_budget_bytes;
-    cfg.moe_host_bytes = resolved.options.moe_host_bytes;
+    cfg.extra_weights = resolved.options.extra_weights;
+    cfg.verify_pack = resolved.options.verify_pack;
     return cfg;
 }
 
-std::size_t free_vram_bytes() {
-    std::size_t free_bytes = 0;
-    std::size_t total_bytes = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-    return free_bytes;
-}
+gpu::MemoryPlan plan_engine_memory(const Options& options, bool enable_spec,
+                                   ResolvedOptions* resolved_out, gpu::Facts* facts_out,
+                                   models::DetectedModel* detected_out) {
+    validate_options(options);
+    kernels::blas::prewarm(options.device_index);
 
-int fit_ctx_or_throw(const ResolvedOptions& resolved, std::size_t margin_bytes, const char* caller,
-                     const ModelConfig& model, std::optional<kv::Format> kv_override) {
-    const gpu::Profile& profile = resolved.profile;
-    if (profile.ctx.mode != gpu::CtxMode::auto_fit) return profile.ctx.tokens;
-    std::size_t free_bytes = free_vram_bytes();
-    if (resolved.options.vram_budget_bytes > 0 && resolved.free_vram_bytes >= free_bytes) {
-        const std::size_t used = resolved.free_vram_bytes - free_bytes;
-        const std::size_t left = resolved.vram_budget_bytes > used ? resolved.vram_budget_bytes - used : 0;
-        free_bytes = std::min(free_bytes, left + margin_bytes);
+    std::vector<gpu::DeviceSnapshot> devices;
+    devices.reserve(1 + options.peer_gpu_ids.size());
+    devices.push_back(gpu::snapshot_device(options.device_index, options.device_index, true));
+    for (int pid : options.peer_gpu_ids) {
+        devices.push_back(gpu::snapshot_device(pid, options.device_index, false));
     }
-    const kv::Format kv_fmt = kv_override.value_or(profile.precision.kv);
-    const int fitted = gpu::fit_ctx(free_bytes, margin_bytes, kv_fmt, profile.ctx.tokens, model);
-    if (fitted < 16) {
-        throw std::runtime_error(std::string(caller) +
-                                 ": insufficient free VRAM to fit minimum context");
+    const gpu::HostSnapshot host{
+        .mem = os::host_mem_info(),
+        .pinned_bytes = cuda::PinnedHost::total_pinned_bytes(),
+        .pin_limit_bytes = os::host_pin_limit_bytes(),
+        .pin_headroom_bytes = os::host_pin_headroom_bytes(),
+        .page_bytes = os::page_size_bytes(),
+        .has_pin_limit_override = os::has_host_pin_limit_override(),
+        .is_windows = os::k_is_windows,
+    };
+
+    ResolvedOptions resolved = resolve_options(options, devices[0].facts);
+    register_builtin_models();
+    const models::DetectedModel detected = models::detect_model(options.model_path);
+    const bool wants_drafter = enable_spec && resolved.profile.drafter != draft::Kind::none;
+
+    std::vector<std::pair<std::filesystem::path, float>> probe_loras;
+    probe_loras.reserve(options.loras.size());
+    for (const LoraAdapterSpec& lora : options.loras) {
+        probe_loras.emplace_back(lora.path, lora.strength);
     }
-    return fitted;
+    const models::FootprintProbeInput probe_in{
+        .model_path = options.model_path,
+        .vision_path = options.vision_path,
+        .ple_path = options.ple_path,
+        .loras = std::move(probe_loras),
+        .config = detected.config,
+        .profile = resolved.profile,
+        .has_drafter = wants_drafter,
+    };
+    const gpu::ModelFootprint footprint = models::probe_footprint(detected, probe_in);
+    gpu::PlanRequest req = build_plan_request(resolved, wants_drafter);
+    if (req.kv_grow && !cuda::vmm_supported(options.device_index)) req.kv_grow = false;
+
+    const gpu::MemoryPlan plan = gpu::plan_memory(devices, host, footprint, req);
+    resolved.profile.is_embed_host = plan.is_embed_host;
+    resolved.profile.vision_mode = plan.vision_mode;
+    resolved.profile.precision.kv = plan.resolved_kv_format;
+    resolved.weight_policy =
+        weights::resolve(resolved.profile.precision.dense, plan.is_embed_host, options.weight_overrides);
+
+    if (resolved_out != nullptr) *resolved_out = std::move(resolved);
+    if (facts_out != nullptr) *facts_out = devices[0].facts;
+    if (detected_out != nullptr) *detected_out = detected;
+    return plan;
 }
 
 namespace {
 
-constexpr std::size_t k_auto_fit_margin_bytes = std::size_t{320} << 20;
-
 double seconds_since(std::chrono::steady_clock::time_point t0) noexcept {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-}
-
-
-
-void validate_prompt_images(const Prompt& prompt, bool has_vision, const image::GridSpec& grid) {
-    if (!prompt.images.empty() && !has_vision) {
-        throw std::invalid_argument("LiveEngine::generate: prompt has images but vision is disabled");
-    }
-    const int64_t n = static_cast<int64_t>(prompt.ids.size());
-    int64_t end = 0;
-    int64_t total_img_tokens = 0;
-    for (const PromptImage& img : prompt.images) {
-        if (!img.rgb || img.height_px <= 0 || img.width_px <= 0 ||
-            img.rgb->size() != static_cast<std::size_t>(img.height_px) *
-                                   static_cast<std::size_t>(img.width_px) * 3) {
-            throw std::invalid_argument("LiveEngine::generate: invalid prompt image dimensions");
-        }
-        const int tokens = image::tokens(img.height_px, img.width_px, grid);
-        if (img.token_pos < end || static_cast<int64_t>(img.token_pos) + tokens > n) {
-            throw std::invalid_argument("LiveEngine::generate: prompt images overlap or out of bounds");
-        }
-        end = static_cast<int64_t>(img.token_pos) + tokens;
-        total_img_tokens += tokens;
-    }
-
-    int64_t negative_count = 0;
-    for (int32_t id : prompt.ids) {
-        if (id < 0) ++negative_count;
-    }
-    bool covered = negative_count == total_img_tokens;
-    for (const PromptImage& img : prompt.images) {
-        const int tokens = image::tokens(img.height_px, img.width_px, grid);
-        for (int k = 0; covered && k < tokens; ++k) {
-            covered = prompt.ids[static_cast<std::size_t>(img.token_pos + k)] < 0;
-        }
-    }
-    if (!covered) {
-        throw std::invalid_argument(
-            "LiveEngine::generate: negative token ids do not match prompt image spans");
-    }
 }
 
 std::string derive_model_id(std::string_view base_id, edit::Kind edit_kind) {
@@ -164,25 +167,6 @@ std::string derive_model_id(std::string_view base_id, edit::Kind edit_kind) {
         return base + "-abliterated";
     }
     return base;
-}
-
-int fit_runtime_ctx_or_throw(const ResolvedOptions& resolved, std::size_t margin_bytes,
-                             const char* caller, const models::ModelRuntime& runtime) {
-    const gpu::Profile& profile = resolved.profile;
-    if (profile.ctx.mode != gpu::CtxMode::auto_fit) return profile.ctx.tokens;
-    std::size_t free_bytes = free_vram_bytes();
-    if (resolved.options.vram_budget_bytes > 0 && resolved.free_vram_bytes >= free_bytes) {
-        const std::size_t used = resolved.free_vram_bytes - free_bytes;
-        const std::size_t left =
-            resolved.vram_budget_bytes > used ? resolved.vram_budget_bytes - used : 0;
-        free_bytes = std::min(free_bytes, left + margin_bytes);
-    }
-    const int fitted = runtime.fit_ctx_tokens(free_bytes, margin_bytes, profile.ctx.tokens);
-    if (fitted < 16) {
-        throw std::runtime_error(std::string(caller) +
-                                 ": insufficient free VRAM to fit minimum context");
-    }
-    return fitted;
 }
 
 draft::Kind resolve_drafter_kind(const ResolvedOptions& resolved, const models::ModelRuntime& runtime,
@@ -218,22 +202,32 @@ draft::Kind resolve_drafter_kind(const ResolvedOptions& resolved, const models::
 class LiveEngine final : public Engine {
   public:
     explicit LiveEngine(const Options& options) {
+        perf::RequestScope init_scope(&engine_perf_);
         Engine::device_index_ = options.device_index;
         const auto t_start = std::chrono::steady_clock::now();
         CUDA_CHECK(cudaSetDevice(device_index_));
 
-        const gpu::Facts facts = gpu::read(device_index_);
-        const ResolvedOptions resolved = resolve_options(options, facts, free_vram_bytes());
+        ResolvedOptions resolved{};
+        gpu::Facts facts{};
+        models::DetectedModel detected{};
+        const gpu::MemoryPlan plan =
+            plan_engine_memory(options, true, &resolved, &facts, &detected);
+        if (!plan.is_feasible) {
+            throw std::runtime_error("open_engine: " + plan.reject_reason);
+        }
+        if (plan.is_embed_host && !options.overrides.is_embed_host.has_value()) {
+            perf::state().note_engine("auto_embed_host",
+                                      "embeddings placed on pinned host RAM by memory planner");
+        }
 
 #ifdef NDEBUG
         (void)cudaDeviceSetLimit(cudaLimitStackSize, 0);
 #endif
 
-        register_builtin_models();
         models::RuntimeConfig cfg = make_runtime_config(
-            resolved, facts, resolved.options.use_pruned_unembed,
+            resolved, facts, plan, resolved.options.use_pruned_unembed,
             resolved.profile.drafter != draft::Kind::none);
-        cfg.model = models::detect_model(cfg.model_path).config;
+        cfg.model = detected.config;
         edit::Plan edit_plan = edit::load(resolved.options.edit, nullptr, cfg.model);
         runtime_ = models::open_model(cfg, std::move(edit_plan));
 
@@ -263,22 +257,13 @@ class LiveEngine final : public Engine {
                     ? weights::DenseFormat::int8
                     : weights::DenseFormat::bf16;
         }
-        const std::size_t fit_margin_bytes =
-            k_auto_fit_margin_bytes + runtime_->finalize_reserve_bytes();
-        const int draft_ctx =
-            fit_runtime_ctx_or_throw(resolved, fit_margin_bytes, "open_engine", *runtime_);
+        const int draft_ctx = plan.fitted_ctx_tokens;
         std::size_t draft_reserve_bytes = runtime_->finalize_reserve_bytes();
-        if (resolved.profile.ctx.mode == gpu::CtxMode::fixed) {
-            draft_reserve_bytes += runtime_->kv_bytes_for(draft_ctx);
+        if (!plan.cards.empty()) {
+            draft_reserve_bytes += plan.cards[0].vram_floor_bytes;
         }
-        if (resolved.options.vram_budget_bytes > 0) {
-            const std::size_t free_now = free_vram_bytes();
-            if (resolved.free_vram_bytes >= free_now) {
-                const std::size_t used = resolved.free_vram_bytes - free_now;
-                const std::size_t left =
-                    resolved.vram_budget_bytes > used ? resolved.vram_budget_bytes - used : 0;
-                if (free_now > left) draft_reserve_bytes += (free_now - left);
-            }
+        if (!resolved.options.kv_grow) {
+            draft_reserve_bytes += runtime_->kv_bytes_for(draft_ctx);
         }
         draft_settings.vram_reserve_bytes = draft_reserve_bytes;
         if (drafter_kind != draft::Kind::none) {
@@ -299,22 +284,54 @@ class LiveEngine final : public Engine {
         runtime_->bind_drafter(drafter_.get());
 
         log::progress("load", "done=0 total=0 label=warmup");
-        const int fitted_ctx =
-            drafter_ ? std::min(draft_ctx, fit_runtime_ctx_or_throw(resolved, fit_margin_bytes,
-                                                                    "open_engine", *runtime_))
-                     : draft_ctx;
-        runtime_->finalize_ctx_and_graphs(fitted_ctx);
+        runtime_->finalize_ctx_and_graphs(plan.fitted_ctx_tokens);
 
+        std::size_t free_after_finalize = 0;
+        std::size_t total_after_finalize = 0;
+        if (cudaMemGetInfo(&free_after_finalize, &total_after_finalize) != cudaSuccess) {
+            (void)cudaGetLastError();
+            free_after_finalize = 0;
+        }
+        const std::size_t vram_floor =
+            !plan.cards.empty() ? plan.cards[0].vram_floor_bytes : std::size_t{0};
+
+        plan::PoolPlanInput plan_in{};
+        plan_in.spec = runtime_->batch_spec();
+        if (plan.recommended_max_slots > 0) {
+            plan_in.spec.recommended_max_slots =
+                std::min(plan_in.spec.recommended_max_slots, plan.recommended_max_slots);
+        }
+        plan_in.draft_caps = drafter_ ? drafter_->slot_caps() : draft::SlotCaps{};
+        plan_in.requested_max_batch_slots = resolved.options.max_batch_slots;
+        plan_in.target_ctx_tokens = plan.fitted_ctx_tokens;
+        plan_in.free_vram_bytes = free_after_finalize;
+        plan_in.vram_reserve_bytes = vram_floor;
+        plan_in.host_ram_available_bytes = os::ram_available_bytes();
+        plan_in.kv_grow = cfg.kv_grow;
+        plan_in.use_multi_slot_spec = resolved.options.use_multi_slot_spec;
+
+        const plan::PoolPlanResult plan_res = plan::pool(plan_in);
+        if (plan_res.spec_verify_vram_clamped) {
+            perf::state().note_engine("spec_verify_clamped",
+                                      "spec verify rows clamped to fit VRAM budget");
+        }
+        if (plan_res.suffix_slots_ram_clamped) {
+            perf::state().note_engine("suffix_slots_clamped",
+                                      "suffix slots clamped to fit host RAM budget");
+        }
+        runtime_->init_batch_pool(plan_res.pool);
+        if (drafter_) {
+            drafter_->init_slots(plan_res.fitted_neural_slots, plan_res.fitted_suffix_slots,
+                                 runtime_->stream());
+        }
+
+        const models::BatchSpec bspec = runtime_->batch_spec();
         const weights::Policy& resolved_policy = runtime_->resolved_policy();
         gpu::Precision precision = resolved.profile.precision;
         if (!resolved_policy.w13_expert.empty()) precision.w13_expert = resolved_policy.w13_expert[0];
         if (!resolved_policy.w2_expert.empty()) precision.w2_expert = resolved_policy.w2_expert[0];
         if (!resolved_policy.wproj.empty()) precision.dense = resolved_policy.wproj[0];
         precision.kv = runtime_->kv_format();
-        if (resolved.options.overrides.kv == kv::Format::k8v4 &&
-            precision.kv == kv::Format::fp8) {
-            perf::state().note("kv_k8v4_to_fp8", "kv=k8v4 unsupported by model; using fp8");
-        }
         kv_format_ = precision.kv;
 
         tier::Fingerprint fp{};
@@ -325,18 +342,77 @@ class LiveEngine final : public Engine {
         fp.kv_format = kv_format_;
         fingerprint_ = fp;
 
-        std::size_t drafter_ckpt_bytes = 0;
-        if (drafter_) {
-            for (const ConstDeviceSpan& sp : drafter_->checkpoint_read_spans()) {
-                drafter_ckpt_bytes += sp.packed_bytes();
-            }
-        }
         const std::size_t full_snapshot_bytes =
-            runtime_->checkpoint_bytes() + runtime_->full_rows_bytes(runtime_->max_ctx_tokens()) +
-            drafter_ckpt_bytes;
-        store_ = tier::make(resolved.options.tier, fp, full_snapshot_bytes);
-        session_ = std::make_unique<Session>(*runtime_, drafter_.get(), store_.get(),
-                                             resolved.options.tier.min_park_tokens);
+            static_cast<std::size_t>(std::max(1, bspec.max_kv_pages)) * bspec.kv_page_bytes +
+            bspec.checkpoint_bytes;
+        tier::Settings tier_settings = resolved.options.tier;
+        if (tier_settings.host_mode == tier::HostMode::auto_size) {
+            tier_settings.planned_host_budget_bytes = plan.host_kv_budget_bytes;
+        }
+        store_ = tier::make(tier_settings, fp, full_snapshot_bytes);
+
+        engine::LoopConfig loop_cfg{};
+        loop_cfg.prefill_chunk_tokens = resolved.profile.prefill_chunk_tokens;
+        loop_cfg.min_park_tokens = resolved.options.tier.min_park_tokens;
+        loop_cfg.itl_target_ms = resolved.options.itl_target_ms;
+        loop_cfg.use_multi_slot_spec = resolved.options.use_multi_slot_spec;
+        loop_cfg.cache_isolation = resolved.options.cache_isolation;
+
+        engine::LoopHostOps host_ops{};
+        host_ops.on_worker_start = [this, dev = device_index_] {
+            CUDA_CHECK(cudaSetDevice(dev));
+            worker_perf_scope_ = std::make_unique<perf::RequestScope>(&engine_perf_);
+        };
+        host_ops.on_worker_stop = [this] { worker_perf_scope_.reset(); };
+        host_ops.drain_stream = [this] {
+            if (runtime_) cuda::drain_teardown(runtime_->stream());
+        };
+        host_ops.query_vram_bytes = []() -> std::pair<std::size_t, std::size_t> {
+            std::size_t f = 0;
+            std::size_t t = 0;
+            if (cudaMemGetInfo(&f, &t) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return {0, 0};
+            }
+            return {f, t};
+        };
+        host_ops.park_pages = [this](const tier::Entry& entry, std::span<const int32_t> page_ids,
+                                     std::optional<models::SlotRef> state_slot,
+                                     uint64_t protected_id, uint64_t& out_store_id) -> bool {
+            if (!store_ || !runtime_) return false;
+            const std::size_t need = runtime_->pack_pages(page_ids, state_slot, nullptr, 0);
+            if (need == 0) return false;
+            if (park_bounce_.bytes() < need) {
+                park_bounce_ = cuda::DeviceBuffer(need);
+            }
+            (void)runtime_->pack_pages(page_ids, state_slot, park_bounce_.data(),
+                                       park_bounce_.bytes());
+            const ConstDeviceSpan span{park_bounce_.data(), need, 0, 1};
+            const auto id = store_->park(entry, std::span<const ConstDeviceSpan>(&span, 1),
+                                         runtime_->stream(), protected_id);
+            if (!id.has_value()) return false;
+            out_store_id = *id;
+            return true;
+        };
+        host_ops.restore_pages = [this](uint64_t store_id, std::span<const int32_t> page_ids,
+                                        std::optional<models::SlotRef> state_slot) -> bool {
+            if (!store_ || !runtime_) return false;
+            const std::size_t need = runtime_->pack_pages(page_ids, state_slot, nullptr, 0);
+            if (need == 0) return false;
+            if (park_bounce_.bytes() < need) {
+                park_bounce_ = cuda::DeviceBuffer(need);
+            }
+            const DeviceSpan span{park_bounce_.data(), need, 0, 1};
+            if (!store_->restore(store_id, std::span<const DeviceSpan>(&span, 1),
+                                 runtime_->stream())) {
+                return false;
+            }
+            runtime_->unpack_pages(page_ids, state_slot, park_bounce_.data(), need);
+            return true;
+        };
+
+        loop_ = std::make_unique<engine::Loop>(*runtime_, drafter_.get(), store_.get(), loop_cfg,
+                                               std::move(host_ops));
 
         std::size_t free_bytes = 0;
         std::size_t total_bytes = 0;
@@ -358,15 +434,37 @@ class LiveEngine final : public Engine {
         }
         st.dense_summary = weights::summarize(resolved_policy);
         st.kv_format = kv_format_;
-        st.kv_bytes = runtime_->kv_bytes_for(runtime_->max_ctx_tokens());
+        st.kv_bytes = bspec.kv_page_bytes > 0
+                          ? static_cast<std::size_t>(std::max(0, bspec.mapped_kv_pages)) *
+                                bspec.kv_page_bytes
+                          : runtime_->kv_bytes_for(runtime_->max_ctx_tokens());
         st.max_ctx_tokens = runtime_->max_ctx_tokens();
         st.used_ctx_tokens = 0;
         st.prefill_chunk_tokens = resolved.profile.prefill_chunk_tokens;
+        st.active_slots = 0;
+        st.max_slots = bspec.max_slots;
+        st.preemptions = 0;
         st.drafter = drafter_ ? drafter_->kind() : draft::Kind::none;
-        if (drafter_) st.drafter_label = std::string(drafter_->display_name());
+        if (drafter_) {
+            st.drafter_label = std::string(drafter_->display_name());
+            st.drafter_workspace_bytes = drafter_->workspace_bytes();
+        }
         st.drafter_min_confidence = resolved.options.drafter.min_confidence;
+        const models::KvMemoryStats kv_mem = runtime_->kv_memory_stats();
+        st.kv_vmm_committed_bytes = kv_mem.committed_bytes;
+        st.kv_vmm_reserved_bytes = kv_mem.reserved_bytes;
         st.edit_kind = runtime_->edit_plan().kind;
         st.has_vision = runtime_->has_vision();
+        st.batch_size_max = std::max(1, bspec.max_slots);
+        st.active_loras.reserve(resolved.options.loras.size());
+        for (const LoraAdapterSpec& lora : resolved.options.loras) {
+            st.active_loras.push_back(LoraAdapterInfo{
+                .id = lora.id.empty() ? os::path_utf8(lora.path.stem()) : lora.id,
+                .path_utf8 = os::path_utf8(lora.path),
+                .strength = lora.strength,
+                .mode = lora.mode,
+            });
+        }
         st.parking = store_ ? store_->stats() : tier::Stats{};
 
         std::lock_guard lock(stats_mu_);
@@ -374,6 +472,10 @@ class LiveEngine final : public Engine {
     }
 
     ~LiveEngine() noexcept override {
+        if (loop_) {
+            loop_->stop();
+            loop_.reset();
+        }
         (void)cudaSetDevice(device_index_);
         if (runtime_) cuda::drain_teardown(runtime_->stream());
     }
@@ -382,7 +484,12 @@ class LiveEngine final : public Engine {
     int max_ctx_tokens() const noexcept override { return runtime_->max_ctx_tokens(); }
     bool has_vision() const noexcept override { return runtime_->has_vision(); }
     bool supports_logprobs() const noexcept override { return runtime_->supports_logprobs(); }
+    int max_batch_slots() const noexcept override {
+        return runtime_ ? runtime_->batch_spec().max_slots : 1;
+    }
+    int max_batch() const noexcept override { return max_batch_slots(); }
     image::GridSpec vision_grid() const noexcept override { return runtime_->vision_grid(); }
+    int vision_tile_px() const noexcept override { return runtime_->vision_tile_px(); }
 
     std::size_t resident_vram_bytes() const noexcept override {
         std::lock_guard lock(stats_mu_);
@@ -400,8 +507,8 @@ class LiveEngine final : public Engine {
             if (parked_) return true;
         }
         CUDA_CHECK(cudaSetDevice(device_index_));
+        if (loop_) loop_->clear_caches();
         if (runtime_) cuda::drain_teardown(runtime_->stream());
-        if (session_) session_->forget_state();
         if (!runtime_ || !runtime_->sleep_to_ram(ram_floor_bytes)) {
             perf::state().note("ram_park_unsupported",
                                "model runtime does not support VMM RAM parking");
@@ -440,12 +547,21 @@ class LiveEngine final : public Engine {
         return true;
     }
 
-    void clear_caches() override {
+    void clear_caches(tier::TierMask mask = tier::TierMask::all) override {
         CUDA_CHECK(cudaSetDevice(device_index_));
-        if (runtime_) cuda::drain_teardown(runtime_->stream());
-        if (session_) session_->clear_caches();
-        if (runtime_) runtime_->clear_caches();
-        if (drafter_) drafter_->clear_caches();
+        if (loop_) {
+            loop_->clear_caches(mask);
+        } else {
+            if (runtime_) cuda::drain_teardown(runtime_->stream());
+            if (tier::has_tier(mask, tier::TierMask::l1_vram)) {
+                if (runtime_) runtime_->clear_caches();
+                if (drafter_) drafter_->clear_caches();
+            }
+            if (store_ && (tier::has_tier(mask, tier::TierMask::l2_ram) ||
+                           tier::has_tier(mask, tier::TierMask::l3_disk))) {
+                store_->clear(mask);
+            }
+        }
         refresh_vram_cache();
     }
 
@@ -455,7 +571,22 @@ class LiveEngine final : public Engine {
             std::lock_guard lock(stats_mu_);
             out = cached_stats_;
         }
+        if (loop_) {
+            const engine::LoopStats ls = loop_->stats();
+            out.active_slots = ls.active_slots;
+            out.max_slots = ls.max_slots;
+            out.batch_size_current = ls.active_slots;
+            out.batch_size_max = std::max(1, ls.max_slots);
+            out.used_ctx_tokens = ls.used_ctx_tokens;
+            out.preemptions = ls.preemptions;
+        }
+        if (runtime_) {
+            const models::BatchSpec bs = runtime_->batch_spec();
+            out.kv_bytes = static_cast<std::size_t>(std::max(0, bs.mapped_kv_pages)) *
+                           bs.kv_page_bytes;
+        }
         if (store_) out.parking = store_->stats();
+        out.perf_gates = snapshot_perf_gates();
         return out;
     }
 
@@ -466,171 +597,38 @@ class LiveEngine final : public Engine {
                            const std::function<void(int reused_tokens, int cache_created_tokens)>&
                                on_prefill,
                            const std::function<void(std::span<const TokenLogprob>)>&
-                               on_token_logprobs) override {
-        if (prompt.ids.empty()) {
-            throw std::invalid_argument("LiveEngine::generate: prompt is empty");
-        }
-        if (max_new_tokens < 0) {
-            throw std::invalid_argument("LiveEngine::generate: max_new_tokens must be non-negative");
-        }
-        validate_prompt_images(prompt, runtime_->has_vision(), runtime_->vision_grid());
-        CUDA_CHECK(cudaSetDevice(device_index_));
+                               on_token_logprobs,
+                           const std::function<void(int done, int total)>&
+                               on_prefill_progress) override {
         perf::RequestScope perf_scope(&engine_perf_);
-
-        const int prompt_tokens = static_cast<int>(prompt.ids.size());
-        const int max_ctx = runtime_->max_ctx_tokens();
-        if (prompt_tokens >= max_ctx) {
-            throw std::invalid_argument("LiveEngine::generate: prompt of " +
-                                        std::to_string(prompt_tokens) +
-                                        " tokens does not fit max_ctx " + std::to_string(max_ctx));
-        }
-
-        int budget = max_new_tokens;
-        if (!sampling.forced.empty()) {
-            budget = std::min(budget, static_cast<int>(sampling.forced.size()));
-        }
-
-        int verify_reserve = 0;
-        if (drafter_ != nullptr && !runtime_->verify_widths().empty()) {
-            verify_reserve = *std::max_element(runtime_->verify_widths().begin(),
-                                               runtime_->verify_widths().end());
-        }
-        bool use_spec = drafter_ != nullptr && (prompt_tokens + verify_reserve < max_ctx);
-        if (sampling.logprobs) {
-            if (!runtime_->supports_logprobs()) {
-                throw std::invalid_argument("logprobs is not supported by this model");
-            }
-            if (use_spec) {
-                use_spec = false;
-                perf::state().note("logprobs_no_spec",
-                                   "logprobs requires dense logits; bypassing speculative decode");
-            }
-        }
-        const int ctx_budget = max_ctx - prompt_tokens - (use_spec ? verify_reserve : 0);
-        const bool hit_ctx_cap = budget > ctx_budget;
-        if (hit_ctx_cap) budget = std::max(0, ctx_budget);
-
-        GenerateStats stats{};
-        stats.prompt_tokens = prompt_tokens;
-        const auto t_req = std::chrono::steady_clock::now();
-
-        try {
-            const Session::PrefillOutcome pre = session_->prepare_and_prefill(prompt, cancel);
-            stats.reuse = pre.reuse;
-            stats.reused_tokens = pre.reused_tokens;
-            stats.cache_created_tokens = pre.cache_created_tokens;
-            if (on_prefill && !pre.cancelled) {
-                on_prefill(pre.reused_tokens, pre.cache_created_tokens);
-            }
-
-            if (pre.cancelled) {
-                stats.prefill_s = seconds_since(t_req);
-                stats.ttft_s = stats.prefill_s;
-                stats.finish = FinishReason::cancelled;
-                cuda::drain_teardown(runtime_->stream());
-                session_->forget_state();
-                finalize_request_metrics(perf_scope, stats);
-                return stats;
-            }
-
-            if (budget == 0) {
-                cuda::sync_download(runtime_->stream());
-                stats.prefill_s = seconds_since(t_req);
-                stats.ttft_s = stats.prefill_s;
-                stats.finish = hit_ctx_cap ? FinishReason::ctx_limit : FinishReason::length;
-                finalize_request_metrics(perf_scope, stats);
-                return stats;
-            }
-
-            bool saw_first = false;
-            auto decode_t0 = t_req;
-            std::vector<int32_t> generated;
-            generated.reserve(static_cast<std::size_t>(budget));
-            auto emit_cb = [&](std::span<const int32_t> chunk) -> bool {
-                const bool is_first = !saw_first && !chunk.empty();
-                if (is_first) {
-                    const auto t_first = std::chrono::steady_clock::now();
-                    stats.ttft_s = std::chrono::duration<double>(t_first - t_req).count();
-                    stats.prefill_s = stats.ttft_s;
-                    decode_t0 = t_first;
-                    saw_first = true;
-                }
-                generated.insert(generated.end(), chunk.begin(), chunk.end());
-                return on_tokens ? on_tokens(chunk) : true;
-            };
-
-            const models::SpecStats dec =
-                use_spec
-                    ? runtime_->run_spec_decode(pre.last_logits_dev, prompt_tokens, budget, sampling,
-                                                stop_ids, *drafter_, emit_cb, cancel, prompt.ids)
-                    : runtime_->run_plain_decode(pre.last_logits_dev, prompt_tokens, budget, sampling,
-                                                 stop_ids, emit_cb, cancel, prompt.ids,
-                                                 on_token_logprobs);
-            cuda::sync_download(runtime_->stream());
-
-            if (saw_first) {
-                stats.decode_s = dec.generated_tokens > 1 ? seconds_since(decode_t0) : 0.0;
-            } else {
-                stats.prefill_s = seconds_since(t_req);
-                stats.ttft_s = stats.prefill_s;
-                stats.decode_s = 0.0;
-            }
-            stats.generated_tokens = dec.generated_tokens;
-            stats.spec_rounds = dec.rounds;
-            stats.spec_accepted_tokens = dec.accepted_tokens;
-            stats.finish = (hit_ctx_cap && dec.finish == FinishReason::length)
-                               ? FinishReason::ctx_limit
-                               : dec.finish;
-
-            const std::size_t materialized = generated.empty() ? 0 : generated.size() - 1;
-            const bool drafter_synced =
-                drafter_ == nullptr || (use_spec && dec.drafter_synced) || materialized == 0;
-            session_->note_decoded(std::span<const int32_t>(generated.data(), materialized),
-                                   drafter_synced);
-            finalize_request_metrics(perf_scope, stats);
-            return stats;
-        } catch (...) {
-            cuda::drain_teardown(runtime_->stream());
-            session_->forget_state();
-            refresh_vram_cache();
-            throw;
-        }
+        GenerateStats stats =
+            loop_->generate(prompt, max_new_tokens, sampling, stop_ids, on_tokens, cancel,
+                            on_prefill, on_token_logprobs, on_prefill_progress);
+        finalize_request_metrics(perf_scope, stats);
+        return stats;
     }
 
     WarmStats warm_prefix(std::span<const int32_t> prefix) override {
-        if (prefix.empty()) throw std::invalid_argument("LiveEngine::warm_prefix: prefix is empty");
-        if (static_cast<int>(prefix.size()) >= runtime_->max_ctx_tokens()) {
-            throw std::invalid_argument("LiveEngine::warm_prefix: prefix of " + std::to_string(prefix.size()) +
-                                        " tokens does not fit max_ctx " +
-                                        std::to_string(runtime_->max_ctx_tokens()));
-        }
-        if (store_ == nullptr) {
-            throw std::runtime_error("LiveEngine::warm_prefix: KV parking is disabled (pass --kv-disk)");
-        }
-        CUDA_CHECK(cudaSetDevice(device_index_));
-        const auto t0 = std::chrono::steady_clock::now();
-        try {
-            const Session::PrefillOutcome pre = session_->prepare_and_prefill(Prompt{prefix, {}}, {});
-            cuda::sync_download(runtime_->stream());
-            WarmStats out;
-            out.prefix_tokens = static_cast<int>(prefix.size());
-            out.reused_tokens = pre.reused_tokens;
-            out.reuse = pre.reuse;
-            out.prefill_s = seconds_since(t0);
-            out.parked = session_->park_checkpoint(true);
-            out.fingerprint = fingerprint_;
-            out.parking = store_->stats();
-            refresh_vram_cache();
-            return out;
-        } catch (...) {
-            cuda::drain_teardown(runtime_->stream());
-            session_->forget_state();
-            refresh_vram_cache();
-            throw;
-        }
+        WarmStats out = loop_->warm_prefix(prefix, 0);
+        out.fingerprint = fingerprint_;
+        if (store_) out.parking = store_->stats();
+        refresh_vram_cache();
+        return out;
     }
 
   private:
+    PerfGates snapshot_perf_gates() const {
+        PerfGates g{};
+        g.decode_graph = engine_perf_.decode_graph.format();
+        g.spec_graph = engine_perf_.spec_graph.format();
+        g.l2_hints = engine_perf_.l2_hints.format();
+        g.prefill_gemm_pin = engine_perf_.prefill_gemm_pin.format();
+        g.sliding_l2_split = engine_perf_.sliding_l2_split.format();
+        g.moe_mma = engine_perf_.moe_mma.format();
+        g.fallback_notes = engine_perf_.snapshot_fallbacks();
+        return g;
+    }
+
     void refresh_vram_cache() noexcept {
         std::size_t free_bytes = 0;
         std::size_t total_bytes = 0;
@@ -638,10 +636,24 @@ class LiveEngine final : public Engine {
             (void)cudaGetLastError();
             return;
         }
+        const models::KvMemoryStats kv_mem =
+            runtime_ ? runtime_->kv_memory_stats() : models::KvMemoryStats{};
+        const std::size_t draft_ws = drafter_ ? drafter_->workspace_bytes() : 0;
         std::lock_guard lock(stats_mu_);
         cached_stats_.vram_used_bytes = total_bytes - free_bytes;
         cached_stats_.vram_total_bytes = total_bytes;
-        if (session_) cached_stats_.used_ctx_tokens = session_->used_ctx_tokens();
+        cached_stats_.kv_vmm_committed_bytes = kv_mem.committed_bytes;
+        cached_stats_.kv_vmm_reserved_bytes = kv_mem.reserved_bytes;
+        cached_stats_.drafter_workspace_bytes = draft_ws;
+        if (loop_) {
+            const engine::LoopStats ls = loop_->stats();
+            cached_stats_.used_ctx_tokens = ls.used_ctx_tokens;
+            cached_stats_.active_slots = ls.active_slots;
+            cached_stats_.max_slots = ls.max_slots;
+            cached_stats_.batch_size_current = ls.active_slots;
+            cached_stats_.batch_size_max = std::max(1, ls.max_slots);
+            cached_stats_.preemptions = ls.preemptions;
+        }
         if (store_) cached_stats_.parking = store_->stats();
     }
 
@@ -675,14 +687,17 @@ class LiveEngine final : public Engine {
     kv::Format kv_format_ = kv::Format::int8;
     tier::Fingerprint fingerprint_{};
     perf::EnginePerf engine_perf_{};
+    std::unique_ptr<perf::RequestScope> worker_perf_scope_;
     std::unique_ptr<models::ModelRuntime> runtime_;
     std::unique_ptr<draft::Drafter> drafter_;
     std::unique_ptr<tier::Store> store_;
-    std::unique_ptr<Session> session_;
+    cuda::DeviceBuffer park_bounce_;
 
     mutable std::mutex stats_mu_;
     LiveStats cached_stats_{};
     bool parked_ = false;
+
+    std::unique_ptr<engine::Loop> loop_;
 };
 
 }  // namespace

@@ -511,22 +511,20 @@ void Tokenizer::finalize_added_candidates() {
 
 Tokenizer Tokenizer::load(const std::filesystem::path& model_path) {
     const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
-    if (std::filesystem::is_regular_file(resolved)) {
-        const gguf::File file(resolved);
-        return from_gguf(file);
+    if (auto pg = checkpoint::open_primary_gguf(resolved)) {
+        return from_gguf(*pg);
     }
-    const auto tok_json = resolved / "tokenizer.json";
-    if (std::filesystem::is_regular_file(tok_json)) {
-        return from_json(os::read_text(tok_json));
+    if (const auto tok_json = checkpoint::read_optional_meta_text(resolved, "tokenizer.json")) {
+        return from_json(*tok_json);
     }
-    const auto tiktoken_path = resolved / "tiktoken.model";
-    if (std::filesystem::is_regular_file(tiktoken_path)) {
-        const auto cfg_path = resolved / "tokenizer_config.json";
+    if (const auto tiktoken = checkpoint::read_optional_meta_text(resolved, "tiktoken.model")) {
         const std::string cfg =
-            std::filesystem::is_regular_file(cfg_path) ? os::read_text(cfg_path) : std::string{};
-        return from_tiktoken(os::read_text(tiktoken_path), cfg);
+            checkpoint::read_optional_meta_text(resolved, "tokenizer_config.json").value_or("");
+        return from_tiktoken(*tiktoken, cfg);
     }
-    return from_json(os::read_text(tok_json));
+    const std::filesystem::path dir =
+        std::filesystem::is_directory(resolved) ? resolved : resolved.parent_path();
+    return from_json(os::read_text(dir / "tokenizer.json"));
 }
 
 Tokenizer Tokenizer::from_tiktoken(std::string_view tiktoken_model,

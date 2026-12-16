@@ -1,5 +1,6 @@
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
+#include "seppia/memory_plan.h"
 #include "test_support.h"
 
 #include <algorithm>
@@ -190,7 +191,12 @@ void test_sealkv_specs_and_geometry() {
 
     const std::size_t free_bytes = std::size_t{6500} << 20;
     const std::size_t margin_bytes = std::size_t{320} << 20;
-    const int fitted = gpu::fit_ctx(free_bytes, margin_bytes, kv::Format::seal2, 1500000);
+    const gpu::KvFormatFootprint seal2_fp{
+        .page_tokens = 16,
+        .bytes_per_page = kv::total_bytes(kv::Format::seal2, 16),
+        .fixed_bytes = kv::fixed_bytes(kv::Format::seal2),
+    };
+    const int fitted = gpu::largest_context(free_bytes - margin_bytes, seal2_fp, 1500000);
     SEPPIA_TEST_CHECK(fitted >= 1200000);
     SEPPIA_TEST_CHECK(kv::total_bytes(kv::Format::seal2, fitted) + kv::fixed_bytes(kv::Format::seal2) <=
                       free_bytes - margin_bytes);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kernels/common/slot_input.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/kv.h"
 #include "seppia/model_config.h"
@@ -233,5 +234,116 @@ void ring_update(const void* k_rows_bf16, const void* v_rows_bf16, int pos0, int
                  void* k_ring_bf16, void* v_ring_bf16, int64_t* ring_pos, Stream stream);
 
 void key_tile_bounds(const int* kpos, int kv_len, void* bounds_int4, Stream stream);
+
+struct DecodePaged {
+    const float* proj = nullptr;
+    const SlotInput* slots_dev = nullptr;
+    int bucket_slots = 0;
+    int max_rows = 0;
+    const float* q_scale = nullptr;
+    const float* r_scale = nullptr;
+    const float* rel_proj = nullptr;
+    const float* k_conv = nullptr;
+    const float* v_conv = nullptr;
+    float* conv_k_state_base = nullptr;
+    float* conv_v_state_base = nullptr;
+    int64_t conv_slot_stride_elems = 0;
+    void* k_cache = nullptr;
+    void* v_cache = nullptr;
+    void* aux_cache = nullptr;
+    int64_t k_page_stride_bytes = 0;
+    int64_t v_page_stride_bytes = 0;
+    int64_t aux_page_stride_bytes = 0;
+    int64_t ring_slot_stride_bytes = 0;
+    void* k_sink_base = nullptr;
+    void* v_sink_base = nullptr;
+    int64_t sink_slot_stride_bytes = 0;
+    void* k_win_base = nullptr;
+    void* v_win_base = nullptr;
+    int64_t win_slot_stride_bytes = 0;
+    void* seal_kv_stash = nullptr;
+    const int32_t* block_tables = nullptr;
+    int max_pages_per_slot = 0;
+    kv::Format format = kv::Format::bf16;
+    int64_t* kpos_base = nullptr;
+    int window = 0;
+    bool log_scaling = false;
+    bool read_only_verify = false;
+    void* out = nullptr;
+    Shape shape{};
+};
+static_assert(std::is_trivially_copyable_v<DecodePaged>);
+static_assert(!std::is_polymorphic_v<DecodePaged>);
+
+void decode_paged(const DecodePaged& args, const gpu::Facts& facts, const gpu::Paths& paths,
+                  Stream stream);
+
+struct PackKvPaged {
+    kv::Format format = kv::Format::int8;
+    const void* k = nullptr;
+    const void* v = nullptr;
+    int tokens = 0;
+    int64_t pos0 = 0;
+    const int32_t* block_table = nullptr;
+    int max_pages = 0;
+    void* k_cache = nullptr;
+    void* v_cache = nullptr;
+    void* aux_cache = nullptr;
+    int64_t k_page_stride_bytes = 0;
+    int64_t v_page_stride_bytes = 0;
+    int64_t aux_page_stride_bytes = 0;
+    void* k_sink = nullptr;
+    void* v_sink = nullptr;
+    void* k_win = nullptr;
+    void* v_win = nullptr;
+    Shape shape{};
+};
+static_assert(std::is_trivially_copyable_v<PackKvPaged>);
+static_assert(!std::is_polymorphic_v<PackKvPaged>);
+
+void pack_kv_paged(const PackKvPaged& args, Stream stream);
+
+struct SealCommitSlots {
+    int full_visits = 8;
+    const SlotInput* slots_dev = nullptr;
+    const int32_t* slot_accepted_dev = nullptr;
+    int bucket_slots = 0;
+    const void* seal_kv_stash[kv::k_max_full_visits]{};
+    void* k_sink_base[kv::k_max_full_visits]{};
+    void* v_sink_base[kv::k_max_full_visits]{};
+    int64_t sink_slot_stride_bytes = 0;
+    void* k_win_base[kv::k_max_full_visits]{};
+    void* v_win_base[kv::k_max_full_visits]{};
+    int64_t win_slot_stride_bytes = 0;
+    Shape shape{};
+};
+static_assert(std::is_trivially_copyable_v<SealCommitSlots>);
+static_assert(!std::is_polymorphic_v<SealCommitSlots>);
+
+void seal_commit_slots(const SealCommitSlots& args, Stream stream);
+
+struct SealStepSlots {
+    kv::Format format = kv::Format::seal4;
+    int full_visits = 8;
+    const SlotInput* slots_dev = nullptr;
+    const int32_t* slot_accepted_dev = nullptr;
+    int bucket_slots = 0;
+    const int32_t* block_tables = nullptr;
+    int max_pages_per_slot = 0;
+    void* k_cache[kv::k_max_full_visits]{};
+    void* v_cache[kv::k_max_full_visits]{};
+    void* aux_cache[kv::k_max_full_visits]{};
+    int64_t k_page_stride_bytes = 0;
+    int64_t v_page_stride_bytes = 0;
+    int64_t aux_page_stride_bytes = 0;
+    const void* k_win_base[kv::k_max_full_visits]{};
+    const void* v_win_base[kv::k_max_full_visits]{};
+    int64_t win_slot_stride_bytes = 0;
+    Shape shape{};
+};
+static_assert(std::is_trivially_copyable_v<SealStepSlots>);
+static_assert(!std::is_polymorphic_v<SealStepSlots>);
+
+void seal_step_slots(const SealStepSlots& args, Stream stream);
 
 }  // namespace seppia::kernels::attn

@@ -111,8 +111,10 @@ PleParams PleParams::from_config(const ModelConfig& cfg, uint64_t seed, int ple_
 
 PleParams PleParams::from_bundle(const ModelConfig& cfg, const checkpoint::Bundle& bundle) {
     PleParams p = from_config(cfg);
-    if (bundle.container() == weights::Container::gguf && bundle.gguf() != nullptr) {
-        const gguf::File& f = *bundle.gguf();
+    const gguf::File* gf = bundle.gguf_of("per_layer_token_embd.weight");
+    if (gf == nullptr) gf = bundle.gguf();
+    if (gf != nullptr) {
+        const gguf::File& f = *gf;
         const std::string arch(f.kv_string("general.architecture").value_or("qwen4exp"));
         const std::string pfx = arch + ".";
         const auto mults = model::gguf_u64_array(f, pfx + "ple.layer_multipliers");

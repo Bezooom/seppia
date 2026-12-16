@@ -2,6 +2,7 @@
 
 #include "core/stream.h"
 #include "models/common/model.h"
+#include "models/common/sampler.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/dspark.h"
 #include "models/deepseek/load.h"
@@ -43,8 +44,6 @@ class DeepSeekRuntime final : public ModelRuntime {
     int max_ctx_tokens() const noexcept override { return max_ctx_; }
     kv::Format kv_format() const noexcept override { return kv_format_; }
     std::size_t kv_bytes_for(int ctx_tokens) const noexcept override;
-    int fit_ctx_tokens(std::size_t free_vram_bytes, std::size_t margin_bytes,
-                       int cap_tokens) const noexcept override;
     bool has_vision() const noexcept override { return vision_ != nullptr && vision_->loaded(); }
     image::GridSpec vision_grid() const noexcept override { return k_vision_grid; }
     bool has_drafter() const noexcept override { return bound_drafter_ != nullptr; }
@@ -57,8 +56,17 @@ class DeepSeekRuntime final : public ModelRuntime {
                                                         const draft::Settings& settings,
                                                         int max_ctx_tokens) override;
     void bind_drafter(draft::Drafter* drafter) override { bound_drafter_ = drafter; }
-    void finalize_ctx_and_graphs(int fitted_ctx_tokens) override;
+    BatchSpec batch_spec() const noexcept override;
+    void init_batch_pool(const PoolConfig& cfg) override;
     void reset_state() override;
+    void reset_slot(int32_t slot_id) override;
+    void set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
+                            std::span<const int32_t> history_tokens) override;
+    void copy_slot(SlotRef dst, SlotRef src) override;
+    SlotSampleResult sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
+                                        const uint32_t* bitmask_host = nullptr,
+                                        int bitmask_stride_words = 0) override;
+    BatchResult step_batch(const BatchRequest& req) override;
 
     void set_inputs(std::span<const int32_t> tokens, int position) override;
     const float* run_step(int m) override;
@@ -68,32 +76,18 @@ class DeepSeekRuntime final : public ModelRuntime {
 
     PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr) override;
 
-    SpecStats run_plain_decode(
-        const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
-        std::span<const int32_t> stop_ids,
-        const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
-        std::span<const int32_t> prompt_ids = {},
-        const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs = {}) override;
-
     SpecStats run_spec_decode(
         const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
         std::span<const int32_t> stop_ids, draft::Drafter& drafter,
         const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
-        std::span<const int32_t> prompt_ids = {}) override;
-
-    std::size_t checkpoint_bytes() const noexcept override;
-    std::size_t full_rows_bytes(int tokens) const noexcept override;
-    void save_device_checkpoint() override;
-    void restore_device_checkpoint() override;
-    std::vector<ConstDeviceSpan> park_read_spans(int tokens) const override;
-    std::vector<DeviceSpan> park_write_spans(int tokens) override;
-    const float* checkpoint_logits_dev() const noexcept override;
+        std::span<const int32_t> prompt_ids = {}, const SpecRoundHook* hook = nullptr) override;
 
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
 
     bool sleep_to_ram(std::size_t ram_floor_bytes) override;
     bool wake_from_ram() override;
     void clear_caches() override;
+    KvMemoryStats kv_memory_stats() const noexcept override;
 
   private:
     const float* run_step_impl(int m, bool allow_graph);
@@ -118,6 +112,9 @@ class DeepSeekRuntime final : public ModelRuntime {
     cuda::DeviceBuffer sample_out_dev_;
     cuda::DeviceBuffer sampler_ws_dev_;
     cuda::DeviceBuffer sampler_cnt_dev_;
+    models::Sampler batch_sampler_;
+    int mapped_kv_pages_ = 0;
+    int checkpoint_slots_ = 0;
 };
 
 void register_family();

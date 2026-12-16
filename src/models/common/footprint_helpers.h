@@ -1,0 +1,240 @@
+#pragma once
+
+#include "core/checkpoint.h"
+#include "core/math.h"
+#include "seppia/kv.h"
+#include "seppia/memory_plan.h"
+#include "seppia/model_config.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace seppia::models {
+
+inline void fill_gqa_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& fp,
+                                   kv::Format default_fmt = kv::Format::fp8,
+                                   bool allow_low_bit = true,
+                                   std::size_t extra_bytes_per_token = 0) noexcept {
+    fp.default_kv_format = default_fmt;
+    for (std::size_t i = 0; i < kv::k_format_count; ++i) {
+        const auto fmt = static_cast<kv::Format>(i);
+        fp.kv_fallback[i] = default_fmt;
+        const kv::Spec sp = kv::spec(fmt, cfg.head_dim);
+        if (!allow_low_bit && sp.is_low_bit) {
+            fp.kv_by_format[i] = gpu::KvFormatFootprint{};
+            continue;
+        }
+        const int page_tokens = std::max(1, sp.block_tokens);
+        const std::size_t per_visit =
+            static_cast<std::size_t>(cfg.kv_heads) *
+            (sp.k_block_bytes + sp.v_block_bytes + sp.aux_block_bytes);
+        const std::size_t page_bytes =
+            static_cast<std::size_t>(cfg.effective_full_visits()) * per_visit +
+            extra_bytes_per_token * static_cast<std::size_t>(page_tokens);
+        fp.kv_by_format[i] = gpu::KvFormatFootprint{
+            .page_tokens = page_tokens,
+            .bytes_per_page = page_bytes,
+            .fixed_bytes = kv::fixed_bytes(fmt, cfg),
+        };
+    }
+}
+
+inline std::size_t sum_lora_bytes(
+    std::span<const std::pair<std::filesystem::path, float>> loras) noexcept {
+    std::size_t total = 0;
+    for (const auto& [path, scale] : loras) {
+        (void)scale;
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(path, ec) && !ec) {
+            total += static_cast<std::size_t>(std::filesystem::file_size(path, ec));
+        } else if (std::filesystem::is_directory(path, ec) && !ec) {
+            for (const auto& entry : std::filesystem::directory_iterator(path, ec)) {
+                if (ec) break;
+                if (entry.is_regular_file(ec) && !ec) {
+                    const std::string ext = entry.path().extension().string();
+                    if (ext == ".safetensors" || ext == ".gguf") {
+                        total += static_cast<std::size_t>(entry.file_size(ec));
+                    }
+                }
+            }
+        }
+    }
+    return total;
+}
+
+inline std::size_t storage_tensor_bytes(const checkpoint::TensorInfo& ti,
+                                        weights::DenseFormat dense_fmt) noexcept {
+    std::size_t b = ti.bytes;
+    const bool is_float =
+        ti.storage == weights::Storage::bf16 || ti.storage == weights::Storage::f16 ||
+        ti.storage == weights::Storage::f32;
+    if (is_float &&
+        (dense_fmt == weights::DenseFormat::int8 || dense_fmt == weights::DenseFormat::fp8)) {
+        b /= 2;
+    } else if (is_float && dense_fmt == weights::DenseFormat::int4) {
+        b /= 4;
+    }
+    return math::align_up(b, std::size_t{256});
+}
+
+inline bool is_embed_tensor_name(std::string_view name) noexcept {
+    return name == "token_embd.weight" || name == "model.embed_tokens.weight" ||
+           name == "embed_tokens.weight" || name == "model.language_model.embed_tokens.weight";
+}
+
+inline bool is_head_tensor_name(std::string_view name) noexcept {
+    return name == "output.weight" || name == "lm_head.weight" ||
+           name == "model.lm_head.weight" || name == "lm_head.trellis" ||
+           name == "model.language_model.lm_head.weight";
+}
+
+inline bool is_vision_tensor_name(std::string_view name) noexcept {
+    return name.starts_with("model.visual.") || name.starts_with("visual.") ||
+           name.starts_with("vision_tower.") || name.starts_with("v.");
+}
+
+inline bool is_drafter_tensor_name(std::string_view name) noexcept {
+    return name.starts_with("mtp.") || name.starts_with("model.mtp.");
+}
+
+inline int parse_layer_index(std::string_view name) noexcept {
+    const std::string_view prefixes[] = {"blk.", "model.layers.", "model.language_model.layers.",
+                                         "layers."};
+    for (std::string_view pfx : prefixes) {
+        if (!name.starts_with(pfx)) continue;
+        std::size_t pos = pfx.size();
+        int val = 0;
+        bool any = false;
+        while (pos < name.size() && name[pos] >= '0' && name[pos] <= '9') {
+            val = val * 10 + (name[pos] - '0');
+            any = true;
+            ++pos;
+        }
+        if (any && pos < name.size() && name[pos] == '.') return val;
+    }
+    return -1;
+}
+
+inline bool is_moe_expert_tensor_name(std::string_view name) noexcept {
+    return name.find("_exps.weight") != std::string_view::npos ||
+           name.find(".mlp.experts.") != std::string_view::npos ||
+           name.find(".experts.") != std::string_view::npos;
+}
+
+inline gpu::ModelFootprint probe_standard_footprint(
+    const std::filesystem::path& model_path, const ModelConfig& cfg,
+    const gpu::Profile& profile,
+    std::span<const std::pair<std::filesystem::path, float>> loras,
+    const std::optional<std::filesystem::path>& vision_path = std::nullopt,
+    const std::optional<std::filesystem::path>& ple_path = std::nullopt) {
+    gpu::ModelFootprint fp{};
+    fill_gqa_kv_footprints(cfg, fp, kv::Format::fp8, true);
+    fp.lora_bytes = sum_lora_bytes(loras);
+
+    const std::size_t hidden = static_cast<std::size_t>(std::max(1, cfg.hidden));
+    const std::size_t vocab = static_cast<std::size_t>(std::max(1, cfg.vocab_size));
+    const std::size_t prefill_chunk =
+        static_cast<std::size_t>(std::max(1, profile.prefill_chunk_tokens));
+    fp.decode_scratch_bytes = std::max<std::size_t>(std::size_t{64} << 20, hidden * 16384u);
+    fp.prefill_peak_bytes =
+        std::max<std::size_t>(std::size_t{128} << 20, prefill_chunk * hidden * 32u);
+    fp.graph_overhead_bytes = std::size_t{32} << 20;
+    fp.vmm_plane_overhead_per_layer_bytes = std::size_t{10} << 20;
+    fp.bytes_per_slot_state = std::size_t{16} << 20;
+
+    std::vector<std::filesystem::path> extras;
+    if (ple_path.has_value() && !ple_path->empty()) extras.push_back(*ple_path);
+
+    if (model_path.empty()) {
+        fp.embed_bytes = vocab * hidden * sizeof(uint16_t);
+        fp.lm_head_bytes = vocab * hidden * sizeof(uint16_t);
+        return fp;
+    }
+
+    checkpoint::Bundle bundle(model_path, extras);
+    bool has_separate_head = false;
+    bool has_embed = false;
+    std::size_t embed_raw = 0;
+    std::vector<std::size_t> layer_expert_total(
+        static_cast<std::size_t>(std::max(0, cfg.num_layers)), 0);
+
+    for (const std::string_view name : bundle.names()) {
+        const checkpoint::TensorInfo* ti = bundle.find(name);
+        if (ti == nullptr) continue;
+        if (name.find("per_layer_token_embd") != std::string_view::npos ||
+            name.find(".ple_embedding.") != std::string_view::npos) {
+            fp.aux_mmap_bytes += ti->bytes;
+            continue;
+        }
+        if (is_vision_tensor_name(name)) {
+            fp.vision_bytes += math::align_up(ti->bytes, std::size_t{256});
+            continue;
+        }
+        if (is_drafter_tensor_name(name)) {
+            fp.drafter_bytes += math::align_up(ti->bytes, std::size_t{256});
+            continue;
+        }
+        if (is_embed_tensor_name(name)) {
+            has_embed = true;
+            embed_raw += math::align_up(ti->bytes, std::size_t{256});
+            continue;
+        }
+        if (is_head_tensor_name(name)) {
+            has_separate_head = true;
+            fp.lm_head_bytes += math::align_up(ti->bytes, std::size_t{256});
+            continue;
+        }
+        if (cfg.experts > 0 && is_moe_expert_tensor_name(name)) {
+            const int l = parse_layer_index(name);
+            if (l >= 0 && static_cast<std::size_t>(l) < layer_expert_total.size()) {
+                layer_expert_total[static_cast<std::size_t>(l)] +=
+                    math::align_up(ti->bytes, std::size_t{256});
+                continue;
+            }
+        }
+        fp.static_dense_bytes += storage_tensor_bytes(*ti, profile.precision.dense);
+    }
+
+    if (has_separate_head) {
+        fp.embed_bytes = embed_raw;
+    } else if (has_embed) {
+        fp.embed_bytes = 0;
+        fp.lm_head_bytes = embed_raw;
+    }
+
+    if (vision_path.has_value() && !vision_path->empty() && fp.vision_bytes == 0) {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(*vision_path, ec) && !ec) {
+            fp.vision_bytes = static_cast<std::size_t>(std::filesystem::file_size(*vision_path, ec));
+        }
+    }
+    if (fp.vision_bytes > 0) {
+        fp.vision_dynamic_peak_bytes = fp.vision_bytes + (std::size_t{128} << 20);
+    }
+
+    if (cfg.experts > 0) {
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            const std::size_t layer_bytes = layer_expert_total[static_cast<std::size_t>(l)];
+            if (layer_bytes == 0) continue;
+            const std::size_t slab =
+                math::ceil_div(layer_bytes, static_cast<std::size_t>(cfg.experts));
+            fp.moe_layers.push_back(gpu::LayerExpertFootprint{
+                .layer = l,
+                .experts = cfg.experts,
+                .top_k = cfg.top_k,
+                .expert_slab_bytes = slab,
+                .size_class_id = 0,
+            });
+        }
+    }
+    return fp;
+}
+
+}  // namespace seppia::models

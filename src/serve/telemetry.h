@@ -18,11 +18,19 @@ struct VisibleDevice {
 
 struct GpuMetrics {
     std::optional<int> util_pct;
+    std::optional<int> mem_util_pct;
     std::optional<double> power_w;
     std::optional<double> power_limit_w;
     std::optional<int> temp_c;
     std::optional<uint64_t> vram_used_bytes;
     std::optional<uint64_t> vram_total_bytes;
+    std::optional<uint64_t> ecc_corrected;
+    std::optional<uint64_t> ecc_uncorrected;
+    uint64_t throttle_reasons_mask = 0;
+    bool throttle_thermal = false;
+    bool throttle_power = false;
+    bool throttle_sw_thermal = false;
+    bool throttle_hw_slowdown = false;
 };
 
 struct SystemMetrics {
@@ -39,6 +47,7 @@ struct Snapshot {
     SystemMetrics system;
 };
 
+void decode_throttle_mask(uint64_t mask, GpuMetrics& out) noexcept;
 std::vector<VisibleDevice> parse_visible_devices(std::string_view env_value);
 GpuMetrics sample_gpu(int device_index = 0) noexcept;
 Snapshot sample(int device_index = 0);

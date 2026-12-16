@@ -21,19 +21,22 @@ namespace seppia::tier::disk {
 namespace {
 
 constexpr std::array<char, 4> k_magic = {'S', 'P', 'K', 'V'};
-constexpr uint32_t k_version = 3;
-constexpr std::size_t k_header_bytes = 96;
-static_assert(k_header_bytes == 96);
+constexpr uint32_t k_version = 4;
+constexpr std::size_t k_header_bytes = 112;
+static_assert(k_header_bytes == 112);
+constexpr std::size_t k_image_digest_bytes = 40;
 constexpr char k_warm_prefix_suffix[] = ".warm.kv";
 constexpr uint64_t k_max_tokens = uint64_t{1} << 22;
 constexpr uint64_t k_max_drafter_context_tokens = uint64_t{1} << 20;
 constexpr uint64_t k_max_runtime_metadata = uint64_t{1} << 20;
+constexpr uint64_t k_max_image_digests = uint64_t{1} << 16;
 
 struct FileHeader {
     Fingerprint fingerprint{};
     uint64_t token_count = 0;
     uint64_t drafter_context_count = 0;
     uint64_t runtime_metadata_count = 0;
+    uint64_t image_digest_count = 0;
     uint64_t payload_bytes = 0;
     uint64_t last_used_tick = 0;
     uint64_t tenant_ns = 0;
@@ -65,12 +68,15 @@ std::array<std::byte, k_header_bytes> encode_header(const FileHeader& h) noexcep
     write_le<uint64_t>(buf.data() + 32, h.fingerprint.drafter_hash);
     write_le<uint32_t>(buf.data() + 40, static_cast<uint32_t>(h.fingerprint.kv_format));
     write_le<uint32_t>(buf.data() + 44, h.fingerprint.layout_version);
-    write_le<uint64_t>(buf.data() + 48, h.token_count);
-    write_le<uint64_t>(buf.data() + 56, h.drafter_context_count);
-    write_le<uint64_t>(buf.data() + 64, h.runtime_metadata_count);
-    write_le<uint64_t>(buf.data() + 72, h.payload_bytes);
-    write_le<uint64_t>(buf.data() + 80, h.last_used_tick);
-    write_le<uint64_t>(buf.data() + 88, h.tenant_ns);
+    write_le<uint32_t>(buf.data() + 48, h.fingerprint.kv_page_tokens);
+    write_le<uint32_t>(buf.data() + 52, static_cast<uint32_t>(h.fingerprint.recurrent_state_dtype));
+    write_le<uint64_t>(buf.data() + 56, h.token_count);
+    write_le<uint64_t>(buf.data() + 64, h.drafter_context_count);
+    write_le<uint64_t>(buf.data() + 72, h.runtime_metadata_count);
+    write_le<uint64_t>(buf.data() + 80, h.image_digest_count);
+    write_le<uint64_t>(buf.data() + 88, h.payload_bytes);
+    write_le<uint64_t>(buf.data() + 96, h.last_used_tick);
+    write_le<uint64_t>(buf.data() + 104, h.tenant_ns);
     return buf;
 }
 
@@ -85,19 +91,50 @@ std::optional<FileHeader> decode_header(std::span<const std::byte, k_header_byte
     h.fingerprint.drafter_hash = read_le<uint64_t>(buf.data() + 32);
     h.fingerprint.kv_format = static_cast<kv::Format>(read_le<uint32_t>(buf.data() + 40));
     h.fingerprint.layout_version = read_le<uint32_t>(buf.data() + 44);
-    h.token_count = read_le<uint64_t>(buf.data() + 48);
-    h.drafter_context_count = read_le<uint64_t>(buf.data() + 56);
-    h.runtime_metadata_count = read_le<uint64_t>(buf.data() + 64);
-    h.payload_bytes = read_le<uint64_t>(buf.data() + 72);
-    h.last_used_tick = read_le<uint64_t>(buf.data() + 80);
-    h.tenant_ns = read_le<uint64_t>(buf.data() + 88);
+    h.fingerprint.kv_page_tokens = read_le<uint32_t>(buf.data() + 48);
+    h.fingerprint.recurrent_state_dtype =
+        static_cast<RecurrentStateDtype>(read_le<uint32_t>(buf.data() + 52));
+    h.token_count = read_le<uint64_t>(buf.data() + 56);
+    h.drafter_context_count = read_le<uint64_t>(buf.data() + 64);
+    h.runtime_metadata_count = read_le<uint64_t>(buf.data() + 72);
+    h.image_digest_count = read_le<uint64_t>(buf.data() + 80);
+    h.payload_bytes = read_le<uint64_t>(buf.data() + 88);
+    h.last_used_tick = read_le<uint64_t>(buf.data() + 96);
+    h.tenant_ns = read_le<uint64_t>(buf.data() + 104);
     return h;
 }
 
-uint64_t hash_tokens(std::span<const int32_t> tokens, uint64_t tenant_ns) noexcept {
+uint64_t hash_entry_key(std::span<const int32_t> tokens, uint64_t tenant_ns,
+                        std::span<const ImageDigest> images) noexcept {
     uint64_t h = math::fnv1a64(tokens.data(), tokens.size() * sizeof(int32_t));
     h = math::hash_combine(h, static_cast<uint64_t>(tokens.size()));
-    return tenant_ns == 0 ? h : math::hash_combine(h, tenant_ns);
+    if (tenant_ns != 0) h = math::hash_combine(h, tenant_ns);
+    for (const ImageDigest& img : images) {
+        h = math::hash_combine(h, static_cast<uint64_t>(static_cast<uint32_t>(img.start_token)));
+        h = math::hash_combine(h, static_cast<uint64_t>(static_cast<uint32_t>(img.token_count)));
+        for (uint64_t w : img.sha256) h = math::hash_combine(h, w);
+    }
+    return h;
+}
+
+std::array<std::byte, k_image_digest_bytes> encode_image_digest(const ImageDigest& img) noexcept {
+    std::array<std::byte, k_image_digest_bytes> buf{};
+    write_le<uint32_t>(buf.data() + 0, static_cast<uint32_t>(img.start_token));
+    write_le<uint32_t>(buf.data() + 4, static_cast<uint32_t>(img.token_count));
+    for (std::size_t i = 0; i < 4; ++i) {
+        write_le<uint64_t>(buf.data() + 8 + i * 8, img.sha256[i]);
+    }
+    return buf;
+}
+
+ImageDigest decode_image_digest(std::span<const std::byte, k_image_digest_bytes> buf) noexcept {
+    ImageDigest img{};
+    img.start_token = static_cast<int32_t>(read_le<uint32_t>(buf.data() + 0));
+    img.token_count = static_cast<int32_t>(read_le<uint32_t>(buf.data() + 4));
+    for (std::size_t i = 0; i < 4; ++i) {
+        img.sha256[i] = read_le<uint64_t>(buf.data() + 8 + i * 8);
+    }
+    return img;
 }
 
 bool write_atomic(const std::filesystem::path& file_path, const FileHeader& hdr,
@@ -125,6 +162,11 @@ bool write_atomic(const std::filesystem::path& file_path, const FileHeader& hdr,
     if (!entry.runtime_metadata.empty()) {
         out.write(reinterpret_cast<const char*>(entry.runtime_metadata.data()),
                   static_cast<std::streamsize>(entry.runtime_metadata.size() * sizeof(int32_t)));
+    }
+    for (const ImageDigest& img : entry.image_digests) {
+        const auto raw_img = encode_image_digest(img);
+        out.write(reinterpret_cast<const char*>(raw_img.data()),
+                  static_cast<std::streamsize>(raw_img.size()));
     }
     if (!blob.empty()) {
         out.write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
@@ -172,11 +214,12 @@ class DiskStore final : public Store {
 
     Kind kind() const noexcept override { return Kind::disk; }
 
-    std::optional<PrefixMatch> find_prefix(std::span<const int32_t> prompt,
-                                           int min_tokens,
-                                           uint64_t tenant_ns = 0) const override {
+    std::optional<PrefixMatch> find_prefix(std::span<const int32_t> prompt, int min_tokens,
+                                           uint64_t tenant_ns = 0,
+                                           std::span<const ImageDigest> images = {}) const override {
         std::lock_guard lock(mu_);
-        return find_longest_prefix(slots_, prompt, min_tokens, Location::disk, true, tenant_ns);
+        return find_longest_prefix(slots_, prompt, min_tokens, Location::disk, true, tenant_ns,
+                                   images);
     }
 
     std::shared_ptr<const Meta> meta(uint64_t id) const override {
@@ -203,13 +246,14 @@ class DiskStore final : public Store {
         const std::size_t remaining_bytes = budget_bytes_ - blob.size();
 
         const std::filesystem::path target =
-            entry_path(entry.tokens, entry.tenant_ns, entry.warmed_prefix);
+            entry_path(entry.tokens, entry.tenant_ns, entry.image_digests, entry.warmed_prefix);
         std::size_t pinned_bytes = 0;
         for (const Slot& slot : slots_) {
             const bool is_prot = (protected_id != 0 && slot.id == protected_id);
             const bool is_warm = !entry.warmed_prefix && slot.is_restorable &&
                                  slot.meta->entry.warmed_prefix;
             const bool same_key = slot.meta->entry.tenant_ns == entry.tenant_ns &&
+                                  slot.meta->entry.image_digests == entry.image_digests &&
                                   slot.meta->entry.tokens == entry.tokens;
             if (is_prot) {
                 if (same_key && (!entry.warmed_prefix || slot.meta->entry.warmed_prefix)) {
@@ -234,6 +278,7 @@ class DiskStore final : public Store {
         hdr.token_count = static_cast<uint64_t>(entry.tokens.size());
         hdr.drafter_context_count = static_cast<uint64_t>(entry.drafter_context.size());
         hdr.runtime_metadata_count = static_cast<uint64_t>(entry.runtime_metadata.size());
+        hdr.image_digest_count = static_cast<uint64_t>(entry.image_digests.size());
         hdr.payload_bytes = static_cast<uint64_t>(blob.size());
         hdr.last_used_tick = tick;
         hdr.tenant_ns = entry.tenant_ns;
@@ -241,7 +286,8 @@ class DiskStore final : public Store {
         const uint64_t payload_offset =
             k_header_bytes + entry.tokens.size() * sizeof(int32_t) +
             entry.drafter_context.size() * sizeof(int32_t) +
-            entry.runtime_metadata.size() * sizeof(int32_t);
+            entry.runtime_metadata.size() * sizeof(int32_t) +
+            entry.image_digests.size() * k_image_digest_bytes;
         const uint64_t id = next_id_;
         auto m = std::make_shared<const Meta>(Meta{id, std::move(entry), blob.size(), Location::disk});
         Slot next{id, target, payload_offset, tick, std::move(m)};
@@ -288,7 +334,8 @@ class DiskStore final : public Store {
         }
     }
 
-    void clear() override {
+    void clear(TierMask mask = TierMask::all) override {
+        if (!has_tier(mask, TierMask::l3_disk)) return;
         std::lock_guard lock(mu_);
         for (std::size_t i = slots_.size(); i > 0; --i) {
             discard_at_locked(i - 1);
@@ -326,10 +373,11 @@ class DiskStore final : public Store {
     };
 
     std::filesystem::path entry_path(std::span<const int32_t> tokens, uint64_t tenant_ns,
+                                     std::span<const ImageDigest> images,
                                      bool warmed_prefix) const {
         const char* suffix = warmed_prefix ? k_warm_prefix_suffix : ".kv";
         return dir_ / (os::hex_u64(fingerprint_.model_hash) + "_" +
-                       os::hex_u64(hash_tokens(tokens, tenant_ns)) + suffix);
+                       os::hex_u64(hash_entry_key(tokens, tenant_ns, images)) + suffix);
     }
 
     std::optional<std::size_t> prepare_admission_locked(const Entry& entry,
@@ -346,9 +394,7 @@ class DiskStore final : public Store {
                 continue;
             }
             const Entry& stored = slot.meta->entry;
-            const bool superseded = !stored.warmed_prefix &&
-                                    is_superseded_by(stored.tokens, entry.tokens,
-                                                     stored.tenant_ns, entry.tenant_ns);
+            const bool superseded = !stored.warmed_prefix && is_superseded_by(stored, entry);
             if (superseded && !erase_at_locked(idx)) return std::nullopt;
         }
         while (used_bytes_ - replaced_bytes > remaining_bytes) {
@@ -408,14 +454,17 @@ class DiskStore final : public Store {
         if (!hdr.has_value() || hdr->fingerprint != fingerprint_) return std::nullopt;
         if (hdr->token_count > k_max_tokens ||
             hdr->drafter_context_count > k_max_drafter_context_tokens ||
-            hdr->runtime_metadata_count > k_max_runtime_metadata) {
+            hdr->runtime_metadata_count > k_max_runtime_metadata ||
+            hdr->image_digest_count > k_max_image_digests) {
             return std::nullopt;
         }
 
         const uint64_t tok_bytes = hdr->token_count * sizeof(int32_t);
         const uint64_t draft_bytes = hdr->drafter_context_count * sizeof(int32_t);
         const uint64_t rt_bytes = hdr->runtime_metadata_count * sizeof(int32_t);
-        const uint64_t payload_offset = k_header_bytes + tok_bytes + draft_bytes + rt_bytes;
+        const uint64_t img_bytes = hdr->image_digest_count * k_image_digest_bytes;
+        const uint64_t payload_offset =
+            k_header_bytes + tok_bytes + draft_bytes + rt_bytes + img_bytes;
         if (payload_offset > file_bytes || hdr->payload_bytes != file_bytes - payload_offset) {
             return std::nullopt;
         }
@@ -440,6 +489,14 @@ class DiskStore final : public Store {
                     static_cast<std::streamsize>(rt_bytes));
             if (!in.good()) return std::nullopt;
         }
+        entry.image_digests.resize(static_cast<std::size_t>(hdr->image_digest_count));
+        for (uint64_t i = 0; i < hdr->image_digest_count; ++i) {
+            std::array<std::byte, k_image_digest_bytes> raw_img{};
+            in.read(reinterpret_cast<char*>(raw_img.data()),
+                    static_cast<std::streamsize>(raw_img.size()));
+            if (!in.good()) return std::nullopt;
+            entry.image_digests[static_cast<std::size_t>(i)] = decode_image_digest(raw_img);
+        }
 
         const auto mtime = std::filesystem::last_write_time(p, ec);
         const int64_t mtime_ticks = ec ? 0 : static_cast<int64_t>(mtime.time_since_epoch().count());
@@ -459,7 +516,9 @@ class DiskStore final : public Store {
         for (const LoadedEntry& item : found) {
             if (!item.entry.warmed_prefix) continue;
             warmed.emplace(
-                os::path_utf8(entry_path(item.entry.tokens, item.entry.tenant_ns, false).filename()),
+                os::path_utf8(entry_path(item.entry.tokens, item.entry.tenant_ns,
+                                         item.entry.image_digests, false)
+                                  .filename()),
                 &item);
         }
         for (LoadedEntry& item : found) {
@@ -467,6 +526,7 @@ class DiskStore final : public Store {
             const auto match = warmed.find(os::path_utf8(item.file_path.filename()));
             if (match == warmed.end() ||
                 match->second->entry.tenant_ns != item.entry.tenant_ns ||
+                match->second->entry.image_digests != item.entry.image_digests ||
                 match->second->entry.tokens != item.entry.tokens) {
                 continue;
             }

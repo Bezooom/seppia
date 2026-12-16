@@ -45,13 +45,13 @@ class HostRam final : public Store {
         return spill_tier_ ? Kind::host_and_disk : Kind::host_ram;
     }
 
-    std::optional<PrefixMatch> find_prefix(std::span<const int32_t> prompt,
-                                           int min_tokens,
-                                           uint64_t tenant_ns = 0) const override {
+    std::optional<PrefixMatch> find_prefix(std::span<const int32_t> prompt, int min_tokens,
+                                           uint64_t tenant_ns = 0,
+                                           std::span<const ImageDigest> images = {}) const override {
         std::lock_guard lock(mu_);
-        std::optional<PrefixMatch> best = slab_.find_prefix(prompt, min_tokens, tenant_ns);
+        std::optional<PrefixMatch> best = slab_.find_prefix(prompt, min_tokens, tenant_ns, images);
         if (spill_tier_) {
-            if (auto disk = spill_tier_->find_prefix(prompt, min_tokens, tenant_ns)) {
+            if (auto disk = spill_tier_->find_prefix(prompt, min_tokens, tenant_ns, images)) {
                 disk->id = wrap_spill_id(disk->id);
                 if (!best || disk->matched_tokens > best->matched_tokens) {
                     best = disk;
@@ -215,12 +215,14 @@ class HostRam final : public Store {
         (void)slab_.free(id);
     }
 
-    void clear() override {
+    void clear(TierMask mask = TierMask::all) override {
         std::lock_guard lock(mu_);
-        for (auto& [id, ev] : events_) cuda::drain_teardown(ev);
-        events_.clear();
-        (void)slab_.clear();
-        if (spill_tier_) spill_tier_->clear();
+        if (has_tier(mask, TierMask::l2_ram)) {
+            for (auto& [id, ev] : events_) cuda::drain_teardown(ev);
+            events_.clear();
+            (void)slab_.clear();
+        }
+        if (spill_tier_ && has_tier(mask, TierMask::l3_disk)) spill_tier_->clear(mask);
     }
 
     Stats stats() const override {

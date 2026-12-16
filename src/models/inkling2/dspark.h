@@ -48,6 +48,7 @@ class Dspark final : public DeviceDrafter {
     Kind kind() const noexcept override { return Kind::dspark; }
     bool has_taps() const noexcept override { return true; }
     int max_tokens() const noexcept override { return max_tokens_; }
+    std::size_t workspace_bytes() const noexcept override { return heap_.used_bytes(); }
     uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
     Proposal proposal_buffers() const noexcept override;
 

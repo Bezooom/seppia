@@ -3,6 +3,8 @@
 
 #include "core/check.h"
 #include "core/math.h"
+#include "core/perf.h"
+#include "models/common/batch.h"
 
 #include <algorithm>
 #include <array>
@@ -194,6 +196,15 @@ void SuffixIndex::load_corpus(const std::filesystem::path& path) {
     corpus_fp_ = fp;
 }
 
+void SuffixIndex::share_corpus_from(const SuffixIndex& other) noexcept {
+    corpus_file_ = os::MappedFile{};
+    corpus_tokens_ = other.corpus_tokens_;
+    corpus_sa_ = other.corpus_sa_;
+    corpus_tokens_n_ = other.corpus_tokens_n_;
+    corpus_entries_ = other.corpus_entries_;
+    corpus_fp_ = other.corpus_fp_;
+}
+
 void SuffixIndex::bump_gen() noexcept {
     ++gen_;
     if (gen_ == 0) {
@@ -231,6 +242,12 @@ void SuffixIndex::append(int start_pos, std::span<const int32_t> tokens) {
     if (tokens.empty()) return;
     SEPPIA_CHECK(start_pos >= 0, "draft::suffix::append: negative start_pos");
 
+    if (tokens.size() > static_cast<std::size_t>(cap_tokens_)) {
+        const std::size_t skip = tokens.size() - static_cast<std::size_t>(cap_tokens_);
+        tokens = tokens.subspan(skip);
+        start_pos += static_cast<int>(skip);
+    }
+
     if (hist_.empty()) {
         origin_pos_ = start_pos;
     }
@@ -245,14 +262,23 @@ void SuffixIndex::append(int start_pos, std::span<const int32_t> tokens) {
         rebuild_index();
     }
 
+    if (hist_.size() + tokens.size() > static_cast<std::size_t>(cap_tokens_)) {
+        const std::size_t max_keep = static_cast<std::size_t>(cap_tokens_) - tokens.size();
+        const std::size_t drop = hist_.size() > max_keep ? (hist_.size() - max_keep) : 0;
+        if (drop > 0) {
+            hist_.erase(hist_.begin(), hist_.begin() + static_cast<std::ptrdiff_t>(drop));
+            origin_pos_ += static_cast<int>(drop);
+            rebuild_index();
+        }
+    }
+
     const std::size_t old_n = hist_.size();
     const std::size_t need = old_n + tokens.size();
     if (need > hist_.capacity() || need > prev_.capacity()) {
         const std::size_t base_cap = std::max(hist_.capacity(), prev_.capacity());
         const std::size_t grown =
             std::max(need, std::max<std::size_t>(base_cap * 2, std::size_t{4096}));
-        const std::size_t max_cap = static_cast<std::size_t>(cap_tokens_) + tokens.size();
-        const std::size_t cap = std::min(grown, std::max(need, max_cap));
+        const std::size_t cap = std::min(grown, static_cast<std::size_t>(cap_tokens_));
         hist_.reserve(cap);
         prev_.reserve(cap);
     }
@@ -476,6 +502,90 @@ void SuffixIndex::build_corpus_file(const std::filesystem::path& out_path,
         }
     }
     os::atomic_replace(tmp, out_path);
+}
+
+int SuffixSlotPool::init(int requested_slots, const SuffixIndex* corpus_owner) {
+    slots_.clear();
+    const int clamped_req = std::clamp(requested_slots, 0, models::k_max_active_slots);
+    if (clamped_req <= 1) return 0;
+
+    constexpr std::size_t k_slot_bytes =
+        static_cast<std::size_t>(k_slot_suffix_hist_tokens) * (2 * sizeof(int32_t)) +
+        static_cast<std::size_t>(k_suffix_buckets) * (sizeof(int32_t) + sizeof(uint32_t));
+    constexpr std::size_t k_ram_headroom = std::size_t{4} << 20;
+
+    int fitted = clamped_req;
+    const std::size_t avail = os::ram_available_bytes();
+    if (avail > 0) {
+        const std::size_t usable = avail > k_ram_headroom ? (avail - k_ram_headroom) : 0;
+        const int max_by_ram = static_cast<int>(usable / std::max<std::size_t>(k_slot_bytes, 1));
+        if (max_by_ram < fitted) {
+            fitted = std::max(0, max_by_ram);
+            perf::state().note_engine(
+                "suffix_slots_ram_clamped",
+                "host RAM tight; clamped multi-slot CPU suffix pool capacity");
+        }
+    }
+    slots_.reserve(static_cast<std::size_t>(fitted));
+    for (int i = 0; i < fitted; ++i) {
+        slots_.emplace_back(k_slot_suffix_hist_tokens, placeholder_id_);
+        if (corpus_owner != nullptr && corpus_owner->has_corpus()) {
+            slots_.back().share_corpus_from(*corpus_owner);
+        }
+    }
+    return fitted;
+}
+
+void SuffixSlotPool::reset_slot(int32_t slot_id) noexcept {
+    if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) return;
+    slots_[static_cast<std::size_t>(slot_id)].reset();
+}
+
+void SuffixSlotPool::observe_slot(int32_t slot_id, int start_pos, std::span<const int32_t> tokens) {
+    if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size()) || tokens.empty()) return;
+    if (tokens.size() > static_cast<std::size_t>(k_slot_suffix_hist_tokens)) {
+        const std::size_t skip = tokens.size() - static_cast<std::size_t>(k_slot_suffix_hist_tokens);
+        tokens = tokens.subspan(skip);
+        start_pos += static_cast<int>(skip);
+    }
+    slots_[static_cast<std::size_t>(slot_id)].append(start_pos, tokens);
+}
+
+void SuffixSlotPool::propose_slots(std::span<const ProposeSlot> reqs, std::span<int32_t> out_tokens,
+                                   std::span<float> out_confs, std::span<int32_t> out_counts,
+                                   int slot_stride_tokens) const noexcept {
+    const std::size_t n_reqs = std::min(reqs.size(), out_counts.size());
+    for (std::size_t i = 0; i < n_reqs; ++i) {
+        out_counts[i] = 0;
+        const ProposeSlot& r = reqs[i];
+        if (r.slot_id < 0 || r.slot_id >= static_cast<int32_t>(slots_.size()) ||
+            r.max_draft_tokens <= 0 || slot_stride_tokens <= 0) {
+            continue;
+        }
+        const int cap = std::min({r.max_draft_tokens, slot_stride_tokens, k_suffix_max_tokens});
+        const SuffixIndex& idx = slots_[static_cast<std::size_t>(r.slot_id)];
+        const SuffixMatch m = idx.lookup(cap);
+        const int min_ml = m.from_corpus ? 5 : 3;
+        if (m.count <= 0 || m.match_len < min_ml) continue;
+        const int w_ml = m.from_corpus ? 7 : 5;
+        const int width_cap = m.match_len >= w_ml ? cap : std::min(cap, 3);
+        const int take = std::min(m.count, width_cap);
+        const std::size_t base = i * static_cast<std::size_t>(slot_stride_tokens);
+        if (base + static_cast<std::size_t>(take) > out_tokens.size()) continue;
+        const float conf = m.match_len >= w_ml ? 0.9f : 0.7f;
+        for (int k = 0; k < take; ++k) {
+            out_tokens[base + static_cast<std::size_t>(k)] = m.tokens[k];
+            if (base + static_cast<std::size_t>(k) < out_confs.size()) {
+                out_confs[base + static_cast<std::size_t>(k)] = conf;
+            }
+        }
+        out_counts[i] = take;
+    }
+}
+
+std::size_t SuffixSlotPool::slot_capacity(int32_t slot_id) const noexcept {
+    if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) return 0;
+    return slots_[static_cast<std::size_t>(slot_id)].capacity();
 }
 
 }  // namespace seppia::draft

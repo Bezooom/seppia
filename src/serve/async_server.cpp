@@ -30,8 +30,11 @@ const char* http_reason_phrase(int status) noexcept {
         case 204: return "No Content";
         case 400: return "Bad Request";
         case 401: return "Unauthorized";
+        case 403: return "Forbidden";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
+        case 408: return "Request Timeout";
+        case 409: return "Conflict";
         case 411: return "Length Required";
         case 413: return "Payload Too Large";
         case 429: return "Too Many Requests";
@@ -567,6 +570,7 @@ struct AsyncServer::Impl {
     std::atomic<bool> stop_requested{false};
     std::atomic<uint64_t> next_conn_id{1};
     std::atomic<int> total_conns{0};
+    std::atomic<int> max_connections_limit{1024};
     mutable std::mutex life_mu;
     std::condition_variable stop_cv;
     std::vector<std::unique_ptr<Shard>> shards;
@@ -579,6 +583,7 @@ struct AsyncServer::Impl {
           fast_handler(std::move(fast_fn)),
           async_handler(std::move(async_fn)) {
         if (opts.max_connections < 1) opts.max_connections = 1;
+        max_connections_limit.store(opts.max_connections, std::memory_order_release);
         if (opts.parse_threads <= 0) {
             const unsigned int cores = std::max(1U, std::thread::hardware_concurrency());
             opts.parse_threads = static_cast<int>(std::min<unsigned int>(8U, cores));
@@ -870,7 +875,7 @@ struct AsyncServer::Impl {
             const os::SocketHandle fd = os::accept_nonblock(listen_fd);
             if (fd == os::k_invalid_socket) break;
             const int cur = total_conns.fetch_add(1, std::memory_order_acq_rel) + 1;
-            if (cur > opts.max_connections) {
+            if (cur > max_connections_limit.load(std::memory_order_acquire)) {
                 total_conns.fetch_sub(1, std::memory_order_acq_rel);
                 static constexpr std::string_view k_503 =
                     "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
@@ -1176,6 +1181,14 @@ void AsyncServer::run() {
 }
 
 void AsyncServer::stop() noexcept { impl_->stop(); }
+
+void AsyncServer::set_max_connections(int max_connections) noexcept {
+    impl_->max_connections_limit.store(std::max(1, max_connections), std::memory_order_release);
+}
+
+int AsyncServer::max_connections() const noexcept {
+    return impl_->max_connections_limit.load(std::memory_order_acquire);
+}
 
 ServerStats AsyncServer::stats() const noexcept { return impl_->stats(); }
 

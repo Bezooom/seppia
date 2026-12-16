@@ -210,7 +210,7 @@ void test_invalid_schema_throws() {
 std::size_t thinking_loop_cut_note_count() {
     std::lock_guard<std::mutex> lk(seppia::perf::state().notes_mu);
     const auto it = seppia::perf::state().notes.find("thinking_loop_cut");
-    return it == seppia::perf::state().notes.end() ? std::size_t{0} : it->second.first;
+    return it == seppia::perf::state().notes.end() ? std::size_t{0} : it->second.count;
 }
 
 bool finish_and_check_loop_cut(seppia::TokenConstraint& c) {

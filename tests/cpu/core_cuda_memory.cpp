@@ -19,6 +19,12 @@ namespace {
 
 using namespace seppia;
 
+bool has_cuda_device() noexcept {
+    if (!cuda::has_driver()) return false;
+    int count = 0;
+    return cudaGetDeviceCount(&count) == cudaSuccess && count > 0;
+}
+
 void test_try_pin_contract() {
     std::string err;
     SEPPIA_TEST_CHECK(!cuda::try_pin(0, 0, &err).has_value());
@@ -98,6 +104,40 @@ void test_try_pin_contract() {
         SEPPIA_TEST_CHECK(err.find("exceeds available host RAM") != std::string::npos);
         SEPPIA_TEST_CHECK(err.find("headroom") != std::string::npos);
         SEPPIA_TEST_EQ(test::perf_note_count("host_pin_pageable"), std::size_t{0});
+    }
+
+    {
+        cuda::PinnedHost u1 = cuda::PinnedHost::unpinned(8192);
+        SEPPIA_TEST_CHECK(!u1.is_pinned());
+        SEPPIA_TEST_CHECK(u1.device_ptr() == nullptr);
+        cuda::PinnedHost u2(std::move(u1));
+        SEPPIA_TEST_CHECK(u1.data() == nullptr && u2.bytes() == 8192);
+        cuda::PinnedHost u3;
+        u3 = std::move(u2);
+        SEPPIA_TEST_CHECK(u2.data() == nullptr && u3.bytes() == 8192);
+        if (has_cuda_device()) {
+            test::ScopedEnv pin_env("SEPPIA_HOST_PIN_LIMIT_MB", nullptr);
+            if (u3.pin(4096, 4096)) {
+                SEPPIA_TEST_CHECK(u3.is_pinned());
+                SEPPIA_TEST_CHECK(u3.device_ptr() == nullptr);
+                u3.unpin();
+            }
+            if (u3.pin(0, 8192)) {
+                void* p_dev = u3.device_ptr();
+                cuda::PinnedHost u4(std::move(u3));
+                SEPPIA_TEST_CHECK(u3.device_ptr() == nullptr);
+                SEPPIA_TEST_EQ(u4.device_ptr(), p_dev);
+                cuda::PinnedHost u5;
+                u5 = std::move(u4);
+                SEPPIA_TEST_CHECK(u4.device_ptr() == nullptr);
+                SEPPIA_TEST_EQ(u5.device_ptr(), p_dev);
+                u5.reset();
+                SEPPIA_TEST_CHECK(u5.data() == nullptr && u5.device_ptr() == nullptr);
+            }
+        } else {
+            u3.reset();
+            SEPPIA_TEST_CHECK(u3.data() == nullptr);
+        }
     }
 }
 
@@ -207,12 +247,6 @@ void test_pin_headroom_trim_retry() {
         SEPPIA_TEST_EQ(trims, 0);
         SEPPIA_TEST_CHECK(err.find("exceeds available host RAM") != std::string::npos);
     }
-}
-
-bool has_cuda_device() noexcept {
-    if (!cuda::has_driver()) return false;
-    int count = 0;
-    return cudaGetDeviceCount(&count) == cudaSuccess && count > 0;
 }
 
 void check_gpu_roundtrip(void* dev_ptr, std::size_t bytes, uint8_t seed) {
@@ -332,6 +366,15 @@ void test_heap_fallback_slab_alloc() {
     SEPPIA_TEST_EQ(assigned.mapped_bytes(), std::size_t{0});
     SEPPIA_TEST_EQ(assigned.granularity_bytes(), std::size_t{0});
     SEPPIA_TEST_CHECK(assigned.is_fallback());
+
+    SEPPIA_TEST_CHECK(assigned.detach_tail_chunks(0, 4096).empty());
+    cuda::VmmChunk empty_chunk{};
+    SEPPIA_TEST_CHECK(empty_chunk.handle == 0 && empty_chunk.bytes == 0);
+    cuda::VmmChunk moved_chunk(std::move(empty_chunk));
+    SEPPIA_TEST_CHECK(moved_chunk.handle == 0);
+    std::vector<cuda::VmmChunk> bad_chunks;
+    bad_chunks.push_back(std::move(moved_chunk));
+    SEPPIA_TEST_THROWS(assigned.attach_tail_chunks(std::move(bad_chunks)), std::logic_error);
 
     void* reused = assigned.alloc(4096, 256);
     SEPPIA_TEST_CHECK(reused != nullptr);

@@ -127,6 +127,69 @@ __global__ void conv_state_kernel(float* __restrict__ state, const uint16_t* __r
     }
 }
 
+__global__ void __launch_bounds__(256)
+static_conv_slots_kernel(const uint16_t* __restrict__ x, int ld, int cols,
+                         const float* __restrict__ w, float* __restrict__ state_base,
+                         int64_t state_slot_stride_elems, const SlotInput* __restrict__ slots_dev,
+                         bool update_state, float* __restrict__ out) {
+    const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (c >= cols) return;
+    const SlotInput si = slots_dev[blockIdx.y];
+    if (si.slot_id < 0) return;
+    float* const st = state_base + static_cast<int64_t>(si.slot_id) * state_slot_stride_elems;
+    const float4 w4 = __ldg(reinterpret_cast<const float4*>(w + static_cast<std::size_t>(c) * 4));
+    float e0 = __ldg(st + static_cast<int64_t>(0) * cols + c);
+    float e1 = __ldg(st + static_cast<int64_t>(1) * cols + c);
+    float e2 = __ldg(st + static_cast<int64_t>(2) * cols + c);
+    const int cnt = 1 + (si.draft_tokens > 0 ? si.draft_tokens : 0);
+    for (int j = 0; j < cnt; ++j) {
+        const int row = si.offset_rows + j;
+        const float e3 = bf16_bits_to_f32(__ldg(x + static_cast<std::size_t>(row) * ld + c));
+        float acc = __fmul_rn(w4.x, e0);
+        acc = __fadd_rn(acc, __fmul_rn(w4.y, e1));
+        acc = __fadd_rn(acc, __fmul_rn(w4.z, e2));
+        acc = __fadd_rn(acc, __fmul_rn(w4.w, e3));
+        out[static_cast<std::size_t>(row) * cols + c] = __fmul_rn(__fadd_rn(acc, e3), k_inv_sqrt5);
+        e0 = e1;
+        e1 = e2;
+        e2 = e3;
+    }
+    if (update_state) {
+        st[static_cast<int64_t>(0) * cols + c] = e0;
+        st[static_cast<int64_t>(1) * cols + c] = e1;
+        st[static_cast<int64_t>(2) * cols + c] = e2;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+conv_state_commit_slots_kernel(const uint16_t* __restrict__ x, int ld, int cols,
+                               float* __restrict__ state_base, int64_t state_slot_stride_elems,
+                               const SlotInput* __restrict__ slots_dev,
+                               const int32_t* __restrict__ slot_accepted_dev) {
+    const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (c >= cols) return;
+    const int b = static_cast<int>(blockIdx.y);
+    const SlotInput si = slots_dev[b];
+    if (si.slot_id < 0) return;
+    const int acc = slot_accepted_dev[b];
+    if (acc <= 0) return;
+    float* const st = state_base + static_cast<int64_t>(si.slot_id) * state_slot_stride_elems;
+    float s0 = st[static_cast<int64_t>(0) * cols + c];
+    float s1 = st[static_cast<int64_t>(1) * cols + c];
+    float s2 = st[static_cast<int64_t>(2) * cols + c];
+    const int max_n = 1 + (si.draft_tokens > 0 ? si.draft_tokens : 0);
+    const int n = acc < max_n ? acc : max_n;
+    for (int j = 0; j < n; ++j) {
+        const int row = si.offset_rows + j;
+        s0 = s1;
+        s1 = s2;
+        s2 = bf16_bits_to_f32(__ldg(x + static_cast<std::size_t>(row) * ld + c));
+    }
+    st[static_cast<int64_t>(0) * cols + c] = s0;
+    st[static_cast<int64_t>(1) * cols + c] = s1;
+    st[static_cast<int64_t>(2) * cols + c] = s2;
+}
+
 __device__ __forceinline__ uint4 norm_pack_row8(const float* row_ptr, int c4_0, int c4_1,
                                                 int lane, int warp, uint64_t pol, float* red) {
     const auto* fp = reinterpret_cast<const float4*>(row_ptr);
@@ -268,6 +331,15 @@ __global__ void __launch_bounds__(k_row_t) put_rows_kernel(const uint16_t* __res
     *reinterpret_cast<float4*>(dst + off) =
         make_float4(bf16_bits_to_f32(s[0]), bf16_bits_to_f32(s[1]),
                     bf16_bits_to_f32(s[2]), bf16_bits_to_f32(s[3]));
+}
+
+__global__ void __launch_bounds__(256)
+cast_bf16_to_f32_kernel(const uint16_t* __restrict__ src, std::size_t elems,
+                        float* __restrict__ dst) {
+    const std::size_t idx =
+        static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(blockDim.x) +
+        static_cast<std::size_t>(threadIdx.x);
+    if (idx < elems) dst[idx] = bf16_bits_to_f32(src[idx]);
 }
 
 __global__ void __launch_bounds__(k_row_t) tap_kernel(const float* __restrict__ x,
@@ -610,6 +682,32 @@ void conv_state_update(float* state, const void* x_bf16, int ld, int tokens, int
     CUDA_CHECK(cudaGetLastError());
 }
 
+void static_conv_slots(const void* x_bf16, int ld, int cols, const float* w, float* state_base,
+                       int64_t state_slot_stride_elems, const SlotInput* slots_dev,
+                       int bucket_slots, bool update_state, float* out, Stream stream) {
+    if (bucket_slots <= 0) return;
+    SEPPIA_CHECK(cols > 0 && ld >= cols && x_bf16 && w && state_base && slots_dev && out,
+                 "dense::static_conv_slots: invalid argument");
+    const dim3 grid(static_cast<unsigned>((cols + 255) / 256), static_cast<unsigned>(bucket_slots));
+    static_conv_slots_kernel<<<grid, 256, 0, stream>>>(
+        static_cast<const uint16_t*>(x_bf16), ld, cols, w, state_base, state_slot_stride_elems,
+        slots_dev, update_state, out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void conv_state_commit_slots(const void* x_bf16, int ld, int cols, float* state_base,
+                             int64_t state_slot_stride_elems, const SlotInput* slots_dev,
+                             const int32_t* slot_accepted_dev, int bucket_slots, Stream stream) {
+    if (bucket_slots <= 0) return;
+    SEPPIA_CHECK(cols > 0 && ld >= cols && x_bf16 && state_base && slots_dev && slot_accepted_dev,
+                 "dense::conv_state_commit_slots: invalid argument");
+    const dim3 grid(static_cast<unsigned>((cols + 255) / 256), static_cast<unsigned>(bucket_slots));
+    conv_state_commit_slots_kernel<<<grid, 256, 0, stream>>>(
+        static_cast<const uint16_t*>(x_bf16), ld, cols, state_base, state_slot_stride_elems,
+        slots_dev, slot_accepted_dev);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void gate_inputs(const GateRows& rows, int num_gates, int tokens, void* gin_bf16, Stream stream) {
     SEPPIA_CHECK(num_gates >= 1 && num_gates <= k_max_gates && tokens >= 0 && gin_bf16,
                  "dense::gate_inputs: invalid argument");
@@ -655,6 +753,15 @@ void put_rows(const void* src_bf16, int count, float* dst, Stream stream) {
     if (count == 0) return;
     put_rows_kernel<<<static_cast<unsigned>(count), k_row_t, 0, stream>>>(
         static_cast<const uint16_t*>(src_bf16), dst);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void cast_bf16_to_f32(const void* src_bf16, std::size_t elems, float* dst, Stream stream) {
+    if (elems == 0) return;
+    SEPPIA_CHECK(src_bf16 && dst, "dense::cast_bf16_to_f32: null pointer");
+    const unsigned grid = static_cast<unsigned>((elems + 255u) / 256u);
+    cast_bf16_to_f32_kernel<<<grid, 256, 0, stream>>>(
+        static_cast<const uint16_t*>(src_bf16), elems, dst);
     CUDA_CHECK(cudaGetLastError());
 }
 

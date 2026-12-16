@@ -137,6 +137,8 @@ struct EngineFlags {
     std::string ple_path;
     std::string ple_io;
     std::string ple_cache;
+    std::vector<std::string> extra_weights;
+    bool verify_pack = false;
     std::vector<std::string> lora;
     std::string layer_policy;
     std::string quant_override_dir;
@@ -147,10 +149,18 @@ struct EngineFlags {
     std::string control_layer_range;
     std::string kv_host_budget;
     std::string vram_budget;
+    std::string vram_reserve_mib;
     std::string moe_host_mb;
+    std::string peer_gpus;
+    std::vector<std::string> plan_reclaim_mib;
+    bool gpu_plan = false;
     std::string kv_disk;
     std::string kv_disk_budget;
     int min_park_tokens = 256;
+    std::string max_batch;
+    std::string cache_isolation;
+    int itl_target_ms = 0;
+    bool no_multi_slot_spec = false;
     std::string qcache_dir;
     bool no_qcache = false;
     bool no_cuda_graphs = false;
@@ -173,9 +183,17 @@ struct ServeFlags {
     std::string thinking_loop_note{text::k_default_thinking_loop_note};
     std::string api_key;
     std::string api_key_file;
+    std::string admin_api_key;
+    std::string admin_api_key_file;
+    std::string lora_dir;
+    std::string log_format = "text";
+    std::string lang = "en";
     std::string cors_origin = "*";
     int port = 8003;
     int admin_port = 0;
+    int stats_history = 240;
+    int rpm_limit = 0;
+    int tpm_limit = 0;
     int max_queue = 64;
     int max_connections = 1024;
     int max_loaded_models = 1;
@@ -197,6 +215,7 @@ struct ServeFlags {
     bool no_banner = false;
     bool hud = false;
     bool zdr = false;
+    bool unsafe_admin_no_auth = false;
 };
 
 struct BenchFlags {
@@ -210,6 +229,10 @@ struct BenchFlags {
     std::string suite_spec = "v3";
     std::string bench_dir;
     std::string lengths_spec;
+    std::string concurrency;
+    int requests = 0;
+    bool mixed_prefill = false;
+    bool par_test = false;
     std::string json_out;
 };
 

@@ -886,7 +886,8 @@ class ConstraintDrivingEngine final : public Engine {
     GenerateStats generate(const Prompt& prompt, int, const Sampling& sampling, std::span<const int32_t>,
                            const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken,
                            const std::function<void(int, int)>&,
-                           const std::function<void(std::span<const TokenLogprob>)>&) override {
+                           const std::function<void(std::span<const TokenLogprob>)>&,
+                           const std::function<void(int, int)>&) override {
         perf::state().reset_request();
         const text::Tokenizer& tok = fmt_.tokenizer();
         const int32_t think_close = *tok.token_id("</think>");
@@ -976,7 +977,7 @@ void test_thinking_answer_reserve_and_loop_guard() {
     auto note_count = []() -> std::size_t {
         std::lock_guard<std::mutex> lk(perf::state().notes_mu);
         const auto it = perf::state().notes.find("thinking_loop_cut");
-        return it == perf::state().notes.end() ? std::size_t{0} : it->second.first;
+        return it == perf::state().notes.end() ? std::size_t{0} : it->second.count;
     };
     auto measure_budget = [&](TokenConstraint& c, int expected_budget) {
         perf::state().reset_request();

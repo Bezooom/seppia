@@ -97,11 +97,20 @@ void test_arch_detection_and_kv_math() {
     SEPPIA_TEST_EQ(fp8_1m, 1048576ULL * 920ULL);
     SEPPIA_TEST_EQ(fp16_1m, 1048576ULL * 3200ULL);
 
-    const std::size_t tight_free = 128ULL * 1024 * 1024 + 512ULL * 1024 * 1024;
-    const int fit =
-        gpu::fit_ctx(tight_free, 128ULL * 1024 * 1024, kv::Format::fp8, 1048576, det.config);
-    SEPPIA_TEST_CHECK(fit > 500000);
-    SEPPIA_TEST_CHECK(kv::total_bytes(kv::Format::fp8, fit, det.config) <= 512ULL * 1024 * 1024);
+    {
+        std::ofstream sf(td.path / "model.safetensors", std::ios::binary | std::ios::trunc);
+        const uint64_t hlen = 2;
+        sf.write(reinterpret_cast<const char*>(&hlen), 8);
+        sf.write("{}", 2);
+    }
+    models::FootprintProbeInput fpin{};
+    fpin.model_path = td.path;
+    fpin.config = det.config;
+    const gpu::ModelFootprint fp = models::probe_footprint(det, fpin);
+    SEPPIA_TEST_EQ(fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)].bytes_per_page,
+                   std::size_t{920} * 16u);
+    SEPPIA_TEST_EQ(fp.kv_by_format[static_cast<std::size_t>(kv::Format::bf16)].bytes_per_page,
+                   std::size_t{3200} * 16u);
 
     const Schedule sched = Schedule::from_model_path(td.path, det.config);
     SEPPIA_TEST_EQ(sched.kv_bytes_per_token(false), 920);

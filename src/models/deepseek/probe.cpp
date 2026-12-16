@@ -4,6 +4,7 @@
 #include "core/checkpoint.h"
 #include "core/gguf.h"
 #include "core/os.h"
+#include "models/common/footprint_helpers.h"
 #include "models/common/probe_helpers.h"
 #include "models/deepseek/prompt_format.h"
 
@@ -388,6 +389,30 @@ int Schedule::kv_bytes_per_token(bool fp16) const noexcept {
     return total > 0 ? total : (fp16 ? k_kv_bytes_fp16 : k_kv_bytes_fp8);
 }
 
+gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
+    gpu::ModelFootprint fp = probe_standard_footprint(
+        in.model_path, in.config, in.profile, in.loras, in.vision_path, in.ple_path);
+    const Schedule sched = Schedule::from_model_path(in.model_path, in.config);
+    const std::size_t bpt_fp8 = static_cast<std::size_t>(sched.kv_bytes_per_token(false));
+    const std::size_t bpt_fp16 = static_cast<std::size_t>(sched.kv_bytes_per_token(true));
+    const std::size_t ring_fp8 =
+        static_cast<std::size_t>(in.config.num_layers) * k_window_ring_slots * 528u;
+    const std::size_t ring_fp16 =
+        static_cast<std::size_t>(in.config.num_layers) * k_window_ring_slots * 1024u;
+    fp.default_kv_format = kv::Format::fp8;
+    for (std::size_t i = 0; i < kv::k_format_count; ++i) {
+        const auto fmt = static_cast<kv::Format>(i);
+        const bool is_16 = (fmt == kv::Format::bf16);
+        fp.kv_fallback[i] = is_16 ? kv::Format::bf16 : kv::Format::fp8;
+        fp.kv_by_format[i] = gpu::KvFormatFootprint{
+            .page_tokens = 16,
+            .bytes_per_page = (is_16 ? bpt_fp16 : bpt_fp8) * 16u,
+            .fixed_bytes = is_16 ? ring_fp16 : ring_fp8,
+        };
+    }
+    return fp;
+}
+
 const Family& family() noexcept {
     static constexpr Family k_family{
         .id = ArchFamily::deepseek,
@@ -397,6 +422,7 @@ const Family& family() noexcept {
         .parse_json = &parse_json,
         .parse_gguf = &parse_gguf,
         .chat_dialect = &chat_dialect,
+        .probe_footprint = &probe_deepseek_footprint,
     };
     return k_family;
 }

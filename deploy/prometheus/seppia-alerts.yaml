@@ -1,0 +1,66 @@
+groups:
+  - name: seppia-inference-alerts
+    interval: 15s
+    rules:
+      - alert: SeppiaKvCacheHigh
+        expr: seppia_kv_cache_usage_ratio{tier="l1_vram"} > 0.90
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "seppia L1 VRAM KV cache above 90% on {{ $labels.model }}"
+          description: "L1 KV cache utilization has exceeded 90% for 2 minutes; queueing or eviction is imminent."
+
+      - alert: SeppiaTtftSlaBreach
+        expr: histogram_quantile(0.95, sum(rate(seppia_ttft_seconds_bucket[5m])) by (le)) > 2.0
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "seppia TTFT p95 breached 2.0s SLA"
+          description: "95th percentile time-to-first-token has been above 2.0s for 3 minutes."
+
+      - alert: SeppiaGpuThermalThrottle
+        expr: seppia_gpu_throttle_active{reason="thermal"} == 1 or seppia_gpu_throttle_active{reason="sw_thermal"} == 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "GPU thermal throttling active on device {{ $labels.device }}"
+          description: "NVML reports active hardware or software thermal clock throttling."
+
+      - alert: SeppiaGpuPowerThrottle
+        expr: seppia_gpu_throttle_active{reason="power"} == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "GPU power-cap throttling active on device {{ $labels.device }}"
+          description: "NVML reports sustained GPU power cap throttling for 5 minutes."
+
+      - alert: SeppiaGpuEccUncorrected
+        expr: increase(seppia_gpu_ecc_errors_total{type="uncorrected"}[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Uncorrected GPU ECC memory error detected on device {{ $labels.device }}"
+          description: "Uncorrected volatile ECC errors increased; drain and inspect GPU hardware immediately."
+
+      - alert: SeppiaPreemptionStorm
+        expr: rate(seppia_preemptions_total[5m]) > 0.1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Sustained KV preemptions on {{ $labels.model }}"
+          description: "KV preemption rate exceeded 0.1/s for 2 minutes; consider increasing KV budget or reducing concurrency."
+
+      - alert: SeppiaServerDrainingStuck
+        expr: seppia_server_draining == 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "seppia server stuck in draining state for > 5m"
+          description: "Server has remained in draining mode for over 5 minutes; inspect active in-flight requests."

@@ -5,6 +5,7 @@
 #include "core/perf.h"
 #include "kernels/head/pruned_unembed.h"
 #include "seppia/gpu_facts.h"
+#include "seppia/vram.h"
 
 #include <cuda_runtime.h>
 
@@ -59,11 +60,9 @@ struct PrunedHead {
             kernels::head::pruned::index_bytes(rows, w.cols).total_bytes;
         const std::size_t ws_bytes =
             kernels::head::pruned::workspace_bytes(kernels::head::pruned::k_max_rows, rows);
-        std::size_t free_bytes = 0;
-        std::size_t total_bytes = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+        const std::size_t usable_vram = vram::usable_bytes(-1, 0, 0);
         if (idx_bytes == 0 || ws_bytes == 0 ||
-            free_bytes < idx_bytes + ws_bytes + headroom_bytes) {
+            usable_vram < idx_bytes + ws_bytes + headroom_bytes) {
             perf::state().note("pruned_unembed_oom", oom_msg);
             return false;
         }

@@ -2,17 +2,22 @@
 
 #include "engine/scheduler.h"
 #include "seppia/engine.h"
+#include "serve/admin.h"
 #include "serve/async_server.h"
 #include "serve/metrics.h"
 #include "serve/openai.h"
 #include "serve/protocol.h"
 #include "serve/router.h"
+#include "serve/stats_history.h"
+#include "serve/trace.h"
 #include "text/chat.h"
 
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -21,6 +26,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -38,12 +44,19 @@ struct ServerOptions {
     std::string thinking_close_note{text::k_default_thinking_close_note};
     std::string thinking_loop_note{text::k_default_thinking_loop_note};
     std::string api_key;
+    std::string admin_api_key;
     std::string cors_origin = "*";
     bool zdr = false;
     bool initially_ready = true;
     std::string admin_host = "127.0.0.1";
     int admin_port = 0;
     bool separate_admin_listener = false;
+    std::size_t stats_history_capacity = StatsHistory::k_default_capacity;
+    int stats_history_interval_ms = 1000;
+    std::filesystem::path lora_dir;
+    std::string default_lang = "en";
+    int rpm_limit = 0;
+    int tpm_limit = 0;
     AsyncServerOptions http{};
 };
 
@@ -59,7 +72,9 @@ std::string resolve_request_id(std::string_view incoming, bool& invalid_crlf);
 
 class ChatService {
   public:
-    ChatService(ModelRouter& router, Metrics& metrics, ServerOptions options = {});
+    ChatService(ModelRouter& router, Metrics& metrics, ServerOptions options = {},
+                StatsHistory* stats_history = nullptr, RateLimiter* rate_limiter = nullptr,
+                std::function<void()> on_idle = {});
     ~ChatService();
 
     ChatService(const ChatService&) = delete;
@@ -75,8 +90,10 @@ class ChatService {
     Json health_json(bool is_ready, bool is_draining) const;
     Json live_stats_json() const;
 
+    std::string protocol_for_job(std::string_view job_id) const;
+
     void handle_protocol(HttpRequest req, AsyncResponseHandle handle, ApiProtocol protocol,
-                         std::string req_id,
+                         std::string req_id, TraceContext trace,
                          std::vector<std::pair<std::string, std::string>> base_headers,
                          std::string_view presented_api_key);
     void handle_count_tokens(HttpRequest req, AsyncResponseHandle handle,
@@ -89,20 +106,42 @@ class ChatService {
   private:
     struct ActiveGuard;
     struct SwapPool;
+    struct SseSession;
 
+    void register_job_protocol(const std::string& job_id, ApiProtocol protocol);
+    void unregister_job_protocol(const std::string& job_id);
+    void record_completed(const Job& job, std::string_view model_id, ApiProtocol protocol,
+                          const GenerateStats& stats, int output_tokens,
+                          const std::optional<Clock::time_point>& first_token_at,
+                          const std::optional<std::string>& finish_str);
+
+    bool parse_protocol_request(const ModelLease& lease, ApiProtocol protocol, const Json& body,
+                                AsyncResponseHandle& handle,
+                                std::vector<std::pair<std::string, std::string>>& base_headers,
+                                ChatRequest& out);
     void execute_protocol(HttpRequest req, AsyncResponseHandle handle, ApiProtocol protocol,
-                          std::string req_id,
+                          std::string req_id, TraceContext trace,
                           std::vector<std::pair<std::string, std::string>> base_headers,
                           std::string_view presented_api_key, Json body, std::string target_model,
                           std::shared_ptr<ActiveGuard> active_guard);
+    void complete_sync(ModelLease lease, std::shared_ptr<Job> job, text::StreamParser parser,
+                       const ChatRequest& request, ApiProtocol protocol, AsyncResponseHandle handle,
+                       std::vector<std::pair<std::string, std::string>> base_headers);
+    void complete_sse(ModelLease lease, std::shared_ptr<Job> job, text::StreamParser parser,
+                      const ChatRequest& request, ApiProtocol protocol, AsyncResponseHandle handle,
+                      std::vector<std::pair<std::string, std::string>> base_headers,
+                      std::shared_ptr<ActiveGuard> active_guard);
     void complete_with_lease(ModelLease lease, ChatRequest request, ApiProtocol protocol,
-                             AsyncResponseHandle handle, std::string req_id,
+                             AsyncResponseHandle handle, std::string req_id, TraceContext trace,
                              std::string prefix_hash, uint64_t tenant_ns,
                              std::vector<std::pair<std::string, std::string>> base_headers,
                              std::shared_ptr<ActiveGuard> active_guard);
 
     ModelRouter& router_;
     Metrics& metrics_;
+    StatsHistory* stats_history_ = nullptr;
+    RateLimiter* rate_limiter_ = nullptr;
+    std::function<void()> on_idle_;
     const std::string default_model_id_;
     const int max_model_len_override_;
     const Sampling sampling_defaults_;
@@ -117,6 +156,8 @@ class ChatService {
     std::atomic<int> active_requests_{0};
     mutable std::mutex drain_mu_;
     std::condition_variable drain_cv_;
+    mutable std::mutex job_proto_mu_;
+    std::unordered_map<std::string, std::string> job_protocols_;
     std::unique_ptr<SwapPool> swap_pool_;
 };
 

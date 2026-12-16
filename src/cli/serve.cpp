@@ -10,7 +10,9 @@
 #include "image/image.h"
 #include "models/common/registry.h"
 #include "seppia/engine.h"
+#include "serve/auth.h"
 #include "serve/http.h"
+#include "serve/i18n.h"
 #include "serve/router.h"
 #include "text/chat.h"
 
@@ -42,13 +44,56 @@ constexpr auto k_log_levels = std::to_array<std::pair<std::string_view, log::Lev
     {"off", log::Level::off},
 });
 
-bool is_loopback_host(std::string_view host) {
-    const std::string lower = parse::ascii_lower(parse::trim_ascii(host));
-    if (lower == "localhost" || lower == "::1" || lower == "[::1]") return true;
-    if (!lower.starts_with("127.")) return false;
-    return std::all_of(lower.begin(), lower.end(), [](unsigned char c) {
-        return (c >= '0' && c <= '9') || c == '.';
-    });
+std::string resolve_key_source(const ArgParser& ap, std::string_view flag_name,
+                               std::string_view file_flag, std::string_view inline_val,
+                               std::string_view file_val, const char* env_name,
+                               std::string& err_out) {
+    const bool has_inline = ap.given(flag_name);
+    const bool has_file = ap.given(file_flag);
+    if (has_inline && has_file) {
+        err_out = "pass " + std::string(flag_name) + " or " + std::string(file_flag) + ", not both";
+        return {};
+    }
+    std::string key(inline_val);
+    if (has_file) {
+        try {
+            key = os::read_text(os::path_from_utf8(file_val));
+        } catch (const std::exception& e) {
+            err_out = "cannot read " + std::string(file_flag) + ": " + e.what();
+            return {};
+        }
+    }
+    if (!has_inline && !has_file) key = env::str(env_name);
+    key = std::string(parse::trim_ascii(key));
+    if ((has_inline || has_file) && key.empty()) {
+        err_out = std::string(flag_name) + " is empty";
+        return {};
+    }
+    if (key.find_first_of("\r\n") != std::string::npos) {
+        err_out = std::string(flag_name) + " must not contain a newline";
+        return {};
+    }
+    return key;
+}
+
+std::string resolve_cli_lang(const ArgParser& ap, const ServeFlags& f) {
+    std::string raw = f.lang;
+    if (!ap.given("--lang")) {
+        if (const std::string env_lang = env::str("SEPPIA_LANG"); !env_lang.empty()) {
+            raw = env_lang;
+        }
+    }
+    if (parse::ascii_lower(parse::trim_ascii(raw)) == "auto") {
+        std::string sys = env::str("LC_ALL");
+        if (sys.empty()) sys = env::str("LANG");
+        const std::size_t dot = sys.find('.');
+        if (dot != std::string::npos) sys.resize(dot);
+        std::replace(sys.begin(), sys.end(), '_', '-');
+        const std::string_view m = serve::match_locale(sys);
+        return m.empty() ? std::string("en") : std::string(m);
+    }
+    const std::string_view m = serve::match_locale(raw);
+    return m.empty() ? std::string("en") : std::string(m);
 }
 
 serve::ModelSpec parse_model_cli_spec(std::string_view raw, const Options& base_opts,
@@ -137,32 +182,31 @@ int serve(int argc, char** argv) {
         std::cerr << "seppia serve: error: unknown --log-level '" << f.log_level << "'\n";
         return 2;
     }
+    const std::string lf = parse::ascii_lower(parse::trim_ascii(f.log_format));
+    log::set_format(lf == "json" ? log::Format::json : log::Format::text);
+    log::set_zdr(f.zdr);
 
-    const bool key_inline = ap.given("--api-key");
-    const bool key_from_file = ap.given("--api-key-file");
-    if (key_inline && key_from_file) {
-        std::cerr << "seppia serve: error: pass --api-key or --api-key-file, not both\n";
+    std::string key_err;
+    const std::string api_key = resolve_key_source(
+        ap, "--api-key", "--api-key-file", f.api_key, f.api_key_file, "SEPPIA_API_KEY", key_err);
+    if (!key_err.empty()) {
+        std::cerr << "seppia serve: error: " << key_err << "\n";
         return 2;
     }
-    std::string api_key = f.api_key;
-    if (key_from_file) {
-        try {
-            api_key = os::read_text(os::path_from_utf8(f.api_key_file));
-        } catch (const std::exception& e) {
-            std::cerr << "seppia serve: error: cannot read --api-key-file: " << e.what() << "\n";
-            return 2;
-        }
-    }
-    if (!key_inline && !key_from_file) api_key = env::str("SEPPIA_API_KEY");
-    api_key = std::string{parse::trim_ascii(api_key)};
-    if ((key_inline || key_from_file) && api_key.empty()) {
-        std::cerr << "seppia serve: error: the API key is empty\n";
+    const std::string admin_api_key = resolve_key_source(
+        ap, "--admin-api-key", "--admin-api-key-file", f.admin_api_key, f.admin_api_key_file,
+        "SEPPIA_ADMIN_API_KEY", key_err);
+    if (!key_err.empty()) {
+        std::cerr << "seppia serve: error: " << key_err << "\n";
         return 2;
     }
-    if (api_key.find_first_of("\r\n") != std::string::npos) {
-        std::cerr << "seppia serve: error: the API key must not contain a newline\n";
+    if (f.admin_port > 0 && !serve::is_loopback_host(f.admin_host) && admin_api_key.empty() &&
+        !f.unsafe_admin_no_auth) {
+        std::cerr << "seppia serve: error: refusing to bind --admin-host " << f.admin_host
+                  << " without --admin-api-key (pass --unsafe-admin-no-auth to override)\n";
         return 2;
     }
+    const std::string resolved_lang = resolve_cli_lang(ap, f);
 
     if (!f.listen.empty()) {
         std::tie(f.host, f.port) = parse_listen_addr(f.listen);
@@ -181,6 +225,7 @@ int serve(int argc, char** argv) {
         if (f.zdr) {
             base_options.tier.disk_dir.reset();
             base_options.tier.disk_budget_bytes.reset();
+            base_options.cache_isolation = tier::CacheIsolation::off;
         }
 
         const bool multi_model_cli = !f.models.empty() || !f.models_config.empty();
@@ -188,6 +233,7 @@ int serve(int argc, char** argv) {
             std::cerr << ap.usage() << "seppia serve: error: MODEL path or --model/--models-config is required\n";
             return 2;
         }
+        if (f.engine.gpu_plan) return run_gpu_plan_dry_run(base_options, false);
 
         const auto t_start = std::chrono::steady_clock::now();
         sampling::Defaults model_sampling{};
@@ -285,6 +331,7 @@ int serve(int argc, char** argv) {
         srv_opts.thinking_close_note = f.thinking_close_note;
         srv_opts.thinking_loop_note = f.thinking_loop_note;
         srv_opts.api_key = api_key;
+        srv_opts.admin_api_key = admin_api_key;
         const std::string cors_trimmed(parse::trim_ascii(f.cors_origin));
         srv_opts.cors_origin =
             parse::ascii_lower(cors_trimmed) == "off" ? std::string{} : cors_trimmed;
@@ -301,6 +348,11 @@ int serve(int argc, char** argv) {
         srv_opts.admin_host = f.admin_host;
         srv_opts.admin_port = f.admin_port;
         srv_opts.separate_admin_listener = (f.admin_port > 0);
+        srv_opts.stats_history_capacity = static_cast<std::size_t>(f.stats_history);
+        if (!f.lora_dir.empty()) srv_opts.lora_dir = os::path_from_utf8(f.lora_dir);
+        srv_opts.default_lang = resolved_lang;
+        srv_opts.rpm_limit = f.rpm_limit;
+        srv_opts.tpm_limit = f.tpm_limit;
         srv_opts.http.max_connections = f.max_connections;
         srv_opts.initially_ready = true;
 
@@ -330,7 +382,7 @@ int serve(int argc, char** argv) {
             const bool schema_on = (so_lower == "on");
             const std::string hud_model_id = server.model_id();
             panel.start(
-                [router_ptr, url, key_mode, schema_on, hud_model_id](HudState& st) {
+                [router_ptr, url, key_mode, schema_on, hud_model_id, resolved_lang](HudState& st) {
                     if (auto snap = router_ptr->find(hud_model_id); snap && snap->live) {
                         st.stats = *snap->live;
                     }
@@ -339,11 +391,12 @@ int serve(int argc, char** argv) {
                     st.url = url;
                     st.key_mode = key_mode;
                     st.structured_outputs = schema_on;
+                    st.lang = resolved_lang;
                 },
                 8);
         }
 
-        if (api_key.empty() && !is_loopback_host(f.host)) {
+        if (api_key.empty() && !serve::is_loopback_host(f.host)) {
             log::warn("listening on " + f.host +
                       " with no --api-key: anyone able to reach this port can submit prompts "
                       "and spend this GPU");

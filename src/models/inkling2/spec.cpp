@@ -845,14 +845,11 @@ SpecStats Inkling2Runtime::run_spec_decode(
     const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
     std::span<const int32_t> stop_ids, draft::Drafter& drafter,
     const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
-    std::span<const int32_t> prompt_ids) {
+    std::span<const int32_t> prompt_ids, const SpecRoundHook* hook) {
     SEPPIA_CHECK(first_logits_dev != nullptr, "inkling2::run_spec_decode: null logits");
     if (state_->max_ctx_tokens == 0) finalize_ctx_and_graphs(cfg_.max_ctx_tokens);
-
-    if (!cfg_.enable_spec || verify_widths_.empty()) {
-        return run_plain_decode(first_logits_dev, start_pos, max_new_tokens, sampling, stop_ids,
-                                on_tokens, cancel, prompt_ids);
-    }
+    SEPPIA_CHECK(cfg_.enable_spec && !verify_widths_.empty(),
+                 "inkling2::run_spec_decode: speculation not enabled");
 
     SpecStats stats{};
     if (max_new_tokens <= 0) {
@@ -909,20 +906,12 @@ SpecStats Inkling2Runtime::run_spec_decode(
 
     ++stats.generated_tokens;
     const bool go_initial = !on_tokens || on_tokens(std::span<const int32_t>(&anchor, 1));
-    if (!go_initial || cancel.is_requested()) {
-        stats.finish = FinishReason::cancelled;
-        return stats;
-    }
-    if (is_stop_token(anchor, stop_ids)) {
-        stats.finish = FinishReason::stop;
-        return stats;
-    }
-    if (stats.generated_tokens >= max_new_tokens) {
-        stats.finish = FinishReason::length;
-        return stats;
-    }
-    if (start_pos >= cfg_.max_ctx_tokens) {
-        stats.finish = FinishReason::ctx_limit;
+    const bool hit_stop0 = is_stop_token(anchor, stop_ids);
+    const bool hit_len0 = stats.generated_tokens >= max_new_tokens;
+    const bool hit_ctx0 = start_pos >= cfg_.max_ctx_tokens;
+    const bool hit_cancel0 = !go_initial || cancel.is_requested();
+    if (hit_stop0 || hit_len0 || hit_ctx0 || hit_cancel0) {
+        stats.finish = finish_reason_of(hit_cancel0, hit_stop0, hit_len0, hit_ctx0);
         return stats;
     }
 
@@ -1002,6 +991,11 @@ SpecStats Inkling2Runtime::run_spec_decode(
         const int rem_ctx = cfg_.max_ctx_tokens - pos;
         if (rem_ctx <= 0) {
             stats.finish = FinishReason::ctx_limit;
+            break;
+        }
+        if (hook != nullptr && hook->before_round &&
+            !hook->before_round(pos, draft::k_suffix_wide_max_tokens + 1)) {
+            stats.finish = FinishReason::cancelled;
             break;
         }
         const int rem_gen = max_new_tokens - stats.generated_tokens;
@@ -1208,7 +1202,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
             if (on_tokens && !emit_span.empty() && !on_tokens(emit_span)) {
                 hit_cancel = true;
             }
-            stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len);
+            stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len, hit_ctx);
             break;
         }
 
@@ -1242,6 +1236,11 @@ SpecStats Inkling2Runtime::run_spec_decode(
         anchor = round_tokens[static_cast<std::size_t>(round_len - 1)];
 
         if (on_tokens && !emit_span.empty() && !on_tokens(emit_span)) {
+            stats.drafter_synced = false;
+            stats.finish = FinishReason::cancelled;
+            break;
+        }
+        if (hook != nullptr && hook->after_round && !hook->after_round(pos, emit_span)) {
             stats.drafter_synced = false;
             stats.finish = FinishReason::cancelled;
             break;

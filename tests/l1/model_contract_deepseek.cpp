@@ -207,6 +207,11 @@ int main() {
         SEPPIA_TEST_EQ(rt->vision_grid().row_extra_tokens, 1);
         SEPPIA_TEST_EQ(rt->vision_grid().image_extra_tokens, 2);
 
+        rt->finalize_ctx_and_graphs(256);
+        const models::BatchSpec bs = rt->batch_spec();
+        SEPPIA_TEST_EQ(bs.max_slots, 1);
+        SEPPIA_TEST_CHECK(bs.kv_page_bytes > 0);
+
         const std::vector<int32_t> prompt = {1, 10, 20, 30, 40, 50};
         models::PrefillRequest req{};
         req.tokens = prompt;
@@ -217,13 +222,15 @@ int main() {
         std::vector<float> l_eager(static_cast<std::size_t>(rt->vocab_size()));
         std::vector<float> l_graph(static_cast<std::size_t>(rt->vocab_size()));
 
-        rt->save_device_checkpoint();
+        const models::SlotRef active_slot{0, models::SlotKind::active};
+        const models::SlotRef ckpt_slot{0, models::SlotKind::checkpoint};
+        rt->copy_slot(ckpt_slot, active_slot);
         const int32_t tok = 7;
         rt->set_inputs(std::span<const int32_t>(&tok, 1), 6);
         const float* le = rt->run_step_eager(1);
         rt->copy_logits_to_host(le, l_eager);
 
-        rt->restore_device_checkpoint();
+        rt->copy_slot(active_slot, ckpt_slot);
         rt->set_inputs(std::span<const int32_t>(&tok, 1), 6);
         const float* lg = rt->run_step(1);
         rt->copy_logits_to_host(lg, l_graph);
@@ -233,11 +240,32 @@ int main() {
             SEPPIA_TEST_CHECK(std::abs(l_eager[i] - l_graph[i]) < 1e-4f);
         }
 
+        models::SlotSampling greedy{};
+        greedy.params.temperature = 0.0f;
+        const models::SlotSampleResult sr = rt->sample_slot_logits(0, greedy);
+        SEPPIA_TEST_CHECK(sr.error == models::SlotError::none);
+        SEPPIA_TEST_CHECK(sr.token_id >= 0 && sr.token_id < rt->vocab_size());
+
+        models::SlotInput si{};
+        si.slot_id = 0;
+        si.token_id = sr.token_id;
+        si.seq_tokens = 7;
+        models::BatchRequest breq{};
+        breq.bucket_slots = 1;
+        breq.active_slots = 1;
+        breq.total_rows = 1;
+        breq.slots = std::span<const models::SlotInput>(&si, 1);
+        breq.sampling = std::span<const models::SlotSampling>(&greedy, 1);
+        breq.allow_graph = true;
+        const models::BatchResult bres = rt->step_batch(breq);
+        SEPPIA_TEST_EQ(bres.sampled_tokens.size(), std::size_t{1});
+        SEPPIA_TEST_CHECK(bres.sampled_tokens[0] >= 0 && bres.sampled_tokens[0] < rt->vocab_size());
+
         SEPPIA_TEST_CHECK(rt->sleep_to_ram(0));
         SEPPIA_TEST_CHECK(rt->wake_from_ram());
         rt->clear_caches();
 
-        std::atomic<bool> cancelled{true};
+        std::atomic<uint8_t> cancelled{static_cast<uint8_t>(CancelReason::client_disconnect)};
         models::PrefillRequest creq{};
         creq.tokens = prompt;
         creq.cancel = CancelToken{&cancelled};

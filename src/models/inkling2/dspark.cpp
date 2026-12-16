@@ -1,4 +1,5 @@
 #include "models/common/spec_helpers.h"
+#include "models/common/suffix_drafter.h"
 #include "models/inkling2/dspark.h"
 
 #include "core/cuda_check.h"
@@ -113,23 +114,23 @@ std::filesystem::path resolve_weights_file(const Settings& settings,
         os::path_utf8(model_path));
 }
 
-bool shape_matches(const checkpoint::Bundle& bundle, const checkpoint::TensorInfo& info,
+bool shape_matches(const checkpoint::Bundle&, const checkpoint::TensorInfo& info,
                    const std::vector<int64_t>& expected_row_major) {
     if (info.shape.size() != expected_row_major.size()) return false;
-    if (bundle.container() == weights::Container::gguf && info.shape.size() == 2) {
+    if (info.source_container == weights::Container::gguf && info.shape.size() == 2) {
         return info.shape[0] == expected_row_major[1] && info.shape[1] == expected_row_major[0];
     }
     return info.shape == expected_row_major;
 }
 
-int64_t tensor_rows(const checkpoint::Bundle& bundle, const checkpoint::TensorInfo& info) {
+int64_t tensor_rows(const checkpoint::Bundle&, const checkpoint::TensorInfo& info) {
     SEPPIA_CHECK(info.shape.size() == 2, "draft::dspark: expected 2D tensor");
-    return bundle.container() == weights::Container::gguf ? info.shape[1] : info.shape[0];
+    return info.source_container == weights::Container::gguf ? info.shape[1] : info.shape[0];
 }
 
-int64_t tensor_cols(const checkpoint::Bundle& bundle, const checkpoint::TensorInfo& info) {
+int64_t tensor_cols(const checkpoint::Bundle&, const checkpoint::TensorInfo& info) {
     SEPPIA_CHECK(info.shape.size() == 2, "draft::dspark: expected 2D tensor");
-    return bundle.container() == weights::Container::gguf ? info.shape[0] : info.shape[1];
+    return info.source_container == weights::Container::gguf ? info.shape[0] : info.shape[1];
 }
 
 void stage_bf16_upload(const checkpoint::Bundle& bundle, const checkpoint::TensorInfo& info,

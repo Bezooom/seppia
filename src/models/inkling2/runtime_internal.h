@@ -66,6 +66,15 @@ struct TreeSpecRuntime {
     }
 };
 
+struct BatchGraphKey {
+    models::SamplerGraphKey sampler{};
+    int bucket_slots = 1;
+    int verify_bucket_rows = 0;
+    bool record_taps = false;
+    kv::Format kv_format = kv::Format::int8;
+    constexpr bool operator==(const BatchGraphKey&) const noexcept = default;
+};
+
 struct TopkGraphKey {
     int top_k = 0;
     bool use_pruned = false;
@@ -226,8 +235,24 @@ class Inkling2Runtime final : public ModelRuntime {
     kernels::head::pruned::Handle pruned_unembed() const noexcept;
     void bind_drafter(draft::Drafter* drafter) override;
     std::size_t finalize_reserve_bytes() const noexcept override;
-    void finalize_ctx_and_graphs(int fitted_ctx_tokens) override;
+    BatchSpec batch_spec() const noexcept override;
+    void init_batch_pool(const PoolConfig& cfg) override;
+    int grow_kv_pages(int target_pages) override;
+    int shrink_kv_pages(int target_pages) override;
     void reset_state() override;
+    void reset_slot(int32_t slot_id) override;
+    void set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) override;
+    void set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
+                            std::span<const int32_t> history_tokens) override;
+    void copy_slot(SlotRef dst, SlotRef src) override;
+    SlotSampleResult sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
+                                        const uint32_t* bitmask_host = nullptr,
+                                        int bitmask_stride_words = 0) override;
+    BatchResult step_batch(const BatchRequest& req) override;
+    std::size_t pack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
+                           void* dst_dev, std::size_t dst_cap_bytes) override;
+    void unpack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
+                      const void* src_dev, std::size_t src_bytes) override;
     void set_inputs(std::span<const int32_t> tokens, int position) override;
 
     const float* run_step(int m) override;
@@ -237,29 +262,27 @@ class Inkling2Runtime final : public ModelRuntime {
 
     PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter) override;
 
-    SpecStats run_plain_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
-                               const Sampling& sampling, std::span<const int32_t> stop_ids,
-                               const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                               CancelToken cancel,
-                               std::span<const int32_t> prompt_ids = {},
-                               const std::function<void(std::span<const TokenLogprob>)>&
-                                   on_token_logprobs = {}) override;
-
     SpecStats run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
                               const Sampling& sampling, std::span<const int32_t> stop_ids,
                               draft::Drafter& drafter,
                               const std::function<bool(std::span<const int32_t>)>& on_tokens,
                               CancelToken cancel,
-                              std::span<const int32_t> prompt_ids = {}) override;
+                              std::span<const int32_t> prompt_ids = {},
+                              const SpecRoundHook* hook = nullptr) override;
 
-    std::size_t checkpoint_bytes() const noexcept override;
-    std::size_t full_rows_bytes(int tokens) const noexcept override;
-    void save_device_checkpoint() override;
-    void restore_device_checkpoint() override;
-    std::vector<ConstDeviceSpan> park_read_spans(int tokens) const override;
-    std::vector<DeviceSpan> park_write_spans(int tokens) override;
-    const float* checkpoint_logits_dev() const noexcept override;
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
+    KvMemoryStats kv_memory_stats() const noexcept override {
+        KvMemoryStats out{};
+        if (!state_) return out;
+        for (int i = 0; i < k_full_visits; ++i) {
+            const auto idx = static_cast<std::size_t>(i);
+            out.committed_bytes += state_->k_heaps[idx].mapped_bytes() +
+                                   state_->v_heaps[idx].mapped_bytes();
+            out.reserved_bytes += state_->k_heaps[idx].reserved_bytes() +
+                                  state_->v_heaps[idx].reserved_bytes();
+        }
+        return out;
+    }
 
   private:
     void init_segments();
@@ -294,20 +317,27 @@ class Inkling2Runtime final : public ModelRuntime {
                             const float* write, const edit::Visit& prev_mlp_edit, bool msgs,
                             bool record_taps, int& tap, uint16_t* taps, float* msgs_buf,
                             float* y, const nn::Workspace& blas_ws, const gpu::Paths& paths,
-                            const gpu::Paths& no_pdl_paths, const WideVerifyRuntime* wide);
+                            const gpu::Paths& no_pdl_paths, const WideVerifyRuntime* wide,
+                            int slot_id = 0, const int32_t* block_table = nullptr);
     void prefill_visit_moe(nn::Ctx& c, int v, int t_len, const Layer& layer, const BlockTables* bt,
                            const float* hid, bool boundary, bool msgs, const float* msgs_buf,
                            const float* y, float* part, float* y2, const nn::Workspace& blas_ws,
-                           const gpu::Paths& paths, const WideVerifyRuntime* wide);
+                           const gpu::Paths& paths, const WideVerifyRuntime* wide, int slot_id = 0);
     void run_chunk_pass(nn::Ctx& c, int max_chunk, int t_len, int pos0, bool record_taps,
                         const std::vector<ChunkImageSpan>& chunk_imgs,
                         std::span<const int32_t> chunk_tokens, const BlockTables* bt,
-                        const WideVerifyRuntime* wide, uint16_t*& taps_io, uint16_t*& xf_io);
+                        const WideVerifyRuntime* wide, uint16_t*& taps_io, uint16_t*& xf_io,
+                        int slot_id = 0, const int32_t* block_table = nullptr);
     void prefill_chunk(nn::Ctx& c, int max_chunk, int t_len, int pos0, bool record_taps,
                        const std::vector<ChunkImageSpan>& chunk_imgs,
                        std::span<const int32_t> chunk_tokens, draft::Drafter* drafter,
-                       bool emit_last_logits);
+                       bool emit_last_logits, int slot_id = 0,
+                       const int32_t* block_table = nullptr, float* logits_dst = nullptr);
     std::size_t measure_prefill_scratch(int max_chunk);
+    void finalize_single_stream_graphs(int fitted_ctx_tokens);
+    void allocate_batch_state(const PoolConfig& cfg);
+    void emit_batch_full(nn::Ctx& c, const BatchRequest& req, const BatchGraphKey& key);
+    std::size_t measure_batch_scratch_bytes(int max_rows);
 
     void decode_visit_attn(nn::Ctx& c, int v, int l, int p, int m, const Layer& layer,
                            const ResidualBlocks& rb, const DecodeOut* out, const BlockTables* bt,
@@ -329,18 +359,6 @@ class Inkling2Runtime final : public ModelRuntime {
                     const uint8_t* tree_mask_dev = nullptr, const int8_t* pos_delta_dev = nullptr,
                     bool emit_logits = true);
     std::size_t measure_decode_scratch(int max_m);
-
-    SpecStats run_plain_decode_forced(const float* first_logits_dev, int start_pos,
-                                      int max_new_tokens, const Sampling& sampling,
-                                      std::span<const int32_t> stop_ids,
-                                      const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                                      CancelToken cancel,
-                                      std::span<const int32_t> prompt_ids);
-    SpecStats run_plain_decode_constrained(
-        const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
-        std::span<const int32_t> stop_ids,
-        const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
-        std::span<const int32_t> prompt_ids);
 
     void emit_greedy_verify_branch(Stream cs, int m, const draft::Proposal& branch_prop,
                                    int32_t* argmax_dst, bool is_forced,
@@ -410,6 +428,7 @@ class Inkling2Runtime final : public ModelRuntime {
     std::array<cuda::Graph, k_decode_widths.size()> step_graphs_;
     cuda::Graph greedy_step1_graph_;
     model::GraphCache<TopkGraphKey, TopkGraphPayload, 8> topk_step1_graphs_;
+    model::GraphCache<BatchGraphKey, std::monostate, 64> batch_graphs_;
     cuda::Graph verify_switch_graph_;
     bool has_verify_switch_ = false;
     std::array<bool, k_decode_widths.size()> width_enabled_{true, false, false, false, false};

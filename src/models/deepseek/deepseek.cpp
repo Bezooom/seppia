@@ -49,8 +49,7 @@ DeepSeekRuntime::DeepSeekRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     schedule_ = Schedule::from_model_path(cfg_.model_path, cfg_.model);
 
     weights_ = load_weights(cfg_, schedule_, cfg_.facts, stream_.get());
-    if (!cfg_.vision_disabled && cfg_.vision_mode != gpu::VisionMode::off &&
-        cfg_.model.has_vision) {
+    if (cfg_.vision_mode != gpu::VisionMode::off && cfg_.model.has_vision) {
         const auto vpath = cfg_.vision_path.value_or(cfg_.model_path);
         vision_ = std::make_unique<VisionEncoder>(
             vpath, schedule_.vision, weights_->cfg.hidden, cfg_.facts,
@@ -71,6 +70,8 @@ DeepSeekRuntime::DeepSeekRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     sampler_ws_dev_ = cuda::DeviceBuffer(std::max<std::size_t>(swb.scratch_bytes, 4096u));
     sampler_cnt_dev_ = cuda::DeviceBuffer(std::max<std::size_t>(swb.counter_bytes, 256u));
     CUDA_CHECK(cudaMemsetAsync(sampler_cnt_dev_.data(), 0, sampler_cnt_dev_.bytes(), stream_.get()));
+    mapped_kv_pages_ = (max_ctx_ + 15) / 16;
+    batch_sampler_.init(weights_->cfg.vocab_size, 1, 8);
 
     uint64_t h = 14695981039346656037ULL;
     auto mix = [&](uint64_t v) {
@@ -93,21 +94,6 @@ std::size_t DeepSeekRuntime::kv_bytes_for(int ctx_tokens) const noexcept {
     if (ctx_tokens <= 0) return 0;
     return static_cast<std::size_t>(ctx_tokens) *
            static_cast<std::size_t>(schedule_.kv_bytes_per_token(kv_format_ == kv::Format::bf16));
-}
-
-int DeepSeekRuntime::fit_ctx_tokens(std::size_t free_vram_bytes, std::size_t margin_bytes,
-                                    int cap_tokens) const noexcept {
-    if (free_vram_bytes <= margin_bytes) return 0;
-    const std::size_t avail = free_vram_bytes - margin_bytes;
-    const std::size_t ring_fixed =
-        static_cast<std::size_t>(weights_->cfg.num_layers) * k_window_ring_slots *
-        (kv_format_ == kv::Format::bf16 ? 1024u : 528u);
-    if (avail <= ring_fixed) return 0;
-    const std::size_t bpt =
-        static_cast<std::size_t>(schedule_.kv_bytes_per_token(kv_format_ == kv::Format::bf16));
-    const std::size_t fitted = (avail - ring_fixed) / std::max<std::size_t>(bpt, 1u);
-    const int cap = cap_tokens > 0 ? cap_tokens : k_max_context_tokens;
-    return static_cast<int>(std::min<std::size_t>(fitted, static_cast<std::size_t>(cap)));
 }
 
 bool DeepSeekRuntime::has_width(int m) const noexcept {
@@ -135,14 +121,39 @@ std::unique_ptr<draft::Drafter> DeepSeekRuntime::make_native_drafter(
                                             stream_.get());
 }
 
-void DeepSeekRuntime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
-    if (fitted_ctx_tokens > 0 && fitted_ctx_tokens != max_ctx_) {
-        max_ctx_ = fitted_ctx_tokens;
+BatchSpec DeepSeekRuntime::batch_spec() const noexcept {
+    const int pages = std::max(1, (max_ctx_ + 15) / 16);
+    const std::size_t page_bytes = kv_bytes_for(16);
+    BatchSpec s{};
+    s.branch_mode = BranchMode::checkpointed;
+    s.page_tokens = 16;
+    s.min_prefix_align_tokens = 16;
+    s.max_slots = 1;
+    s.recommended_max_slots = 1;
+    s.max_kv_pages = pages;
+    s.mapped_kv_pages = mapped_kv_pages_ > 0 ? mapped_kv_pages_ : pages;
+    s.checkpoint_slots = checkpoint_slots_;
+    s.kv_page_bytes = page_bytes;
+    s.slot_state_bytes = state_ ? state_->scratch.capacity_bytes() : 0;
+    s.checkpoint_bytes = kv_bytes_for(max_ctx_) + ckpt_logits_dev_.bytes();
+    return s;
+}
+
+void DeepSeekRuntime::init_batch_pool(const PoolConfig& cfg) {
+    const int req_pages = std::max(1, cfg.reserved_kv_pages);
+    const int fitted_ctx = req_pages * 16;
+    checkpoint_slots_ = std::max(0, cfg.checkpoint_slots);
+    mapped_kv_pages_ = req_pages;
+    if (fitted_ctx > 0 && fitted_ctx != max_ctx_) {
+        max_ctx_ = fitted_ctx;
         const std::size_t scratch_bytes =
             measure_scratch_bytes(*weights_, cfg_.facts, cfg_.profile.precision.paths,
                                   k_prefill_chunk_tokens, max_ctx_);
         state_ = std::make_unique<RuntimeState>(weights_->cfg, schedule_, kv_format_, max_ctx_, 8,
                                                 scratch_bytes, stream_.get());
+    }
+    if (!batch_sampler_.is_initialized()) {
+        batch_sampler_.init(weights_->cfg.vocab_size, 1, 8);
     }
     state_->clear_graphs();
 }
@@ -151,6 +162,53 @@ void DeepSeekRuntime::reset_state() {
     if (state_) state_->reset(stream_.get());
     pending_tokens_.clear();
     pending_pos_ = 0;
+}
+
+void DeepSeekRuntime::reset_slot(int32_t slot_id) {
+    if (slot_id != 0) return;
+    reset_state();
+    if (batch_sampler_.is_initialized()) batch_sampler_.reset_slot(0, stream_.get());
+}
+
+void DeepSeekRuntime::set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
+                                         std::span<const int32_t> history_tokens) {
+    if (slot_id != 0 || !batch_sampler_.is_initialized()) return;
+    batch_sampler_.set_slot_modifiers(0, sampling, history_tokens, stream_.get());
+}
+
+void DeepSeekRuntime::copy_slot(SlotRef dst, SlotRef src) {
+    if (dst.kind == SlotKind::checkpoint && src.kind == SlotKind::active && src.id == 0) {
+        device_ckpt_ = state_->park(stream_.get());
+        CUDA_CHECK(cudaMemcpyAsync(ckpt_logits_dev_.data(), state_->logits_dev.data(),
+                                   ckpt_logits_dev_.bytes(), cudaMemcpyDeviceToDevice, stream_.get()));
+    } else if (dst.kind == SlotKind::active && dst.id == 0 && src.kind == SlotKind::checkpoint) {
+        state_->restore(device_ckpt_, stream_.get());
+        CUDA_CHECK(cudaMemcpyAsync(state_->logits_dev.data(), ckpt_logits_dev_.data(),
+                                   ckpt_logits_dev_.bytes(), cudaMemcpyDeviceToDevice, stream_.get()));
+    }
+}
+
+SlotSampleResult DeepSeekRuntime::sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
+                                                     const uint32_t* bitmask_host,
+                                                     int bitmask_stride_words) {
+    SEPPIA_CHECK(slot_id == 0 && batch_sampler_.is_initialized(),
+                 "deepseek::sample_slot_logits: invalid slot");
+    return batch_sampler_.sample_single_logits(
+        0, static_cast<const float*>(state_->logits_dev.data()), weights_->cfg.vocab_size,
+        sampling, bitmask_host, bitmask_stride_words, stream_.get());
+}
+
+BatchResult DeepSeekRuntime::step_batch(const BatchRequest& req) {
+    SEPPIA_CHECK(batch_sampler_.is_initialized() && !req.slots.empty(),
+                 "deepseek::step_batch: invalid request");
+    batch_sampler_.stage_request(req, stream_.get());
+    const SlotInput& s0 = req.slots[0];
+    const int32_t tok = s0.token_id;
+    set_inputs(std::span<const int32_t>(&tok, 1), s0.seq_tokens);
+    const float* logits = req.allow_graph ? run_step(1) : run_step_eager(1);
+    auto* mut_logits = const_cast<float*>(logits);
+    batch_sampler_.emit_apply_and_sample(mut_logits, weights_->cfg.vocab_size, req, stream_.get());
+    return batch_sampler_.download_and_commit(req, stream_.get(), logits, weights_->cfg.vocab_size);
 }
 
 void DeepSeekRuntime::set_inputs(std::span<const int32_t> tokens, int position) {
@@ -433,68 +491,11 @@ PrefillResult DeepSeekRuntime::prefill(const PrefillRequest& req, draft::Drafter
     return res;
 }
 
-SpecStats DeepSeekRuntime::run_plain_decode(
-    const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
-    std::span<const int32_t> stop_ids,
-    const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
-    std::span<const int32_t> /*prompt_ids*/,
-    const std::function<void(std::span<const TokenLogprob>)>& /*on_token_logprobs*/) {
-    SpecStats stats{};
-    stats.finish = FinishReason::length;
-    if (max_new_tokens <= 0 || first_logits_dev == nullptr) return stats;
-
-    nn::Sampler sampler{};
-    sampler.params.temperature = sampling.temperature;
-    sampler.params.top_k = sampling.top_k.value_or(0);
-    sampler.params.top_p = sampling.top_p;
-    kernels::head::SamplerRng rng{resolve_seed(sampling.seed), 0};
-    kernels::head::Workspace hws{sampler_ws_dev_.data(), sampler_ws_dev_.bytes(),
-                                 static_cast<uint32_t*>(sampler_cnt_dev_.data()),
-                                 sampler_cnt_dev_.bytes()};
-
-    const float* cur_logits = first_logits_dev;
-    int pos = start_pos;
-    for (int step = 0; step < max_new_tokens; ++step) {
-        if (cancel.is_requested()) {
-            stats.finish = FinishReason::cancelled;
-            return stats;
-        }
-        nn::Ctx c = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), stream_.get());
-        nn::Tensor<const float> lt{cur_logits, 1, weights_->cfg.vocab_size};
-        if (sampling.temperature <= 0.0f) {
-            sampler.argmax(c, lt, static_cast<int32_t*>(sample_out_dev_.data()),
-                           weights_->cfg.vocab_size, hws);
-        } else {
-            sampler.sample(c, lt, rng, static_cast<int32_t*>(sample_out_dev_.data()),
-                           weights_->cfg.vocab_size, hws);
-        }
-        int32_t tok = 0;
-        CUDA_CHECK(cudaMemcpyAsync(&tok, sample_out_dev_.data(), sizeof(int32_t),
-                                   cudaMemcpyDeviceToHost, stream_.get()));
-        cuda::sync_download(stream_.get());
-
-        ++stats.generated_tokens;
-        ++stats.rounds;
-        if (is_stop_token(tok, stop_ids)) {
-            stats.finish = FinishReason::stop;
-            return stats;
-        }
-        if (on_tokens && !on_tokens(std::span<const int32_t>(&tok, 1))) {
-            stats.finish = FinishReason::stop;
-            return stats;
-        }
-        if (step + 1 < max_new_tokens) {
-            cur_logits = decode_logits(tok, pos++);
-        }
-    }
-    return stats;
-}
-
 SpecStats DeepSeekRuntime::run_spec_decode(
     const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
     std::span<const int32_t> stop_ids, draft::Drafter& drafter,
     const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
-    std::span<const int32_t> prompt_ids) {
+    std::span<const int32_t> /*prompt_ids*/, const SpecRoundHook* hook) {
     SpecStats stats{};
     stats.finish = FinishReason::length;
     if (max_new_tokens <= 0 || first_logits_dev == nullptr) return stats;
@@ -508,9 +509,9 @@ SpecStats DeepSeekRuntime::run_spec_decode(
                                  static_cast<uint32_t*>(sampler_cnt_dev_.data()),
                                  sampler_cnt_dev_.bytes()};
 
-    {
+    auto sample_one = [&](const float* logits_row) -> int32_t {
         nn::Ctx c = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), stream_.get());
-        nn::Tensor<const float> lt{first_logits_dev, 1, weights_->cfg.vocab_size};
+        nn::Tensor<const float> lt{logits_row, 1, weights_->cfg.vocab_size};
         if (sampling.temperature <= 0.0f) {
             sampler.argmax(c, lt, static_cast<int32_t*>(sample_out_dev_.data()),
                            weights_->cfg.vocab_size, hws);
@@ -518,12 +519,14 @@ SpecStats DeepSeekRuntime::run_spec_decode(
             sampler.sample(c, lt, rng, static_cast<int32_t*>(sample_out_dev_.data()),
                            weights_->cfg.vocab_size, hws);
         }
-    }
-    int32_t anchor = 0;
-    CUDA_CHECK(cudaMemcpyAsync(&anchor, sample_out_dev_.data(), sizeof(int32_t),
-                               cudaMemcpyDeviceToHost, stream_.get()));
-    cuda::sync_download(stream_.get());
+        int32_t out_tok = 0;
+        CUDA_CHECK(cudaMemcpyAsync(&out_tok, sample_out_dev_.data(), sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, stream_.get()));
+        cuda::sync_download(stream_.get());
+        return out_tok;
+    };
 
+    int32_t anchor = sample_one(first_logits_dev);
     ++stats.generated_tokens;
     if (is_stop_token(anchor, stop_ids)) {
         stats.finish = FinishReason::stop;
@@ -541,13 +544,31 @@ SpecStats DeepSeekRuntime::run_spec_decode(
             stats.finish = FinishReason::cancelled;
             return stats;
         }
+        if (hook != nullptr && hook->before_round && !hook->before_round(pos, 5)) {
+            stats.finish = FinishReason::ctx_limit;
+            return stats;
+        }
         const draft::Proposal prop =
             drafter.propose(anchor, pos, sampling.temperature, rng.seed + stats.rounds, stream_.get());
         const int n_draft = std::min(prop.max_tokens, max_new_tokens - stats.generated_tokens);
         if (n_draft <= 0) {
-            const float* nxt = decode_logits(anchor, pos++);
-            return run_plain_decode(nxt, pos, max_new_tokens - stats.generated_tokens, sampling,
-                                    stop_ids, on_tokens, cancel, prompt_ids);
+            const float* nxt = decode_logits(anchor, pos);
+            const int32_t tok = sample_one(nxt);
+            ++pos;
+            anchor = tok;
+            if (hook != nullptr && hook->after_round) {
+                (void)hook->after_round(pos, std::span<const int32_t>(&tok, 1));
+            }
+            ++stats.generated_tokens;
+            if (is_stop_token(tok, stop_ids)) {
+                stats.finish = FinishReason::stop;
+                return stats;
+            }
+            if (on_tokens && !on_tokens(std::span<const int32_t>(&tok, 1))) {
+                stats.finish = FinishReason::stop;
+                return stats;
+            }
+            continue;
         }
 
         draft_host.resize(static_cast<std::size_t>(n_draft));
@@ -567,22 +588,8 @@ SpecStats DeepSeekRuntime::run_spec_decode(
         std::vector<int32_t> accepted;
         int32_t next_anchor = anchor;
         for (int i = 0; i <= n_draft; ++i) {
-            nn::Ctx c = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), stream_.get());
-            nn::Tensor<const float> lt{
-                ver_logits + static_cast<std::size_t>(i) * weights_->cfg.vocab_size, 1,
-                weights_->cfg.vocab_size};
-            if (sampling.temperature <= 0.0f) {
-                sampler.argmax(c, lt, static_cast<int32_t*>(sample_out_dev_.data()),
-                               weights_->cfg.vocab_size, hws);
-            } else {
-                sampler.sample(c, lt, rng, static_cast<int32_t*>(sample_out_dev_.data()),
-                               weights_->cfg.vocab_size, hws);
-            }
-            int32_t target_tok = 0;
-            CUDA_CHECK(cudaMemcpyAsync(&target_tok, sample_out_dev_.data(), sizeof(int32_t),
-                                       cudaMemcpyDeviceToHost, stream_.get()));
-            cuda::sync_download(stream_.get());
-
+            const int32_t target_tok =
+                sample_one(ver_logits + static_cast<std::size_t>(i) * weights_->cfg.vocab_size);
             accepted.push_back(target_tok);
             next_anchor = target_tok;
             if (i < n_draft && target_tok == draft_host[static_cast<std::size_t>(i)]) {
@@ -598,6 +605,9 @@ SpecStats DeepSeekRuntime::run_spec_decode(
                              stream_.get());
         pos += static_cast<int>(accepted.size());
         anchor = next_anchor;
+        if (hook != nullptr && hook->after_round) {
+            (void)hook->after_round(pos, accepted);
+        }
 
         for (int32_t t : accepted) {
             ++stats.generated_tokens;
@@ -613,56 +623,6 @@ SpecStats DeepSeekRuntime::run_spec_decode(
         }
     }
     return stats;
-}
-
-std::size_t DeepSeekRuntime::checkpoint_bytes() const noexcept {
-    std::size_t total = ckpt_logits_dev_.bytes();
-    for (const auto& r : state_->window_rings) total += r.bytes();
-    for (const auto& s : state_->kv_sources) {
-        total += s.compressed_kv.bytes() + s.indexer_k.bytes() + s.state_kv.bytes() +
-                 s.state_score.bytes() + s.state_valid.bytes();
-    }
-    return total;
-}
-
-std::size_t DeepSeekRuntime::full_rows_bytes(int tokens) const noexcept {
-    return kv_bytes_for(tokens);
-}
-
-void DeepSeekRuntime::save_device_checkpoint() {
-    device_ckpt_ = state_->park(stream_.get());
-    CUDA_CHECK(cudaMemcpyAsync(ckpt_logits_dev_.data(), state_->logits_dev.data(),
-                               ckpt_logits_dev_.bytes(), cudaMemcpyDeviceToDevice, stream_.get()));
-}
-
-void DeepSeekRuntime::restore_device_checkpoint() {
-    state_->restore(device_ckpt_, stream_.get());
-    CUDA_CHECK(cudaMemcpyAsync(state_->logits_dev.data(), ckpt_logits_dev_.data(),
-                               ckpt_logits_dev_.bytes(), cudaMemcpyDeviceToDevice, stream_.get()));
-}
-
-std::vector<ConstDeviceSpan> DeepSeekRuntime::park_read_spans(int /*tokens*/) const {
-    std::vector<ConstDeviceSpan> spans;
-    for (const auto& r : state_->window_rings) spans.push_back({r.data(), r.bytes()});
-    for (const auto& s : state_->kv_sources) {
-        spans.push_back({s.compressed_kv.data(), s.compressed_kv.bytes()});
-        spans.push_back({s.indexer_k.data(), s.indexer_k.bytes()});
-    }
-    return spans;
-}
-
-std::vector<DeviceSpan> DeepSeekRuntime::park_write_spans(int /*tokens*/) {
-    std::vector<DeviceSpan> spans;
-    for (auto& r : state_->window_rings) spans.push_back({r.data(), r.bytes()});
-    for (auto& s : state_->kv_sources) {
-        spans.push_back({s.compressed_kv.data(), s.compressed_kv.bytes()});
-        spans.push_back({s.indexer_k.data(), s.indexer_k.bytes()});
-    }
-    return spans;
-}
-
-const float* DeepSeekRuntime::checkpoint_logits_dev() const noexcept {
-    return static_cast<const float*>(ckpt_logits_dev_.data());
 }
 
 void DeepSeekRuntime::copy_logits_to_host(const float* logits_dev,
@@ -690,6 +650,17 @@ void DeepSeekRuntime::clear_caches() {
         state_->clear_graphs();
         state_->reset(stream_.get());
     }
+}
+
+KvMemoryStats DeepSeekRuntime::kv_memory_stats() const noexcept {
+    std::size_t total = 0;
+    if (state_) {
+        for (const auto& r : state_->window_rings) total += r.bytes();
+        for (const auto& s : state_->kv_sources) {
+            total += s.compressed_kv.bytes() + s.indexer_k.bytes();
+        }
+    }
+    return KvMemoryStats{total, total};
 }
 
 void register_family() {

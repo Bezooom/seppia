@@ -869,11 +869,16 @@ void test_api_key_auth() {
         SEPPIA_TEST_EQ(serve::presented_key(tc.xk, tc.auth), std::string(tc.expect));
     }
     for (const char* p : {"/v1/models", "/v1/chat/completions", "/v1/stats", "/v1/logs", "/v1/models/qwen4-35b-a3b"}) {
-        SEPPIA_TEST_CHECK(serve::route_needs_key(p));
+        SEPPIA_TEST_CHECK(serve::public_route_needs_key(p));
     }
-    for (const char* p : {"/", "/index.html", "/health", "/v1", "/v10/models", "/api/v1/models", ""}) {
-        SEPPIA_TEST_CHECK(!serve::route_needs_key(p));
+    for (const char* p : {"/", "/index.html", "/hud", "/health", "/ready", "/v1", "/v10/models", "/api/v1/models", ""}) {
+        SEPPIA_TEST_CHECK(!serve::public_route_needs_key(p));
     }
+    for (const char* p : {"/admin", "/admin/", "/admin/stats", "/admin/events", "/metrics", "/sleep", "/wake"}) {
+        SEPPIA_TEST_CHECK(serve::is_admin_route(p));
+    }
+    SEPPIA_TEST_CHECK(!serve::is_admin_route("/v1/chat/completions"));
+    SEPPIA_TEST_CHECK(!serve::is_admin_route("/hud"));
 
     const text::ChatFormat fmt = make_inkling2_test_format();
     const std::string key = "s3cret-key";

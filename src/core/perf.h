@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -10,6 +11,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #if defined(__has_include)
 #if __has_include(<nvtx3/nvToolsExt.h>)
@@ -100,6 +102,8 @@ struct GraphStats : Gate {
     std::string format() const;
 };
 
+inline constexpr std::size_t k_max_perf_note_tags = 64;
+
 struct EnginePerf {
     GraphStats decode_graph;
     GraphStats spec_graph;
@@ -107,6 +111,11 @@ struct EnginePerf {
     Gate prefill_gemm_pin;
     Gate sliding_l2_split;
     Gate moe_mma;
+    mutable std::mutex fallback_mu;
+    std::unordered_map<std::string, uint64_t> fallback_counts;
+
+    void record_fallback(std::string_view tag, uint64_t delta = 1);
+    std::vector<std::pair<std::string, uint64_t>> snapshot_fallbacks() const;
 };
 
 static_assert(!std::is_polymorphic_v<Gate>);
@@ -117,6 +126,7 @@ struct NoteEntry {
     std::string tag;
     std::size_t count = 0;
     std::string reason;
+    bool persist = false;
 };
 
 class RequestScope {
@@ -184,11 +194,14 @@ struct State {
     Gate sliding_l2_split;
     Gate moe_mma;
     mutable std::mutex notes_mu;
-    std::unordered_map<std::string, std::pair<std::size_t, std::string>> notes;
+    std::unordered_map<std::string, NoteEntry> notes;
 
     void reset();
     void reset_request();
     void note(const char* tag, const char* reason);
+    void note_engine(const char* tag, const char* reason);
+    std::size_t engine_note_count(std::string_view tag) const;
+    std::vector<std::pair<std::string, uint64_t>> snapshot_notes() const;
     std::string format_summary(const Summary& summary) const;
     std::string format_warnings() const;
     void emit(const Summary& summary) const;

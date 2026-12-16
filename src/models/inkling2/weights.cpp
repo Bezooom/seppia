@@ -1010,11 +1010,24 @@ Layer load_layer_impl(Loader& ld, int l, const weights::Policy& policy) {
 }
 
 uint64_t compute_model_hash(const checkpoint::Bundle& bundle, const weights::Policy& resolved,
-                            std::span<const std::pair<std::filesystem::path, float>> loras) noexcept {
+                            std::span<const std::pair<std::filesystem::path, float>> loras,
+                            std::span<const std::filesystem::path> extra_weights) noexcept {
     uint64_t h = math::fnv1a64(os::path_utf8(bundle.path().filename()));
     h = math::hash_combine(h, static_cast<uint64_t>(bundle.container()));
     h = math::hash_combine(h, static_cast<uint64_t>(bundle.size()));
     h = math::hash_combine(h, weights::hash(resolved));
+    for (const auto& pid : bundle.pack_ids()) {
+        h = math::fnv1a64(pid.data(), pid.size(), h);
+    }
+    for (const std::filesystem::path& p : extra_weights) {
+        if (p.empty()) continue;
+        std::error_code ec;
+        h = math::fnv1a64(os::path_utf8(p), h);
+        const uint64_t sz = std::filesystem::file_size(p, ec);
+        const auto mtime = std::filesystem::last_write_time(p, ec);
+        h = math::hash_combine(h, sz);
+        h = math::hash_combine(h, static_cast<uint64_t>(mtime.time_since_epoch().count()));
+    }
     return lora::hash_files(h, loras);
 }
 
@@ -1022,8 +1035,12 @@ uint64_t compute_model_hash(const checkpoint::Bundle& bundle, const weights::Pol
 
 std::unique_ptr<Weights> load_weights(
     const std::filesystem::path& model_path, const weights::Policy& policy, Stream stream,
-    std::span<const std::pair<std::filesystem::path, float>> loras) {
-    const checkpoint::Bundle bundle(model_path);
+    std::span<const std::pair<std::filesystem::path, float>> loras,
+    std::span<const std::filesystem::path> extra_weights, bool verify_pack) {
+    const checkpoint::Bundle bundle(model_path, extra_weights);
+    if (verify_pack && !bundle.verify_all_packs()) {
+        throw std::runtime_error("inkling2 load: Pack v3 SHA-256 verification failed");
+    }
     std::string gguf_arch;
     if (bundle.container() == weights::Container::gguf) {
         gguf_arch = std::string(bundle.gguf()->kv_string("general.architecture").value_or(""));
@@ -1044,7 +1061,7 @@ std::unique_ptr<Weights> load_weights(
     std::filesystem::path qc_path;
     std::optional<qcache::Archive> cached;
     if (loras.empty() && qc.enabled && !qc.dir.empty()) {
-        qc_key = qcache::key(qcache::fingerprint(model_path), weights::hash(policy));
+        qc_key = qcache::key(qcache::fingerprint(model_path, extra_weights), weights::hash(policy));
         qc_path = qcache::path(qc.dir, qc_key);
         cached = qcache::load(qc_path, qc_key);
     }
@@ -1192,7 +1209,7 @@ std::unique_ptr<Weights> load_weights(
         save_qcache(qc_path, qc_key, ld.quantized(), stream);
     }
 
-    w->model_hash = compute_model_hash(bundle, w->resolved_policy, loras);
+    w->model_hash = compute_model_hash(bundle, w->resolved_policy, loras, extra_weights);
     return w;
 }
 

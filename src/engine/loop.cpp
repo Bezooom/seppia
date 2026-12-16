@@ -1,0 +1,852 @@
+#include "engine/loop.h"
+
+#include "core/check.h"
+#include "core/math.h"
+#include "core/perf.h"
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+namespace seppia::engine {
+namespace {
+
+constexpr int k_interleave_high_decode_slots = 16;
+
+int image_tokens_for(const PromptImage& img, int tile_px) noexcept {
+    if (img.height_px <= 0 || img.width_px <= 0 || tile_px <= 0) return 0;
+    return math::ceil_div(img.height_px, tile_px) * math::ceil_div(img.width_px, tile_px);
+}
+
+KvPoolConfig make_pool_config(const models::BatchSpec& spec, kv::Format kv_fmt,
+                              tier::CacheIsolation isolation) noexcept {
+    KvPoolConfig cfg{};
+    cfg.page_tokens = spec.page_tokens > 0 ? spec.page_tokens : 16;
+    cfg.min_prefix_align_tokens =
+        spec.min_prefix_align_tokens >= cfg.page_tokens ? spec.min_prefix_align_tokens : cfg.page_tokens;
+    cfg.max_slots = std::clamp(spec.max_slots, 1, models::k_max_active_slots);
+    cfg.reserved_max_pages = std::max(1, spec.max_kv_pages);
+    cfg.mapped_pages = std::clamp(spec.mapped_kv_pages, 0, cfg.reserved_max_pages);
+    cfg.grow_step_pages = std::max(1, std::min(512, cfg.reserved_max_pages));
+    cfg.checkpoint_slots = std::max(0, spec.checkpoint_slots);
+    cfg.branch_mode = spec.branch_mode;
+    cfg.isolation = isolation;
+    cfg.kv_format = kv_fmt;
+    return cfg;
+}
+
+}  // namespace
+
+Loop::Loop(models::ModelRuntime& runtime, draft::Drafter* drafter, tier::Store* store,
+           const LoopConfig& config, LoopHostOps ops, ClockFn clock)
+    : runtime_(runtime),
+      drafter_(drafter),
+      store_(store),
+      cfg_(config),
+      ops_(std::move(ops)),
+      clock_(std::move(clock)),
+      batch_spec_(runtime.batch_spec()),
+      kv_pool_(make_pool_config(batch_spec_, runtime.kv_format(), config.cache_isolation)) {
+    worker_ = std::thread([this] { worker_main(); });
+}
+
+Loop::~Loop() noexcept { stop(); }
+
+void Loop::stop() noexcept {
+    {
+        std::lock_guard lock(mu_);
+        if (stopping_) return;
+        stopping_ = true;
+    }
+    cv_.notify_all();
+    if (worker_.joinable()) worker_.join();
+}
+
+std::chrono::steady_clock::time_point Loop::now() const {
+    return clock_ ? clock_() : std::chrono::steady_clock::now();
+}
+
+GenerateStats Loop::generate(
+    const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
+    std::span<const int32_t> stop_ids,
+    const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
+    const std::function<void(int reused_tokens, int cache_created_tokens)>& on_prefill,
+    const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs,
+    const std::function<void(int done, int total)>& on_prefill_progress) {
+    plan::validate(prompt, max_new_tokens, sampling, runtime_.max_ctx_tokens(),
+                   cfg_.prefill_chunk_tokens, runtime_.has_vision(), runtime_.vision_tile_px(),
+                   runtime_.supports_logprobs());
+
+    auto req = std::make_shared<Request>();
+    req->prompt_ids.assign(prompt.ids.begin(), prompt.ids.end());
+    req->images.assign(prompt.images.begin(), prompt.images.end());
+    if (!req->images.empty()) {
+        req->image_digests = compute_image_digests(req->images, runtime_.vision_tile_px());
+    }
+    req->checkpoint_splits = prompt.checkpoint_splits;
+    req->checkpoint_split_count = std::clamp(prompt.checkpoint_split_count, 0, 4);
+    req->tenant_ns = prompt.tenant_ns;
+    req->max_new_tokens = max_new_tokens;
+    req->sampling = sampling;
+    if (!sampling.forced.empty()) {
+        req->forced_owned.assign(sampling.forced.begin(), sampling.forced.end());
+        req->sampling.forced = req->forced_owned;
+    }
+    req->stop_ids.assign(stop_ids.begin(), stop_ids.end());
+    req->on_tokens = on_tokens;
+    req->cancel = cancel;
+    req->on_prefill = on_prefill;
+    req->on_token_logprobs = on_token_logprobs;
+    req->on_prefill_progress = on_prefill_progress;
+    req->resolved_seed = models::resolve_seed(sampling.seed);
+    req->stats.prompt_tokens = static_cast<int>(req->prompt_ids.size());
+    req->submitted_at = now();
+
+    {
+        std::lock_guard lock(mu_);
+        if (stopping_) throw std::runtime_error("engine::Loop: loop stopped");
+        req->id = next_req_id_++;
+        waiting_.push_back(req);
+    }
+    cv_.notify_one();
+
+    std::unique_lock done_lock(req->done_mu);
+    req->done_cv.wait(done_lock, [&] { return req->done; });
+    if (req->error) std::rethrow_exception(req->error);
+    return req->stats;
+}
+
+WarmStats Loop::warm_prefix(std::span<const int32_t> prefix, uint64_t tenant_ns) {
+    if (prefix.empty()) throw std::invalid_argument("engine::Loop::warm_prefix: prefix is empty");
+    if (static_cast<int>(prefix.size()) >= runtime_.max_ctx_tokens()) {
+        throw std::invalid_argument("engine::Loop::warm_prefix: prefix exceeds max_ctx_tokens");
+    }
+    Prompt p{};
+    p.ids = prefix;
+    p.tenant_ns = tenant_ns;
+    const GenerateStats st = generate(p, 0, Sampling{}, {}, {}, {}, {}, {});
+    WarmStats out{};
+    out.prefix_tokens = st.prompt_tokens;
+    out.reused_tokens = st.reused_tokens;
+    out.reuse = st.reuse;
+    out.prefill_s = st.prefill_s;
+    out.parked = (store_ != nullptr && ops_.park_pages != nullptr);
+    if (store_ != nullptr) out.parking = store_->stats();
+    return out;
+}
+
+void Loop::clear_caches(tier::TierMask mask) {
+    auto cmd = std::make_shared<ControlCmd>();
+    cmd->kind = ControlCmd::Kind::clear_caches;
+    cmd->mask = mask;
+    {
+        std::lock_guard lock(mu_);
+        if (stopping_) return;
+        control_cmds_.push_back(cmd);
+    }
+    cv_.notify_one();
+    std::unique_lock lk(cmd->mu);
+    cmd->cv.wait(lk, [&] { return cmd->done; });
+    if (cmd->error) std::rethrow_exception(cmd->error);
+}
+
+LoopStats Loop::stats() const {
+    const KvPoolStats ks = kv_pool_.stats();
+    return LoopStats{
+        ks.active_slots,
+        ks.max_slots,
+        used_ctx_tokens_.load(std::memory_order_relaxed),
+        ks.preemptions,
+        ks,
+    };
+}
+
+void Loop::reset_slot_and_drafter(int32_t slot_id) noexcept {
+    if (slot_id < 0) return;
+    try {
+        runtime_.reset_slot(slot_id);
+    } catch (...) {
+    }
+    if (drafter_ != nullptr) {
+        try {
+            drafter_->reset_slot(slot_id, runtime_.stream());
+        } catch (...) {
+        }
+    }
+}
+
+void Loop::sync_slot_pages(int32_t slot_id) {
+    const std::vector<int32_t> pages = kv_pool_.slot_pages(slot_id);
+    runtime_.set_slot_pages(slot_id, pages);
+}
+
+void Loop::sync_slot_pages_trimmed(int32_t slot_id, int prev_pages) {
+    std::vector<int32_t> pages = kv_pool_.slot_pages(slot_id);
+    const int cur = static_cast<int>(pages.size());
+    if (prev_pages > cur) {
+        pages.resize(static_cast<std::size_t>(prev_pages), -1);
+    }
+    runtime_.set_slot_pages(slot_id, pages);
+}
+
+void Loop::seal_and_sync(ActiveReq& ar, bool force_seal_tail) {
+    const int kv_tokens = ar.is_prefilling ? ar.seq_tokens : std::max(0, ar.seq_tokens - 1);
+    const KvSealResult sr = kv_pool_.seal_pages(
+        ar.slot_id,
+        std::span<const int32_t>(ar.all_tokens.data(), static_cast<std::size_t>(kv_tokens)),
+        ar.req->image_digests, force_seal_tail);
+    if (sr.deduplicated_pages > 0) sync_slot_pages(ar.slot_id);
+}
+
+void Loop::ensure_sealkv_private_page(ActiveReq& ar) {
+    if (!kv::is_sealed(runtime_.kv_format())) return;
+    if (ar.seq_tokens < kv::k_seal_distance_tokens) return;
+    const int page_tokens = kv_pool_.config().page_tokens;
+    const int logical_page = (ar.seq_tokens - kv::k_seal_distance_tokens) / page_tokens;
+    const std::vector<int32_t> pages = kv_pool_.slot_pages(ar.slot_id);
+    if (logical_page < 0 || logical_page >= static_cast<int>(pages.size())) return;
+    if (kv_pool_.page_refcount(pages[static_cast<std::size_t>(logical_page)]) <= 1) return;
+    const KvCowResult cow = kv_pool_.cow_page(ar.slot_id, logical_page);
+    if (cow.is_ok && cow.is_copied) sync_slot_pages(ar.slot_id);
+}
+
+models::SlotSampling Loop::build_slot_sampling(const ActiveReq& ar, bool has_gumbel) const noexcept {
+    const Sampling& s = ar.req->sampling;
+    models::SlotSampling out{};
+    out.params.temperature = s.temperature;
+    out.params.top_k = s.top_k.value_or(0);
+    out.params.top_p = s.top_p;
+    out.params.min_p = s.min_p;
+    out.penalties.presence = s.presence_penalty;
+    out.penalties.frequency = s.frequency_penalty;
+    out.penalties.repeat = s.repeat_penalty;
+    out.rng_seed = ar.req->resolved_seed;
+    out.rng_counter = ar.req->rng_counter;
+    const std::size_t gen_n = ar.req->committed_gen.size();
+    out.forced_token_id =
+        gen_n < ar.req->forced_owned.size() ? ar.req->forced_owned[gen_n] : -1;
+    out.logprobs_top_k = s.logprobs ? s.logprobs_top_k : 0;
+    out.has_bitmask = (s.constraint != nullptr && s.constraint->is_active());
+    out.has_modifiers = s.has_logit_modifiers();
+    out.has_gumbel_coupling = has_gumbel && (s.temperature > 0.0f) && (out.forced_token_id < 0);
+    return out;
+}
+
+bool Loop::ensure_pages_for_step(std::span<const KvStepReserveRequest> reqs,
+                                 std::vector<KvStepAllocation>& out_allocs) {
+    if (kv_pool_.try_reserve_step(reqs, out_allocs)) return true;
+    const KvPoolStats ks = kv_pool_.stats();
+    if (ks.mapped_pages < ks.reserved_max_pages) {
+        int need = 0;
+        for (const auto& r : reqs) need += std::max(0, r.extra_pages);
+        const int want = std::min(
+            ks.reserved_max_pages,
+            ks.mapped_pages + std::max(need, kv_pool_.config().grow_step_pages));
+        const int grown = runtime_.grow_kv_pages(want);
+        if (grown > ks.mapped_pages) {
+            kv_pool_.grow_mapped(grown);
+            if (kv_pool_.try_reserve_step(reqs, out_allocs)) return true;
+        }
+    }
+    return false;
+}
+
+void Loop::worker_main() noexcept {
+    try {
+        if (ops_.on_worker_start) ops_.on_worker_start();
+    } catch (...) {
+    }
+    for (;;) {
+        {
+            std::unique_lock lock(mu_);
+            cv_.wait(lock, [&] {
+                return stopping_ || !waiting_.empty() || !control_cmds_.empty() || !active_.empty();
+            });
+            if (stopping_ && active_.empty()) {
+                while (!waiting_.empty()) {
+                    auto req = std::move(waiting_.front());
+                    waiting_.pop_front();
+                    {
+                        std::lock_guard dlk(req->done_mu);
+                        req->stats.finish = FinishReason::cancelled;
+                        req->done = true;
+                    }
+                    req->done_cv.notify_all();
+                }
+                while (!control_cmds_.empty()) {
+                    auto cmd = std::move(control_cmds_.front());
+                    control_cmds_.pop_front();
+                    {
+                        std::lock_guard clk(cmd->mu);
+                        cmd->done = true;
+                    }
+                    cmd->cv.notify_all();
+                }
+                try {
+                    if (ops_.on_worker_stop) ops_.on_worker_stop();
+                } catch (...) {
+                }
+                return;
+            }
+        }
+        try {
+            worker_tick();
+        } catch (...) {
+            if (ops_.drain_stream) ops_.drain_stream();
+            const std::exception_ptr ep = std::current_exception();
+            while (!active_.empty()) fail_active(active_.size() - 1, ep);
+        }
+    }
+}
+
+void Loop::handle_control_cmds() {
+    std::shared_ptr<ControlCmd> cmd;
+    {
+        std::lock_guard lock(mu_);
+        if (control_cmds_.empty() || !active_.empty()) return;
+        cmd = std::move(control_cmds_.front());
+        control_cmds_.pop_front();
+    }
+    try {
+        if (ops_.drain_stream) ops_.drain_stream();
+        if (tier::has_tier(cmd->mask, tier::TierMask::l1_vram)) {
+            kv_pool_.evict_cached_above(0);
+            cost_learner_.reset();
+            runtime_.reset_state();
+            runtime_.clear_caches();
+            if (drafter_ != nullptr) {
+                drafter_->reset(runtime_.stream());
+                drafter_->clear_caches();
+            }
+        }
+        if (store_ != nullptr && (tier::has_tier(cmd->mask, tier::TierMask::l2_ram) ||
+                                  tier::has_tier(cmd->mask, tier::TierMask::l3_disk))) {
+            store_->clear(cmd->mask);
+        }
+    } catch (...) {
+        cmd->error = std::current_exception();
+    }
+    {
+        std::lock_guard clk(cmd->mu);
+        cmd->done = true;
+    }
+    cmd->cv.notify_all();
+}
+
+void Loop::try_admit_waiting() {
+    for (;;) {
+        std::shared_ptr<Request> cand;
+        {
+            std::lock_guard lock(mu_);
+            if (waiting_.empty() || stopping_) return;
+            cand = waiting_.front();
+        }
+        if (cand->cancel.is_requested()) {
+            {
+                std::lock_guard lock(mu_);
+                if (!waiting_.empty() && waiting_.front() == cand) waiting_.pop_front();
+            }
+            {
+                std::lock_guard dlk(cand->done_mu);
+                cand->stats.finish = FinishReason::cancelled;
+                cand->done = true;
+            }
+            cand->done_cv.notify_all();
+            continue;
+        }
+        if (!admit_one(cand)) return;
+        {
+            std::lock_guard lock(mu_);
+            if (!waiting_.empty() && waiting_.front() == cand) waiting_.pop_front();
+        }
+    }
+}
+
+bool Loop::admit_one(std::shared_ptr<Request> req) {
+    std::vector<int32_t> full_tokens = req->prompt_ids;
+    if (!req->committed_gen.empty()) {
+        full_tokens.insert(full_tokens.end(), req->committed_gen.begin(), req->committed_gen.end());
+    }
+
+    const int page_tokens = kv_pool_.config().page_tokens;
+    KvMatchResult match = kv_pool_.match_prefix(full_tokens, req->image_digests, req->tenant_ns);
+    ReuseMode reuse = match.reused_tokens > 0
+                          ? (match.checkpoint_slot >= 0 ? ReuseMode::checkpoint : ReuseMode::extend)
+                          : ReuseMode::none;
+
+    std::optional<tier::PrefixMatch> tier_hit;
+    if (store_ != nullptr && ops_.restore_pages != nullptr &&
+        cfg_.cache_isolation != tier::CacheIsolation::off) {
+        const uint64_t eff_tenant =
+            cfg_.cache_isolation == tier::CacheIsolation::tenant ? req->tenant_ns : 0ULL;
+        const int min_toks = std::max(cfg_.min_park_tokens, match.reused_tokens + 1);
+        tier_hit = store_->find_prefix(full_tokens, min_toks, eff_tenant, req->image_digests);
+    }
+
+    const int target_reused = tier_hit ? tier_hit->matched_tokens : match.reused_tokens;
+    const int unmatched = static_cast<int>(full_tokens.size()) - target_reused;
+    const int initial_extra_pages =
+        tier_hit ? math::ceil_div(target_reused, page_tokens) : 1;
+
+    KvPoolStats ks = kv_pool_.stats();
+    if (!plan::can_admit(ks, page_tokens, unmatched)) {
+        if (ks.active_slots < ks.max_slots && ks.mapped_pages < ks.reserved_max_pages) {
+            const int need_pages = math::ceil_div(unmatched + 256, page_tokens);
+            const int want = std::min(
+                ks.reserved_max_pages,
+                ks.mapped_pages + std::max(need_pages, kv_pool_.config().grow_step_pages));
+            const int grown = runtime_.grow_kv_pages(want);
+            if (grown > ks.mapped_pages) kv_pool_.grow_mapped(grown);
+            ks = kv_pool_.stats();
+        }
+        if (!plan::can_admit(ks, page_tokens, unmatched)) return false;
+    }
+
+    std::array<bool, models::k_max_active_slots> occupied{};
+    const int max_slots = kv_pool_.config().max_slots;
+    for (int i = 0; i < max_slots; ++i) occupied[static_cast<std::size_t>(i)] = kv_pool_.is_slot_active(i);
+    const plan::SlotAffinity aff{
+        0, slot0_is_active_chat_, occupied[0],
+        slot0_is_active_chat_ ? (now() - slot0_last_used_) : std::chrono::steady_clock::duration::zero(),
+    };
+    const int32_t pref_slot = plan::slot(
+        max_slots, static_cast<int>(req->prompt_ids.size()), aff,
+        std::span<const bool>(occupied.data(), static_cast<std::size_t>(max_slots)));
+    if (pref_slot < 0) return false;
+
+    KvMatchResult admit_match = tier_hit ? KvMatchResult{} : match;
+    const int32_t slot_id =
+        kv_pool_.admit_slot(req->id, admit_match, initial_extra_pages, req->tenant_ns, pref_slot);
+    if (slot_id < 0) return false;
+
+    int start_pos = match.reused_tokens;
+    if (tier_hit) {
+        const std::vector<int32_t> restore_pids = kv_pool_.slot_pages(slot_id);
+        const bool ok = ops_.restore_pages(
+            tier_hit->id, restore_pids, models::SlotRef{slot_id, models::SlotKind::active});
+        if (ok) {
+            start_pos = tier_hit->matched_tokens;
+            reuse = ReuseMode::parked;
+        } else {
+            kv_pool_.trim_tail_pages(slot_id, 0);
+            std::vector<int32_t> fresh;
+            (void)kv_pool_.reserve_slot_pages(slot_id, 1, fresh);
+            start_pos = 0;
+            reuse = ReuseMode::none;
+            runtime_.reset_slot(slot_id);
+        }
+    } else if (match.checkpoint_slot >= 0) {
+        runtime_.copy_slot(models::SlotRef{slot_id, models::SlotKind::active},
+                           models::SlotRef{match.checkpoint_slot, models::SlotKind::checkpoint});
+    } else if (start_pos == 0) {
+        runtime_.reset_slot(slot_id);
+    }
+
+    sync_slot_pages(slot_id);
+    if (drafter_ != nullptr) drafter_->reset_slot(slot_id, runtime_.stream());
+
+    const std::vector<int32_t> pen_hist =
+        plan::resume_penalties(req->prompt_ids, req->committed_gen, req->sampling.repeat_last_n);
+    runtime_.set_slot_modifiers(slot_id, req->sampling, pen_hist);
+
+    if (slot_id == 0 && static_cast<int>(req->prompt_ids.size()) >= 2048) {
+        slot0_is_active_chat_ = true;
+        slot0_last_used_ = now();
+    }
+
+    auto ar = std::make_unique<ActiveReq>();
+    ar->req = req;
+    ar->slot_id = slot_id;
+    ar->all_tokens = std::move(full_tokens);
+    ar->target_prefill_tokens = static_cast<int>(ar->all_tokens.size());
+    ar->prefill_pos = start_pos;
+    ar->seq_tokens = start_pos;
+    ar->is_prefilling = true;
+
+    if (!req->billing_frozen) {
+        req->stats.reused_tokens = start_pos;
+        req->stats.reuse = reuse;
+        req->billing_frozen = true;
+    }
+
+    if (drafter_ != nullptr && start_pos > 0) {
+        drafter_->observe_slot(
+            slot_id, 0,
+            std::span<const int32_t>(ar->all_tokens.data(), static_cast<std::size_t>(start_pos)),
+            nullptr, runtime_.stream());
+        ar->suffix_synced_pos = start_pos;
+    }
+
+    active_.push_back(std::move(ar));
+    return true;
+}
+
+void Loop::step_prefill(ActiveReq& ar) {
+    if (ar.req->cancel.is_requested()) {
+        for (std::size_t i = 0; i < active_.size(); ++i) {
+            if (active_[i].get() == &ar) {
+                finish_active(i, FinishReason::cancelled, false);
+                return;
+            }
+        }
+        return;
+    }
+
+    int decode_slots = 0;
+    for (const auto& a : active_) {
+        if (!a->is_prefilling) ++decode_slots;
+    }
+
+    const int rem = ar.target_prefill_tokens - ar.prefill_pos;
+    int chunk = plan::chunk_tokens(plan::ChunkInput{
+        .start_pos = ar.prefill_pos,
+        .prompt_tokens = ar.target_prefill_tokens,
+        .prefill_chunk_tokens = cfg_.prefill_chunk_tokens,
+        .active_decode_slots = decode_slots,
+        .itl_target_ms = cfg_.itl_target_ms,
+        .measured_prefill_tok_s = measured_prefill_tok_s_,
+        .vision_tile_px = runtime_.vision_tile_px(),
+        .images = ar.req->images,
+    });
+
+    int split_to_save = 0;
+    bool split_is_intermediate = true;
+    const int page_tokens = kv_pool_.config().page_tokens;
+    const auto splits_any_image = [&](int pos) -> bool {
+        for (const PromptImage& img : ar.req->images) {
+            const int end_i = img.token_pos + image_tokens_for(img, runtime_.vision_tile_px());
+            if (img.token_pos < pos && pos < end_i) return true;
+        }
+        return false;
+    };
+    while (ar.next_checkpoint_split_idx < ar.req->checkpoint_split_count) {
+        const int raw_sp =
+            ar.req->checkpoint_splits[static_cast<std::size_t>(ar.next_checkpoint_split_idx)];
+        const int aligned_sp = (raw_sp / page_tokens) * page_tokens;
+        if (aligned_sp <= ar.prefill_pos || aligned_sp >= ar.target_prefill_tokens) {
+            ++ar.next_checkpoint_split_idx;
+            continue;
+        }
+        if (splits_any_image(aligned_sp)) {
+            ++ar.next_checkpoint_split_idx;
+            continue;
+        }
+        if (aligned_sp < ar.prefill_pos + chunk) {
+            chunk = aligned_sp - ar.prefill_pos;
+            split_to_save = aligned_sp;
+            ++ar.next_checkpoint_split_idx;
+        } else if (aligned_sp == ar.prefill_pos + chunk) {
+            split_to_save = aligned_sp;
+            ++ar.next_checkpoint_split_idx;
+        }
+        break;
+    }
+    if (split_to_save == 0 && batch_spec_.branch_mode == models::BranchMode::checkpointed &&
+        batch_spec_.checkpoint_slots > 0) {
+        const int aligned_end = (ar.target_prefill_tokens / page_tokens) * page_tokens;
+        if (aligned_end > ar.prefill_pos && aligned_end > ar.highest_saved_split &&
+            !splits_any_image(aligned_end)) {
+            const int end_next = ar.prefill_pos + std::min(chunk, rem);
+            if (aligned_end <= end_next) {
+                if (aligned_end < end_next) chunk = aligned_end - ar.prefill_pos;
+                split_to_save = aligned_end;
+                split_is_intermediate = false;
+            }
+        }
+    }
+
+    const int next_pos = ar.prefill_pos + std::min(chunk, rem);
+    const int need_pages = math::ceil_div(next_pos, page_tokens);
+    const int cur_pages = static_cast<int>(kv_pool_.slot_pages(ar.slot_id).size());
+    if (need_pages > cur_pages) {
+        const KvStepReserveRequest rreq{ar.slot_id, need_pages - cur_pages};
+        std::vector<KvStepAllocation> allocs;
+        if (!ensure_pages_for_step(std::span<const KvStepReserveRequest>(&rreq, 1), allocs)) {
+            if (active_.size() == 1) {
+                finish_active(0, FinishReason::ctx_limit, false);
+                return;
+            }
+            preempt_one_victim();
+            return;
+        }
+        sync_slot_pages(ar.slot_id);
+    }
+
+    const bool is_final = (next_pos >= ar.target_prefill_tokens);
+    const std::vector<int32_t> pages = kv_pool_.slot_pages(ar.slot_id);
+    const std::span<const int32_t> tok_span(ar.all_tokens.data() + ar.prefill_pos,
+                                            static_cast<std::size_t>(next_pos - ar.prefill_pos));
+
+    std::vector<PromptImage> chunk_imgs;
+    for (const PromptImage& img : ar.req->images) {
+        const int end_i = img.token_pos + image_tokens_for(img, runtime_.vision_tile_px());
+        if (img.token_pos >= ar.prefill_pos && end_i <= next_pos) chunk_imgs.push_back(img);
+    }
+
+    const auto t0 = now();
+    const models::PrefillResult pre = runtime_.prefill(
+        models::PrefillRequest{
+            .tokens = tok_span,
+            .images = chunk_imgs,
+            .start_pos = ar.prefill_pos,
+            .record_taps = (drafter_ != nullptr && drafter_->has_taps()),
+            .cancel = ar.req->cancel,
+            .slot_id = ar.slot_id,
+            .page_ids = pages,
+            .total_seq_tokens = next_pos,
+            .wants_logits = is_final,
+        },
+        drafter_);
+    const double dt_s = std::chrono::duration<double>(now() - t0).count();
+    if (dt_s > 0.0 && pre.processed_tokens > 0) {
+        measured_prefill_tok_s_ = static_cast<double>(pre.processed_tokens) / dt_s;
+    }
+
+    if (pre.cancelled) {
+        for (std::size_t i = 0; i < active_.size(); ++i) {
+            if (active_[i].get() == &ar) {
+                finish_active(i, FinishReason::cancelled, false);
+                return;
+            }
+        }
+        return;
+    }
+
+    if (drafter_ != nullptr && !tok_span.empty()) {
+        const draft::SlotCaps dcaps = drafter_->slot_caps();
+        if (ar.slot_id < dcaps.max_suffix_slots) {
+            ar.suffix_synced_pos = next_pos;
+        }
+        if (ar.slot_id < dcaps.max_neural_slots) {
+            ar.neural_synced_pos = next_pos;
+        }
+    }
+
+    ar.prefill_pos = next_pos;
+    ar.seq_tokens = next_pos;
+    used_ctx_tokens_.store(next_pos, std::memory_order_relaxed);
+    seal_and_sync(ar);
+    if (ar.req->on_prefill_progress) {
+        const int total_to_prefill =
+            std::max(0, ar.target_prefill_tokens - ar.req->stats.reused_tokens);
+        const int done_prefill =
+            std::clamp(next_pos - ar.req->stats.reused_tokens, 0, total_to_prefill);
+        ar.req->on_prefill_progress(done_prefill, total_to_prefill);
+    }
+
+    if (split_to_save > 0 && batch_spec_.checkpoint_slots > 0) {
+        const auto ck = kv_pool_.attach_checkpoint(
+            ar.slot_id,
+            std::span<const int32_t>(ar.all_tokens.data(), static_cast<std::size_t>(split_to_save)),
+            ar.req->image_digests, split_is_intermediate);
+        if (ck.checkpoint_slot >= 0) {
+            runtime_.copy_slot(models::SlotRef{ck.checkpoint_slot, models::SlotKind::checkpoint},
+                               models::SlotRef{ar.slot_id, models::SlotKind::active});
+            ar.highest_saved_split = std::max(ar.highest_saved_split, split_to_save);
+        }
+    }
+
+    if (!is_final) return;
+
+    ar.first_logits_dev = pre.last_logits_dev;
+    ar.is_prefilling = false;
+    if (!ar.req->prefill_notified) {
+        const int created = ar.highest_saved_split > ar.req->stats.reused_tokens
+                                ? (ar.highest_saved_split - ar.req->stats.reused_tokens)
+                                : 0;
+        ar.req->stats.cache_created_tokens = created;
+        ar.req->prefill_notified = true;
+        if (ar.req->on_prefill) ar.req->on_prefill(ar.req->stats.reused_tokens, created);
+    }
+
+    int rem_gen = ar.req->max_new_tokens - static_cast<int>(ar.req->committed_gen.size());
+    if (!ar.req->forced_owned.empty()) {
+        const int rem_forced =
+            static_cast<int>(ar.req->forced_owned.size()) - static_cast<int>(ar.req->committed_gen.size());
+        rem_gen = std::min(rem_gen, rem_forced);
+    }
+    const int rem_ctx = runtime_.max_ctx_tokens() - ar.seq_tokens;
+    if (rem_gen > rem_ctx) {
+        ar.hit_ctx_cap = true;
+        rem_gen = std::max(0, rem_ctx);
+    }
+
+    if (rem_gen <= 0) {
+        for (std::size_t i = 0; i < active_.size(); ++i) {
+            if (active_[i].get() == &ar) {
+                finish_active(i, ar.hit_ctx_cap ? FinishReason::ctx_limit : FinishReason::length, true);
+                return;
+            }
+        }
+        return;
+    }
+
+    if (active_.size() == 1 && ar.slot_id == 0 && drafter_ != nullptr && !ar.req->sampling.logprobs) {
+        bool has_waiting = false;
+        {
+            std::lock_guard lock(mu_);
+            has_waiting = !waiting_.empty();
+        }
+        if (!has_waiting && rem_gen > 1 && ar.first_logits_dev != nullptr && step_solo_spec(ar)) {
+            return;
+        }
+    }
+
+    const int words = kernels::head::bitmask_words(runtime_.vocab_size());
+    const int stride = kernels::head::bitmask_stride_words(runtime_.vocab_size());
+    std::vector<uint32_t> bm_host;
+    const uint32_t* bm_ptr = nullptr;
+    if (ar.req->sampling.constraint != nullptr && ar.req->sampling.constraint->is_active() && words > 0) {
+        bm_host.assign(static_cast<std::size_t>(stride), 0xFFFFFFFFu);
+        if (ar.req->sampling.constraint->fill_bitmask(bm_host.data(), words)) bm_ptr = bm_host.data();
+    }
+
+    const models::SlotSampling ss = build_slot_sampling(ar, false);
+    const models::SlotSampleResult sr =
+        runtime_.sample_slot_logits(ar.slot_id, ss, bm_ptr, bm_ptr ? stride : 0);
+    if (sr.error == models::SlotError::invalid_logits) {
+        for (std::size_t i = 0; i < active_.size(); ++i) {
+            if (active_[i].get() == &ar) {
+                fail_active(i, std::make_exception_ptr(
+                                   std::runtime_error("invalid_logits during prefill sample")));
+                return;
+            }
+        }
+        return;
+    }
+
+    ++ar.req->rng_counter;
+    FinishReason reason = FinishReason::stop;
+    std::array<int32_t, 1> tok_arr{sr.token_id};
+    std::array<TokenLogprob, 1> lp_arr{};
+    std::span<const TokenLogprob> lp_span{};
+    if (sr.logprob.has_value()) {
+        lp_arr[0] = *sr.logprob;
+        lp_span = std::span<const TokenLogprob>(lp_arr.data(), 1);
+    }
+    const bool keep_going = commit_tokens(ar, tok_arr, lp_span, reason);
+    if (!keep_going) {
+        for (std::size_t i = 0; i < active_.size(); ++i) {
+            if (active_[i].get() == &ar) {
+                finish_active(i, reason, true);
+                return;
+            }
+        }
+    }
+}
+
+void Loop::preempt_one_victim() {
+    const int32_t vid = plan::victim(kv_pool_.active_slot_snapshots());
+    if (vid < 0) return;
+    std::size_t vidx = active_.size();
+    for (std::size_t i = 0; i < active_.size(); ++i) {
+        if (active_[i]->slot_id == vid) {
+            vidx = i;
+            break;
+        }
+    }
+    if (vidx >= active_.size()) return;
+    std::unique_ptr<ActiveReq> victim_ar = std::move(active_[vidx]);
+    active_.erase(active_.begin() + static_cast<std::ptrdiff_t>(vidx));
+
+    (void)kv_pool_.preempt_slot(vid);
+    reset_slot_and_drafter(vid);
+    victim_ar->req->is_resumed = true;
+    {
+        std::lock_guard lock(mu_);
+        waiting_.push_front(std::move(victim_ar->req));
+    }
+}
+
+void Loop::finish_active(std::size_t idx, FinishReason reason, bool allow_seal) {
+    if (idx >= active_.size()) return;
+    std::unique_ptr<ActiveReq> ar = std::move(active_[idx]);
+    active_.erase(active_.begin() + static_cast<std::ptrdiff_t>(idx));
+
+    if (allow_seal) seal_and_sync(*ar);
+    if (ar->slot_id == 0 && static_cast<int>(ar->req->prompt_ids.size()) >= 2048) {
+        slot0_last_used_ = now();
+    }
+    kv_pool_.release_slot(ar->slot_id);
+    reset_slot_and_drafter(ar->slot_id);
+
+    const auto t_end = now();
+    ar->req->stats.generated_tokens = static_cast<int>(ar->req->committed_gen.size());
+    if (ar->req->saw_first_token) {
+        ar->req->stats.decode_s = ar->req->stats.generated_tokens > 1
+                                      ? std::chrono::duration<double>(t_end - ar->req->decode_t0).count()
+                                      : 0.0;
+    } else {
+        ar->req->stats.prefill_s = std::chrono::duration<double>(t_end - ar->req->submitted_at).count();
+        ar->req->stats.ttft_s = ar->req->stats.prefill_s;
+    }
+    if (reason == FinishReason::cancelled && ar->req->cancel.is_stop_sequence()) {
+        reason = FinishReason::stop;
+    }
+    ar->req->stats.finish = reason;
+    {
+        std::lock_guard dlk(ar->req->done_mu);
+        ar->req->done = true;
+    }
+    ar->req->done_cv.notify_all();
+}
+
+void Loop::fail_active(std::size_t idx, std::exception_ptr ep) {
+    if (idx >= active_.size()) return;
+    std::unique_ptr<ActiveReq> ar = std::move(active_[idx]);
+    active_.erase(active_.begin() + static_cast<std::ptrdiff_t>(idx));
+
+    kv_pool_.release_slot(ar->slot_id);
+    reset_slot_and_drafter(ar->slot_id);
+    {
+        std::lock_guard dlk(ar->req->done_mu);
+        ar->req->error = ep;
+        ar->req->done = true;
+    }
+    ar->req->done_cv.notify_all();
+}
+
+void Loop::worker_tick() {
+    handle_control_cmds();
+    try_admit_waiting();
+
+    int decode_count = 0;
+    std::size_t prefill_idx = active_.size();
+    int min_prefill_rem = std::numeric_limits<int>::max();
+    for (std::size_t i = 0; i < active_.size(); ++i) {
+        if (!active_[i]->is_prefilling) {
+            ++decode_count;
+            continue;
+        }
+        const int rem = active_[i]->target_prefill_tokens - active_[i]->prefill_pos;
+        if (prefill_idx == active_.size()) {
+            prefill_idx = i;
+            min_prefill_rem = rem;
+        } else if (plan::should_yield(min_prefill_rem, rem, active_[prefill_idx]->yields_so_far)) {
+            ++active_[prefill_idx]->yields_so_far;
+            prefill_idx = i;
+            min_prefill_rem = rem;
+        }
+    }
+
+    const int decode_ratio = decode_count >= k_interleave_high_decode_slots ? 2 : 1;
+    if (prefill_idx < active_.size() &&
+        (decode_count == 0 || prefill_chunks_since_decode_ == 0)) {
+        step_prefill(*active_[prefill_idx]);
+        ++prefill_chunks_since_decode_;
+        return;
+    }
+    if (decode_count > 0) {
+        for (int d = 0; d < decode_ratio; ++d) {
+            step_batched_decode();
+            if (active_.empty()) break;
+        }
+        prefill_chunks_since_decode_ = 0;
+    }
+}
+
+}  // namespace seppia::engine

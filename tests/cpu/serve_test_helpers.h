@@ -167,7 +167,11 @@ class BorrowedEngine final : public Engine {
     }
     bool wake_from_ram() override { return inner_.wake_from_ram(); }
     bool is_parked() const noexcept override { return inner_.is_parked(); }
-    void clear_caches() override { inner_.clear_caches(); }
+    void clear_caches(tier::TierMask mask = tier::TierMask::all) override {
+        inner_.clear_caches(mask);
+    }
+    int max_batch() const noexcept override { return inner_.max_batch(); }
+    bool set_max_batch_limit(int n) noexcept override { return inner_.set_max_batch_limit(n); }
     LiveStats live_stats() const override { return inner_.live_stats(); }
 
     GenerateStats generate(
@@ -175,10 +179,10 @@ class BorrowedEngine final : public Engine {
         std::span<const int32_t> stop_ids,
         const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel = {},
         const std::function<void(int reused_tokens, int cache_created_tokens)>& on_prefill = {},
-        const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs = {})
-        override {
+        const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs = {},
+        const std::function<void(int done, int total)>& on_prefill_progress = {}) override {
         return inner_.generate(prompt, max_new_tokens, sampling, stop_ids, on_tokens, cancel,
-                               on_prefill, on_token_logprobs);
+                               on_prefill, on_token_logprobs, on_prefill_progress);
     }
 
   private:

@@ -29,6 +29,7 @@ LiveStats populate_default_stats(const FakeConfig& cfg) {
     st.max_ctx_tokens = cfg.max_ctx_tokens;
     if (st.prefill_chunk_tokens == 0) st.prefill_chunk_tokens = 2048;
     st.has_vision = cfg.has_vision;
+    st.batch_size_max = std::max(1, cfg.max_batch);
     if (!st.parking.host.has_value()) {
         st.parking.host = tier::Usage{0, 0, std::size_t{16} << 30};
     }
@@ -38,7 +39,9 @@ LiveStats populate_default_stats(const FakeConfig& cfg) {
 }  // namespace
 
 FakeEngine::FakeEngine(FakeConfig config)
-    : config_(std::move(config)), stats_(populate_default_stats(config_)) {
+    : config_(std::move(config)),
+      stats_(populate_default_stats(config_)),
+      max_batch_limit_(std::max(1, config_.max_batch)) {
     device_index_ = config_.device_index;
     if (config_.chunk_tokens <= 0) config_.chunk_tokens = 1;
 }
@@ -72,14 +75,44 @@ bool FakeEngine::is_parked() const noexcept {
     return parked_;
 }
 
-void FakeEngine::clear_caches() {
+void FakeEngine::clear_caches(tier::TierMask mask) {
     std::lock_guard lock(mu_);
-    last_seq_.clear();
-    last_tenant_ns_ = 0;
-    last_ckpt_seq_.clear();
-    last_ckpt_tenant_ns_ = 0;
-    stats_.used_ctx_tokens = 0;
+    if (tier::has_tier(mask, tier::TierMask::l1_vram)) {
+        last_seq_.clear();
+        last_tenant_ns_ = 0;
+        last_ckpt_seq_.clear();
+        last_ckpt_tenant_ns_ = 0;
+        stats_.used_ctx_tokens = 0;
+    }
+    if (tier::has_tier(mask, tier::TierMask::l2_ram) && stats_.parking.host.has_value()) {
+        stats_.parking.host->slots_used = 0;
+        stats_.parking.host->used_bytes = 0;
+    }
+    if (tier::has_tier(mask, tier::TierMask::l3_disk) && stats_.parking.disk.has_value()) {
+        stats_.parking.disk->slots_used = 0;
+        stats_.parking.disk->used_bytes = 0;
+    }
+    last_clear_mask_ = mask;
     ++clear_cache_count_;
+}
+
+int FakeEngine::max_batch() const noexcept {
+    std::lock_guard lock(mu_);
+    return std::max(1, config_.max_batch);
+}
+
+bool FakeEngine::set_max_batch_limit(int max_batch) noexcept {
+    std::lock_guard lock(mu_);
+    const int cap = std::max(1, config_.max_batch);
+    if (max_batch < 1 || max_batch > cap) return false;
+    max_batch_limit_ = max_batch;
+    stats_.batch_size_max = max_batch;
+    return true;
+}
+
+tier::TierMask FakeEngine::last_clear_mask() const noexcept {
+    std::lock_guard lock(mu_);
+    return last_clear_mask_;
 }
 
 LiveStats FakeEngine::live_stats() const {
@@ -133,7 +166,8 @@ GenerateStats FakeEngine::generate(
     const std::function<bool(std::span<const int32_t>)>& on_tokens,
     CancelToken cancel,
     const std::function<void(int reused_tokens, int cache_created_tokens)>& on_prefill,
-    const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs) {
+    const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs,
+    const std::function<void(int done, int total)>& on_prefill_progress) {
     if (!config_.has_vision && !prompt.images.empty()) {
         throw std::invalid_argument("vision is disabled on this engine");
     }
@@ -176,7 +210,10 @@ GenerateStats FakeEngine::generate(
     }
 
     if (config_.on_prefill_start) config_.on_prefill_start();
+    const int to_prefill = std::max(0, prompt_tokens - reused);
+    if (on_prefill_progress) on_prefill_progress(0, to_prefill);
     const bool prefill_ok = sleep_cancellable(config_.prefill_delay_s, cancel);
+    if (prefill_ok && on_prefill_progress) on_prefill_progress(to_prefill, to_prefill);
 
     int highest_split = 0;
     const int split_count = std::clamp(prompt.checkpoint_split_count, 0, 4);
@@ -278,6 +315,8 @@ GenerateStats FakeEngine::generate(
             if (!more) {
                 if (yielded >= requested) {
                     finish = FinishReason::length;
+                } else if (cancel.is_stop_sequence()) {
+                    finish = FinishReason::stop;
                 } else {
                     finish = FinishReason::cancelled;
                     cancelled = true;
@@ -285,8 +324,12 @@ GenerateStats FakeEngine::generate(
                 break;
             }
             if (cancel.is_requested()) {
-                finish = FinishReason::cancelled;
-                cancelled = true;
+                if (cancel.is_stop_sequence()) {
+                    finish = FinishReason::stop;
+                } else {
+                    finish = FinishReason::cancelled;
+                    cancelled = true;
+                }
                 break;
             }
         }

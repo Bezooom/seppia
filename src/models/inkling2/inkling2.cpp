@@ -52,11 +52,12 @@ Inkling2Runtime::Inkling2Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     stream_ = cuda::OwnedStream::create();
     capture_stream_ = cuda::OwnedStream::create();
 
-    weights_ = load_weights(cfg_.model_path, cfg_.policy, stream_.get(), cfg_.loras);
+    weights_ = load_weights(cfg_.model_path, cfg_.policy, stream_.get(), cfg_.loras,
+                            cfg_.extra_weights, cfg_.verify_pack);
     resolved_policy_ = weights_->resolved_policy;
     model_hash_ = weights_->model_hash;
 
-    if (!cfg_.vision_disabled && (cfg_.profile.has_vision || cfg_.vision_path.has_value())) {
+    if (cfg_.vision_mode != gpu::VisionMode::off) {
         if (cfg_.vision_path.has_value()) {
             vision_ = std::make_unique<VisionEncoder>(*cfg_.vision_path, cfg_.facts,
                                                       cfg_.profile.precision.paths,
@@ -121,8 +122,9 @@ Inkling2Runtime::~Inkling2Runtime() {
     cuda::drain_teardown(capture_stream_.get());
     verify_switch_graph_.reset();
     greedy_step1_graph_.reset();
-    topk_step1_graphs_.clear();
-    dflash_tree_.graphs.clear();
+    topk_step1_graphs_.clear(stream_.get());
+    batch_graphs_.clear(stream_.get());
+    dflash_tree_.graphs.clear(stream_.get());
     for (cuda::Graph& g : step_graphs_) g.reset();
     tree_spec_.reset_graphs();
     if (scratch_ != nullptr) scratch_->greedy_accept_graph.reset();
@@ -179,9 +181,9 @@ std::size_t Inkling2Runtime::finalize_reserve_bytes() const noexcept {
     return pruned_unembed_.reserve_bytes(weights_->unembed, k_vocab_unpadded);
 }
 
-void Inkling2Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
+void Inkling2Runtime::finalize_single_stream_graphs(int fitted_ctx_tokens) {
     SEPPIA_CHECK(fitted_ctx_tokens >= 16 && fitted_ctx_tokens <= cfg_.cap_ctx_tokens,
-                 "Inkling2Runtime::finalize_ctx_and_graphs: fitted_ctx_tokens out of range");
+                 "Inkling2Runtime::finalize_single_stream_graphs: fitted_ctx_tokens out of range");
     cfg_.max_ctx_tokens = fitted_ctx_tokens;
     if (pruned_unembed_.ready && fitted_ctx_tokens > state_->max_ctx_tokens) {
         pruned_unembed_.reset();
@@ -200,8 +202,9 @@ void Inkling2Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
     verify_switch_graph_.reset();
     has_verify_switch_ = false;
     greedy_step1_graph_.reset();
-    topk_step1_graphs_.clear();
-    dflash_tree_.graphs.clear();
+    topk_step1_graphs_.clear(stream_.get());
+    batch_graphs_.clear(stream_.get());
+    dflash_tree_.graphs.clear(stream_.get());
     dflash_tree_.warmed = false;
     scratch_->greedy_accept_graph.reset();
     scratch_->has_greedy_accept_graph = false;
@@ -362,46 +365,6 @@ void Inkling2Runtime::set_inputs(std::span<const int32_t> tokens, int position) 
     SEPPIA_CHECK(has_width(m), "Inkling2Runtime::set_inputs: width not enabled");
     ctrl::set_step_inputs(tokens.data(), m, position, scratch_->token_dev, scratch_->pos_dev,
                           stream_.get());
-}
-
-std::size_t Inkling2Runtime::checkpoint_bytes() const noexcept {
-    if (state_ == nullptr) return 0;
-    return state_->checkpoint_bytes() + static_cast<std::size_t>(k_logits_stride) * sizeof(float);
-}
-
-std::size_t Inkling2Runtime::full_rows_bytes(int tokens) const noexcept {
-    if (state_ == nullptr || tokens < 0 || tokens > state_->max_ctx_tokens) return 0;
-    return kv::total_bytes(state_->kv_format, tokens);
-}
-
-void Inkling2Runtime::save_device_checkpoint() {
-    state_->save_checkpoint(scratch_->checkpoint_ptr, stream_.get());
-}
-
-void Inkling2Runtime::restore_device_checkpoint() {
-    state_->restore_checkpoint(scratch_->checkpoint_ptr, stream_.get());
-}
-
-std::vector<ConstDeviceSpan> Inkling2Runtime::park_read_spans(int tokens) const {
-    SEPPIA_CHECK(scratch_->checkpoint_logits_dev != nullptr,
-                 "Inkling2Runtime::park_read_spans: null checkpoint_logits_dev");
-    std::vector<ConstDeviceSpan> spans = state_->park_read_spans(scratch_->checkpoint_ptr, tokens);
-    spans.emplace_back(scratch_->checkpoint_logits_dev,
-                       static_cast<std::size_t>(k_logits_stride) * sizeof(float), 0, 1);
-    return spans;
-}
-
-std::vector<DeviceSpan> Inkling2Runtime::park_write_spans(int tokens) {
-    SEPPIA_CHECK(scratch_->checkpoint_logits_dev != nullptr,
-                 "Inkling2Runtime::park_write_spans: null checkpoint_logits_dev");
-    std::vector<DeviceSpan> spans = state_->park_write_spans(scratch_->checkpoint_ptr, tokens);
-    spans.emplace_back(scratch_->checkpoint_logits_dev,
-                       static_cast<std::size_t>(k_logits_stride) * sizeof(float), 0, 1);
-    return spans;
-}
-
-const float* Inkling2Runtime::checkpoint_logits_dev() const noexcept {
-    return scratch_ != nullptr ? scratch_->checkpoint_logits_dev : nullptr;
 }
 
 void Inkling2Runtime::copy_logits_to_host(const float* logits_dev,

@@ -117,20 +117,26 @@ struct GraphCache {
     }
 
     GraphCacheEntry<Key, Payload>& insert(const Key& key, cudaGraphExec_t exec,
-                                          Payload payload = {}) {
+                                          Payload payload = {}, Stream stream = nullptr) {
         if (entries.size() >= MaxEntries) {
             auto victim = std::min_element(entries.begin(), entries.end(),
                                            [](const auto& a, const auto& b) {
                                                return a.last_use < b.last_use;
                                            });
-            if (victim->exec) cudaGraphExecDestroy(victim->exec);
+            if (victim->exec) {
+                if (stream != nullptr) cuda::sync_setup(stream);
+                cudaGraphExecDestroy(victim->exec);
+            }
             entries.erase(victim);
         }
         entries.push_back(GraphCacheEntry<Key, Payload>{key, exec, std::move(payload), ++clock});
         return entries.back();
     }
 
-    void clear() noexcept {
+    void clear(Stream stream = nullptr) noexcept {
+        if (stream != nullptr && !entries.empty()) {
+            cuda::drain_teardown(stream);
+        }
         for (auto& entry : entries) {
             if (entry.exec) {
                 cudaGraphExecDestroy(entry.exec);
@@ -193,7 +199,7 @@ GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries>& cache
         return {GraphReplay::fallback, cudaGetErrorName(inst_err)};
     }
 
-    auto& inserted = cache.insert(key, exec_guard.exec, make_payload());
+    auto& inserted = cache.insert(key, exec_guard.exec, make_payload(), stream);
     const cudaGraphExec_t exec = exec_guard.release();
     CUDA_CHECK(cudaGraphLaunch(exec, stream));
     if (out_entry) *out_entry = &inserted;

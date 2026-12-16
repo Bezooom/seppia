@@ -1,0 +1,87 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: seppia
+  labels:
+    app.kubernetes.io/name: seppia
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: seppia
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: seppia
+    spec:
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: seppia
+          image: seppia:latest
+          args:
+            - "/models/active"
+            - "--host=0.0.0.0"
+            - "--port=8003"
+            - "--admin-host=0.0.0.0"
+            - "--admin-port=9090"
+            - "--log-format=json"
+          env:
+            - name: SEPPIA_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: seppia-secrets
+                  key: api-key
+                  optional: true
+            - name: SEPPIA_ADMIN_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: seppia-secrets
+                  key: admin-api-key
+          ports:
+            - name: http
+              containerPort: 8003
+              protocol: TCP
+            - name: admin
+              containerPort: 9090
+              protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: 5
+            failureThreshold: 2
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - 'curl -fsS -X POST -H "Content-Type: application/json" -H "X-Admin-Key: ${SEPPIA_ADMIN_API_KEY}" -d "{\"wait\":true,\"timeout_s\":45}" http://127.0.0.1:9090/admin/drain || true'
+          resources:
+            limits:
+              nvidia.com/gpu: "1"
+          volumeMounts:
+            - name: models
+              mountPath: /models
+              readOnly: true
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: seppia-models

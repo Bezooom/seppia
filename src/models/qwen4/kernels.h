@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
 #include "models/qwen4/arch.h"
 #include "seppia/weights.h"
@@ -150,5 +151,46 @@ void mtp_concat_eh_bf16(const __nv_bfloat16* e_norm, const __nv_bfloat16* h_norm
 void mtp_add_broadcast_bf16(const __nv_bfloat16* h_proj, const __nv_bfloat16* e_proj,
                             __nv_bfloat16* out, int tokens, int hidden, int hc_count,
                             cudaStream_t stream);
+
+void ple_dilated_conv1d_slots(const __nv_bfloat16* x_norm, const __nv_bfloat16* gated_val,
+                              const float* conv_w, float* state_base,
+                              int64_t state_slot_stride_elems, __nv_bfloat16* hc_state,
+                              const kernels::SlotInput* slots_dev, int bucket_slots, int channels,
+                              int conv_k, int dilation, cudaStream_t stream);
+
+void ple_dilated_conv1d_deferred_slots(const __nv_bfloat16* x_norm, const __nv_bfloat16* gated_val,
+                                       const float* conv_w, const float* state_base,
+                                       int64_t state_slot_stride_elems, __nv_bfloat16* hc_state,
+                                       __nv_bfloat16* conv_in_stash,
+                                       const kernels::SlotInput* slots_dev, int bucket_slots,
+                                       int channels, int conv_k, int dilation, cudaStream_t stream);
+
+void ple_dilated_conv1d_commit_slots(const __nv_bfloat16* conv_in_stash, float* state_base,
+                                     int64_t state_slot_stride_elems, int channels,
+                                     const kernels::SlotInput* slots_dev,
+                                     const int32_t* slot_accepted_dev, int bucket_slots,
+                                     cudaStream_t stream);
+
+void ple_uva_gather_dequant_slots(weights::Storage storage, const void* table_dev,
+                                  const PleDeviceParams& params, const int32_t* tokens_dev,
+                                  const int32_t* slot_prev_tokens_dev, int prev_stride_elems,
+                                  const kernels::SlotInput* slots_dev, int bucket_slots,
+                                  int max_rows, __nv_bfloat16* out_bf16, cudaStream_t stream);
+
+void qsa_qkv_prep_slots_bf16(const __nv_bfloat16* qg, int qg_row_stride,
+                             const __nv_bfloat16* k_src, int k_row_stride,
+                             const __nv_bfloat16* v_src, int v_row_stride, const float* q_norm_w,
+                             const float* k_norm_w, __nv_bfloat16* q_out, __nv_bfloat16* k_out,
+                             __nv_bfloat16* v_out, const kernels::SlotInput* slots_dev,
+                             int bucket_slots, int max_rows, int q_heads, int kv_heads,
+                             int head_dim, int rotary_dim, float eps, float rope_theta,
+                             bool apply_rope, cudaStream_t stream);
+
+void qsa_idx_prep_slots_bf16(const __nv_bfloat16* qk_src, int src_row_stride,
+                             const float* q_norm_w, __nv_bfloat16* q_out, __nv_bfloat16* k_out,
+                             const kernels::SlotInput* slots_dev, int bucket_slots, int max_rows,
+                             int idx_q_heads, int idx_kv_heads, int head_dim, int rotary_dim,
+                             float eps, float rope_theta, bool prepare_q, bool copy_k,
+                             cudaStream_t stream);
 
 }  // namespace seppia::models::qwen4::kernels_q4

@@ -1,0 +1,51 @@
+services:
+  seppia:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    image: seppia:latest
+    restart: unless-stopped
+    environment:
+      SEPPIA_API_KEY: "${SEPPIA_API_KEY:-}"
+      SEPPIA_ADMIN_API_KEY: "${SEPPIA_ADMIN_API_KEY:-change-me-admin-key}"
+    command:
+      - "/models/${SEPPIA_MODEL_DIR:-model}"
+      - "--host=0.0.0.0"
+      - "--port=8003"
+      - "--admin-host=0.0.0.0"
+      - "--admin-port=9090"
+      - "--log-format=json"
+    ports:
+      - "8003:8003"
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - "${SEPPIA_MODELS_HOST_DIR:-./models}:/models:ro"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9091:9090"
+    volumes:
+      - ../prometheus/seppia-alerts.yaml:/etc/prometheus/seppia-alerts.yaml:ro
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ../grafana/seppia-dashboard.json:/var/lib/grafana/dashboards/seppia-dashboard.json:ro
+
+  alloy:
+    image: grafana/alloy:v1.4.2
+    restart: unless-stopped
+    depends_on:
+      - seppia
