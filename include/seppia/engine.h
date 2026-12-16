@@ -84,7 +84,9 @@ struct PromptImage {
 struct Prompt {
     std::span<const int32_t> ids;
     std::span<const PromptImage> images;
-    int checkpoint_split = 0;
+    std::array<int, 4> checkpoint_splits{0, 0, 0, 0};
+    int checkpoint_split_count = 0;
+    uint64_t tenant_ns = 0;
 };
 
 enum class ReuseMode : uint8_t {
@@ -122,10 +124,12 @@ constexpr std::string_view name_of(FinishReason r) noexcept { return lookup_name
 struct GenerateStats {
     int prompt_tokens = 0;
     int reused_tokens = 0;
+    int cache_created_tokens = 0;
     int generated_tokens = 0;
     double prefill_s = 0.0;
     double decode_s = 0.0;
     double ttft_s = 0.0;
+    double queue_wait_s = 0.0;
     int spec_rounds = 0;
     int spec_accepted_tokens = 0;
     ReuseMode reuse = ReuseMode::none;
@@ -226,7 +230,17 @@ class Engine {
     virtual int max_ctx_tokens() const noexcept = 0;
     virtual bool has_vision() const noexcept = 0;
     virtual bool supports_logprobs() const noexcept { return false; }
+    virtual bool supports_prompt_logprobs() const noexcept { return false; }
+    virtual bool supports_batched_submit() const noexcept { return false; }
     virtual int vision_tile_px() const noexcept { return 40; }
+    virtual std::span<const int> device_indices() const noexcept {
+        return std::span<const int>(&device_index_, 1);
+    }
+    virtual std::size_t resident_vram_bytes() const noexcept { return 0; }
+    virtual bool sleep_to_ram(std::size_t /*ram_floor_bytes*/) { return false; }
+    virtual bool wake_from_ram() { return false; }
+    virtual bool is_parked() const noexcept { return false; }
+    virtual void clear_caches() {}
     virtual LiveStats live_stats() const = 0;
 
     virtual GenerateStats generate(
@@ -234,7 +248,7 @@ class Engine {
         std::span<const int32_t> stop_ids,
         const std::function<bool(std::span<const int32_t>)>& on_tokens,
         CancelToken cancel = {},
-        const std::function<void(int)>& on_prefill = {},
+        const std::function<void(int reused_tokens, int cache_created_tokens)>& on_prefill = {},
         const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs = {}) = 0;
 
     virtual WarmStats warm_prefix(std::span<const int32_t> prefix) {
@@ -247,6 +261,9 @@ class Engine {
         out.parking = live_stats().parking;
         return out;
     }
+
+  protected:
+    int device_index_ = 0;
 };
 
 std::unique_ptr<Engine> open_engine(const Options& options);

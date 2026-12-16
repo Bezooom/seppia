@@ -39,7 +39,47 @@ LiveStats populate_default_stats(const FakeConfig& cfg) {
 
 FakeEngine::FakeEngine(FakeConfig config)
     : config_(std::move(config)), stats_(populate_default_stats(config_)) {
+    device_index_ = config_.device_index;
     if (config_.chunk_tokens <= 0) config_.chunk_tokens = 1;
+}
+
+std::size_t FakeEngine::resident_vram_bytes() const noexcept {
+    std::lock_guard lock(mu_);
+    if (parked_) return 0;
+    return config_.resident_vram_bytes > 0 ? config_.resident_vram_bytes : stats_.vram_used_bytes;
+}
+
+bool FakeEngine::sleep_to_ram(std::size_t /*ram_floor_bytes*/) {
+    std::lock_guard lock(mu_);
+    if (!config_.supports_ram_park) return false;
+    if (!parked_) {
+        parked_ = true;
+        ++sleep_count_;
+    }
+    return true;
+}
+
+bool FakeEngine::wake_from_ram() {
+    std::lock_guard lock(mu_);
+    if (!parked_) return true;
+    parked_ = false;
+    ++wake_count_;
+    return true;
+}
+
+bool FakeEngine::is_parked() const noexcept {
+    std::lock_guard lock(mu_);
+    return parked_;
+}
+
+void FakeEngine::clear_caches() {
+    std::lock_guard lock(mu_);
+    last_seq_.clear();
+    last_tenant_ns_ = 0;
+    last_ckpt_seq_.clear();
+    last_ckpt_tenant_ns_ = 0;
+    stats_.used_ctx_tokens = 0;
+    ++clear_cache_count_;
 }
 
 LiveStats FakeEngine::live_stats() const {
@@ -50,6 +90,21 @@ LiveStats FakeEngine::live_stats() const {
 std::vector<FakeEngine::Call> FakeEngine::calls() const {
     std::lock_guard lock(mu_);
     return calls_;
+}
+
+int FakeEngine::sleep_count() const noexcept {
+    std::lock_guard lock(mu_);
+    return sleep_count_;
+}
+
+int FakeEngine::wake_count() const noexcept {
+    std::lock_guard lock(mu_);
+    return wake_count_;
+}
+
+int FakeEngine::clear_cache_count() const noexcept {
+    std::lock_guard lock(mu_);
+    return clear_cache_count_;
 }
 
 bool FakeEngine::sleep_cancellable(double delay_s, CancelToken cancel) {
@@ -77,7 +132,7 @@ GenerateStats FakeEngine::generate(
     std::span<const int32_t> stop_ids,
     const std::function<bool(std::span<const int32_t>)>& on_tokens,
     CancelToken cancel,
-    const std::function<void(int)>& on_prefill,
+    const std::function<void(int reused_tokens, int cache_created_tokens)>& on_prefill,
     const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs) {
     if (!config_.has_vision && !prompt.images.empty()) {
         throw std::invalid_argument("vision is disabled on this engine");
@@ -90,6 +145,7 @@ GenerateStats FakeEngine::generate(
     int image_tokens = 0;
     for (const PromptImage& img : prompt.images) image_tokens += image_tile_tokens(img);
 
+    const auto t0 = std::chrono::steady_clock::now();
     std::size_t call_idx = 0;
     int reused = 0;
     ReuseMode reuse = ReuseMode::none;
@@ -102,21 +158,42 @@ GenerateStats FakeEngine::generate(
             sampling,
             static_cast<int>(prompt.images.size()),
             image_tokens,
-            prompt.checkpoint_split,
+            prompt.checkpoint_splits,
+            prompt.checkpoint_split_count,
+            prompt.tenant_ns,
         });
-        if (!last_seq_.empty() && last_seq_.size() < prompt.ids.size() &&
+        if (!last_seq_.empty() && last_tenant_ns_ == prompt.tenant_ns &&
+            last_seq_.size() < prompt.ids.size() &&
             std::equal(last_seq_.begin(), last_seq_.end(), prompt.ids.begin())) {
             reused = static_cast<int>(last_seq_.size());
             reuse = ReuseMode::extend;
+        } else if (!last_ckpt_seq_.empty() && last_ckpt_tenant_ns_ == prompt.tenant_ns &&
+                   last_ckpt_seq_.size() < prompt.ids.size() &&
+                   std::equal(last_ckpt_seq_.begin(), last_ckpt_seq_.end(), prompt.ids.begin())) {
+            reused = static_cast<int>(last_ckpt_seq_.size());
+            reuse = ReuseMode::checkpoint;
         }
     }
 
-    if (on_prefill) on_prefill(reused);
-    if (config_.on_start) config_.on_start();
+    if (config_.on_prefill_start) config_.on_prefill_start();
+    const bool prefill_ok = sleep_cancellable(config_.prefill_delay_s, cancel);
 
-    const auto t0 = std::chrono::steady_clock::now();
+    int highest_split = 0;
+    const int split_count = std::clamp(prompt.checkpoint_split_count, 0, 4);
+    for (int s = 0; s < split_count; ++s) {
+        const int sp = prompt.checkpoint_splits[static_cast<std::size_t>(s)];
+        if (sp > highest_split && sp <= prompt_tokens) highest_split = sp;
+    }
+    const int cache_created =
+        (prefill_ok && highest_split > reused) ? (highest_split - reused) : 0;
+
+    if (prefill_ok && on_prefill) on_prefill(reused, cache_created);
+    if (prefill_ok && config_.on_start) config_.on_start();
+
     std::vector<int32_t> output;
-    if (!sampling.forced.empty()) {
+    if (!prefill_ok) {
+        output.clear();
+    } else if (!sampling.forced.empty()) {
         output.assign(sampling.forced.begin(), sampling.forced.end());
     } else if (config_.responder) {
         output = config_.responder(prompt);
@@ -133,11 +210,11 @@ GenerateStats FakeEngine::generate(
     double ttft_s = 0.0;
     int yielded = 0;
     FinishReason finish = FinishReason::stop;
-    bool cancelled = false;
+    bool cancelled = !prefill_ok;
     std::vector<int32_t> emitted;
     emitted.reserve(static_cast<std::size_t>(cap));
 
-    if (cancel.is_requested()) {
+    if (cancelled || cancel.is_requested()) {
         finish = FinishReason::cancelled;
         cancelled = true;
     } else {
@@ -173,7 +250,7 @@ GenerateStats FakeEngine::generate(
                 rows.reserve(static_cast<std::size_t>(count));
                 for (int t = 0; t < count; ++t) {
                     const int32_t tok = output[static_cast<std::size_t>(i + t)];
-                    if (stops.contains(tok)) continue;  // stop tokens emit no logprob row
+                    if (stops.contains(tok)) continue;
                     if (config_.logprob_fn) {
                         rows.push_back(config_.logprob_fn(tok, sampling.logprobs_top_k));
                         continue;
@@ -226,6 +303,7 @@ GenerateStats FakeEngine::generate(
     GenerateStats st;
     st.prompt_tokens = prompt_tokens;
     st.reused_tokens = reused;
+    st.cache_created_tokens = cache_created;
     st.generated_tokens = yielded;
     st.prefill_s = std::chrono::duration<double>(t_prefill_end - t0).count();
     st.decode_s = std::chrono::duration<double>(t_end - t_prefill_end).count();
@@ -239,8 +317,16 @@ GenerateStats FakeEngine::generate(
         calls_[call_idx].cancelled = cancelled;
         calls_[call_idx].done = true;
 
-        last_seq_.assign(prompt.ids.begin(), prompt.ids.end());
-        last_seq_.insert(last_seq_.end(), emitted.begin(), emitted.end());
+        if (!cancelled) {
+            last_seq_.assign(prompt.ids.begin(), prompt.ids.end());
+            last_seq_.insert(last_seq_.end(), emitted.begin(), emitted.end());
+            last_tenant_ns_ = prompt.tenant_ns;
+            if (highest_split > 0 && highest_split < prompt_tokens) {
+                last_ckpt_seq_.assign(prompt.ids.begin(),
+                                      prompt.ids.begin() + static_cast<std::ptrdiff_t>(highest_split));
+                last_ckpt_tenant_ns_ = prompt.tenant_ns;
+            }
+        }
 
         stats_.used_ctx_tokens = static_cast<int>(last_seq_.size());
         stats_.last_request = st;
