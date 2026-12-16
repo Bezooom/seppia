@@ -36,6 +36,14 @@ struct alignas(16) S8tcTileQ8_0 {
 };
 static_assert(sizeof(S8tcTileQ8_0) == 544);
 
+struct alignas(16) S8tcTileQ3_K {
+    uint32_t ql[32];
+    uint16_t qh[32];
+    __half2 sc[16];
+};
+static_assert(sizeof(S8tcTileQ3_K) == 256);
+static_assert(s8tc_tile_bytes(weights::DenseFormat::q3_k) == sizeof(S8tcTileQ3_K));
+
 struct alignas(16) S8tcTileQ4_K {
     uint2 ql[32];
     __half2 dm[16];
@@ -73,6 +81,7 @@ __host__ __device__ constexpr std::size_t s8tc_tile_bytes_ct() noexcept {
     if constexpr (Fmt == weights::DenseFormat::q4_0) return sizeof(S8tcTileQ4_0);
     else if constexpr (Fmt == weights::DenseFormat::q5_0) return sizeof(S8tcTileQ5_0);
     else if constexpr (Fmt == weights::DenseFormat::q8_0) return sizeof(S8tcTileQ8_0);
+    else if constexpr (Fmt == weights::DenseFormat::q3_k) return sizeof(S8tcTileQ3_K);
     else if constexpr (Fmt == weights::DenseFormat::q4_k) return sizeof(S8tcTileQ4_K);
     else if constexpr (Fmt == weights::DenseFormat::q5_k) return sizeof(S8tcTileQ5_K);
     else if constexpr (Fmt == weights::DenseFormat::q6_k) return sizeof(S8tcTileQ6_K);
@@ -125,6 +134,21 @@ __device__ __forceinline__ void unpack_s8tc_tile(const void* __restrict__ tile_p
         dw1 = __half2float(__ldg(&t->d[gid + 8]));
         dm0 = 0.0f;
         dm1 = 0.0f;
+    } else if constexpr (Fmt == weights::DenseFormat::q3_k) {
+        const auto* t = static_cast<const S8tcTileQ3_K*>(tile_ptr);
+        const uint32_t ql = l2::ld_stream_u32<Evict>(&t->ql[lane], wpol);
+        const uint32_t qh16 = static_cast<uint32_t>(__ldg(&t->qh[lane]));
+        const uint32_t q32 = __byte_perm(qh16, qh16 >> 4, 0x5140u);
+        a0 = ((((ql >> 0) & 0x03030303u) | ((q32 << 2) & 0x04040404u)) + 0x7C7C7C7Cu) ^ 0x80808080u;
+        a2 = ((((ql >> 2) & 0x03030303u) | ((q32 << 1) & 0x04040404u)) + 0x7C7C7C7Cu) ^ 0x80808080u;
+        a1 = ((((ql >> 4) & 0x03030303u) | ((q32 >> 0) & 0x04040404u)) + 0x7C7C7C7Cu) ^ 0x80808080u;
+        a3 = ((((ql >> 6) & 0x03030303u) | ((q32 >> 1) & 0x04040404u)) + 0x7C7C7C7Cu) ^ 0x80808080u;
+        const float2 f0 = __half22float2(__ldg(&t->sc[gid]));
+        const float2 f1 = __half22float2(__ldg(&t->sc[gid + 8]));
+        dw0 = f0.x;
+        dm0 = f0.y;
+        dw1 = f1.x;
+        dm1 = f1.y;
     } else if constexpr (Fmt == weights::DenseFormat::q4_k) {
         const auto* t = static_cast<const S8tcTileQ4_K*>(tile_ptr);
         const uint2 ql = l2::ld_stream_u2<Evict>(&t->ql[lane], wpol);

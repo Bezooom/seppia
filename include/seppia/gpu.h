@@ -63,6 +63,7 @@ struct CtxLimit {
 struct PathOverrides {
     std::optional<AttnPath> attn;
     std::optional<DenseM1Path> dense_m1;
+    std::optional<DenseMmaPath> dense_mma;
     std::optional<MoeDownPath> moe_down_nvfp4;
     std::optional<MoeDownPath> moe_down_mxfp8;
     std::optional<MoeMmaPath> moe_mma;

@@ -56,6 +56,25 @@ __device__ __forceinline__ void load_raw_row_32(const uint8_t* row_ptr, int blk,
         dm = 0.0f;
         a_lo = load_u32_unaligned(bp + 2 + gth * 4);
         a_hi = load_u32_unaligned(bp + 2 + 16 + gth * 4);
+    } else if constexpr (Fmt == weights::DenseFormat::q3_k) {
+        const int kbx = blk >> 3;
+        const int sub8 = blk & 7;
+        const int half128 = sub8 >> 2;
+        const int shift = 2 * (sub8 & 3);
+        const uint8_t* bp = row_ptr + static_cast<std::size_t>(kbx) * sizeof(BlockQ3_K);
+        const float d_all = quant_f16_to_f32(load_u16_unaligned(bp + 108));
+        dw = d_all * static_cast<float>(q3_k_scale_at(bp + 96, 2 * sub8 + 0));
+        dm = d_all * static_cast<float>(q3_k_scale_at(bp + 96, 2 * sub8 + 1));
+        const uint8_t* hm = bp;
+        const uint8_t* qs = bp + 32 + half128 * 32;
+        const uint32_t q0 = load_u32_unaligned(qs + gth * 4);
+        const uint32_t q1 = load_u32_unaligned(qs + 16 + gth * 4);
+        const uint32_t h0 = load_u32_unaligned(hm + gth * 4);
+        const uint32_t h1 = load_u32_unaligned(hm + 16 + gth * 4);
+        const uint32_t hi0 = ((sub8 <= 2) ? (h0 << (2 - sub8)) : (h0 >> (sub8 - 2))) & 0x04040404u;
+        const uint32_t hi1 = ((sub8 <= 2) ? (h1 << (2 - sub8)) : (h1 >> (sub8 - 2))) & 0x04040404u;
+        a_lo = ((q0 >> shift) & 0x03030303u) | hi0;
+        a_hi = ((q1 >> shift) & 0x03030303u) | hi1;
     } else if constexpr (Fmt == weights::DenseFormat::q4_k) {
         const int kbx = blk >> 3;
         const int sub8 = blk & 7;
@@ -220,6 +239,32 @@ repack_s8tc_kernel(const uint8_t* __restrict__ src_raw, void* __restrict__ dst_t
             t->d[gid] = __float2half_rn(dw0);
             t->d[gid + 8] = __float2half_rn(dw1);
         }
+    } else if constexpr (Fmt == weights::DenseFormat::q3_k) {
+        auto* t = static_cast<S8tcTileQ3_K*>(dst_tiles) + wid;
+        if (r0 >= rows) {
+            a0 = 0x04040404u;
+            a2 = 0x04040404u;
+        }
+        if (r1 >= rows) {
+            a1 = 0x04040404u;
+            a3 = 0x04040404u;
+        }
+        t->ql[lane] = ((a0 & 0x03030303u) << 0) | ((a2 & 0x03030303u) << 2) |
+                      ((a1 & 0x03030303u) << 4) | ((a3 & 0x03030303u) << 6);
+        uint16_t qh = 0u;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t nib = (((a0 >> (j * 8 + 2)) & 1u) << 0) |
+                                 (((a2 >> (j * 8 + 2)) & 1u) << 1) |
+                                 (((a1 >> (j * 8 + 2)) & 1u) << 2) |
+                                 (((a3 >> (j * 8 + 2)) & 1u) << 3);
+            qh |= static_cast<uint16_t>(nib << (j * 4));
+        }
+        t->qh[lane] = qh;
+        if (gth == 0) {
+            t->sc[gid] = __floats2half2_rn(dw0, dm0);
+            t->sc[gid + 8] = __floats2half2_rn(dw1, dm1);
+        }
     } else if constexpr (Fmt == weights::DenseFormat::q4_k) {
         auto* t = static_cast<S8tcTileQ4_K*>(dst_tiles) + wid;
         t->ql[lane] = make_uint2((a0 & 0x0F0F0F0Fu) | ((a2 & 0x0F0F0F0Fu) << 4),
@@ -308,7 +353,7 @@ dequant_s8tc_bf16_kernel(const uint8_t* __restrict__ w_tiles, __nv_bfloat16* __r
         float f[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            if constexpr (Fmt == weights::DenseFormat::q6_k) {
+            if constexpr (Fmt == weights::DenseFormat::q6_k || Fmt == weights::DenseFormat::q3_k) {
                 const int8_t b = static_cast<int8_t>((word >> (j * 8)) & 0xFFu);
                 f[j] = (hi_q6 ? dm : dw) * static_cast<float>(b);
             } else if constexpr (Fmt == weights::DenseFormat::q4_k ||
@@ -340,7 +385,7 @@ __device__ __forceinline__ void decode_s8tc_4(uint32_t word, float dw, float dm,
                                               float (&f)[4]) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        if constexpr (Fmt == weights::DenseFormat::q6_k) {
+        if constexpr (Fmt == weights::DenseFormat::q6_k || Fmt == weights::DenseFormat::q3_k) {
             const int8_t b = static_cast<int8_t>((word >> (j * 8)) & 0xFFu);
             f[j] = (hi_q6 ? dm : dw) * static_cast<float>(b);
         } else if constexpr (Fmt == weights::DenseFormat::q4_k ||
@@ -610,6 +655,8 @@ void repack_to_s8tc(const void* src_raw, weights::DenseFormat fmt, int rows, int
             row_bytes = static_cast<std::size_t>(cols / 32) * sizeof(BlockQ5_0);
         } else if constexpr (k_fmt == weights::DenseFormat::q8_0) {
             row_bytes = static_cast<std::size_t>(cols / 32) * sizeof(BlockQ8_0);
+        } else if constexpr (k_fmt == weights::DenseFormat::q3_k) {
+            row_bytes = static_cast<std::size_t>(cols / 256) * sizeof(BlockQ3_K);
         } else if constexpr (k_fmt == weights::DenseFormat::q4_k) {
             row_bytes = static_cast<std::size_t>(cols / 256) * sizeof(BlockQ4_K);
         } else if constexpr (k_fmt == weights::DenseFormat::q5_k) {

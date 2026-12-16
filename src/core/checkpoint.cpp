@@ -519,9 +519,13 @@ void Bundle::register_safetensors(std::unique_ptr<safetensors::Bundle> sb, bool 
     tensor_gguf_owner_.reserve(tensor_gguf_owner_.size() + all_names.size());
     index_.reserve(index_.size() + all_names.size());
 
+    StringMap<std::size_t> skipped_dtypes;
     for (const std::string& name : all_names) {
         const safetensors::Entry entry = sb->require(name);
-        if (!entry->storage) continue;
+        if (!entry->storage) {
+            ++skipped_dtypes[entry->dtype_name];
+            continue;
+        }
         TensorInfo info{
             .name = entry->name,
             .storage = *entry->storage,
@@ -545,6 +549,20 @@ void Bundle::register_safetensors(std::unique_ptr<safetensors::Bundle> sb, bool 
             index_.emplace(info.name, tensors_.size());
             tensors_.push_back(std::move(info));
             tensor_gguf_owner_.push_back(nullptr);
+        }
+    }
+    if (!skipped_dtypes.empty()) {
+        std::vector<std::string_view> dtypes;
+        dtypes.reserve(skipped_dtypes.size());
+        for (const auto& [dtype, count] : skipped_dtypes) {
+            (void)count;
+            dtypes.push_back(dtype);
+        }
+        std::sort(dtypes.begin(), dtypes.end());
+        for (const std::string_view dtype : dtypes) {
+            const std::size_t count = skipped_dtypes.find(dtype)->second;
+            log::warn("checkpoint " + os::path_utf8(path_) + ": skipped " + std::to_string(count) +
+                      " tensor(s) with unsupported safetensors dtype " + std::string(dtype));
         }
     }
     safetensors_bundles_.push_back(std::move(sb));

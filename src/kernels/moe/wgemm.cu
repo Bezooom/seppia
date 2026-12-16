@@ -628,6 +628,19 @@ void launch_wgemm_bf16_s8tc_typed(int grid, cudaStream_t stream, const WgemmArgs
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <ExpertFormat k_fmt, WgemmMode k_mode, bool k_softcap>
+void launch_wgemm_bf16_s8tc_fmt(bool split, int tr, int grid, cudaStream_t stream,
+                                const WgemmArgs& g, const float2* delta_gu) {
+    for_bools(
+        [&](auto split_c, auto tr32_c) {
+            constexpr bool k_sp = std::decay_t<decltype(split_c)>::value;
+            constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 128;
+            launch_wgemm_bf16_s8tc_typed<k_fmt, k_mode, k_sp, k_tm, k_softcap>(grid, stream, g,
+                                                                               delta_gu);
+        },
+        split, tr == 32);
+}
+
 template <int kH, int kI, WgemmMode k_mode, bool k_softcap>
 void run_wgemm_bf16(const void* codes, const void* scales, const float* factors,
                     ExpertFormat fmt, GateUpLayout layout, ExpertLayout exp_layout,
@@ -676,16 +689,10 @@ void run_wgemm_bf16(const void* codes, const void* scales, const float* factors,
                       k_val};
 
     if (exp_layout == ExpertLayout::s8tc_16x256) {
-        for_bools(
-            [&](auto iq4_c, auto split_c, auto tr32_c) {
-                constexpr ExpertFormat k_f =
-                    std::decay_t<decltype(iq4_c)>::value ? ExpertFormat::iq4_xs : ExpertFormat::q4_k;
-                constexpr bool k_sp = std::decay_t<decltype(split_c)>::value;
-                constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 128;
-                launch_wgemm_bf16_s8tc_typed<k_f, k_mode, k_sp, k_tm, k_softcap>(grid, stream, g,
-                                                                                  delta_gu);
-            },
-            fmt == ExpertFormat::iq4_xs, split, tr == 32);
+        dispatch_moe_s8tc_fmt(fmt, [&](auto fmt_tag) {
+            launch_wgemm_bf16_s8tc_fmt<std::decay_t<decltype(fmt_tag)>::value, k_mode, k_softcap>(
+                split, tr, grid, stream, g, delta_gu);
+        });
         return;
     }
 

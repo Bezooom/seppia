@@ -300,6 +300,21 @@ moe_up_runtime_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
     pdl_trigger();
 }
 
+template <ExpertFormat k_f>
+void launch_up_runtime_s8tc(dim3 grid, const uint16_t* x_bf16, const int32_t* idx, const uint8_t* w,
+                            bool split, bool softcap, bool enable_pdl, const Shape& shape,
+                            uint16_t* out_bf16, const float2* delta_gu, cudaStream_t stream) {
+    for_bools(
+        [&](auto split_c, auto soft_c) {
+            CUDA_CHECK(pdl_launch(
+                moe_up_runtime_kernel<k_f, std::decay_t<decltype(split_c)>::value,
+                                      std::decay_t<decltype(soft_c)>::value, true>,
+                grid, dim3(256), 0, stream, enable_pdl, x_bf16, idx, w, nullptr, nullptr,
+                shape.hidden, shape.inter, shape.top_k, out_bf16, delta_gu));
+        },
+        split, softcap);
+}
+
 void up_runtime(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
                 uint16_t* out_bf16, const LaunchPolicy& policy, const Shape& shape,
                 cudaStream_t stream, const float2* delta_gu) {
@@ -309,17 +324,11 @@ void up_runtime(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert&
     const dim3 grid(static_cast<unsigned>(math::ceil_div(shape.inter, 8)),
                     static_cast<unsigned>(m * shape.top_k));
     if (expert.w13_layout == ExpertLayout::s8tc_16x256) {
-        for_bools(
-            [&](auto iq4_c, auto split_c, auto soft_c) {
-                constexpr ExpertFormat k_f =
-                    std::decay_t<decltype(iq4_c)>::value ? ExpertFormat::iq4_xs : ExpertFormat::q4_k;
-                CUDA_CHECK(pdl_launch(
-                    moe_up_runtime_kernel<k_f, std::decay_t<decltype(split_c)>::value,
-                                          std::decay_t<decltype(soft_c)>::value, true>,
-                    grid, dim3(256), 0, stream, policy.pdl, x_bf16, idx, w, nullptr, nullptr,
-                    shape.hidden, shape.inter, shape.top_k, out_bf16, delta_gu));
-            },
-            fmt == ExpertFormat::iq4_xs, split, shape.softcap_act);
+        dispatch_moe_s8tc_fmt(fmt, [&](auto fmt_tag) {
+            launch_up_runtime_s8tc<std::decay_t<decltype(fmt_tag)>::value>(
+                grid, x_bf16, idx, w, split, shape.softcap_act, policy.pdl, shape, out_bf16,
+                delta_gu, stream);
+        });
         return;
     }
     dispatch_expert_format(fmt, [&](auto fmt_tag) {

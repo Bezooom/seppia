@@ -363,6 +363,7 @@ if(SEPPIA_ENABLE_CUDA)
   seppia_link(seppia_kernels_blas PUBLIC seppia_core_cuda CUDA::cublasLt)
 
   seppia_static_library(seppia_kernels_dense
+    src/kernels/dense/block_gemm_120a.cu
     src/kernels/dense/dequant.cu
     src/kernels/dense/embed.cu
     src/kernels/dense/exl3_dense.cu
@@ -377,6 +378,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/kernels/dense/gemv_topk.cu
     src/kernels/dense/mix.cu
     src/kernels/dense/mix_fused_l2.cu
+    src/kernels/dense/mx_decode.cu
     src/kernels/dense/router.cu
     src/kernels/dense/rows.cu
     src/kernels/dense/s8tc.cu

@@ -457,6 +457,21 @@ moe_down_runtime_kernel(const uint16_t* __restrict__ act, const int32_t* __restr
                                     hidden);
 }
 
+template <ExpertFormat k_f>
+void launch_down_runtime_s8tc(dim3 grid, const uint16_t* act_bf16, int m, const int32_t* idx,
+                              const float* wts, const uint8_t* w, const float* conv_w,
+                              float* conv_state, float* out_f32, float* conv_hist_f32,
+                              const uint8_t* active_tree_mask, bool use_tree, bool enable_pdl,
+                              const Shape& shape, cudaStream_t stream) {
+    dispatch_bool(use_tree, [&](auto tree_c) {
+        CUDA_CHECK(pdl_launch(
+            moe_down_runtime_kernel<k_f, std::decay_t<decltype(tree_c)>::value, true>, grid,
+            dim3(256), 0, stream, enable_pdl, act_bf16, idx, wts, w, nullptr, nullptr, m,
+            shape.hidden, shape.inter, shape.top_k, conv_w, conv_state, out_f32, conv_hist_f32,
+            active_tree_mask));
+    });
+}
+
 void down_runtime(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                   const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
                   float* conv_hist_f32, const uint8_t* tree_mask, const LaunchPolicy& policy,
@@ -467,17 +482,11 @@ void down_runtime(const uint16_t* act_bf16, int m, const int32_t* idx, const flo
     const uint8_t* active_tree_mask = use_tree ? tree_mask : nullptr;
     const dim3 grid(static_cast<unsigned>(math::ceil_div(shape.hidden, 8)));
     if (expert.w2_layout == ExpertLayout::s8tc_16x256) {
-        for_bools(
-            [&](auto iq4_c, auto tree_c) {
-                constexpr ExpertFormat k_f =
-                    std::decay_t<decltype(iq4_c)>::value ? ExpertFormat::iq4_xs : ExpertFormat::q4_k;
-                CUDA_CHECK(pdl_launch(
-                    moe_down_runtime_kernel<k_f, std::decay_t<decltype(tree_c)>::value, true>, grid,
-                    dim3(256), 0, stream, policy.pdl, act_bf16, idx, wts, w, nullptr, nullptr, m,
-                    shape.hidden, shape.inter, shape.top_k, conv_w, conv_state, out_f32,
-                    conv_hist_f32, active_tree_mask));
-            },
-            fmt == ExpertFormat::iq4_xs, use_tree);
+        dispatch_moe_s8tc_fmt(fmt, [&](auto fmt_tag) {
+            launch_down_runtime_s8tc<std::decay_t<decltype(fmt_tag)>::value>(
+                grid, act_bf16, m, idx, wts, w, conv_w, conv_state, out_f32, conv_hist_f32,
+                active_tree_mask, use_tree, policy.pdl, shape, stream);
+        });
         return;
     }
     dispatch_expert_format(fmt, [&](auto fmt_tag) {

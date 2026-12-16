@@ -232,6 +232,18 @@ __device__ __forceinline__ void decode_s8tc_4(const void* __restrict__ tile_ptr,
         const auto* q_words = reinterpret_cast<const uint32_t*>(&t->q[lane]);
         word = __ldg(q_words + hi16 * 2 + is_hi_row);
         dw = __half2float(__ldg(&t->d[r_in_tile]));
+    } else if constexpr (Fmt == weights::DenseFormat::q3_k) {
+        const auto* t = static_cast<const dense::detail::S8tcTileQ3_K*>(tile_ptr);
+        const uint32_t ql = __ldg(&t->ql[lane]);
+        const uint32_t qh16 = static_cast<uint32_t>(__ldg(&t->qh[lane]));
+        const uint32_t q32 = __byte_perm(qh16, qh16 >> 4, 0x5140u);
+        const int idx = (is_hi_row ? 2 : 0) + (hi16 ? 1 : 0);
+        const uint32_t lo2 = (ql >> (idx * 2)) & 0x03030303u;
+        const uint32_t hi1 =
+            ((idx <= 2) ? (q32 << (2 - idx)) : (q32 >> 1)) & 0x04040404u;
+        word = ((lo2 | hi1) + 0x7C7C7C7Cu) ^ 0x80808080u;
+        const float2 f = __half22float2(__ldg(&t->sc[r_in_tile]));
+        dw = hi16 ? f.y : f.x;
     } else if constexpr (Fmt == weights::DenseFormat::q4_k) {
         const auto* t = static_cast<const dense::detail::S8tcTileQ4_K*>(tile_ptr);
         const uint32_t ql = is_hi_row ? __ldg(&t->ql[lane].y) : __ldg(&t->ql[lane].x);
@@ -329,6 +341,18 @@ struct RowDecoder<Fmt, weights::DenseLayout::s8tc_16x32> {
     }
 };
 
+__device__ __forceinline__ float dot_wf8_bf16x8(const float (&wf)[8], uint4 xv, float acc) {
+    acc = fmaf(wf[0], bf16_lo_to_f32(xv.x), acc);
+    acc = fmaf(wf[1], bf16_hi_to_f32(xv.x), acc);
+    acc = fmaf(wf[2], bf16_lo_to_f32(xv.y), acc);
+    acc = fmaf(wf[3], bf16_hi_to_f32(xv.y), acc);
+    acc = fmaf(wf[4], bf16_lo_to_f32(xv.z), acc);
+    acc = fmaf(wf[5], bf16_hi_to_f32(xv.z), acc);
+    acc = fmaf(wf[6], bf16_lo_to_f32(xv.w), acc);
+    acc = fmaf(wf[7], bf16_hi_to_f32(xv.w), acc);
+    return acc;
+}
+
 template <weights::DenseFormat Fmt, weights::DenseLayout Layout, int k_stride>
 __device__ __forceinline__ void exact_dot_partial_multi(const weights::Dense& w, int row,
                                                         const __nv_bfloat16* __restrict__ x_bf16,
@@ -338,22 +362,46 @@ __device__ __forceinline__ void exact_dot_partial_multi(const weights::Dense& w,
     for (int m = 0; m < k_max_rows; ++m) acc[m] = 0.0f;
     const auto* x4_base = reinterpret_cast<const uint4*>(x_bf16);
     const int h_u4 = w.cols >> 3;
-#pragma unroll 1
-    for (int q = gl; q < h_u4; q += k_stride) {
-        float wf[8];
-        RowDecoder<Fmt, Layout>::decode8(w, row, q, wf);
+    if constexpr (Layout == weights::DenseLayout::row_major &&
+                  (Fmt == weights::DenseFormat::int8 || Fmt == weights::DenseFormat::fp8)) {
+        const int h_u16 = w.cols >> 4;
+        const auto* w_row =
+            reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(w.data) +
+                                           static_cast<std::size_t>(row) * w.cols);
+#pragma unroll 2
+        for (int q16 = gl; q16 < h_u16; q16 += k_stride) {
+            const typename dense::WeightTile<Fmt>::BlockState st{__ldg(w_row + q16)};
+            float wf[8];
+            dense::WeightTile<Fmt>::decode8_f32(st, 0, wf);
 #pragma unroll
-        for (int m = 0; m < k_max_rows; ++m) {
-            if ((mask & (1u << m)) != 0u) {
-                const uint4 xv = __ldg(x4_base + static_cast<std::size_t>(m) * h_u4 + q);
-                acc[m] = fmaf(wf[0], bf16_lo_to_f32(xv.x), acc[m]);
-                acc[m] = fmaf(wf[1], bf16_hi_to_f32(xv.x), acc[m]);
-                acc[m] = fmaf(wf[2], bf16_lo_to_f32(xv.y), acc[m]);
-                acc[m] = fmaf(wf[3], bf16_hi_to_f32(xv.y), acc[m]);
-                acc[m] = fmaf(wf[4], bf16_lo_to_f32(xv.z), acc[m]);
-                acc[m] = fmaf(wf[5], bf16_hi_to_f32(xv.z), acc[m]);
-                acc[m] = fmaf(wf[6], bf16_lo_to_f32(xv.w), acc[m]);
-                acc[m] = fmaf(wf[7], bf16_hi_to_f32(xv.w), acc[m]);
+            for (int m = 0; m < k_max_rows; ++m) {
+                if ((mask & (1u << m)) != 0u) {
+                    acc[m] = dot_wf8_bf16x8(
+                        wf, __ldg(x4_base + static_cast<std::size_t>(m) * h_u4 + 2 * q16), acc[m]);
+                }
+            }
+            dense::WeightTile<Fmt>::decode8_f32(st, 8, wf);
+#pragma unroll
+            for (int m = 0; m < k_max_rows; ++m) {
+                if ((mask & (1u << m)) != 0u) {
+                    acc[m] = dot_wf8_bf16x8(
+                        wf, __ldg(x4_base + static_cast<std::size_t>(m) * h_u4 + 2 * q16 + 1),
+                        acc[m]);
+                }
+            }
+        }
+    } else {
+#pragma unroll 1
+        for (int q = gl; q < h_u4; q += k_stride) {
+            float wf[8];
+            RowDecoder<Fmt, Layout>::decode8(w, row, q, wf);
+#pragma unroll
+            for (int m = 0; m < k_max_rows; ++m) {
+                if ((mask & (1u << m)) != 0u) {
+                    acc[m] =
+                        dot_wf8_bf16x8(wf, __ldg(x4_base + static_cast<std::size_t>(m) * h_u4 + q),
+                                       acc[m]);
+                }
             }
         }
     }
@@ -365,19 +413,30 @@ __device__ __forceinline__ float exact_dot_partial(const weights::Dense& w, int 
     const auto* x4 = reinterpret_cast<const uint4*>(x_m);
     const int total_q = w.cols >> 3;
     float acc = 0.0f;
+    if constexpr (Layout == weights::DenseLayout::row_major &&
+                  (Fmt == weights::DenseFormat::int8 || Fmt == weights::DenseFormat::fp8)) {
+        const int total_q16 = w.cols >> 4;
+        const auto* w_row =
+            reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(w.data) +
+                                           static_cast<std::size_t>(row) * w.cols);
+#pragma unroll 2
+        for (int q16 = gl; q16 < total_q16; q16 += k_stride) {
+            const typename dense::WeightTile<Fmt>::BlockState st{__ldg(w_row + q16)};
+            const uint4 xv0 = __ldg(x4 + 2 * q16);
+            const uint4 xv1 = __ldg(x4 + 2 * q16 + 1);
+            float wf[8];
+            dense::WeightTile<Fmt>::decode8_f32(st, 0, wf);
+            acc = dot_wf8_bf16x8(wf, xv0, acc);
+            dense::WeightTile<Fmt>::decode8_f32(st, 8, wf);
+            acc = dot_wf8_bf16x8(wf, xv1, acc);
+        }
+    } else {
 #pragma unroll 1
-    for (int q = gl; q < total_q; q += k_stride) {
-        float wf[8];
-        RowDecoder<Fmt, Layout>::decode8(w, row, q, wf);
-        const uint4 xv = __ldg(x4 + q);
-        acc = fmaf(wf[0], bf16_lo_to_f32(xv.x), acc);
-        acc = fmaf(wf[1], bf16_hi_to_f32(xv.x), acc);
-        acc = fmaf(wf[2], bf16_lo_to_f32(xv.y), acc);
-        acc = fmaf(wf[3], bf16_hi_to_f32(xv.y), acc);
-        acc = fmaf(wf[4], bf16_lo_to_f32(xv.z), acc);
-        acc = fmaf(wf[5], bf16_hi_to_f32(xv.z), acc);
-        acc = fmaf(wf[6], bf16_lo_to_f32(xv.w), acc);
-        acc = fmaf(wf[7], bf16_hi_to_f32(xv.w), acc);
+        for (int q = gl; q < total_q; q += k_stride) {
+            float wf[8];
+            RowDecoder<Fmt, Layout>::decode8(w, row, q, wf);
+            acc = dot_wf8_bf16x8(wf, __ldg(x4 + q), acc);
+        }
     }
     return acc;
 }
@@ -2321,6 +2380,7 @@ void dispatch_fmt_layout(const weights::Dense& w, Fn&& fn) {
             case F::q4_0: fn(std::integral_constant<F, F::q4_0>{}, LTag{}); return;
             case F::q5_0: fn(std::integral_constant<F, F::q5_0>{}, LTag{}); return;
             case F::q8_0: fn(std::integral_constant<F, F::q8_0>{}, LTag{}); return;
+            case F::q3_k: fn(std::integral_constant<F, F::q3_k>{}, LTag{}); return;
             case F::q4_k: fn(std::integral_constant<F, F::q4_k>{}, LTag{}); return;
             case F::q5_k: fn(std::integral_constant<F, F::q5_k>{}, LTag{}); return;
             case F::q6_k: fn(std::integral_constant<F, F::q6_k>{}, LTag{}); return;
@@ -2496,7 +2556,12 @@ void launch_pipeline_h(const __nv_bfloat16* x_bf16, int m, int top_k, float soft
                                           round_bf16_out, w, idx, filter_grid, sv, stream);
     }
 
-    const dim3 fin_grid(static_cast<unsigned>(pass1_ctas));
+    const int fin_ctas =
+        (!IsTopK && m > 1)
+            ? std::min(std::max(pass1_ctas, current_device_caps().sms * 4),
+                       std::max(1, (rows + 15) / 16))
+            : pass1_ctas;
+    const dim3 fin_grid(static_cast<unsigned>(fin_ctas));
     dispatch_fmt_layout(w, [&](auto fmt_tag, auto layout_tag) {
         constexpr weights::DenseFormat k_fmt = decltype(fmt_tag)::value;
         constexpr weights::DenseLayout k_layout = decltype(layout_tag)::value;

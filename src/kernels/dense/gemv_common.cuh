@@ -69,8 +69,9 @@ inline bool native_fused_weight_ok(const weights::Dense& w, bool allow_row_map) 
 }
 
 inline int pick_native_mma_split_k(int rows, int cols, int num_mats, weights::DenseFormat fmt,
-                            int sms) noexcept {
-    const int k_unit = (fmt != weights::DenseFormat::bf16) ? 256 : 128;
+                                   int sms, int warps = 4) noexcept {
+    const int k_unit = warps * ((fmt != weights::DenseFormat::bf16) ? 64 : 32);
+    if (k_unit <= 0 || (cols % k_unit) != 0) return 0;
     const int total_units = cols / k_unit;
     const int row_tiles = (rows + 15) / 16;
     if (total_units <= 0 || row_tiles <= 0) return 0;

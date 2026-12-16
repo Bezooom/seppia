@@ -14,11 +14,14 @@ namespace {
 
 static_assert(sizeof(MoeS8tcTileIQ4_XS) == 16u * sizeof(BlockIQ4_XS));
 static_assert(sizeof(MoeS8tcTileQ4_K) == 16u * sizeof(BlockQ4_K));
+static_assert(sizeof(MoeS8tcTileQ2_K) == 16u * sizeof(BlockQ2_K));
+static_assert(sizeof(MoeS8tcTileQ3_K) == 16u * sizeof(BlockQ3_K));
 
 template <ExpertFormat k_fmt>
 __global__ void __launch_bounds__(128, 2)
 repack_s8tc_inplace_kernel(uint8_t* data, int n_sb) {
-    static_assert(k_fmt == ExpertFormat::iq4_xs || k_fmt == ExpertFormat::q4_k);
+    static_assert(k_fmt == ExpertFormat::iq4_xs || k_fmt == ExpertFormat::q4_k ||
+                  k_fmt == ExpertFormat::q2_k || k_fmt == ExpertFormat::q3_k);
     using TileT = MoeS8tcTile<k_fmt>;
     constexpr std::size_t k_blk_bytes = moe_s8tc_block_bytes(k_fmt);
 
@@ -44,25 +47,11 @@ repack_s8tc_inplace_kernel(uint8_t* data, int n_sb) {
 
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int gid = lane >> 2;
-    const int gth = lane & 3;
     auto* dst_tiles = reinterpret_cast<TileT*>(strip_ptr);
 
     for (int sb = warp; sb < n_sb; sb += 4) {
         const std::size_t sb_off = static_cast<std::size_t>(sb) * k_blk_bytes;
-        const uint8_t* b0 = smem + static_cast<std::size_t>(gid) * row_bytes + sb_off;
-        const uint8_t* b1 = smem + static_cast<std::size_t>(gid + 8) * row_bytes + sb_off;
-        TileT* tile = dst_tiles + sb;
-#pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            const S8tcU32x2 q0 = s8tc_pack_ql<k_fmt>(b0, b1, 2 * g, gth);
-            const S8tcU32x2 q1 = s8tc_pack_ql<k_fmt>(b0, b1, 2 * g + 1, gth);
-            tile->ql[g][lane] = S8tcU32x4{q0.x, q0.y, q1.x, q1.y};
-        }
-        if (lane < k_moe_s8tc_tile_rows) {
-            const uint8_t* bh = smem + static_cast<std::size_t>(lane) * row_bytes + sb_off;
-            tile->hdr[lane] = s8tc_pack_hdr<k_fmt>(bh);
-        }
+        s8tc_repack_lane<k_fmt>(smem, row_bytes, sb_off, lane, dst_tiles + sb);
     }
 }
 

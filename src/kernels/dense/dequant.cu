@@ -334,6 +334,11 @@ void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream) {
         if constexpr (k_fmt == weights::DenseFormat::int4) {
             SEPPIA_CHECK(w.group_elems == 128 && w.scales != nullptr && (w.cols % 128 == 0),
                          "dense::dequant_rows int4: requires group_elems == 128 and cols % 128 == 0");
+        } else if constexpr (k_fmt == weights::DenseFormat::mxfp8 ||
+                             k_fmt == weights::DenseFormat::mxfp8_block32 ||
+                             k_fmt == weights::DenseFormat::fp8_block ||
+                             k_fmt == weights::DenseFormat::nvfp4) {
+            weights::validate_dense(w);
         } else if constexpr (Tile::k_block_k > 8) {
             SEPPIA_CHECK((w.cols % Tile::k_block_k) == 0, "dense::dequant_rows: bad cols alignment");
         }
@@ -342,6 +347,14 @@ void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream) {
 
     if (w.format == weights::DenseFormat::bf16) {
         launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::bf16>{});
+    } else if (w.format == weights::DenseFormat::mxfp8) {
+        launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::mxfp8>{});
+    } else if (w.format == weights::DenseFormat::mxfp8_block32) {
+        launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::mxfp8_block32>{});
+    } else if (w.format == weights::DenseFormat::fp8_block) {
+        launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::fp8_block>{});
+    } else if (w.format == weights::DenseFormat::nvfp4) {
+        launch(std::integral_constant<weights::DenseFormat, weights::DenseFormat::nvfp4>{});
     } else {
         dispatch_quant_format(w.format, "dense::dequant_rows: unsupported format", launch);
     }
@@ -460,17 +473,35 @@ void launch_dequant_8bit_rows(const weights::Dense& w, void* out_q, float* out_s
     }
     const unsigned grid = static_cast<unsigned>((w.rows + 7) / 8);
     auto* dst = static_cast<uint8_t*>(out_q);
-    dispatch_quant_format(w.format, err, [&](auto fmt_tag) {
+    auto launch_8bit = [&](auto fmt_tag) {
         constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
         using Tile = WeightTile<k_fmt>;
         if constexpr (k_fmt == weights::DenseFormat::int4) {
             SEPPIA_CHECK(w.group_elems == 128 && w.scales != nullptr && (w.cols % 128 == 0), err);
+        } else if constexpr (k_fmt == weights::DenseFormat::mxfp8 ||
+                             k_fmt == weights::DenseFormat::mxfp8_block32 ||
+                             k_fmt == weights::DenseFormat::fp8_block ||
+                             k_fmt == weights::DenseFormat::nvfp4) {
+            weights::validate_dense(w);
         } else if constexpr (Tile::k_block_k > 8) {
             SEPPIA_CHECK((w.cols % Tile::k_block_k) == 0, err);
         }
         dequant_tile_8bit_rows_kernel<k_fmt, k_to_int8><<<grid, 256, 0, stream>>>(w, dst,
                                                                                   out_scales);
-    });
+    };
+    if (w.format == weights::DenseFormat::mxfp8) {
+        launch_8bit(std::integral_constant<weights::DenseFormat, weights::DenseFormat::mxfp8>{});
+    } else if (w.format == weights::DenseFormat::mxfp8_block32) {
+        launch_8bit(
+            std::integral_constant<weights::DenseFormat, weights::DenseFormat::mxfp8_block32>{});
+    } else if (w.format == weights::DenseFormat::fp8_block) {
+        launch_8bit(
+            std::integral_constant<weights::DenseFormat, weights::DenseFormat::fp8_block>{});
+    } else if (w.format == weights::DenseFormat::nvfp4) {
+        launch_8bit(std::integral_constant<weights::DenseFormat, weights::DenseFormat::nvfp4>{});
+    } else {
+        dispatch_quant_format(w.format, err, launch_8bit);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
