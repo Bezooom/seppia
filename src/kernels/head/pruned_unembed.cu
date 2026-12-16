@@ -163,7 +163,7 @@ __device__ __forceinline__ void mma_s8_plane_accum_gmem(int32_t (&acc)[4], const
             unpack_4bits_to_s8x4(w[2], sh),
             unpack_4bits_to_s8x4(w[3], sh),
         };
-        const uint2 bp = (lane < k_b_lanes) ? __ldg(b_tile + s * 32 + lane) : make_uint2(0u, 0u);
+        const uint2 bp = (lane < k_b_lanes) ? b_tile[s * 32 + lane] : make_uint2(0u, 0u);
         mma_m16n8k32_s8(acc, a, bp.x, bp.y);
     }
 }
@@ -175,7 +175,7 @@ __device__ __forceinline__ void mma_s8_plane_accum_3planes_gmem(
 #pragma unroll
     for (int s = 0; s < 8; ++s) {
         const int sh = s * 4;
-        const uint2 bp = (lane < k_b_lanes) ? __ldg(b_tile + s * 32 + lane) : make_uint2(0u, 0u);
+        const uint2 bp = (lane < k_b_lanes) ? b_tile[s * 32 + lane] : make_uint2(0u, 0u);
         const uint32_t a0[4] = {
             unpack_4bits_to_s8x4(w0[0], sh),
             unpack_4bits_to_s8x4(w0[1], sh),
@@ -428,7 +428,7 @@ __device__ __forceinline__ void exact_dot_partial_multi(const weights::Dense& w,
             for (int m = 0; m < k_max_rows; ++m) {
                 if ((mask & (1u << m)) != 0u) {
                     acc[m] = dot_wf8_bf16x8(
-                        wf, __ldg(x4_base + static_cast<std::size_t>(m) * h_u4 + 2 * q16), acc[m]);
+                        wf, x4_base[static_cast<std::size_t>(m) * h_u4 + 2 * q16], acc[m]);
                 }
             }
             dense::WeightTile<Fmt>::decode8_f32(st, 8, wf);
@@ -436,8 +436,7 @@ __device__ __forceinline__ void exact_dot_partial_multi(const weights::Dense& w,
             for (int m = 0; m < k_max_rows; ++m) {
                 if ((mask & (1u << m)) != 0u) {
                     acc[m] = dot_wf8_bf16x8(
-                        wf, __ldg(x4_base + static_cast<std::size_t>(m) * h_u4 + 2 * q16 + 1),
-                        acc[m]);
+                        wf, x4_base[static_cast<std::size_t>(m) * h_u4 + 2 * q16 + 1], acc[m]);
                 }
             }
         }
@@ -449,9 +448,8 @@ __device__ __forceinline__ void exact_dot_partial_multi(const weights::Dense& w,
 #pragma unroll
             for (int m = 0; m < k_max_rows; ++m) {
                 if ((mask & (1u << m)) != 0u) {
-                    acc[m] =
-                        dot_wf8_bf16x8(wf, __ldg(x4_base + static_cast<std::size_t>(m) * h_u4 + q),
-                                       acc[m]);
+                    acc[m] = dot_wf8_bf16x8(wf, x4_base[static_cast<std::size_t>(m) * h_u4 + q],
+                                            acc[m]);
                 }
             }
         }
@@ -473,8 +471,8 @@ __device__ __forceinline__ float exact_dot_partial(const weights::Dense& w, int 
 #pragma unroll 2
         for (int q16 = gl; q16 < total_q16; q16 += k_stride) {
             const typename dense::WeightTile<Fmt>::BlockState st{__ldg(w_row + q16)};
-            const uint4 xv0 = __ldg(x4 + 2 * q16);
-            const uint4 xv1 = __ldg(x4 + 2 * q16 + 1);
+            const uint4 xv0 = x4[2 * q16];
+            const uint4 xv1 = x4[2 * q16 + 1];
             float wf[8];
             dense::WeightTile<Fmt>::decode8_f32(st, 0, wf);
             acc = dot_wf8_bf16x8(wf, xv0, acc);
@@ -486,7 +484,7 @@ __device__ __forceinline__ float exact_dot_partial(const weights::Dense& w, int 
         for (int q = gl; q < total_q; q += k_stride) {
             float wf[8];
             RowDecoder<Fmt, Layout>::decode8(w, row, q, wf);
-            acc = dot_wf8_bf16x8(wf, __ldg(x4 + q), acc);
+            acc = dot_wf8_bf16x8(wf, x4[q], acc);
         }
     }
     return acc;
@@ -1269,7 +1267,7 @@ pass1_plane012_b1_kernel(int m_count, const uint4* __restrict__ plane01,
                     if constexpr (k_use_bsmem) {
                         bp = b_smem[m][kt][lane];
                     } else {
-                        bp = __ldg(&hdr->b_planes[(m * htiles + kt) * 32 + lane]);
+                        bp = hdr->b_planes[(m * htiles + kt) * 32 + lane];
                     }
                     mma_b16_accum(a0, bp, t, acc0a[m], acc0b[m]);
                     mma_b16_accum(a1, bp, t, acc1a[m], acc1b[m]);
@@ -1621,9 +1619,9 @@ pass1_plane012_b1_wide_kernel(int m_count, const uint4* __restrict__ plane01,
                     for (int lm = 0; lm < k_m_per_warp; ++lm) {
                         const int m = m_base + lm;
                         if (m < m_count) {
-                            const uint4 bp = __ldg(
-                                &hdr->b_planes[(static_cast<std::size_t>(m) * htiles + kt) * 32 +
-                                               lane]);
+                            const uint4 bp =
+                                hdr->b_planes[(static_cast<std::size_t>(m) * htiles + kt) * 32 +
+                                              lane];
                             mma_b16_accum(a0, bp, t, acc0a[lm], acc0b[lm]);
                             mma_b16_accum(a1, bp, t, acc1a[lm], acc1b[lm]);
                             mma_b16_accum(a2, bp, t, acc2a[lm], acc2b[lm]);
@@ -2074,7 +2072,7 @@ refine_plane3_b1_kernel(int m_count, const uint2* __restrict__ plane3,
                         if constexpr (k_use_bsmem) {
                             bp = b_smem[m][kt][lane];
                         } else {
-                            bp = __ldg(&hdr->b_planes[(m * htiles + kt) * 32 + lane]);
+                            bp = hdr->b_planes[(m * htiles + kt) * 32 + lane];
                         }
                         mma_b16_accum(a3, bp, t, acc_a[m], acc_b[m]);
                     }
@@ -2379,8 +2377,8 @@ refine_plane3_b1_wide_kernel(int m_count, const uint2* __restrict__ plane3,
                     const uint2 w3a = s_w3a[warp][kt][lane];
                     const uint2 w3b = s_w3b[warp][kt][lane];
                     const uint32_t a3[4] = {w3a.x, w3b.x, w3a.y, w3b.y};
-                    const uint4 bp = __ldg(
-                        &hdr->b_planes[(static_cast<std::size_t>(m) * htiles + kt) * 32 + lane]);
+                    const uint4 bp =
+                        hdr->b_planes[(static_cast<std::size_t>(m) * htiles + kt) * 32 + lane];
                     mma_b16_accum(a3, bp, t, acc_a, acc_b);
                 }
                 const float d3a = finish_b16_dot<H>(acc_a, delta_s[m], cols);
@@ -2404,8 +2402,8 @@ refine_plane3_b1_wide_kernel(int m_count, const uint2* __restrict__ plane3,
                     const uint2 w3a = la ? ld_u2_stream(pa + kt * 4 + t, pol) : make_uint2(0u, 0u);
                     const uint2 w3b = lb ? ld_u2_stream(pb + kt * 4 + t, pol) : make_uint2(0u, 0u);
                     const uint32_t a3[4] = {w3a.x, w3b.x, w3a.y, w3b.y};
-                    const uint4 bp = __ldg(
-                        &hdr->b_planes[(static_cast<std::size_t>(m) * htiles + kt) * 32 + lane]);
+                    const uint4 bp =
+                        hdr->b_planes[(static_cast<std::size_t>(m) * htiles + kt) * 32 + lane];
                     mma_b16_accum(a3, bp, t, acc_a, acc_b);
                 }
                 const float d3a = finish_b16_dot<H>(acc_a, delta_s[m], cols);

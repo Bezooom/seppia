@@ -53,7 +53,8 @@ moe_up_generic_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
         float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
         for (int v = 0; v < 4; ++v) {
-            const uint4 qx = xp != nullptr ? load_ro_u4(xp + 16 * v) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 qx =
+                xp != nullptr ? pdl_load_gpu_relaxed_u4(xp + 16 * v) : make_uint4(0u, 0u, 0u, 0u);
             const uint32_t am0[4] = {a0[4 * v + 0], a1[4 * v + 0], a0[4 * v + 1], a1[4 * v + 1]};
             mma_m16n8k16_bf16(d, am0, qx.x, qx.y);
             const uint32_t am1[4] = {a0[4 * v + 2], a1[4 * v + 2], a0[4 * v + 3], a1[4 * v + 3]};

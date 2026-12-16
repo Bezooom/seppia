@@ -45,7 +45,7 @@ __device__ __forceinline__ void mma_k_loop_mb(float (&acc)[MB][4], const uint8_t
             }
         }
         if (!waited) {
-            pdl_fence_and_launch(zero_opaque);
+            pdl_wait_fenced(zero_opaque);
             waited = true;
         }
 #pragma unroll
@@ -131,8 +131,8 @@ gemv_topk_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales
             acc[mb][3] = -INFINITY;
         }
         if (r0 < valid_rows) {
-            const int wra = (row_map && valid_a) ? __ldg(row_map + ra) : ra;
-            const int wrb = (row_map && valid_b) ? __ldg(row_map + rb) : rb;
+            const int wra = (row_map && valid_a) ? ld_ro_weight_i32(row_map + ra) : ra;
+            const int wrb = (row_map && valid_b) ? ld_ro_weight_i32(row_map + rb) : rb;
 #pragma unroll
             for (int mb = 0; mb < MB; ++mb) {
                 acc[mb][0] = 0.0f;
@@ -251,6 +251,7 @@ gemv_topk_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales
         stage_vals[out_idx] = sm_vals[pm][pk];
         stage_ids[out_idx] = sm_ids[pm][pk];
     }
+    pdl_trigger();
 }
 
 template <weights::DenseFormat Fmt, int K, l2::Evict Evict, int MB>

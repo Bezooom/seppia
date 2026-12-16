@@ -449,21 +449,21 @@ moe_down_nvfp4_fp16tc_slots_persistent_kernel(const uint16_t* __restrict__ act,
     const uint64_t wpol = l2::policy<E>();
 
     pdl_wait();
-    const int n_chunks = pdl_ldg_dep_i32(&wl->n_chunks);
+    const int n_chunks = pdl_load_gpu_relaxed_i32(&wl->n_chunks);
     const int total_work = n_chunks * n_row_tiles;
 
 #pragma unroll 1
     for (int work = static_cast<int>(blockIdx.x); work < total_work; work += grid_x) {
         const int ch = work / n_row_tiles;
         const int row_tile = work - ch * n_row_tiles;
-        const int e = __ldg(&wl->chunk_exp[ch]);
-        const int start = __ldg(&wl->chunk_start[ch]);
-        const int m_chunk = __ldg(&wl->chunk_cnt[ch]);
+        const int e = pdl_load_gpu_relaxed_i32(&wl->chunk_exp[ch]);
+        const int start = pdl_load_gpu_relaxed_i32(&wl->chunk_start[ch]);
+        const int m_chunk = pdl_load_gpu_relaxed_i32(&wl->chunk_cnt[ch]);
 
         if (tid < m_chunk) {
-            const int sl = __ldg(&wl->sorted_slot[start + tid]);
+            const int sl = pdl_load_gpu_relaxed_i32(&wl->sorted_slot[start + tid]);
             s_slot[tid] = sl;
-            s_tw[tid] = load_ro_f32(wts + sl);
+            s_tw[tid] = pdl_load_gpu_relaxed_f32(wts + sl);
         }
         __syncthreads();
 
@@ -502,7 +502,7 @@ moe_down_nvfp4_fp16tc_slots_persistent_kernel(const uint16_t* __restrict__ act,
             __syncthreads();
         }
 
-        const float wfac = load_ro_f32(wfactor + e);
+        const float wfac = ld_ro_weight_f32(wfactor + e);
         const int t0 = 2 * t;
         const int t1 = t0 + 1;
         if (t0 < m_chunk) {

@@ -487,7 +487,7 @@ recurrent_step_conv_norm_gated_128_q8_kernel(
     pdl_wait();
     auto eval_conv = [&](int c, bool shift) -> float {
         const float4 wv =
-            __ldg(reinterpret_cast<const float4*>(conv_w + static_cast<std::size_t>(c) * 4));
+            ld_ro_weight_f32x4(reinterpret_cast<const float4*>(conv_w + static_cast<std::size_t>(c) * 4));
         const float h0 = conv_state[0u * ch + c];
         const float h1 = conv_state[1u * ch + c];
         const float h2 = conv_state[2u * ch + c];

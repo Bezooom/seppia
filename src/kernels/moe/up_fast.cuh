@@ -177,8 +177,8 @@ moe_up_m1_fp8_block_kernel(const uint16_t* __restrict__ x, const int32_t* __rest
         const uint4 x0 = pdl_ldg_dep_u4(x + xoff);
         const uint4 x1 = pdl_ldg_dep_u4(x + xoff + 8);
         const int sb = s * 4 + (lane >> 3);
-        const float scg = load_ro_f32(sg_row + sb);
-        const float scu = load_ro_f32(su_row + sb);
+        const float scg = ld_ro_weight_f32(sg_row + sb);
+        const float scu = ld_ro_weight_f32(su_row + sb);
         ag = fmaf(dot_fp8_u4_bf16(cg, x0, x1), scg, ag);
         au = fmaf(dot_fp8_u4_bf16(cu, x0, x1), scu, au);
     }
@@ -226,7 +226,7 @@ moe_up_m1_stream_nvfp4_interleaved_kernel(const uint16_t* __restrict__ x,
 
     pdl_wait();
     const int e = pdl_load_dep_i32(idx + exp_slot);
-    const float factor = load_ro_f32(wfactor + e);
+    const float factor = ld_ro_weight_f32(wfactor + e);
     const std::size_t exp_row_base = static_cast<std::size_t>(e) * (2 * kI);
     const std::size_t out_exp_base = static_cast<std::size_t>(exp_slot) * kI;
 
@@ -578,26 +578,25 @@ moe_up_nvfp4_fp16tc_persistent_kernel(const uint16_t* __restrict__ x,
     }
 
     const int n_chunks =
-        k_smem_wl ? active_wl->n_chunks : pdl_ldg_dep_i32(&active_wl->n_chunks);
+        k_smem_wl ? active_wl->n_chunks : pdl_load_gpu_relaxed_i32(&active_wl->n_chunks);
     const int total_work = n_chunks * n_col_tiles;
 
 #pragma unroll 1
     for (int work = static_cast<int>(blockIdx.x); work < total_work; work += grid_x) {
         const int ch = work / n_col_tiles;
         const int col_tile = work - ch * n_col_tiles;
-        const int e = k_smem_wl ? active_wl->chunk_exp[ch] : __ldg(&active_wl->chunk_exp[ch]);
-        const int start =
-            k_smem_wl ? active_wl->chunk_start[ch] : __ldg(&active_wl->chunk_start[ch]);
+        const int e =
+            k_smem_wl ? active_wl->chunk_exp[ch] : pdl_load_gpu_relaxed_i32(&active_wl->chunk_exp[ch]);
+        const int start = k_smem_wl ? active_wl->chunk_start[ch]
+                                    : pdl_load_gpu_relaxed_i32(&active_wl->chunk_start[ch]);
         const int m_chunk =
-            k_smem_wl ? active_wl->chunk_cnt[ch] : __ldg(&active_wl->chunk_cnt[ch]);
+            k_smem_wl ? active_wl->chunk_cnt[ch] : pdl_load_gpu_relaxed_i32(&active_wl->chunk_cnt[ch]);
 
         if (tid < m_chunk) {
-            s_tok[tid] =
-                k_smem_wl ? active_wl->sorted_tok[start + tid]
-                          : __ldg(&active_wl->sorted_tok[start + tid]);
-            s_slot[tid] =
-                k_smem_wl ? active_wl->sorted_slot[start + tid]
-                          : __ldg(&active_wl->sorted_slot[start + tid]);
+            s_tok[tid] = k_smem_wl ? active_wl->sorted_tok[start + tid]
+                                   : pdl_load_gpu_relaxed_i32(&active_wl->sorted_tok[start + tid]);
+            s_slot[tid] = k_smem_wl ? active_wl->sorted_slot[start + tid]
+                                    : pdl_load_gpu_relaxed_i32(&active_wl->sorted_slot[start + tid]);
         }
         __syncthreads();
 
@@ -651,7 +650,7 @@ moe_up_nvfp4_fp16tc_persistent_kernel(const uint16_t* __restrict__ x,
             __syncthreads();
         }
 
-        const float wfac = load_ro_f32(wfactor + e);
+        const float wfac = ld_ro_weight_f32(wfactor + e);
         const int t0 = 2 * t;
         const int t1 = t0 + 1;
         if constexpr (!k_split) {

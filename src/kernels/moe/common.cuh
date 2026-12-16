@@ -122,7 +122,7 @@ __device__ __forceinline__ void load_x_chunk(const uint16_t* xptr, uint32_t (&x)
     const auto* xp = reinterpret_cast<const uint8_t*>(xptr);
 #pragma unroll
     for (int v = 0; v < 4; ++v) {
-        const uint4 q = k_dep ? pdl_load_dep_u4(xp + 16 * v) : load_ro_u4(xp + 16 * v);
+        const uint4 q = pdl_load_gpu_relaxed_u4(xp + 16 * v);
         x[4 * v + 0] = q.x;
         x[4 * v + 1] = q.y;
         x[4 * v + 2] = q.z;
@@ -426,7 +426,7 @@ __device__ __forceinline__ void apply_down_epilogue(int tile, int m,
             int i1 = 2;
             int i2 = 1;
             int i3 = 0;
-            decode_tree_ancestors(__ldg(tree_mask + mm), mm, i1, i2, i3);
+            decode_tree_ancestors(pdl_load_gpu_relaxed_u8(tree_mask + mm), mm, i1, i2, i3);
             const float v0 = sbuf[mm][col];
             out[static_cast<std::size_t>(mm) * hidden + ch] =
                 conv4_residual(cw, load_e(i3), load_e(i2), load_e(i1), v0);
@@ -737,7 +737,7 @@ __device__ __forceinline__ void quantize_q8_1_coop(
     for (int bi = grp; bi < total; bi += k_groups) {
         const int r = bi / k_blocks;
         const int b = bi - r * k_blocks;
-        const uint4 v = load_ro_u4(src + static_cast<std::size_t>(r) * kCols + b * 32 + t * 8);
+        const uint4 v = pdl_load_gpu_relaxed_u4(src + static_cast<std::size_t>(r) * kCols + b * 32 + t * 8);
         __nv_bfloat162 vm = __hmax2(__habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.x)),
                                     __habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.y)));
         vm = __hmax2(vm, __hmax2(__habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.z)),

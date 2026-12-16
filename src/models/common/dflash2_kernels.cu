@@ -52,7 +52,7 @@ __device__ __forceinline__ uint4 load_dep_u4(const void* ptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     return seppia::kernels::pdl_load_dep_u4(ptr);
 #else
-    return __ldg(static_cast<const uint4*>(ptr));
+    return *static_cast<const uint4*>(ptr);
 #endif
 }
 
@@ -62,7 +62,7 @@ __device__ __forceinline__ uint32_t load_dep_u32(const void* ptr) {
     asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
     return v;
 #else
-    return __ldg(static_cast<const uint32_t*>(ptr));
+    return *static_cast<const uint32_t*>(ptr);
 #endif
 }
 
@@ -70,7 +70,7 @@ __device__ __forceinline__ int64_t load_dep_i64(const int64_t* ptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     return seppia::kernels::pdl_load_dep_i64(ptr);
 #else
-    return __ldg(ptr);
+    return *ptr;
 #endif
 }
 
@@ -261,9 +261,11 @@ __device__ __forceinline__ void int4_g32_mma_accum(
                  ? seppia::kernels::l2::ld_stream<seppia::kernels::l2::Evict::first>(
                        qb_base + w_off, wpol)
                  : make_uint4(0x88888888u, 0x88888888u, 0x88888888u, 0x88888888u);
-        sa_p = valid_a ? __ldg(reinterpret_cast<const uint2*>(sa_base + static_cast<std::size_t>(sg) * 4u))
+        sa_p = valid_a ? seppia::kernels::ld_ro_weight_u32x2(
+                             reinterpret_cast<const uint2*>(sa_base + static_cast<std::size_t>(sg) * 4u))
                        : make_uint2(0u, 0u);
-        sb_p = valid_b ? __ldg(reinterpret_cast<const uint2*>(sb_base + static_cast<std::size_t>(sg) * 4u))
+        sb_p = valid_b ? seppia::kernels::ld_ro_weight_u32x2(
+                             reinterpret_cast<const uint2*>(sb_base + static_cast<std::size_t>(sg) * 4u))
                        : make_uint2(0u, 0u);
     };
 
@@ -371,8 +373,10 @@ __device__ __forceinline__ void int4_g128_mma_accum(
                  ? seppia::kernels::l2::ld_stream<seppia::kernels::l2::Evict::first>(
                        qb_base + w_off, wpol)
                  : make_uint4(0x88888888u, 0x88888888u, 0x88888888u, 0x88888888u);
-        sa = valid_a ? __half2float(__ushort_as_half(__ldg(sa_base + grp))) : 0.0f;
-        sb = valid_b ? __half2float(__ushort_as_half(__ldg(sb_base + grp))) : 0.0f;
+        sa = valid_a ? __half2float(__ushort_as_half(seppia::kernels::ld_ro_weight_u16(sa_base + grp)))
+                     : 0.0f;
+        sb = valid_b ? __half2float(__ushort_as_half(seppia::kernels::ld_ro_weight_u16(sb_base + grp)))
+                     : 0.0f;
     };
 
 #pragma unroll
@@ -793,7 +797,7 @@ q6k_topk_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restrict__ 
 #pragma unroll
         for (int mi = 0; mi < M; ++mi) acc[mi] = 0.0f;
 
-        const int phys_row = (row_map != nullptr) ? __ldg(row_map + row) : row;
+        const int phys_row = (row_map != nullptr) ? seppia::kernels::ld_ro_weight_i32(row_map + row) : row;
         const std::size_t row_blk0 =
             static_cast<std::size_t>(phys_row) * static_cast<std::size_t>(nchunks);
         for (int c = 0; c < nchunks; ++c) {
@@ -924,7 +928,7 @@ q6k_topk_mma_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restric
         for (int k = 0; k < 4; ++k) {
             const int row = r0 + warp * 4 + k;
             phys_rows[k] = (row < valid_vocab)
-                               ? ((row_map != nullptr) ? __ldg(row_map + row) : row)
+                               ? ((row_map != nullptr) ? seppia::kernels::ld_ro_weight_i32(row_map + row) : row)
                                : 0;
         }
 
@@ -1094,10 +1098,14 @@ q6k_topk_mma_cpasync_kernel(const uint8_t* __restrict__ w_data, const int32_t* _
          r0 += stride) {
         const int row_a = r0 + r_a;
         const int phys_a =
-            (row_a < valid_vocab) ? (Gather ? __ldg(row_map + row_a) : row_a) : 0;
+            (row_a < valid_vocab)
+                ? (Gather ? seppia::kernels::ld_ro_weight_i32(row_map + row_a) : row_a)
+                : 0;
         const int row_b = r0 + r_b;
         const int phys_b =
-            (has_b && row_b < valid_vocab) ? (Gather ? __ldg(row_map + row_b) : row_b) : 0;
+            (has_b && row_b < valid_vocab)
+                ? (Gather ? seppia::kernels::ld_ro_weight_i32(row_map + row_b) : row_b)
+                : 0;
         const std::uintptr_t base_a = w_base + static_cast<std::size_t>(phys_a) * row_bytes;
         const std::uintptr_t base_b = w_base + static_cast<std::size_t>(phys_b) * row_bytes;
 
@@ -1161,7 +1169,7 @@ __device__ __forceinline__ uint2 load_dep_u2(const void* ptr) {
     asm volatile("ld.global.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(ptr));
     return v;
 #else
-    return __ldg(static_cast<const uint2*>(ptr));
+    return *static_cast<const uint2*>(ptr);
 #endif
 }
 
@@ -1407,7 +1415,7 @@ q4_hot_tail_row_major_kernel(weights::Dense w, const __nv_bfloat16* __restrict__
 
     if (fast_1row) {
         if (first_row < total_vocab) {
-            const int phys = (w.row_map != nullptr) ? __ldg(w.row_map + first_row) : first_row;
+            const int phys = (w.row_map != nullptr) ? seppia::kernels::ld_ro_weight_i32(w.row_map + first_row) : first_row;
             const float rs = Tile::load_row_scale(w, phys);
             float acc[8] = {};
             for (int q8 = lane; q8 < h_u4; q8 += 32) {
@@ -1460,7 +1468,7 @@ q4_hot_tail_row_major_kernel(weights::Dense w, const __nv_bfloat16* __restrict__
         }
     } else {
         for (int row = first_row; row < total_vocab; row += row_stride) {
-            const int phys = (w.row_map != nullptr) ? __ldg(w.row_map + row) : row;
+            const int phys = (w.row_map != nullptr) ? seppia::kernels::ld_ro_weight_i32(w.row_map + row) : row;
             const float rs = Tile::load_row_scale(w, phys);
             float acc[8] = {};
             for (int q8 = lane; q8 < h_u4; q8 += 32) {
@@ -1530,7 +1538,7 @@ q4_hot_tail_s8tc_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __re
     pdl_wait_fenced(zero_opaque);
 
     auto score_row = [&](int row, float (&acc)[8]) {
-        const int phys = (row_map != nullptr) ? __ldg(row_map + row) : row;
+        const int phys = (row_map != nullptr) ? seppia::kernels::ld_ro_weight_i32(row_map + row) : row;
         const int tile_idx = phys >> 4;
         const int r_in_tile = phys & 15;
         const int gid = r_in_tile & 7;
@@ -1691,7 +1699,7 @@ s8tc_q6k_hot_tail_topk_kernel(const seppia::kernels::dense::detail::S8tcTileQ6_K
     const int row_stride = static_cast<int>(gridDim.x) * k_warps;
     for (int row = start_row + static_cast<int>(blockIdx.x) * k_warps + warp; row < total_vocab;
          row += row_stride) {
-        const int phys = (row_map != nullptr) ? __ldg(row_map + row) : row;
+        const int phys = (row_map != nullptr) ? seppia::kernels::ld_ro_weight_i32(row_map + row) : row;
         const int tile_idx = phys >> 4;
         const int r_in_tile = phys & 15;
         const int gid = r_in_tile & 7;
@@ -1706,9 +1714,13 @@ s8tc_q6k_hot_tail_topk_kernel(const seppia::kernels::dense::detail::S8tcTileQ6_K
             const int blk = b0 + g;
             if (blk < nblocks) {
                 const auto* st = w_tiles + static_cast<std::size_t>(tile_idx) * nblocks + blk;
-                const uint32_t ql = is_hi_row ? __ldg(&st->ql[t_lane].y) : __ldg(&st->ql[t_lane].x);
-                const uint32_t qh = __ldg(&st->qh[t_lane]) >> (is_hi_row ? 4 : 0);
-                const float2 sc = __half22float2(__ldg(&st->sc[r_in_tile]));
+                const uint32_t ql = is_hi_row ? seppia::kernels::ld_ro_weight_u32(&st->ql[t_lane].y)
+                                              : seppia::kernels::ld_ro_weight_u32(&st->ql[t_lane].x);
+                const uint32_t qh =
+                    seppia::kernels::ld_ro_weight_u32(&st->qh[t_lane]) >> (is_hi_row ? 4 : 0);
+                const uint32_t sc_bits = seppia::kernels::ld_ro_weight_u32(
+                    reinterpret_cast<const uint32_t*>(&st->sc[r_in_tile]));
+                const float2 sc = __half22float2(*reinterpret_cast<const __half2*>(&sc_bits));
                 const int32_t w_lo = __vsub4(
                     static_cast<int>((ql & 0x0F0F0F0Fu) | ((qh << 4) & 0x30303030u)), 0x20202020);
                 const int32_t w_hi = __vsub4(
@@ -1860,25 +1872,25 @@ q4_topk_mma_kernel(const Q4BlockTile* __restrict__ q4_tiles, int cols, int prefi
                              : "=r"(q.x), "=r"(q.y)
                              : "l"(&row_tiles[blk].q[lane]), "l"(wpol));
             } else {
-                q = __ldg(&row_tiles[blk].q[lane]);
+                q = seppia::kernels::ld_ro_weight_u32x2(&row_tiles[blk].q[lane]);
             }
 #else
             (void)wpol;
-            q = __ldg(&row_tiles[blk].q[lane]);
+            q = seppia::kernels::ld_ro_weight_u32x2(&row_tiles[blk].q[lane]);
 #endif
             return q;
         };
 
         if (blk0 < blk1) {
             uint2 q_cur = load_q_vec(blk0);
-            uint32_t d_cur = __ldg(&row_tiles[blk0].d[rg]);
+            uint32_t d_cur = seppia::kernels::ld_ro_weight_u32(&row_tiles[blk0].d[rg]);
 #pragma unroll 4
             for (int blk = blk0; blk < blk1; ++blk) {
                 uint2 q_next{};
                 uint32_t d_next = 0u;
                 if (blk + 1 < blk1) {
                     q_next = load_q_vec(blk + 1);
-                    d_next = __ldg(&row_tiles[blk + 1].d[rg]);
+                    d_next = seppia::kernels::ld_ro_weight_u32(&row_tiles[blk + 1].d[rg]);
                 }
                 const uint32_t a[4] = {
                     static_cast<uint32_t>(
@@ -2051,25 +2063,25 @@ q4_topk_mma_batched_kernel(const Q4BlockTile* __restrict__ q4_tiles, int cols, i
                              : "=r"(q.x), "=r"(q.y)
                              : "l"(&row_tiles[blk].q[lane]), "l"(wpol));
             } else {
-                q = __ldg(&row_tiles[blk].q[lane]);
+                q = seppia::kernels::ld_ro_weight_u32x2(&row_tiles[blk].q[lane]);
             }
 #else
             (void)wpol;
-            q = __ldg(&row_tiles[blk].q[lane]);
+            q = seppia::kernels::ld_ro_weight_u32x2(&row_tiles[blk].q[lane]);
 #endif
             return q;
         };
 
         if (blk0 < blk1) {
             uint2 q_cur = load_q_vec(blk0);
-            uint32_t d_cur = __ldg(&row_tiles[blk0].d[rg]);
+            uint32_t d_cur = seppia::kernels::ld_ro_weight_u32(&row_tiles[blk0].d[rg]);
 #pragma unroll 2
             for (int blk = blk0; blk < blk1; ++blk) {
                 uint2 q_next{};
                 uint32_t d_next = 0u;
                 if (blk + 1 < blk1) {
                     q_next = load_q_vec(blk + 1);
-                    d_next = __ldg(&row_tiles[blk + 1].d[rg]);
+                    d_next = seppia::kernels::ld_ro_weight_u32(&row_tiles[blk + 1].d[rg]);
                 }
                 const uint32_t a[4] = {
                     static_cast<uint32_t>(
@@ -2213,7 +2225,7 @@ grouped_conv_add_norm_kernel(const __nv_bfloat16* __restrict__ x,
                 float xf[8], bf[8], rf[8];
                 seppia::kernels::unpack_bf16x8(load_dep_u4(x + row_off + col), xf);
                 seppia::kernels::unpack_bf16x8(
-                    __ldg(reinterpret_cast<const uint4*>(base + col)), bf);
+                    seppia::kernels::ld_ro_weight_u128(base + col), bf);
                 seppia::kernels::unpack_bf16x8(load_dep_u4(residual + row_off + col), rf);
                 const float d0 = __bfloat162float(pdl_ldg_dep_bf16(d_row + g));
                 float acc[8];
@@ -2223,8 +2235,8 @@ grouped_conv_add_norm_kernel(const __nv_bfloat16* __restrict__ x,
                     if (pos_in_block >= tap) {
                         float bt[8], pt[8];
                         seppia::kernels::unpack_bf16x8(
-                            __ldg(reinterpret_cast<const uint4*>(
-                                base + static_cast<std::size_t>(tap) * hidden + col)),
+                            seppia::kernels::ld_ro_weight_u128(
+                                base + static_cast<std::size_t>(tap) * hidden + col),
                             bt);
                         seppia::kernels::unpack_bf16x8(
                             load_dep_u4(x + static_cast<std::size_t>(row - tap) * hidden + col),
@@ -2271,7 +2283,7 @@ grouped_conv_add_norm_kernel(const __nv_bfloat16* __restrict__ x,
                 const int col = col8 << 3;
                 float nwf[8];
                 seppia::kernels::unpack_bf16x8(
-                    __ldg(reinterpret_cast<const uint4*>(norm_w + col)), nwf);
+                    seppia::kernels::ld_ro_weight_u128(norm_w + col), nwf);
                 const uint4 out_v = make_uint4(
                     seppia::kernels::pack_bf16x2(up_reg[item][0] * inv * nwf[0],
                                                  up_reg[item][1] * inv * nwf[1]),
@@ -2547,7 +2559,7 @@ grouped_conv_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __
         const int g = col / group_size;
         float xf[8], bf[8];
         seppia::kernels::unpack_bf16x8(load_dep_u4(x + row_off + col), xf);
-        seppia::kernels::unpack_bf16x8(__ldg(reinterpret_cast<const uint4*>(base + col)), bf);
+        seppia::kernels::unpack_bf16x8(seppia::kernels::ld_ro_weight_u128(base + col), bf);
         const float d0 = __bfloat162float(pdl_ldg_dep_bf16(d_row + g));
         float acc[8];
 #pragma unroll
@@ -2556,8 +2568,8 @@ grouped_conv_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __
             if (pos_in_block >= tap) {
                 float bt[8], pt[8];
                 seppia::kernels::unpack_bf16x8(
-                    __ldg(reinterpret_cast<const uint4*>(
-                        base + static_cast<std::size_t>(tap) * hidden + col)),
+                    seppia::kernels::ld_ro_weight_u128(
+                        base + static_cast<std::size_t>(tap) * hidden + col),
                     bt);
                 seppia::kernels::unpack_bf16x8(
                     load_dep_u4(x + static_cast<std::size_t>(row - tap) * hidden + col), pt);
@@ -3195,7 +3207,9 @@ topk_stage2_kernel(const float* __restrict__ stage_vals, const int32_t* __restri
         float v = sm_vals[0][tid] * output_multiplier;
         if (pre_softcap > 0.0f) v = pre_softcap * tanhf(v / pre_softcap);
         int32_t tok_id = sm_ids[0][tid];
-        if (row_map != nullptr && tok_id != 0x7FFFFFFF) tok_id = __ldg(row_map + tok_id);
+        if (row_map != nullptr && tok_id != 0x7FFFFFFF) {
+            tok_id = seppia::kernels::ld_ro_weight_i32(row_map + tok_id);
+        }
         const std::size_t out_idx =
             static_cast<std::size_t>(row) * static_cast<std::size_t>(top_k) +
             static_cast<std::size_t>(tid);
@@ -3261,13 +3275,14 @@ __device__ __forceinline__ void load_pred_h_to_smem(const void* __restrict__ pre
     if ((rank & 7) == 0) {
         if constexpr (Fmt == CodebookFmt::int8) {
             const float ps =
-                __ldg(static_cast<const float*>(pred_scales) + pred_tok) *
+                seppia::kernels::ld_ro_weight_f32(static_cast<const float*>(pred_scales) + pred_tok) *
                 seppia::kernels::k_int8_sm_unit;
             const auto* prow = static_cast<const uint32_t*>(pred_data) +
                                static_cast<std::size_t>(pred_tok) *
                                    static_cast<std::size_t>(rank >> 2);
             for (int r = tid * 8; r < rank; r += 512 * 8) {
-                const uint2 qw = __ldg(reinterpret_cast<const uint2*>(prow + (r >> 2)));
+                const uint2 qw = seppia::kernels::ld_ro_weight_u32x2(
+                    reinterpret_cast<const uint2*>(prow + (r >> 2)));
                 float hf[8];
                 seppia::kernels::unpack_bf16x8(load_dep_u4(h_sel + h_off + r), hf);
                 const uint32_t l0 = seppia::kernels::i8_sm_lo_to_bf16x2(qw.x);
@@ -3290,7 +3305,7 @@ __device__ __forceinline__ void load_pred_h_to_smem(const void* __restrict__ pre
                                static_cast<std::size_t>(pred_tok) * static_cast<std::size_t>(rank);
             for (int r = tid * 8; r < rank; r += 512 * 8) {
                 float pf[8], hf[8];
-                seppia::kernels::unpack_bf16x8(__ldg(reinterpret_cast<const uint4*>(prow + r)), pf);
+                seppia::kernels::unpack_bf16x8(seppia::kernels::ld_ro_weight_u128(prow + r), pf);
                 seppia::kernels::unpack_bf16x8(load_dep_u4(h_sel + h_off + r), hf);
                 *reinterpret_cast<float4*>(sm_ph + r) =
                     make_float4(pf[0] * hf[0], pf[1] * hf[1], pf[2] * hf[2], pf[3] * hf[3]);
@@ -3305,8 +3320,9 @@ __device__ __forceinline__ void load_pred_h_to_smem(const void* __restrict__ pre
                               static_cast<std::size_t>(pred_tok) *
                                   static_cast<std::size_t>(rank >> 7);
             for (int r = tid * 8; r < rank; r += 512 * 8) {
-                const uint32_t w = __ldg(prow + (r >> 3));
-                const float ps = __half2float(__ushort_as_half(__ldg(psc + (r >> 7))));
+                const uint32_t w = seppia::kernels::ld_ro_weight_u32(prow + (r >> 3));
+                const float ps = __half2float(
+                    __ushort_as_half(seppia::kernels::ld_ro_weight_u16(psc + (r >> 7))));
                 float hf[8];
                 seppia::kernels::unpack_bf16x8(load_dep_u4(h_sel + h_off + r), hf);
                 *reinterpret_cast<float4*>(sm_ph + r) = make_float4(
@@ -3339,13 +3355,14 @@ __device__ __forceinline__ float dot_succ_warp(const void* __restrict__ succ_dat
     if ((rank & 7) == 0) {
         if constexpr (Fmt == CodebookFmt::int8) {
             const float ss =
-                __ldg(static_cast<const float*>(succ_scales) + cand_tok) *
+                seppia::kernels::ld_ro_weight_f32(static_cast<const float*>(succ_scales) + cand_tok) *
                 seppia::kernels::k_int8_sm_unit;
             const auto* srow = static_cast<const uint32_t*>(succ_data) +
                                static_cast<std::size_t>(cand_tok) *
                                    static_cast<std::size_t>(rank >> 2);
             for (int r = lane * 8; r < rank; r += 256) {
-                const uint2 qw = __ldg(reinterpret_cast<const uint2*>(srow + (r >> 2)));
+                const uint2 qw = seppia::kernels::ld_ro_weight_u32x2(
+                    reinterpret_cast<const uint2*>(srow + (r >> 2)));
                 const float4 ph0 = *reinterpret_cast<const float4*>(sm_ph + r);
                 const float4 ph1 = *reinterpret_cast<const float4*>(sm_ph + r + 4);
                 const uint32_t l0 = seppia::kernels::i8_sm_lo_to_bf16x2(qw.x);
@@ -3367,7 +3384,7 @@ __device__ __forceinline__ float dot_succ_warp(const void* __restrict__ succ_dat
                                static_cast<std::size_t>(cand_tok) * static_cast<std::size_t>(rank);
             for (int r = lane * 8; r < rank; r += 256) {
                 float sf[8];
-                seppia::kernels::unpack_bf16x8(__ldg(reinterpret_cast<const uint4*>(srow + r)), sf);
+                seppia::kernels::unpack_bf16x8(seppia::kernels::ld_ro_weight_u128(srow + r), sf);
                 const float4 ph0 = *reinterpret_cast<const float4*>(sm_ph + r);
                 const float4 ph1 = *reinterpret_cast<const float4*>(sm_ph + r + 4);
                 acc = fmaf(ph0.x, sf[0], acc);
@@ -3387,8 +3404,9 @@ __device__ __forceinline__ float dot_succ_warp(const void* __restrict__ succ_dat
                               static_cast<std::size_t>(cand_tok) *
                                   static_cast<std::size_t>(rank >> 7);
             for (int r = lane * 8; r < rank; r += 256) {
-                const uint32_t w = __ldg(srow + (r >> 3));
-                const float ss = __half2float(__ushort_as_half(__ldg(ssc + (r >> 7))));
+                const uint32_t w = seppia::kernels::ld_ro_weight_u32(srow + (r >> 3));
+                const float ss = __half2float(
+                    __ushort_as_half(seppia::kernels::ld_ro_weight_u16(ssc + (r >> 7))));
                 const float4 ph0 = *reinterpret_cast<const float4*>(sm_ph + r);
                 const float4 ph1 = *reinterpret_cast<const float4*>(sm_ph + r + 4);
                 float gacc = ph0.x * static_cast<float>(static_cast<int>(w & 0xFu) - 8);
@@ -3499,13 +3517,19 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
         __syncthreads();
 
         if (warp == 0) {
-            const float temperature = temp_dev != nullptr ? __ldg(temp_dev) : temp_scalar;
+            const float temperature =
+                temp_dev != nullptr ? seppia::kernels::pdl_load_gpu_relaxed_f32(temp_dev)
+                                    : temp_scalar;
             const bool stochastic =
                 (temperature > 0.0f) && (sparse_ids_out != nullptr) && (sparse_probs_out != nullptr);
             if (stochastic) {
-                const int top_k_req = top_k_dev != nullptr ? __ldg(top_k_dev) : 0;
-                const float top_p = top_p_dev != nullptr ? __ldg(top_p_dev) : 1.0f;
-                const uint64_t seed = seed_dev != nullptr ? __ldg(seed_dev) : 0ULL;
+                const int top_k_req =
+                    top_k_dev != nullptr ? seppia::kernels::pdl_load_gpu_relaxed_i32(top_k_dev) : 0;
+                const float top_p =
+                    top_p_dev != nullptr ? seppia::kernels::pdl_load_gpu_relaxed_f32(top_p_dev)
+                                         : 1.0f;
+                const uint64_t seed =
+                    seed_dev != nullptr ? seppia::kernels::pdl_load_gpu_relaxed_u64(seed_dev) : 0ULL;
                 const float s_val = (lane < top_k) ? sm_scores[lane] : -INFINITY;
                 const int32_t s_cid =
                     (lane < top_k) ? cand_ids[c_base + static_cast<std::size_t>(lane)] : INT_MAX;

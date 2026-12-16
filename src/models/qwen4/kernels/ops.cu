@@ -150,8 +150,8 @@ __device__ __forceinline__ Bf16x8 combine_vec8(Bf16x8 h_old, float4 b0, float4 b
     float4 cv0{}, cv1{};
     if constexpr (HasCvec) {
         const std::size_t cv4_off = static_cast<std::size_t>(tid) * 2;
-        cv0 = __ldg(cvec_dir + cv4_off);
-        cv1 = __ldg(cvec_dir + cv4_off + 1);
+        cv0 = seppia::kernels::ld_ro_weight_f32x4(cvec_dir + cv4_off);
+        cv1 = seppia::kernels::ld_ro_weight_f32x4(cvec_dir + cv4_off + 1);
     }
     Bf16x8 h_new{};
     h_new.p0 = combine_pair<HasShared, AccumSs, HasCvec>(h_old.p0, b0.x, b0.y, s_val.p0, sh_g, inj,
@@ -193,8 +193,8 @@ grouped_rms_norm_bf16_vec8_kernel(const Bf16x8* x, const float4* __restrict__ w,
     float4 w0{}, w1{};
     if (tid < n_vec) {
         const std::size_t w4_off = (static_cast<std::size_t>(g) * n_vec + tid) * 2;
-        w0 = __ldg(w + w4_off);
-        w1 = __ldg(w + w4_off + 1);
+        w0 = seppia::kernels::ld_ro_weight_f32x4(w + w4_off);
+        w1 = seppia::kernels::ld_ro_weight_f32x4(w + w4_off + 1);
     }
 
     seppia::kernels::pdl_wait();
@@ -505,8 +505,8 @@ hc_post_combine_vec8_kernel(Bf16x8* __restrict__ hc_state, const float4* __restr
     if constexpr (WithNorm) {
         if (tid < n_vec) {
             const std::size_t w4_off = (static_cast<std::size_t>(c) * n_vec + tid) * 2;
-            w0 = __ldg(next_norm_w + w4_off);
-            w1 = __ldg(next_norm_w + w4_off + 1);
+            w0 = seppia::kernels::ld_ro_weight_f32x4(next_norm_w + w4_off);
+            w1 = seppia::kernels::ld_ro_weight_f32x4(next_norm_w + w4_off + 1);
         }
     }
 

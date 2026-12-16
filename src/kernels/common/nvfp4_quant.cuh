@@ -5,6 +5,7 @@
 #include "kernels/common/arch.cuh"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/fp8x.cuh"
+#include "kernels/common/pdl.cuh"
 
 #include <cuda_runtime.h>
 
@@ -108,8 +109,8 @@ quantize_warp_kernel(const uint16_t* __restrict__ x, int rows, int n_blks,
     uint4 v1 = make_uint4(0u, 0u, 0u, 0u);
     float blk_amax = 0.0f;
     if (lane < n_blks) {
-        v0 = __ldg(xr + 2 * lane);
-        v1 = __ldg(xr + 2 * lane + 1);
+        v0 = pdl_load_gpu_relaxed_u4(xr + 2 * lane);
+        v1 = pdl_load_gpu_relaxed_u4(xr + 2 * lane + 1);
         blk_amax = fmaxf(bf16x8_finite_amax(v0), bf16x8_finite_amax(v1));
     }
     const float row_amax = warp_reduce_max(blk_amax);
@@ -146,8 +147,8 @@ quantize_cta_kernel(const uint16_t* __restrict__ x, int rows, int n_blks,
     uint4 v1 = make_uint4(0u, 0u, 0u, 0u);
     float blk_amax = 0.0f;
     if (tid < n_blks) {
-        v0 = __ldg(xr + 2 * tid);
-        v1 = __ldg(xr + 2 * tid + 1);
+        v0 = pdl_load_gpu_relaxed_u4(xr + 2 * tid);
+        v1 = pdl_load_gpu_relaxed_u4(xr + 2 * tid + 1);
         blk_amax = fmaxf(bf16x8_finite_amax(v0), bf16x8_finite_amax(v1));
     }
 
@@ -191,8 +192,8 @@ quantize_large_kernel(const uint16_t* __restrict__ x, int rows, int n_blks,
         x + static_cast<std::size_t>(row) * static_cast<std::size_t>(n_blks * 16));
     float local_amax = 0.0f;
     for (int blk = tid; blk < n_blks; blk += 256) {
-        const uint4 v0 = __ldg(xr + 2 * blk);
-        const uint4 v1 = __ldg(xr + 2 * blk + 1);
+        const uint4 v0 = pdl_load_gpu_relaxed_u4(xr + 2 * blk);
+        const uint4 v1 = pdl_load_gpu_relaxed_u4(xr + 2 * blk + 1);
         local_amax = fmaxf(local_amax, fmaxf(bf16x8_finite_amax(v0), bf16x8_finite_amax(v1)));
     }
     const float row_amax = block_reduce_max_256(local_amax, sm, 0.0f);
@@ -205,8 +206,8 @@ quantize_large_kernel(const uint16_t* __restrict__ x, int rows, int n_blks,
         out_codes + static_cast<std::size_t>(row) * static_cast<std::size_t>(n_blks * 8));
     uint8_t* sr = out_scales + static_cast<std::size_t>(row) * static_cast<std::size_t>(n_blks);
     for (int blk = tid; blk < n_blks; blk += 256) {
-        const uint4 v0 = __ldg(xr + 2 * blk);
-        const uint4 v1 = __ldg(xr + 2 * blk + 1);
+        const uint4 v0 = pdl_load_gpu_relaxed_u4(xr + 2 * blk);
+        const uint4 v1 = pdl_load_gpu_relaxed_u4(xr + 2 * blk + 1);
         const float blk_amax = fmaxf(bf16x8_finite_amax(v0), bf16x8_finite_amax(v1));
         emit_block16(v0, v1, blk_amax, row_factor, inv_row_factor, qr + blk, sr + blk);
     }

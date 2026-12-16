@@ -194,7 +194,7 @@ seal_decode_kernel(const SealDecodeParams p) {
             float bsum = 0.0f;
 #pragma unroll
             for (int k = 0; k < k_rel_dim; ++k) {
-                bsum = fmaf(rl[k], __ldg(p.rel_proj + k * k_rel_extent + d), bsum);
+                bsum = fmaf(rl[k], ld_ro_weight_f32(p.rel_proj + k * k_rel_extent + d), bsum);
             }
             sc = fmaf(round_bf16(bsum), k_log2e, sc);
         }

@@ -90,7 +90,7 @@ __device__ __forceinline__ void vec_k_accum(const uint8_t* wr, const __nv_bfloat
         uint4 wv[k_batch];
 #pragma unroll
         for (int b = 0; b < k_batch; ++b) wv[b] = load_w(base + b);
-        if (do_pdl && base == 0) pdl_fence_and_launch(zero_opaque);
+        if (do_pdl && base == 0) pdl_wait_fenced(zero_opaque);
 #pragma unroll
         for (int b = 0; b < k_batch; ++b) accum_one(wv[b], base + b);
     };
@@ -100,7 +100,7 @@ __device__ __forceinline__ void vec_k_accum(const uint8_t* wr, const __nv_bfloat
         uint4 ring[k_batch];
 #pragma unroll
         for (int b = 0; b < k_batch; ++b) ring[b] = load_w(b);
-        if (do_pdl) pdl_fence_and_launch(zero_opaque);
+        if (do_pdl) pdl_wait_fenced(zero_opaque);
 #pragma unroll 1
         for (int base = 0; base < k_ch; base += k_batch) {
 #pragma unroll
@@ -129,8 +129,8 @@ __device__ __forceinline__ bool gemv_vec_row(const uint8_t* __restrict__ w,
     const int in = epi.input_of(row);
     if (in < 0) return false;
     const __nv_bfloat16* x = epi.x_of(in);
-    const std::size_t wrow =
-        Gather ? static_cast<std::size_t>(__ldg(row_map + row)) : static_cast<std::size_t>(row);
+    const std::size_t wrow = Gather ? static_cast<std::size_t>(ld_ro_weight_i32(row_map + row))
+                                    : static_cast<std::size_t>(row);
     const uint8_t* wr = w + wrow * k_row_bytes + static_cast<std::size_t>(gl) * 16;
 
     float acc[M];
@@ -192,6 +192,7 @@ __global__ void __launch_bounds__(Block) gemv_vec_kernel(const uint8_t* __restri
                 w, scales, zero_opaque, epi, row_map, row, gl, wpol, true);
         }
     }
+    pdl_trigger();
 }
 
 template <weights::DenseFormat Fmt, int K, int M, int NJ, int U, class Epi, l2::Evict Evict>
@@ -236,7 +237,7 @@ __device__ __forceinline__ bool mma_run_rows(
 
 template <weights::DenseFormat Fmt, int K, int M, int WarpsPerCta, int U, class Epi, bool Gather,
           l2::Evict Evict>
-__global__ void __launch_bounds__(32 * WarpsPerCta)
+__global__ void __launch_bounds__(32 * WarpsPerCta, 4)
 gemv_mma_nosync_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales, int rows,
                        uint32_t zero_opaque, Epi epi, const int32_t* __restrict__ row_map) {
     static_assert(Epi::k_scatter);
@@ -260,8 +261,8 @@ gemv_mma_nosync_kernel(const uint8_t* __restrict__ w, const float* __restrict__ 
     const std::size_t c0 = static_cast<std::size_t>(t * k_cpl);
     const std::size_t c0_bytes = c0 * k_elem_bytes;
 
-    const int wra = (Gather && ia >= 0) ? __ldg(row_map + ra) : ra;
-    const int wrb = (Gather && ib >= 0) ? __ldg(row_map + rb) : rb;
+    const int wra = (Gather && ia >= 0) ? ld_ro_weight_i32(row_map + ra) : ra;
+    const int wrb = (Gather && ib >= 0) ? ld_ro_weight_i32(row_map + rb) : rb;
 
     float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const uint64_t wpol = l2::policy<Evict>();
@@ -280,6 +281,7 @@ gemv_mma_nosync_kernel(const uint8_t* __restrict__ w, const float* __restrict__ 
         if (m0 < M) epi.store1(rb, m0, c[2] * sb);
         if (m1 < M) epi.store1(rb, m1, c[3] * sb);
     }
+    pdl_trigger();
 }
 
 template <weights::DenseFormat Fmt, int K, int M, int SplitK, int U, class Epi, bool Gather,
@@ -308,8 +310,8 @@ gemv_mma_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales,
     const std::size_t c0 = static_cast<std::size_t>(warp * k_ks + t * k_cpl);
     const std::size_t c0_bytes = c0 * k_elem_bytes;
 
-    const int wra = (Gather && ia >= 0) ? __ldg(row_map + ra) : ra;
-    const int wrb = (Gather && ib >= 0) ? __ldg(row_map + rb) : rb;
+    const int wra = (Gather && ia >= 0) ? ld_ro_weight_i32(row_map + ra) : ra;
+    const int wrb = (Gather && ib >= 0) ? ld_ro_weight_i32(row_map + rb) : rb;
 
     float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const uint64_t wpol = l2::policy<Evict>();
@@ -331,7 +333,8 @@ gemv_mma_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales,
         return s;
     };
     auto wrow_epi = [&](int r) {
-        return Gather ? static_cast<std::size_t>(__ldg(row_map + r)) : static_cast<std::size_t>(r);
+        return Gather ? static_cast<std::size_t>(ld_ro_weight_i32(row_map + r))
+                      : static_cast<std::size_t>(r);
     };
     if constexpr (Epi::k_scatter) {
         for (int k = threadIdx.x; k < 16 * M; k += 32 * SplitK) {
@@ -353,6 +356,7 @@ gemv_mma_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales,
             epi.store_row(row, y);
         }
     }
+    pdl_trigger();
 }
 
 template <weights::DenseFormat Fmt, int K, int Block, class Epi, l2::Evict Evict>
@@ -459,6 +463,7 @@ gemv_wo_mma_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scal
         }
         epi.store_row(row, y);
     }
+    pdl_trigger();
 }
 
 bool prefer_int8_m1_tc(const gpu::Facts& facts, const gpu::Paths& paths, bool allow_tc_hint) {

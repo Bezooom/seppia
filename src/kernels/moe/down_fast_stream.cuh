@@ -21,7 +21,7 @@ __device__ __forceinline__ void finish_down_m1_ybuf(int tile, const float (&ybuf
         float s = 0.0f;
 #pragma unroll
         for (int u = 0; u < k_topk; ++u) {
-            s = __fadd_rn(s, __fmul_rn(load_ro_f32(wts + u), ybuf[u][r]));
+            s = __fadd_rn(s, __fmul_rn(pdl_load_gpu_relaxed_f32(wts + u), ybuf[u][r]));
         }
         apply_down_epilogue_m1<kH>(tile * k_rows + r, round_bf16(s), conv_w, conv_state, out,
                                    conv_hist);
@@ -58,8 +58,8 @@ moe_down_m1_stream_nvfp4_kernel(const uint16_t* __restrict__ act, const int32_t*
     const uint64_t wpol = l2::policy<E>();
 
     // idx is read before pdl_wait because router completed before moe_up triggered dependents.
-    const int e = load_ro_i32(idx + exp_slot);
-    const float factor = load_ro_f32(wfactor + e);
+    const int e = pdl_load_gpu_relaxed_i32(idx + exp_slot);
+    const float factor = ld_ro_weight_f32(wfactor + e);
     const std::size_t row_base =
         static_cast<std::size_t>(e) * k_r + static_cast<std::size_t>(tile) * kRows;
     const uint8_t* wbase = w + row_base * k_cb;
@@ -229,7 +229,7 @@ moe_down_m1_fp8_block_kernel(const uint16_t* __restrict__ act, const int32_t* __
         for (int r = 0; r < kRows; ++r) {
             const auto* sr =
                 reinterpret_cast<const float*>(FastLayout<2>::scale_row_ptr(ws, row0 + r, kI));
-            acc[r] = fmaf(dot_fp8_u4_bf16(cur[r], x0, x1), load_ro_f32(sr + sb), acc[r]);
+            acc[r] = fmaf(dot_fp8_u4_bf16(cur[r], x0, x1), ld_ro_weight_f32(sr + sb), acc[r]);
         }
     };
 
@@ -319,7 +319,7 @@ moe_down_multi_fp8_block_kernel(const uint16_t* __restrict__ act, const int32_t*
 #pragma unroll
             for (int r = 0; r < kRows; ++r) cur[r] = nxt[r];
             const std::size_t row0 = static_cast<std::size_t>(uexp[u]) * kH + row_off;
-            const float sc = load_ro_f32(
+            const float sc = ld_ro_weight_f32(
                 reinterpret_cast<const float*>(FastLayout<2>::scale_row_ptr(ws, row0, kI)) +
                 (lane >> 3));
             if (u + kWarps < u_count) {
@@ -372,7 +372,7 @@ moe_down_multi_fp8_block_kernel(const uint16_t* __restrict__ act, const int32_t*
                     const uint4 x0 = pdl_ldg_dep_u4(act + static_cast<std::size_t>(sl) * kI + xoff);
                     const uint4 x1 =
                         pdl_ldg_dep_u4(act + static_cast<std::size_t>(sl) * kI + xoff + 8);
-                    const float sc = load_ro_f32(sr + s * 4 + (lane >> 3));
+                    const float sc = ld_ro_weight_f32(sr + s * 4 + (lane >> 3));
 #pragma unroll
                     for (int r = 0; r < kRows; ++r) {
                         const uint4 cw =
@@ -501,7 +501,7 @@ moe_down_m1_stream2_mxfp8_kernel(const uint16_t* __restrict__ act, const int32_t
     const int tile = static_cast<int>(blockIdx.x);
     const uint64_t wpol = l2::policy<E>();
 
-    const int e = load_ro_i32(idx + exp_slot);
+    const int e = pdl_load_gpu_relaxed_i32(idx + exp_slot);
     const std::size_t row_base =
         static_cast<std::size_t>(e) * k_r + static_cast<std::size_t>(tile) * k_rows;
     const uint8_t* wbase = w + row_base * k_cb;

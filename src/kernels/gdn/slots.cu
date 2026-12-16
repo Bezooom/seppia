@@ -113,8 +113,8 @@ template <int k_conv>
 __device__ __forceinline__ void load_conv_w(const float* __restrict__ weight, int c,
                                             float (&w)[k_conv]) {
     if constexpr (k_conv == 4) {
-        const float4 v =
-            __ldg(reinterpret_cast<const float4*>(weight + static_cast<int64_t>(c) * 4));
+        const float4 v = ld_ro_weight_f32x4(
+            reinterpret_cast<const float4*>(weight + static_cast<int64_t>(c) * 4));
         w[0] = v.x;
         w[1] = v.y;
         w[2] = v.z;
@@ -123,7 +123,7 @@ __device__ __forceinline__ void load_conv_w(const float* __restrict__ weight, in
         const int64_t base = static_cast<int64_t>(c) * k_conv;
 #pragma unroll
         for (int j = 0; j < k_conv; ++j) {
-            w[j] = __ldg(weight + base + j);
+            w[j] = ld_ro_weight_f32(weight + base + j);
         }
     }
 }

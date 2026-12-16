@@ -39,17 +39,16 @@ __device__ __forceinline__ float load_block_scale(const void* scales, int row, i
     if (row >= rows) return 0.0f;
     if constexpr (k_fmt == DenseFormat::mxfp8) {
         const auto* sc = static_cast<const uint8_t*>(scales);
-        return seppia::ue8m0_to_f32(
-            __ldg(sc + static_cast<std::size_t>(row) * static_cast<std::size_t>(n_blks) + blk));
+        return seppia::ue8m0_to_f32(ld_ro_weight_u8(
+            sc + static_cast<std::size_t>(row) * static_cast<std::size_t>(n_blks) + blk));
     } else if constexpr (k_fmt == DenseFormat::mxfp8_block32) {
         const auto* sc = static_cast<const uint8_t*>(scales);
-        return seppia::ue8m0_to_f32(
-            __ldg(sc + static_cast<std::size_t>(row >> 5) * static_cast<std::size_t>(n_blks) +
-                  blk));
+        return seppia::ue8m0_to_f32(ld_ro_weight_u8(
+            sc + static_cast<std::size_t>(row >> 5) * static_cast<std::size_t>(n_blks) + blk));
     } else if constexpr (k_fmt == DenseFormat::fp8_block) {
         const auto* sc = static_cast<const float*>(scales);
-        return __ldg(sc + static_cast<std::size_t>(row >> 7) * static_cast<std::size_t>(n_k128) +
-                     (blk >> 2));
+        return ld_ro_weight_f32(
+            sc + static_cast<std::size_t>(row >> 7) * static_cast<std::size_t>(n_k128) + (blk >> 2));
     } else {
         (void)scales;
         (void)n_blks;
@@ -151,10 +150,10 @@ __device__ __forceinline__ void load_x_block32(const uint32_t* x_u32, int m, int
         const std::size_t stride_u32 = static_cast<std::size_t>(cols) >> 1;
         const uint32_t* xr = x_u32 + static_cast<std::size_t>(gid) * stride_u32 +
                              static_cast<std::size_t>(blk) * 16u;
-        b_lo[0] = __ldg(xr + gth);
-        b_lo[1] = __ldg(xr + 4 + gth);
-        b_hi[0] = has_hi ? __ldg(xr + 8 + gth) : 0u;
-        b_hi[1] = has_hi ? __ldg(xr + 12 + gth) : 0u;
+        b_lo[0] = pdl_load_gpu_relaxed_u32(xr + gth);
+        b_lo[1] = pdl_load_gpu_relaxed_u32(xr + 4 + gth);
+        b_hi[0] = has_hi ? pdl_load_gpu_relaxed_u32(xr + 8 + gth) : 0u;
+        b_hi[1] = has_hi ? pdl_load_gpu_relaxed_u32(xr + 12 + gth) : 0u;
     } else {
         b_lo[0] = b_lo[1] = b_hi[0] = b_hi[1] = 0u;
     }

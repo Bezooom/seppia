@@ -21,7 +21,8 @@ quantize_q8_1_global_kernel(const uint16_t* __restrict__ src, int rows, Q8Block*
     const uint32_t gmask = 0xFu << ((tid & 31) & ~3);
     pdl_wait();
     for (int b = grp; b < k_blocks; b += 16) {
-        const uint4 v = load_ro_u4(src + static_cast<std::size_t>(r) * kCols + b * 32 + t * 8);
+        const uint4 v =
+            pdl_load_gpu_relaxed_u4(src + static_cast<std::size_t>(r) * kCols + b * 32 + t * 8);
         __nv_bfloat162 vm = __hmax2(__habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.x)),
                                     __habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.y)));
         vm = __hmax2(vm, __hmax2(__habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.z)),
@@ -82,7 +83,7 @@ moe_down_kquant_m1_direct_kernel(const uint16_t* __restrict__ act, const int32_t
     const uint64_t pol = l2::policy<E>();
 
     auto load_slot = [&](int slot) {
-        const int e = load_ro_i32(idx + slot);
+        const int e = pdl_load_gpu_relaxed_i32(idx + slot);
         const std::size_t row = static_cast<std::size_t>(e) * kH + row_off;
         return load_sb256_raw_8l<k_fmt, E>(w + row * k_rb, sb, l8, pol);
     };
@@ -102,7 +103,9 @@ moe_down_kquant_m1_direct_kernel(const uint16_t* __restrict__ act, const int32_t
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
-        if (l16 == 0) acc = __fadd_rn(acc, __fmul_rn(load_ro_f32(wts + slot), round_bf16(dot)));
+        if (l16 == 0) {
+            acc = __fadd_rn(acc, __fmul_rn(pdl_load_gpu_relaxed_f32(wts + slot), round_bf16(dot)));
+        }
     }
     acc = __fadd_rn(acc, __shfl_xor_sync(0xFFFFFFFFu, acc, 16));
     if constexpr (kWarpsPerRow == 1) {
@@ -154,14 +157,14 @@ moe_down_q8_m1_fast_kernel(const uint16_t* __restrict__ act, const int32_t* __re
 #pragma unroll
     for (int step = 0; step < 4; ++step) {
         const int slot = 2 * step + hw;
-        const int e = load_ro_i32(idx + slot);
+        const int e = pdl_load_gpu_relaxed_i32(idx + slot);
         const std::size_t row = static_cast<std::size_t>(e) * kH + row_off;
         pref[step] = load_sb256_raw_8l<k_fmt, E>(w + row * k_rb, sb, l8, pol);
     }
 
     pdl_wait();
     if (tid < k_topk) {
-        s_wts[tid] = load_ro_f32(wts + tid);
+        s_wts[tid] = pdl_load_gpu_relaxed_f32(wts + tid);
     }
     quantize_q8_1_coop<256, k_topk, kI, k_need_sum>(act, k_topk, q_qs, q_d, q_sum);
     __syncthreads();
@@ -554,18 +557,24 @@ moe_down_kquant_s8_sb_db_kernel(const uint32_t* __restrict__ q8_qs,
                             a_op[3] |= q5k_hi_bit(qh1_u32[4 + t], sidx);
                         }
                         const uint32_t x0 =
-                            (sl_g >= 0) ? __ldg(q8_qs + (sl_g * 16 + sub_global) * 8 + t) : 0u;
+                            (sl_g >= 0) ? pdl_load_gpu_relaxed_u32(
+                                              q8_qs + (sl_g * 16 + sub_global) * 8 + t)
+                                        : 0u;
                         const uint32_t x1 =
-                            (sl_g >= 0) ? __ldg(q8_qs + (sl_g * 16 + sub_global) * 8 + 4 + t) : 0u;
+                            (sl_g >= 0) ? pdl_load_gpu_relaxed_u32(
+                                              q8_qs + (sl_g * 16 + sub_global) * 8 + 4 + t)
+                                        : 0u;
                         int32_t d_int[4] = {0, 0, 0, 0};
                         mma_m16n8k32_s8(d_int, a_op, x0, x1);
                         float d0, mn0, d1, mn1;
                         decode_q4k_subblock(h0, sidx, dm0, d0, mn0);
                         decode_q4k_subblock(h1, sidx, dm1, d1, mn1);
-                        const float2 xd0 = (sl_c0 >= 0) ? __ldg(q8_ds + sl_c0 * 16 + sub_global)
-                                                        : make_float2(0, 0);
-                        const float2 xd1 = (sl_c1 >= 0) ? __ldg(q8_ds + sl_c1 * 16 + sub_global)
-                                                        : make_float2(0, 0);
+                        const float2 xd0 =
+                            (sl_c0 >= 0) ? pdl_load_gpu_relaxed_f32x2(q8_ds + sl_c0 * 16 + sub_global)
+                                         : make_float2(0, 0);
+                        const float2 xd1 =
+                            (sl_c1 >= 0) ? pdl_load_gpu_relaxed_f32x2(q8_ds + sl_c1 * 16 + sub_global)
+                                         : make_float2(0, 0);
                         acc[0] =
                             fmaf(d0 * xd0.x, static_cast<float>(d_int[0]), fmaf(mn0, xd0.y, acc[0]));
                         acc[1] =
@@ -602,9 +611,13 @@ moe_down_kquant_s8_sb_db_kernel(const uint32_t* __restrict__ q8_qs,
                         static_cast<uint32_t>(iq4nl_decode4_nibbles((w1 >> 4) & 0x0F0F0F0Fu)),
                     };
                     const uint32_t x0 =
-                        (sl_g >= 0) ? __ldg(q8_qs + (sl_g * 16 + sub_global) * 8 + t) : 0u;
+                        (sl_g >= 0)
+                            ? pdl_load_gpu_relaxed_u32(q8_qs + (sl_g * 16 + sub_global) * 8 + t)
+                            : 0u;
                     const uint32_t x1 =
-                        (sl_g >= 0) ? __ldg(q8_qs + (sl_g * 16 + sub_global) * 8 + 4 + t) : 0u;
+                        (sl_g >= 0)
+                            ? pdl_load_gpu_relaxed_u32(q8_qs + (sl_g * 16 + sub_global) * 8 + 4 + t)
+                            : 0u;
                     int32_t d_int[4] = {0, 0, 0, 0};
                     mma_m16n8k32_s8(d_int, a_op, x0, x1);
                     const int ls0 = static_cast<int>(((hy0 >> (4 * sidx)) & 0x0Fu) |
@@ -613,10 +626,12 @@ moe_down_kquant_s8_sb_db_kernel(const uint32_t* __restrict__ q8_qs,
                                                      (((sh1 >> (2 * sidx)) & 3u) << 4));
                     const float d0 = d0_sup * static_cast<float>(ls0 - 32);
                     const float d1 = d1_sup * static_cast<float>(ls1 - 32);
-                    const float2 xd0 = (sl_c0 >= 0) ? __ldg(q8_ds + sl_c0 * 16 + sub_global)
-                                                    : make_float2(0, 0);
-                    const float2 xd1 = (sl_c1 >= 0) ? __ldg(q8_ds + sl_c1 * 16 + sub_global)
-                                                    : make_float2(0, 0);
+                    const float2 xd0 =
+                        (sl_c0 >= 0) ? pdl_load_gpu_relaxed_f32x2(q8_ds + sl_c0 * 16 + sub_global)
+                                     : make_float2(0, 0);
+                    const float2 xd1 =
+                        (sl_c1 >= 0) ? pdl_load_gpu_relaxed_f32x2(q8_ds + sl_c1 * 16 + sub_global)
+                                     : make_float2(0, 0);
                     acc[0] = fmaf(d0 * xd0.x, static_cast<float>(d_int[0]), acc[0]);
                     acc[1] = fmaf(d0 * xd1.x, static_cast<float>(d_int[1]), acc[1]);
                     acc[2] = fmaf(d1 * xd0.x, static_cast<float>(d_int[2]), acc[2]);
@@ -664,9 +679,13 @@ moe_down_kquant_s8_sb_db_kernel(const uint32_t* __restrict__ q8_qs,
                     const uint32_t a3 =
                         q6_sub32_u32(((ql1_hi >> sh) & 0x0F0F0F0Fu) | q6k_hi2_bits(qh1_hi, q_idx));
                     const uint32_t x0 =
-                        (sl_g >= 0) ? __ldg(q8_qs + (sl_g * 16 + sub_global) * 8 + t) : 0u;
+                        (sl_g >= 0)
+                            ? pdl_load_gpu_relaxed_u32(q8_qs + (sl_g * 16 + sub_global) * 8 + t)
+                            : 0u;
                     const uint32_t x1 =
-                        (sl_g >= 0) ? __ldg(q8_qs + (sl_g * 16 + sub_global) * 8 + 4 + t) : 0u;
+                        (sl_g >= 0)
+                            ? pdl_load_gpu_relaxed_u32(q8_qs + (sl_g * 16 + sub_global) * 8 + 4 + t)
+                            : 0u;
                     int32_t s_lo[4] = {0, 0, 0, 0};
                     const uint32_t a_lo[4] = {a0, a1, 0u, 0u};
                     mma_m16n8k32_s8(s_lo, a_lo, x0, 0u);
@@ -677,10 +696,12 @@ moe_down_kquant_s8_sb_db_kernel(const uint32_t* __restrict__ q8_qs,
                     const float sc0_hi = d0 * static_cast<float>(sc0_p[2 * sidx + 1]);
                     const float sc1_lo = d1 * static_cast<float>(sc1_p[2 * sidx]);
                     const float sc1_hi = d1 * static_cast<float>(sc1_p[2 * sidx + 1]);
-                    const float2 xd0 = (sl_c0 >= 0) ? __ldg(q8_ds + sl_c0 * 16 + sub_global)
-                                                    : make_float2(0, 0);
-                    const float2 xd1 = (sl_c1 >= 0) ? __ldg(q8_ds + sl_c1 * 16 + sub_global)
-                                                    : make_float2(0, 0);
+                    const float2 xd0 =
+                        (sl_c0 >= 0) ? pdl_load_gpu_relaxed_f32x2(q8_ds + sl_c0 * 16 + sub_global)
+                                     : make_float2(0, 0);
+                    const float2 xd1 =
+                        (sl_c1 >= 0) ? pdl_load_gpu_relaxed_f32x2(q8_ds + sl_c1 * 16 + sub_global)
+                                     : make_float2(0, 0);
                     acc[0] = fmaf(xd0.x,
                                   fmaf(sc0_lo, static_cast<float>(s_lo[0]),
                                        sc0_hi * static_cast<float>(s_hi[0])),

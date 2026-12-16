@@ -100,6 +100,7 @@ HOT_EVENT_SYNC_RE = re.compile(r"\bcudaEventSynchronize\s*\(")
 HOT_DOT_SYNC_RE = re.compile(r"(?<!\.)\.\s*sync(?:_nothrow|_noexcept)?\s*\(")
 PDL_WAIT_RE = re.compile(r"\bpdl_wait(?:_fenced)?\s*\(|griddepcontrol\.wait\b")
 PDL_LAUNCH_RE = re.compile(r"\b(pdl_launch|launch_pdl)\s*\(")
+PDL_NONCOHERENT_LDG_RE = re.compile(r"\b(__ldg|load_ro_(?:f32|i32|u32|u4))\s*\(")
 LOCAL_KERNEL_ALIAS_RE = re.compile(
     r"\b(?:constexpr\s+)?(?:const\s+)?auto\s+([A-Za-z_]\w*)\s*=\s*&?\s*([A-Za-z_][\w:]*)"
 )
@@ -889,6 +890,12 @@ def scan_tree(root: Path = ROOT) -> tuple[list[Finding], dict[str, int]]:
                 funcs_by_file[rel] = index_cuda_functions(cf, mk)
 
     wait_by_file, wait_global = resolve_pdl_waits(funcs_by_file)
+    globals_by_name: dict[str, list[str]] = {}
+    for rel_f, fns_f in funcs_by_file.items():
+        for fn in fns_f:
+            if fn.kind == "__global__":
+                globals_by_name.setdefault(fn.name, []).append(rel_f)
+    pdl_globals: set[tuple[str, str]] = set()
 
     findings: list[Finding] = []
     for path, rel in files:
@@ -941,12 +948,17 @@ def scan_tree(root: Path = ROOT) -> tuple[list[Finding], dict[str, int]]:
                 if re.fullmatch(r"(?:false|0)", args[enable_idx].strip()):
                     continue
                 kname = extract_kernel_name(args[0])
+                resolved = resolve_local_kernel_alias(masked_lines, start_ln, kname)
+                if resolved != kname:
+                    kname = resolved
                 has_wait = wait_by_file.get((rel, kname), wait_global.get(kname, False))
-                if not has_wait:
-                    resolved = resolve_local_kernel_alias(masked_lines, start_ln, kname)
-                    if resolved != kname:
-                        kname = resolved
-                        has_wait = wait_by_file.get((rel, kname), wait_global.get(kname, False))
+                cands = globals_by_name.get(kname, [])
+                if rel in cands:
+                    pdl_globals.add((rel, kname))
+                else:
+                    cuh_cands = [r for r in cands if r.endswith(".cuh")]
+                    for r in cuh_cands or cands:
+                        pdl_globals.add((r, kname))
                 if not has_wait:
                     findings.append(
                         Finding(
@@ -954,6 +966,51 @@ def scan_tree(root: Path = ROOT) -> tuple[list[Finding], dict[str, int]]:
                             start_ln,
                             "pdl-missing-wait",
                             f"{callee}({kname}, ...) enables PDL but kernel lacks pdl_wait()/pdl_wait_fenced()",
+                        )
+                    )
+
+    for rel, fns in sorted(funcs_by_file.items()):
+        if rel in {"src/kernels/common/pdl.cuh", "src/kernels/common/l2.cuh"}:
+            continue
+        pdl_in_file = [fn for fn in fns if fn.kind == "__global__" and (rel, fn.name) in pdl_globals]
+        if not pdl_in_file:
+            continue
+        dev_by_name: dict[str, list[CudaFunc]] = {}
+        for fn in fns:
+            if fn.kind == "__device__":
+                dev_by_name.setdefault(fn.name, []).append(fn)
+        checked: list[CudaFunc] = list(pdl_in_file)
+        seen_dev: set[str] = set()
+        queue: set[str] = set()
+        for fn in pdl_in_file:
+            queue |= fn.callees
+        while queue:
+            dname = queue.pop()
+            if dname in seen_dev or dname not in dev_by_name:
+                continue
+            seen_dev.add(dname)
+            for dfn in dev_by_name[dname]:
+                checked.append(dfn)
+                queue |= dfn.callees
+        mk_lines = masked_by_file[rel].splitlines()
+        raw_lines = raw_lines_by_file[rel]
+        seen_lines: set[int] = set()
+        for fn in checked:
+            for ln in range(fn.start_line, fn.end_line + 1):
+                if ln in seen_lines or ln - 1 >= len(mk_lines):
+                    continue
+                if is_allowed(raw_lines, ln - 1):
+                    continue
+                if m := PDL_NONCOHERENT_LDG_RE.search(mk_lines[ln - 1]):
+                    seen_lines.add(ln)
+                    findings.append(
+                        Finding(
+                            rel,
+                            ln,
+                            "pdl-noncoherent-ldg",
+                            f"{m.group(1)}() inside PDL-launched {fn.kind} {fn.name}(); "
+                            "use pdl_load_gpu_relaxed_* for mutable inter-kernel buffers or "
+                            "ld_ro_weight_* for immutable weights",
                         )
                     )
     return findings, counts

@@ -438,4 +438,38 @@ __device__ __forceinline__ void store_u32_cs(void* p, uint32_t v) {
 #endif
 }
 
+__device__ __forceinline__ int32_t ld_ro_weight_i32(const int32_t* ptr) { return __ldg(ptr); }
+
+__device__ __forceinline__ uint32_t ld_ro_weight_u32(const uint32_t* ptr) { return __ldg(ptr); }
+
+__device__ __forceinline__ uint8_t ld_ro_weight_u8(const uint8_t* ptr) { return __ldg(ptr); }
+
+__device__ __forceinline__ uint16_t ld_ro_weight_u16(const uint16_t* ptr) { return __ldg(ptr); }
+
+__device__ __forceinline__ float ld_ro_weight_f32(const float* ptr) { return __ldg(ptr); }
+
+__device__ __forceinline__ float4 ld_ro_weight_f32x4(const float4* ptr) { return __ldg(ptr); }
+
+__device__ __forceinline__ uint2 ld_ro_weight_u32x2(const uint2* ptr) { return __ldg(ptr); }
+
+__device__ __forceinline__ uint4 ld_ro_weight_u128(const void* ptr) {
+    return __ldg(static_cast<const uint4*>(ptr));
+}
+
+template <Evict E>
+__device__ __forceinline__ uint4 ld_ro_weight_u128(const void* ptr, uint64_t pol) {
+    return ld_stream<E>(ptr, pol);
+}
+
 }  // namespace seppia::kernels::l2
+
+namespace seppia::kernels {
+using l2::ld_ro_weight_f32;
+using l2::ld_ro_weight_f32x4;
+using l2::ld_ro_weight_i32;
+using l2::ld_ro_weight_u128;
+using l2::ld_ro_weight_u16;
+using l2::ld_ro_weight_u8;
+using l2::ld_ro_weight_u32;
+using l2::ld_ro_weight_u32x2;
+}  // namespace seppia::kernels

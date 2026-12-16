@@ -83,8 +83,8 @@ gemv_native_mma_fused_kernel(const uint8_t* __restrict__ w0, const float* __rest
     const bool la = (ra < rows);
     const bool lb = (rb < rows);
     const bool has_rm = (Op != NativeMmaOp::swiglu) && (row_map != nullptr);
-    const int wra = la ? (has_rm ? __ldg(row_map + ra) : ra) : 0;
-    const int wrb = lb ? (has_rm ? __ldg(row_map + rb) : rb) : 0;
+    const int wra = la ? (has_rm ? ld_ro_weight_i32(row_map + ra) : ra) : 0;
+    const int wrb = lb ? (has_rm ? ld_ro_weight_i32(row_map + rb) : rb) : 0;
 
     const std::size_t row_bytes = static_cast<std::size_t>(cols) * k_elem_bytes;
     const std::size_t warp_c0 = static_cast<std::size_t>(warp * k_span + t * k_cpl);
@@ -106,7 +106,7 @@ gemv_native_mma_fused_kernel(const uint8_t* __restrict__ w0, const float* __rest
         const uint4 a1 = ld_stream_256b_pred<Evict>(wa_base + off1, la, wpol);
         const uint4 b1 = ld_stream_256b_pred<Evict>(wb_base + off1, lb, wpol);
         if (!waited) {
-            pdl_fence_and_launch(zero_opaque);
+            pdl_wait_fenced(zero_opaque);
             waited = true;
         }
         const std::size_t xoff0 = static_cast<std::size_t>(u) * k_unit;
@@ -118,13 +118,13 @@ gemv_native_mma_fused_kernel(const uint8_t* __restrict__ w0, const float* __rest
         const uint4 a0 = ld_stream_256b_pred<Evict>(wa_base + off0, la, wpol);
         const uint4 b0 = ld_stream_256b_pred<Evict>(wb_base + off0, lb, wpol);
         if (!waited) {
-            pdl_fence_and_launch(zero_opaque);
+            pdl_wait_fenced(zero_opaque);
             waited = true;
         }
         const std::size_t xoff0 = static_cast<std::size_t>(u) * k_unit;
         mma_load_x_step<Fmt>(c, a0, b0, xp_base + xoff0, lx);
     }
-    if (!waited) pdl_fence_and_launch(zero_opaque);
+    if (!waited) pdl_wait_fenced(zero_opaque);
 
     mma_store_tile_smem(cs[warp], c, g, t);
     __syncthreads();
@@ -200,7 +200,7 @@ gemv_native_mma_fused_kernel(const uint8_t* __restrict__ w0, const float* __rest
             (void)tail_rows;
             (void)pre_scale;
             (void)tail_scale;
-            const int phys_row = (row_map != nullptr) ? __ldg(row_map + row) : row;
+            const int phys_row = (row_map != nullptr) ? ld_ro_weight_i32(row_map + row) : row;
             const float scale = native_row_scale<Fmt>(s0, static_cast<std::size_t>(phys_row));
             const float v = tot0[e] * scale;
             const std::size_t off = static_cast<std::size_t>(pm) * rows + row;
@@ -209,7 +209,7 @@ gemv_native_mma_fused_kernel(const uint8_t* __restrict__ w0, const float* __rest
         } else if constexpr (Op == NativeMmaOp::silu) {
             (void)s1;
             (void)tot1;
-            const int phys_row = (row_map != nullptr) ? __ldg(row_map + row) : row;
+            const int phys_row = (row_map != nullptr) ? ld_ro_weight_i32(row_map + row) : row;
             const float scale = native_row_scale<Fmt>(s0, static_cast<std::size_t>(phys_row));
             const float scaled = round_bf16(tot0[e] * scale) * pre_scale;
             if (row < silu_rows) {
@@ -233,6 +233,7 @@ gemv_native_mma_fused_kernel(const uint8_t* __restrict__ w0, const float* __rest
                 f32_to_bf16_bits(silu_f32(gv) * uv);
         }
     }
+    pdl_trigger();
 }
 
 template <int Warps>

@@ -73,7 +73,7 @@ template <bool k_neg_s = false>
 __device__ __forceinline__ void quantize_block32_q8(const uint16_t* __restrict__ src_blk, int t,
                                                     uint32_t gmask, uint32_t* dst_qs8,
                                                     float2* dst_ds) {
-    const uint4 v = load_ro_u4(src_blk + t * 8);
+    const uint4 v = pdl_load_gpu_relaxed_u4(src_blk + t * 8);
     __nv_bfloat162 vm = __hmax2(__habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.x)),
                                 __habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.y)));
     vm = __hmax2(vm, __hmax2(__habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.z)),

@@ -938,10 +938,10 @@ __device__ __forceinline__ float dot_e2m1x8_bf16u4(uint32_t w, uint4 xv, float a
 __device__ __forceinline__ float dot_nvfp4_chunk_const(uint4 q, uint16_t s16,
                                                        const uint16_t* xptr) {
     const float2 sf = fp8x::e4m3x2_to_f32x2(s16);
-    float acc0 = dot_e2m1x8_bf16u4(q.x, load_ro_u4(xptr + 0), 0.0f);
-    acc0 = dot_e2m1x8_bf16u4(q.y, load_ro_u4(xptr + 8), acc0);
-    float acc1 = dot_e2m1x8_bf16u4(q.z, load_ro_u4(xptr + 16), 0.0f);
-    acc1 = dot_e2m1x8_bf16u4(q.w, load_ro_u4(xptr + 24), acc1);
+    float acc0 = dot_e2m1x8_bf16u4(q.x, pdl_load_gpu_relaxed_u4(xptr + 0), 0.0f);
+    acc0 = dot_e2m1x8_bf16u4(q.y, pdl_load_gpu_relaxed_u4(xptr + 8), acc0);
+    float acc1 = dot_e2m1x8_bf16u4(q.z, pdl_load_gpu_relaxed_u4(xptr + 16), 0.0f);
+    acc1 = dot_e2m1x8_bf16u4(q.w, pdl_load_gpu_relaxed_u4(xptr + 24), acc1);
     return fmaf(sf.x, acc0, sf.y * acc1);
 }
 
@@ -986,9 +986,9 @@ __device__ __forceinline__ void load_stream_u32_16(uint32_t* dst, const void* sr
 __device__ __forceinline__ float dot_mxfp8_u4_bf16(uint4 q, uint8_t s8, const uint16_t* xptr) {
     float wf[8];
     unpack_e4m3x8_f32(make_uint2(q.x, q.y), wf);
-    float acc = dot_f32x8_bf16u4(wf, load_ro_u4(xptr), 0.0f);
+    float acc = dot_f32x8_bf16u4(wf, pdl_load_gpu_relaxed_u4(xptr), 0.0f);
     unpack_e4m3x8_f32(make_uint2(q.z, q.w), wf);
-    acc = dot_f32x8_bf16u4(wf, load_ro_u4(xptr + 8), acc);
+    acc = dot_f32x8_bf16u4(wf, pdl_load_gpu_relaxed_u4(xptr + 8), acc);
     return acc * e8m0_to_f32(s8);
 }
 
@@ -996,11 +996,11 @@ __device__ __forceinline__ float2 dot_mxfp8_u4_bf16_2(uint4 q, uint8_t s8, const
                                                       const uint16_t* xptr1) {
     float wf[8];
     unpack_e4m3x8_f32(make_uint2(q.x, q.y), wf);
-    float a = dot_f32x8_bf16u4(wf, load_ro_u4(xptr0), 0.0f);
-    float b = dot_f32x8_bf16u4(wf, load_ro_u4(xptr1), 0.0f);
+    float a = dot_f32x8_bf16u4(wf, pdl_load_gpu_relaxed_u4(xptr0), 0.0f);
+    float b = dot_f32x8_bf16u4(wf, pdl_load_gpu_relaxed_u4(xptr1), 0.0f);
     unpack_e4m3x8_f32(make_uint2(q.z, q.w), wf);
-    a = dot_f32x8_bf16u4(wf, load_ro_u4(xptr0 + 8), a);
-    b = dot_f32x8_bf16u4(wf, load_ro_u4(xptr1 + 8), b);
+    a = dot_f32x8_bf16u4(wf, pdl_load_gpu_relaxed_u4(xptr0 + 8), a);
+    b = dot_f32x8_bf16u4(wf, pdl_load_gpu_relaxed_u4(xptr1 + 8), b);
     const float sc = e8m0_to_f32(s8);
     return make_float2(a * sc, b * sc);
 }
@@ -1163,7 +1163,7 @@ __device__ __forceinline__ void load_bf16_tile128_to_f16_smem(
         const int k_off = k_base + hl * 8;
         const uint4 bv =
             (k_off < k_cols)
-                ? load_ro_u4(src + static_cast<std::size_t>(row_idx[row]) * k_cols + k_off)
+                ? pdl_load_gpu_relaxed_u4(src + static_cast<std::size_t>(row_idx[row]) * k_cols + k_off)
                 : make_uint4(0u, 0u, 0u, 0u);
         __nv_bfloat162 vm = __hmax2(__habs2(*reinterpret_cast<const __nv_bfloat162*>(&bv.x)),
                                     __habs2(*reinterpret_cast<const __nv_bfloat162*>(&bv.y)));

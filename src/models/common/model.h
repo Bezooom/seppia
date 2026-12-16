@@ -144,6 +144,7 @@ class ModelRuntime {
     virtual std::string_view default_model_id() const noexcept { return "inkling-2-mini"; }
     virtual draft::Kind default_drafter_kind() const noexcept { return draft::Kind::none; }
     virtual int vocab_size() const noexcept = 0;
+    virtual int logits_row_stride() const noexcept { return vocab_size(); }
     virtual int max_ctx_tokens() const noexcept = 0;
     virtual kv::Format kv_format() const noexcept = 0;
     virtual std::size_t kv_bytes_for(int ctx_tokens) const noexcept {

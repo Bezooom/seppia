@@ -433,8 +433,8 @@ __device__ __forceinline__ void mma_i4_pair128(float (&c)[4], const uint8_t* wa,
                                                const uint4& x3) {
     const uint4 av = l2::ld_stream<l2::Evict::first>(wa + boff, wpol);
     const uint4 bv = l2::ld_stream<l2::Evict::first>(wb + boff, wpol);
-    const float2 sa = unpack_f16x2(__ldg(sa_ptr + pair));
-    const float2 sb = unpack_f16x2(__ldg(sb_ptr + pair));
+    const float2 sa = unpack_f16x2(seppia::kernels::ld_ro_weight_u32(sa_ptr + pair));
+    const float2 sb = unpack_f16x2(seppia::kernels::ld_ro_weight_u32(sb_ptr + pair));
     mma_i4_group64(c, av.x, av.y, bv.x, bv.y, x0, x1, sa.x, sb.x);
     mma_i4_group64(c, av.z, av.w, bv.z, bv.w, x2, x3, sa.y, sb.y);
 }

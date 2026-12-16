@@ -395,7 +395,7 @@ qsa_score_slots_paged_kernel(const uint16_t* __restrict__ q_idx,
             const int phys_page = (lp >= 0 && lp < max_pages_per_slot) ? bt[lp] : 0;
             const int64_t phys_b =
                 static_cast<int64_t>(phys_page) * blocks_per_page + (b % blocks_per_page);
-            const uint32_t pk = __ldg(
+            const uint32_t pk = pdl_load_gpu_relaxed_u32(
                 reinterpret_cast<const uint32_t*>(k_pool_fp8 + phys_b * k_qsa_head_dim + 4 * lane));
             float k4[4];
             fp8x::unpack_e4m3x4(pk, k4);

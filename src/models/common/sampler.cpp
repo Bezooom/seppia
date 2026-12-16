@@ -724,6 +724,8 @@ BatchResult Sampler::download_and_commit(const BatchRequest& req, Stream stream,
     if (!host_logprobs_.empty()) {
         res.logprobs = std::span<const TokenLogprob>(host_logprobs_);
     }
+    res.logits_dev = logits_dev;
+    res.logits_row_stride_elems = logits_stride_elems;
     return res;
 }
 

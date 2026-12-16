@@ -545,8 +545,8 @@ __device__ __forceinline__ float dot_sb256_8l_global(const Sb256Dec8L<k_fmt>& de
         const int b1 = b0 + 1;
         const Q8Block* qb0 = qrow + b0;
         const Q8Block* qb1 = qrow + b1;
-        const uint4 x0 = load_ro_u4(qb0->qs + h * 4);
-        const uint4 x1 = load_ro_u4(qb1->qs + h * 4);
+        const uint4 x0 = pdl_load_gpu_relaxed_u4(qb0->qs + h * 4);
+        const uint4 x1 = pdl_load_gpu_relaxed_u4(qb1->qs + h * 4);
         const uint32_t xv0[4] = {x0.x, x0.y, x0.z, x0.w};
         const uint32_t xv1[4] = {x1.x, x1.y, x1.z, x1.w};
         const uint32_t qv[4] = {dec.ql.x, dec.ql.y, dec.ql.z, dec.ql.w};
@@ -558,13 +558,13 @@ __device__ __forceinline__ float dot_sb256_8l_global(const Sb256Dec8L<k_fmt>& de
             s1 = __dp4a(static_cast<int32_t>((qv[j] >> 4) & 0x0F0F0F0Fu),
                         static_cast<int32_t>(xv1[j]), s1);
         }
-        const float xd0 = load_ro_f32(&qb0->d);
-        const float xd1 = load_ro_f32(&qb1->d);
+        const float xd0 = pdl_load_gpu_relaxed_f32(&qb0->d);
+        const float xd1 = pdl_load_gpu_relaxed_f32(&qb1->d);
         const float t0 = xd0 * (h == 0 ? fmaf(dec.d0, static_cast<float>(s0),
-                                              -dec.mn0 * static_cast<float>(load_ro_i32(&qb0->sum)))
+                                              -dec.mn0 * static_cast<float>(pdl_load_gpu_relaxed_i32(&qb0->sum)))
                                        : (dec.d0 * static_cast<float>(s0)));
         const float t1 = xd1 * (h == 0 ? fmaf(dec.d1, static_cast<float>(s1),
-                                              -dec.mn1 * static_cast<float>(load_ro_i32(&qb1->sum)))
+                                              -dec.mn1 * static_cast<float>(pdl_load_gpu_relaxed_i32(&qb1->sum)))
                                        : (dec.d1 * static_cast<float>(s1)));
         return t0 + t1;
     } else if constexpr (k_fmt == ExpertFormat::iq4_xs) {
@@ -573,10 +573,10 @@ __device__ __forceinline__ float dot_sb256_8l_global(const Sb256Dec8L<k_fmt>& de
         const int h = (l8 & 1) * 2;
         const Q8Block* qb0 = qrow + b0;
         const Q8Block* qb1 = qrow + b1;
-        const uint4 x0a = load_ro_u4(qb0->qs + 0);
-        const uint4 x0b = load_ro_u4(qb0->qs + 4);
-        const uint4 x1a = load_ro_u4(qb1->qs + 0);
-        const uint4 x1b = load_ro_u4(qb1->qs + 4);
+        const uint4 x0a = pdl_load_gpu_relaxed_u4(qb0->qs + 0);
+        const uint4 x0b = pdl_load_gpu_relaxed_u4(qb0->qs + 4);
+        const uint4 x1a = pdl_load_gpu_relaxed_u4(qb1->qs + 0);
+        const uint4 x1b = pdl_load_gpu_relaxed_u4(qb1->qs + 4);
         int s0 = __dp4a(dec.w0[0], static_cast<int32_t>(h == 0 ? x0a.x : x0a.z), 0);
         s0 = __dp4a(dec.w0[1], static_cast<int32_t>(h == 0 ? x0a.y : x0a.w), s0);
         s0 = __dp4a(dec.w0[2], static_cast<int32_t>(h == 0 ? x0b.x : x0b.z), s0);
@@ -585,8 +585,8 @@ __device__ __forceinline__ float dot_sb256_8l_global(const Sb256Dec8L<k_fmt>& de
         s1 = __dp4a(dec.w1[1], static_cast<int32_t>(h == 0 ? x1a.y : x1a.w), s1);
         s1 = __dp4a(dec.w1[2], static_cast<int32_t>(h == 0 ? x1b.x : x1b.z), s1);
         s1 = __dp4a(dec.w1[3], static_cast<int32_t>(h == 0 ? x1b.y : x1b.w), s1);
-        return fmaf(dec.dl0 * load_ro_f32(&qb0->d), static_cast<float>(s0),
-                    (dec.dl1 * load_ro_f32(&qb1->d)) * static_cast<float>(s1));
+        return fmaf(dec.dl0 * pdl_load_gpu_relaxed_f32(&qb0->d), static_cast<float>(s0),
+                    (dec.dl1 * pdl_load_gpu_relaxed_f32(&qb1->d)) * static_cast<float>(s1));
     } else if constexpr (k_fmt == ExpertFormat::q5_k) {
         const int g = l8 >> 1;
         const int h = l8 & 1;
@@ -594,8 +594,8 @@ __device__ __forceinline__ float dot_sb256_8l_global(const Sb256Dec8L<k_fmt>& de
         const int b1 = b0 + 1;
         const Q8Block* qb0 = qrow + b0;
         const Q8Block* qb1 = qrow + b1;
-        const uint4 x0 = load_ro_u4(qb0->qs + h * 4);
-        const uint4 x1 = load_ro_u4(qb1->qs + h * 4);
+        const uint4 x0 = pdl_load_gpu_relaxed_u4(qb0->qs + h * 4);
+        const uint4 x1 = pdl_load_gpu_relaxed_u4(qb1->qs + h * 4);
         const int32_t xv0[4] = {static_cast<int32_t>(x0.x), static_cast<int32_t>(x0.y),
                                 static_cast<int32_t>(x0.z), static_cast<int32_t>(x0.w)};
         const int32_t xv1[4] = {static_cast<int32_t>(x1.x), static_cast<int32_t>(x1.y),
@@ -607,13 +607,13 @@ __device__ __forceinline__ float dot_sb256_8l_global(const Sb256Dec8L<k_fmt>& de
             s0 = __dp4a(dec.w0[j], xv0[j], s0);
             s1 = __dp4a(dec.w1[j], xv1[j], s1);
         }
-        const float xd0 = load_ro_f32(&qb0->d);
-        const float xd1 = load_ro_f32(&qb1->d);
+        const float xd0 = pdl_load_gpu_relaxed_f32(&qb0->d);
+        const float xd1 = pdl_load_gpu_relaxed_f32(&qb1->d);
         const float t0 = xd0 * (h == 0 ? fmaf(dec.d0, static_cast<float>(s0),
-                                              -dec.mn0 * static_cast<float>(load_ro_i32(&qb0->sum)))
+                                              -dec.mn0 * static_cast<float>(pdl_load_gpu_relaxed_i32(&qb0->sum)))
                                        : (dec.d0 * static_cast<float>(s0)));
         const float t1 = xd1 * (h == 0 ? fmaf(dec.d1, static_cast<float>(s1),
-                                              -dec.mn1 * static_cast<float>(load_ro_i32(&qb1->sum)))
+                                              -dec.mn1 * static_cast<float>(pdl_load_gpu_relaxed_i32(&qb1->sum)))
                                        : (dec.d1 * static_cast<float>(s1)));
         return t0 + t1;
     } else {
@@ -623,8 +623,8 @@ __device__ __forceinline__ float dot_sb256_8l_global(const Sb256Dec8L<k_fmt>& de
             const Q8Block* qb = qrow + sb * 8 + sub;
             const uint32_t scp = (sub < 4) ? dec.sc0 : dec.sc1;
             const int sc_i = static_cast<int>(static_cast<int8_t>((scp >> (8 * (sub & 3))) & 0xFFu));
-            const int dp = __dp4a(dec.w[sub], load_ro_i32(qb->qs + l8), 0);
-            acc = fmaf(dec.d * load_ro_f32(&qb->d), static_cast<float>(sc_i * dp), acc);
+            const int dp = __dp4a(dec.w[sub], pdl_load_gpu_relaxed_i32(qb->qs + l8), 0);
+            acc = fmaf(dec.d * pdl_load_gpu_relaxed_f32(&qb->d), static_cast<float>(sc_i * dp), acc);
         }
         return acc;
     }
@@ -665,14 +665,14 @@ __device__ __forceinline__ float dot_q4k_8l_bf16(const Sb256Dec8L<ExpertFormat::
         s1 = __hfma2(wh1, b1, s1);
     };
     {
-        const uint4 x0a = load_ro_u4(act_row + col0);
-        const uint4 x1a = load_ro_u4(act_row + col1);
+        const uint4 x0a = pdl_load_gpu_relaxed_u4(act_row + col0);
+        const uint4 x1a = pdl_load_gpu_relaxed_u4(act_row + col1);
         accum_pair(qv[0], x0a.x, x0a.y, x1a.x, x1a.y);
         accum_pair(qv[1], x0a.z, x0a.w, x1a.z, x1a.w);
     }
     {
-        const uint4 x0b = load_ro_u4(act_row + col0 + 8);
-        const uint4 x1b = load_ro_u4(act_row + col1 + 8);
+        const uint4 x0b = pdl_load_gpu_relaxed_u4(act_row + col0 + 8);
+        const uint4 x1b = pdl_load_gpu_relaxed_u4(act_row + col1 + 8);
         accum_pair(qv[2], x0b.x, x0b.y, x1b.x, x1b.y);
         accum_pair(qv[3], x0b.z, x0b.w, x1b.z, x1b.w);
     }
@@ -747,8 +747,7 @@ __device__ __forceinline__ float dot_kquant_8l_bf16(const Sb256Dec8L<k_fmt>& dec
         float acc = 0.0f;
 #pragma unroll
         for (int sub = 0; sub < 8; ++sub) {
-            const uint2 x = __ldg(reinterpret_cast<const uint2*>(act_row + sb * 256 + sub * 32 +
-                                                                 l8 * 4));
+            const uint2 x = pdl_load_gpu_relaxed_u2(act_row + sb * 256 + sub * 32 + l8 * 4);
             const uint32_t u_raw = (static_cast<uint32_t>(dec.w[sub]) ^ 0x80808080u) - 0x60606060u;
             const uint32_t w0_u = prmt(u_raw, 0x00000043u, 0x4140u);
             const uint32_t w1_u = prmt(u_raw, 0x00000043u, 0x4342u);

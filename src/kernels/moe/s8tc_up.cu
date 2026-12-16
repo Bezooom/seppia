@@ -239,18 +239,18 @@ moe_up_s8tc_persistent_kernel(const S8tcWorklist* __restrict__ wl,
     const int blk = static_cast<int>(blockIdx.x);
     const int u = static_cast<int>(blockIdx.y);
     pdl_wait();
-    if (u >= pdl_ldg_dep_i32(&wl->n_active)) {
+    if (u >= pdl_load_gpu_relaxed_i32(&wl->n_active)) {
         pdl_trigger();
         return;
     }
 
-    const int cnt = __ldg(&wl->exp_cnt[u]);
+    const int cnt = pdl_load_gpu_relaxed_i32(&wl->exp_cnt[u]);
     if (cnt <= 0) {
         pdl_trigger();
         return;
     }
-    const int e = __ldg(&wl->uexp[u]);
-    const int start = __ldg(&wl->exp_start[u]);
+    const int e = pdl_load_gpu_relaxed_i32(&wl->uexp[u]);
+    const int start = pdl_load_gpu_relaxed_i32(&wl->exp_start[u]);
 
     const int tid = static_cast<int>(threadIdx.x);
     const int wid = tid >> 5;
@@ -283,9 +283,9 @@ moe_up_s8tc_persistent_kernel(const S8tcWorklist* __restrict__ wl,
         const int m_chunk = min(8, cnt - chunk);
         if (tid < m_chunk) {
             const int pos = start + chunk + tid;
-            s_tok[tid] = __ldg(&wl->sorted_tok[pos]);
+            s_tok[tid] = pdl_load_gpu_relaxed_i32(&wl->sorted_tok[pos]);
             if (!k_emit_q8 || delta_gu != nullptr) {
-                s_slot[tid] = __ldg(&wl->sorted_slot[pos]);
+                s_slot[tid] = pdl_load_gpu_relaxed_i32(&wl->sorted_slot[pos]);
             }
         }
         __syncthreads();
@@ -300,13 +300,15 @@ moe_up_s8tc_persistent_kernel(const S8tcWorklist* __restrict__ wl,
             auto load_b = [&](int xb, uint32_t& b0, uint32_t& b1) {
                 if (off_g >= 0) {
                     const int idx_q = off_g + xb * 8;
-                    b0 = __ldg(x_qs + idx_q);
-                    b1 = __ldg(x_qs + idx_q + 4);
+                    b0 = pdl_load_gpu_relaxed_u32(x_qs + idx_q);
+                    b1 = pdl_load_gpu_relaxed_u32(x_qs + idx_q + 4);
                 }
             };
             auto load_ds = [&](int xb, float2& xd0, float2& xd1) {
-                xd0 = (off_0 >= 0) ? __ldg(x_ds + off_0 + xb) : make_float2(0.0f, 0.0f);
-                xd1 = (off_1 >= 0) ? __ldg(x_ds + off_1 + xb) : make_float2(0.0f, 0.0f);
+                xd0 = (off_0 >= 0) ? pdl_load_gpu_relaxed_f32x2(x_ds + off_0 + xb)
+                                   : make_float2(0.0f, 0.0f);
+                xd1 = (off_1 >= 0) ? pdl_load_gpu_relaxed_f32x2(x_ds + off_1 + xb)
+                                   : make_float2(0.0f, 0.0f);
             };
 
 #pragma unroll 1

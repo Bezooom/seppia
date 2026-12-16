@@ -213,9 +213,11 @@ struct TreePack {
             tp.delta_bits = 0ULL;
 #pragma unroll
             for (int i = 0; i < M; ++i) {
-                tp.mask_bits |= static_cast<uint64_t>(__ldg(tree_mask + i)) << (8 * i);
-                tp.delta_bits |=
-                    static_cast<uint64_t>(static_cast<uint8_t>(__ldg(pos_delta + i))) << (8 * i);
+                tp.mask_bits |= static_cast<uint64_t>(pdl_load_gpu_relaxed_u8(tree_mask + i))
+                                << (8 * i);
+                tp.delta_bits |= static_cast<uint64_t>(pdl_load_gpu_relaxed_u8(
+                                     reinterpret_cast<const uint8_t*>(pos_delta + i)))
+                                 << (8 * i);
             }
         }
         return tp;

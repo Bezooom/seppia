@@ -56,6 +56,131 @@ __device__ __forceinline__ void pdl_wait_fenced(uint32_t zero_opaque) {
 #endif
 }
 
+// GPU-scope relaxed loads bypass stale L1/RO lines across PDL and multi-layer graph replays.
+__device__ __forceinline__ int32_t pdl_load_gpu_relaxed_i32(const int32_t* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    int32_t v;
+    asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];" : "=r"(v) : "l"(ptr));
+    return v;
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ uint32_t pdl_load_gpu_relaxed_u32(const uint32_t* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint32_t v;
+    asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
+    return v;
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ uint8_t pdl_load_gpu_relaxed_u8(const uint8_t* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    unsigned int v;
+    asm volatile("ld.relaxed.gpu.global.u8 %0, [%1];" : "=r"(v) : "l"(ptr));
+    return static_cast<uint8_t>(v);
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ uint16_t pdl_load_gpu_relaxed_u16(const uint16_t* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    unsigned short v;
+    asm volatile("ld.relaxed.gpu.global.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
+    return static_cast<uint16_t>(v);
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ int64_t pdl_load_gpu_relaxed_i64(const int64_t* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    long long v;
+    asm volatile("ld.relaxed.gpu.global.s64 %0, [%1];" : "=l"(v) : "l"(ptr));
+    return static_cast<int64_t>(v);
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ uint64_t pdl_load_gpu_relaxed_u64(const uint64_t* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    unsigned long long v;
+    asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(ptr));
+    return static_cast<uint64_t>(v);
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ float pdl_load_gpu_relaxed_f32(const float* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    float v;
+    asm volatile("ld.relaxed.gpu.global.f32 %0, [%1];" : "=f"(v) : "l"(ptr));
+    return v;
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ float2 pdl_load_gpu_relaxed_f32x2(const float2* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    float2 v;
+    asm volatile("ld.relaxed.gpu.global.v2.f32 {%0,%1}, [%2];" : "=f"(v.x), "=f"(v.y) : "l"(ptr));
+    return v;
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ float4 pdl_load_gpu_relaxed_f32x4(const float4* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    float4 v;
+    asm volatile("ld.relaxed.gpu.global.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "l"(ptr));
+    return v;
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ uint2 pdl_load_gpu_relaxed_u2(const void* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint2 v;
+    asm volatile("ld.relaxed.gpu.global.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(ptr));
+    return v;
+#else
+    return *static_cast<const uint2*>(ptr);
+#endif
+}
+
+__device__ __forceinline__ int2 pdl_load_gpu_relaxed_i32x2(const int2* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    int2 v;
+    asm volatile("ld.relaxed.gpu.global.v2.s32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(ptr));
+    return v;
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ uint4 pdl_load_gpu_relaxed_u4(const void* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint4 v;
+    asm volatile("ld.relaxed.gpu.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr));
+    return v;
+#else
+    return *static_cast<const uint4*>(ptr);
+#endif
+}
+
 // Volatile inline-PTX loads stay ordered around griddepcontrol.wait (CacheGlobal uses .cg for read-only weights).
 template <bool CacheGlobal = false>
 __device__ __forceinline__ uint4 pdl_load_dep_u4(const void* ptr) {

@@ -152,6 +152,8 @@ struct BatchResult {
     std::span<const TokenLogprob> logprobs{};
     const uint16_t* verified_taps_bf16_dev = nullptr;
     int tap_row_stride_elems = 0;
+    const float* logits_dev = nullptr;
+    int64_t logits_row_stride_elems = 0;
     bool was_graph_capture = false;
 };
 

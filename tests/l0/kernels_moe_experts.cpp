@@ -168,13 +168,17 @@ ExpertMatrix make_expert_matrix(Rng& rng, int rows, int cols, weights::ExpertFor
         const weights::Storage st = gguf_storage_of(fmt);
         const std::size_t row_bytes = weights::storage_bytes(st, sz(cols)).value();
         std::vector<uint8_t> raw(sz(k_e_alloc, rows) * row_bytes);
+        m.decoded_exact.resize(n);
         for (int e = 0; e < k_e_alloc; ++e) {
             for (int r = 0; r < rows; ++r) {
                 const std::size_t ri = sz(e, rows) + sz(r);
                 uint8_t* rp = raw.data() + ri * row_bytes;
                 fill_gguf_row(rng, st, rp, cols, sd, GgufProfile::moe);
-                model::dequant_row_f32(st, rp, cols, &m.decoded[ri * sz(cols)]);
-                for (int c = 0; c < cols; ++c) m.decoded[ri * sz(cols) + sz(c)] = round_bf16_f32(m.decoded[ri * sz(cols) + sz(c)]);
+                model::dequant_row_f32(st, rp, cols, &m.decoded_exact[ri * sz(cols)]);
+                for (int c = 0; c < cols; ++c) {
+                    m.decoded[ri * sz(cols) + sz(c)] =
+                        round_bf16_f32(m.decoded_exact[ri * sz(cols) + sz(c)]);
+                }
             }
         }
         m.codes.emplace(raw);
@@ -2648,6 +2652,198 @@ bool test_moe_nvfp4_fp16tc_outlier_and_spills(const GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
+bool test_nvfp4_and_s8tc_multilayer_pdl_graph_parity(const GpuContext& ctx, Rng& rng) {
+    constexpr int k_layers = 40;
+    constexpr int k_patterns = 8;
+    const Stream stream = ctx.stream.get();
+    const moe::Shape sh = nn::moe_shape(ModelConfig::qwen4_35b_a3b());
+
+    moe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+    pol.pdl = ctx.facts.has_pdl;
+
+    const ExpertMatrix nv_w13 =
+        make_expert_matrix(rng, 2 * sh.inter, sh.hidden, weights::ExpertFormat::nvfp4, 0.03);
+    const ExpertMatrix nv_w2 =
+        make_expert_matrix(rng, sh.hidden, sh.inter, weights::ExpertFormat::nvfp4, 0.03);
+    const weights::Expert ex_nv = make_expert_desc(nv_w13, nv_w2, weights::GateUpLayout::split);
+
+    const ExpertMatrix s8_w13 =
+        make_expert_matrix(rng, 2 * sh.inter, sh.hidden, weights::ExpertFormat::iq4_xs, 0.03);
+    const ExpertMatrix s8_w2 =
+        make_expert_matrix(rng, sh.hidden, sh.inter, weights::ExpertFormat::iq4_xs, 0.03);
+    DeviceArray<uint8_t> s8_w13_p(s8_w13.codes->download());
+    DeviceArray<uint8_t> s8_w2_p(s8_w2.codes->download());
+    moe::repack_s8tc_inplace(s8_w13_p.get(), k_e_alloc, s8_w13.rows, s8_w13.cols, s8_w13.fmt,
+                             stream);
+    moe::repack_s8tc_inplace(s8_w2_p.get(), k_e_alloc, s8_w2.rows, s8_w2.cols, s8_w2.fmt, stream);
+    ctx.sync();
+    weights::Expert ex_s8 = make_expert_desc(s8_w13, s8_w2, weights::GateUpLayout::split);
+    ex_s8.w13 = s8_w13_p.get();
+    ex_s8.w13_layout = weights::ExpertLayout::s8tc_16x256;
+    ex_s8.w2 = s8_w2_p.get();
+    ex_s8.w2_layout = weights::ExpertLayout::s8tc_16x256;
+
+    bool ok = true;
+    for (int r : {1, 8, 20, 32}) {
+        std::vector<std::vector<float>> xs(k_patterns);
+        std::vector<std::vector<int32_t>> idxs(k_patterns);
+        std::vector<std::vector<float>> wtss(k_patterns);
+        std::vector<DeviceArray<uint16_t>> dxs;
+        std::vector<DeviceArray<int32_t>> didxs;
+        std::vector<DeviceArray<float>> dwtss;
+        std::vector<std::vector<double>> ref_nv(k_patterns);
+        std::vector<std::vector<double>> ref_s8(k_patterns);
+        dxs.reserve(k_patterns);
+        didxs.reserve(k_patterns);
+        dwtss.reserve(k_patterns);
+
+        auto quant_dequant_q8_1 = [](const std::vector<float>& src, int cols) {
+            std::vector<float> dst(src.size(), 0.0f);
+            const std::size_t n_blks = src.size() / 32u;
+            (void)cols;
+            for (std::size_t b = 0; b < n_blks; ++b) {
+                float amax = 0.0f;
+                for (int j = 0; j < 32; ++j) {
+                    amax = std::max(amax, std::fabs(src[b * 32u + static_cast<std::size_t>(j)]));
+                }
+                const float d = amax * (1.0f / 127.0f);
+                const float inv_d = amax > 0.0f ? (127.0f * (1.0f / amax)) : 0.0f;
+                for (int j = 0; j < 32; ++j) {
+                    const int q = std::clamp(
+                        static_cast<int>(std::nearbyint(
+                            src[b * 32u + static_cast<std::size_t>(j)] * inv_d)),
+                        -127, 127);
+                    dst[b * 32u + static_cast<std::size_t>(j)] = static_cast<float>(q) * d;
+                }
+            }
+            return dst;
+        };
+
+        for (int p = 0; p < k_patterns; ++p) {
+            xs[p] = randn_bf16(rng, sz(r, sh.hidden), 0.5);
+            idxs[p] = make_routing(rng, r, sh.top_k, k_e_alloc);
+            wtss[p] = rand_uniform_vec(rng, sz(r, sh.top_k), 0.2, 1.2);
+            dxs.emplace_back(to_bf16(xs[p]));
+            didxs.emplace_back(idxs[p]);
+            dwtss.emplace_back(wtss[p]);
+
+            const auto nv_up_f64 = moe_up_ref(xs[p], idxs[p], nv_w13, true, r, sh, false, true);
+            std::vector<float> nv_up_bf16(nv_up_f64.size());
+            for (std::size_t i = 0; i < nv_up_f64.size(); ++i) {
+                nv_up_bf16[i] = round_bf16_f32(static_cast<float>(nv_up_f64[i]));
+            }
+            ref_nv[p] = moe_down_ref(nv_up_bf16, idxs[p], wtss[p], nv_w2, r, sh, true);
+
+            const auto s8_x_q = quant_dequant_q8_1(xs[p], sh.hidden);
+            const auto s8_up_f64 = moe_up_ref(s8_x_q, idxs[p], s8_w13, true, r, sh, true, true);
+            std::vector<float> s8_up_bf16(s8_up_f64.size());
+            for (std::size_t i = 0; i < s8_up_f64.size(); ++i) {
+                s8_up_bf16[i] = static_cast<float>(s8_up_f64[i]);
+            }
+            const auto s8_up_q = quant_dequant_q8_1(s8_up_bf16, sh.inter);
+            ref_s8[p] = moe_down_ref(s8_up_q, idxs[p], wtss[p], s8_w2, r, sh, true);
+        }
+
+        auto pattern_of = [&](int layer) -> int {
+            return (layer * 3 + (layer / k_patterns)) % k_patterns;
+        };
+
+        const auto wb = moe::workspace_bytes(pol, r, 0, sh);
+        const std::size_t shared_bytes =
+            std::max(moe::nvfp4_fp16tc_scratch_bytes(r, sh), wb.scratch_bytes);
+        DeviceArray<uint8_t> d_shared_scratch(shared_bytes);
+        DeviceArray<uint32_t> d_shared_counters(
+            std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 256u));
+        d_shared_counters.zero(stream);
+        const moe::Workspace shared_ws{d_shared_scratch.get(), d_shared_scratch.bytes(),
+                                       d_shared_counters.get(), d_shared_counters.bytes()};
+
+        const std::size_t nv_slot_elems = sz(r, sh.top_k, sh.hidden);
+        DeviceArray<float> d_nv_all(static_cast<std::size_t>(k_layers) * nv_slot_elems);
+        d_nv_all.poison_nan(stream);
+        capture_and_run_once(stream, [&] {
+            for (int l = 0; l < k_layers; ++l) {
+                const int p = pattern_of(l);
+                const float* slots_dev = moe::up_down_nvfp4_slots(
+                    dxs[p].get(), r, didxs[p].get(), dwtss[p].get(), ex_nv, shared_ws, pol, stream,
+                    sh);
+                CUDA_CHECK(cudaMemcpyAsync(
+                    d_nv_all.get() + static_cast<std::size_t>(l) * nv_slot_elems, slots_dev,
+                    nv_slot_elems * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            }
+        });
+        const auto h_nv_all = d_nv_all.download();
+
+        double nv_max_err = 0.0;
+        bool nv_ok = true;
+        for (int l = 0; l < k_layers; ++l) {
+            const int p = pattern_of(l);
+            const std::size_t base = static_cast<std::size_t>(l) * nv_slot_elems;
+            std::vector<float> reduced(sz(r, sh.hidden), 0.0f);
+            for (int mi = 0; mi < r; ++mi) {
+                for (int c = 0; c < sh.hidden; ++c) {
+                    float acc = 0.0f;
+                    for (int k = 0; k < sh.top_k; ++k) {
+                        const float v = h_nv_all[base + sz(mi * sh.top_k + k, sh.hidden) + sz(c)];
+                        if (!std::isfinite(v)) nv_ok = false;
+                        acc += v;
+                    }
+                    reduced[sz(mi, sh.hidden) + sz(c)] = round_bf16_f32(acc);
+                }
+            }
+            const double err = rel_l2(reduced, ref_nv[p]);
+            nv_max_err = std::max(nv_max_err, err);
+            if (!std::isfinite(err) || err > 0.005) nv_ok = false;
+        }
+
+        const std::size_t s8_out_elems = sz(r, sh.hidden);
+        DeviceArray<float> d_s8_all(static_cast<std::size_t>(k_layers) * s8_out_elems);
+        DeviceArray<uint16_t> d_s8_act(sz(r, sh.top_k, sh.inter));
+        d_s8_all.poison_nan(stream);
+        capture_and_run_once(stream, [&] {
+            for (int l = 0; l < k_layers; ++l) {
+                const int p = pattern_of(l);
+                float* const layer_dst =
+                    d_s8_all.get() + static_cast<std::size_t>(l) * s8_out_elems;
+                if (moe::supports_fused_s8tc_decode(ex_s8, r, sh)) {
+                    moe::up_down_s8tc(dxs[p].get(), r, didxs[p].get(), dwtss[p].get(), ex_s8,
+                                      nullptr, nullptr, layer_dst, nullptr, nullptr, shared_ws, pol,
+                                      stream, sh, nullptr);
+                } else {
+                    moe::up(dxs[p].get(), r, didxs[p].get(), ex_s8, d_s8_act.get(), pol, stream, sh,
+                            nullptr, &shared_ws);
+                    moe::down(d_s8_act.get(), r, didxs[p].get(), dwtss[p].get(), ex_s8, nullptr,
+                              nullptr, layer_dst, nullptr, shared_ws, pol, stream, sh);
+                }
+            }
+        });
+        const auto h_s8_all = d_s8_all.download();
+
+        double s8_max_err = 0.0;
+        bool s8_ok = true;
+        for (int l = 0; l < k_layers; ++l) {
+            const int p = pattern_of(l);
+            const std::size_t base = static_cast<std::size_t>(l) * s8_out_elems;
+            std::vector<float> layer_out(h_s8_all.begin() + static_cast<std::ptrdiff_t>(base),
+                                         h_s8_all.begin() +
+                                             static_cast<std::ptrdiff_t>(base + s8_out_elems));
+            for (float v : layer_out) {
+                if (!std::isfinite(v)) s8_ok = false;
+            }
+            const double err = rel_l2(layer_out, ref_s8[p]);
+            s8_max_err = std::max(s8_max_err, err);
+            if (!std::isfinite(err) || err > 0.005) s8_ok = false;
+        }
+
+        const bool step_ok = nv_ok && s8_ok;
+        ok &= step_ok;
+        std::printf(
+            "%s multilayer_pdl_graph_40L R=%d pdl=%d: nvfp4_max_rel_l2=%.5f s8tc_max_rel_l2=%.5f\n",
+            step_ok ? "PASS" : "FAIL", r, int(pol.pdl), nv_max_err, s8_max_err);
+    }
+    return ok;
+}
+
 int main() {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_moe_experts", [] {
@@ -2660,7 +2856,8 @@ int main() {
             Rng nv_rng(20261215);
             return test_nvfp4_mma_atom_120a(ctx) && test_quantize_nvfp4_120a(ctx, nv_rng) &&
                    test_prefill_moe_nvfp4_120a(ctx, nv_rng) &&
-                   test_moe_nvfp4_fp16tc_outlier_and_spills(ctx, nv_rng);
+                   test_moe_nvfp4_fp16tc_outlier_and_spills(ctx, nv_rng) &&
+                   test_nvfp4_and_s8tc_multilayer_pdl_graph_parity(ctx, nv_rng);
         };
         if (env_enabled("SEPPIA_MOE_NVFP4_ONLY")) { SEPPIA_TEST_CHECK(run_nvfp4_suite()); return; }
         if (env_enabled("SEPPIA_MOE_S8TC_ONLY")) {

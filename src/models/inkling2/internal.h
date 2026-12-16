@@ -223,6 +223,7 @@ class Inkling2Runtime final : public ModelRuntime {
     std::string_view default_model_id() const noexcept override { return "inkling-2-mini"; }
     draft::Kind default_drafter_kind() const noexcept override { return draft::Kind::dspark; }
     int vocab_size() const noexcept override { return k_vocab_unpadded; }
+    int logits_row_stride() const noexcept override { return k_logits_stride; }
     int max_ctx_tokens() const noexcept override { return cfg_.max_ctx_tokens; }
     kv::Format kv_format() const noexcept override { return state_->kv_format; }
     bool has_vision() const noexcept override { return vision_ != nullptr; }

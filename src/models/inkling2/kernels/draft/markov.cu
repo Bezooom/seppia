@@ -638,15 +638,16 @@ __device__ __forceinline__ void markov_eval_candidates(
         for (int k = static_cast<int>(blockIdx.x) + g_local * n_ctas; k < k_candidates;
              k += n_ctas * k_groups) {
             const int at = depth * k_candidates + k;
-            const int fold_row = __ldg(cand_row + at);
-            const uint4 q = __ldg(reinterpret_cast<const uint4*>(
-                static_cast<const uint8_t*>(fold_w) + std::size_t(fold_row) * k_rank + 16 * g_lane));
+            const int fold_row = seppia::kernels::pdl_load_gpu_relaxed_i32(cand_row + at);
+            const uint4 q = seppia::kernels::ld_ro_weight_u128(
+                static_cast<const uint8_t*>(fold_w) + std::size_t(fold_row) * k_rank + 16 * g_lane);
             float w[16];
             unpack_i8_sm_x16(q, w);
             float acc = 0.0f;
 #pragma unroll
             for (int e = 0; e < 16; ++e) acc = fmaf(w[e], l_reg[e], acc);
-            acc = half_warp_reduce_sum(acc) * __ldg(fold_scales + fold_row) * k_int8_sm_unit;
+            acc = half_warp_reduce_sum(acc) * seppia::kernels::ld_ro_weight_f32(fold_scales + fold_row) *
+                  k_int8_sm_unit;
             if (g_lane == 0) on_cand(at, k, fold_row, acc);
         }
     } else {
@@ -655,11 +656,11 @@ __device__ __forceinline__ void markov_eval_candidates(
         for (int k = static_cast<int>(blockIdx.x) + g_local * n_ctas; k < k_candidates;
              k += n_ctas * k_groups) {
             const int at = depth * k_candidates + k;
-            const int fold_row = __ldg(cand_row + at);
+            const int fold_row = seppia::kernels::pdl_load_gpu_relaxed_i32(cand_row + at);
             float w[8];
-            unpack_bf16x8(__ldg(reinterpret_cast<const uint4*>(
+            unpack_bf16x8(seppia::kernels::ld_ro_weight_u128(
                               static_cast<const uint16_t*>(fold_w) +
-                              std::size_t(fold_row) * k_rank + 8 * g_lane)),
+                              std::size_t(fold_row) * k_rank + 8 * g_lane),
                           w);
             float acc = 0.0f;
 #pragma unroll
@@ -765,8 +766,9 @@ __global__ void __launch_bounds__(256, 2)
         if constexpr (k_tree) {
             uint64_t best0 = 0ull, best1 = 0ull, best2 = 0ull;
             auto score_cand = [&](int at, int k, int fold_row, float acc) {
-                const float logit =
-                    compute_cand_logit(__ldg(cand_val + at), __ldg(fold_b + fold_row), acc);
+                const float logit = compute_cand_logit(
+                    seppia::kernels::pdl_load_gpu_relaxed_f32(cand_val + at),
+                    seppia::kernels::ld_ro_weight_u16(fold_b + fold_row), acc);
                 online_softmax_update(logit, m_local, l_local);
                 push_top3(pack_argmax(logit, static_cast<uint32_t>(k)), best0, best1, best2);
             };
@@ -848,8 +850,9 @@ __global__ void __launch_bounds__(256, 2)
             const bool store_logit = !is_greedy || (step == k_gamma - 1);
             uint64_t best = 0ull;
             auto score_candidate = [&](int at, int k, int fold_row, float acc) {
-                const float logit =
-                    compute_cand_logit(__ldg(cand_val + at), __ldg(fold_b + fold_row), acc);
+                const float logit = compute_cand_logit(
+                    seppia::kernels::pdl_load_gpu_relaxed_f32(cand_val + at),
+                    seppia::kernels::ld_ro_weight_u16(fold_b + fold_row), acc);
                 if (store_logit) {
                     cand_logits[at] = logit;
                 } else {

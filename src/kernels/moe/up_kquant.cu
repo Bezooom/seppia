@@ -523,7 +523,8 @@ moe_up_q8_multi_cpasync_kernel(const uint16_t* __restrict__ x, const int32_t* __
         for (int bi = grp; bi < total; bi += k_warps * 8) {
             const int mi = bi / k_blocks;
             const int b = bi - mi * k_blocks;
-            const uint4 v = load_ro_u4(x + static_cast<std::size_t>(mi) * kH + b * 32 + t * 8);
+            const uint4 v =
+                pdl_load_gpu_relaxed_u4(x + static_cast<std::size_t>(mi) * kH + b * 32 + t * 8);
             __nv_bfloat162 vm = __hmax2(__habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.x)),
                                         __habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.y)));
             vm = __hmax2(vm, __hmax2(__habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.z)),

@@ -78,18 +78,18 @@ moe_down_s8tc_persistent_kernel(const S8tcWorklist* __restrict__ wl,
     const int tile64 = static_cast<int>(blockIdx.x);
     const int u = static_cast<int>(blockIdx.y);
     pdl_wait();
-    if (u >= pdl_ldg_dep_i32(&wl->n_active)) {
+    if (u >= pdl_load_gpu_relaxed_i32(&wl->n_active)) {
         pdl_trigger();
         return;
     }
 
-    const int cnt = __ldg(&wl->exp_cnt[u]);
+    const int cnt = pdl_load_gpu_relaxed_i32(&wl->exp_cnt[u]);
     if (cnt <= 0) {
         pdl_trigger();
         return;
     }
-    const int e = __ldg(&wl->uexp[u]);
-    const int start = __ldg(&wl->exp_start[u]);
+    const int e = pdl_load_gpu_relaxed_i32(&wl->uexp[u]);
+    const int start = pdl_load_gpu_relaxed_i32(&wl->exp_start[u]);
 
     const int tid = static_cast<int>(threadIdx.x);
     const int wid = tid >> 5;
@@ -110,9 +110,9 @@ moe_down_s8tc_persistent_kernel(const S8tcWorklist* __restrict__ wl,
     for (int chunk = 0; chunk < cnt; chunk += 8) {
         const int m_chunk = min(8, cnt - chunk);
         if (tid < m_chunk) {
-            const int sl = __ldg(&wl->sorted_slot[start + chunk + tid]);
+            const int sl = pdl_load_gpu_relaxed_i32(&wl->sorted_slot[start + chunk + tid]);
             s_slot[tid] = sl;
-            s_tw[tid] = __ldg(wts + sl);
+            s_tw[tid] = pdl_load_gpu_relaxed_f32(wts + sl);
         }
         __syncthreads();
 
@@ -126,13 +126,15 @@ moe_down_s8tc_persistent_kernel(const S8tcWorklist* __restrict__ wl,
             auto load_b = [&](int blk, uint32_t& b0, uint32_t& b1) {
                 if (off_g >= 0) {
                     const int idx_q = off_g + blk * 8;
-                    b0 = __ldg(inter_qs + idx_q);
-                    b1 = __ldg(inter_qs + idx_q + 4);
+                    b0 = pdl_load_gpu_relaxed_u32(inter_qs + idx_q);
+                    b1 = pdl_load_gpu_relaxed_u32(inter_qs + idx_q + 4);
                 }
             };
             auto load_ds = [&](int blk, float2& xd0, float2& xd1) {
-                xd0 = (off_0 >= 0) ? __ldg(inter_ds + off_0 + blk) : make_float2(0.0f, 0.0f);
-                xd1 = (off_1 >= 0) ? __ldg(inter_ds + off_1 + blk) : make_float2(0.0f, 0.0f);
+                xd0 = (off_0 >= 0) ? pdl_load_gpu_relaxed_f32x2(inter_ds + off_0 + blk)
+                                   : make_float2(0.0f, 0.0f);
+                xd1 = (off_1 >= 0) ? pdl_load_gpu_relaxed_f32x2(inter_ds + off_1 + blk)
+                                   : make_float2(0.0f, 0.0f);
             };
 
             float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -184,8 +186,9 @@ s8tc_down_reduce_kernel(const float* __restrict__ part_f32, int m, int hidden, i
 #pragma unroll 1
         for (int k = 0; k < top_k; ++k) {
             acc = __fadd_rn(
-                acc, pdl_ldg_dep_f32(part_f32 + static_cast<std::size_t>(slot_base + k) * hidden +
-                                     ch));
+                acc, pdl_load_gpu_relaxed_f32(part_f32 +
+                                              static_cast<std::size_t>(slot_base + k) * hidden +
+                                              ch));
         }
         const float rounded = round_bf16(acc);
         if (conv_w == nullptr) {

@@ -132,7 +132,7 @@ quantize_mxfp8_bf16_kernel(const uint16_t* __restrict__ x_bf16, int rows, int co
 
     const std::size_t base = static_cast<std::size_t>(r) * static_cast<std::size_t>(cols) +
                              static_cast<std::size_t>(kb) * 32u + static_cast<std::size_t>(sub) * 8u;
-    const uint4 raw = __ldg(reinterpret_cast<const uint4*>(x_bf16 + base));
+    const uint4 raw = pdl_load_gpu_relaxed_u4(x_bf16 + base);
     float v[8];
     unpack_bf16x8(raw, v);
     float amax = 0.0f;
@@ -299,16 +299,18 @@ __device__ __forceinline__ void store_dense_epilogue(
         for (int half = 0; half < 2; ++half) {
             const int r_loc = m_base + mt * 16 + g_id + half * 8;
             if (r_loc >= m_lim) continue;
-            const float rs = (row_scales != nullptr ? __ldg(row_scales + m0 + r_loc) : 1.0f) *
-                             scalar_scale;
+            const float rs =
+                (row_scales != nullptr ? pdl_load_gpu_relaxed_f32(row_scales + m0 + r_loc) : 1.0f) *
+                scalar_scale;
 #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
                 const int cl = n_base + nt * 8 + c * 2;
                 float c0 = acc[mt][nt][2 * half] * rs;
                 float c1 = acc[mt][nt][2 * half + 1] * rs;
                 if (col_scales != nullptr) {
-                    const float cs0 = (cl < n_lim) ? __ldg(col_scales + n0 + cl) : 0.0f;
-                    const float cs1 = (cl + 1 < n_lim) ? __ldg(col_scales + n0 + cl + 1) : 0.0f;
+                    const float cs0 = (cl < n_lim) ? ld_ro_weight_f32(col_scales + n0 + cl) : 0.0f;
+                    const float cs1 =
+                        (cl + 1 < n_lim) ? ld_ro_weight_f32(col_scales + n0 + cl + 1) : 0.0f;
                     c0 *= cs0;
                     c1 *= cs1;
                 }
@@ -504,7 +506,7 @@ block_gemm_mxfp8_120a_kernel(const BlockGemmArgs g) {
             }
 
             if constexpr (k_fmt == DenseFormat::fp8_block) {
-                const float ws = __ldg(static_cast<const float*>(g.w_scales) +
+                const float ws = ld_ro_weight_f32(static_cast<const float*>(g.w_scales) +
                                        static_cast<std::size_t>(n0 >> 7) *
                                            static_cast<std::size_t>(n_k128) +
                                        ks);

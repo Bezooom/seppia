@@ -249,6 +249,47 @@ def test_engine_loop_and_is_kernel_coverage() -> None:
         assert "pdl-missing-wait" in nested_rules, f"nested kernel must hit pdl-missing-wait, got {nested_rules}"
 
 
+def test_perf_lint_pdl_noncoherent_ldg() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_pdl_ldg_") as td:
+        root = Path(td)
+        write_case(
+            root,
+            "src/kernels/moe/bad_pdl.cu",
+            "\n".join(
+                [
+                    "__device__ int bad_helper(const int* p) { return __ldg(p); }",
+                    "__device__ int good_helper(const int* p) { return pdl_load_gpu_relaxed_i32(p); }",
+                    "__global__ void bad_kernel(const int* wl, const float* wts, const float* wf) {",
+                    "  pdl_wait();",
+                    "  int a = __ldg(wl);",
+                    "  float b = load_ro_f32(wts);",
+                    "  int c = bad_helper(wl);",
+                    "  float d = ld_ro_weight_f32(wf);",
+                    "  (void)(a + b + c + d);",
+                    "}",
+                    "__global__ void good_kernel(const int* wl, const float* wts, const float* wf) {",
+                    "  pdl_wait();",
+                    "  int a = pdl_load_gpu_relaxed_i32(wl);",
+                    "  float b = pdl_load_gpu_relaxed_f32(wts);",
+                    "  int c = good_helper(wl);",
+                    "  float d = ld_ro_weight_f32(wf);",
+                    "  (void)(a + b + c + d);",
+                    "}",
+                    "__global__ void non_pdl_kernel(const int* p) { (void)__ldg(p); }",
+                    "void run(cudaStream_t s, bool en, const int* wl, const float* wts, const float* wf) {",
+                    "  pdl_launch(bad_kernel, dim3(1), dim3(32), 0, s, en, wl, wts, wf);",
+                    "  pdl_launch(good_kernel, dim3(1), dim3(32), 0, s, en, wl, wts, wf);",
+                    "  pdl_launch(non_pdl_kernel, dim3(1), dim3(32), 0, s, false, wl);",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        findings, _ = perf_lint.scan_tree(root)
+        pdl_ldg = [f for f in findings if f.rule == "pdl-noncoherent-ldg"]
+        assert sorted(f.line for f in pdl_ldg) == [1, 5, 6], f"expected lines [1, 5, 6], got {pdl_ldg}"
+
+
 def test_empty_tree_fails_closed() -> None:
     with tempfile.TemporaryDirectory(prefix="perf_lint_empty_") as td:
         findings, counts = perf_lint.scan_tree(Path(td))
@@ -271,9 +312,10 @@ def main() -> int:
     test_sticky_pin_narrow_io_and_opt_data()
     test_family_kernel_dir()
     test_engine_loop_and_is_kernel_coverage()
+    test_perf_lint_pdl_noncoherent_ldg()
     test_empty_tree_fails_closed()
     test_live_repo_clean()
-    print("PASS test_perf_lint (10/10)")
+    print("PASS test_perf_lint (11/11)")
     return 0
 
 

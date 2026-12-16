@@ -830,6 +830,7 @@ gemv_gated_mix_native_mma_kernel(const uint8_t* __restrict__ w, const float* __r
             }
         }
     }
+    pdl_trigger();
 }
 
 }  // namespace

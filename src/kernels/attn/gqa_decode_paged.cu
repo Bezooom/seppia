@@ -392,7 +392,7 @@ gqa_reduce_paged_splits_kernel(const float* __restrict__ partials,
 
     float my_m = k_neg_init;
     if (tid < splits) {
-        const float2 ml = __ldg(ml_row + tid);
+        const float2 ml = pdl_load_gpu_relaxed_f32x2(ml_row + tid);
         const float ms = (ml.y > 0.0f) ? ml.x : k_neg_init;
         s_m[tid] = ms;
         s_l[tid] = ml.y;
@@ -437,9 +437,9 @@ gqa_reduce_paged_splits_kernel(const float* __restrict__ partials,
     for (int sp = warp; sp < splits; sp += 8) {
         const float w = s_w[sp];
         if (w <= 0.0f) continue;
-        const float4 a0 = __ldg(reinterpret_cast<const float4*>(
+        const float4 a0 = pdl_load_gpu_relaxed_f32x4(reinterpret_cast<const float4*>(
             base + static_cast<std::size_t>(sp) * k_gqa_d + 4 * lane));
-        const float4 a1 = __ldg(reinterpret_cast<const float4*>(
+        const float4 a1 = pdl_load_gpu_relaxed_f32x4(reinterpret_cast<const float4*>(
             base + static_cast<std::size_t>(sp) * k_gqa_d + 128 + 4 * lane));
         o0[0] = fmaf(w, a0.x, o0[0]);
         o0[1] = fmaf(w, a0.y, o0[1]);

@@ -40,22 +40,21 @@ template <bool Full>
 __device__ __forceinline__ void eval_conv_and_norm_warp(
     const float* __restrict__ proj_row, const float* __restrict__ conv_w,
     float* __restrict__ conv_st, int g, int kv, bool write_state, int lane, float (&out4)[4]) {
-    const float4 s0 =
-        __ldg(reinterpret_cast<const float4*>(conv_st + 0 * k_conv_c + g * k_d) + lane);
-    const float4 s1 =
-        __ldg(reinterpret_cast<const float4*>(conv_st + 1 * k_conv_c + g * k_d) + lane);
-    const float4 s2 =
-        __ldg(reinterpret_cast<const float4*>(conv_st + 2 * k_conv_c + g * k_d) + lane);
-    const float4 xv =
-        __ldg(reinterpret_cast<const float4*>(proj_row + (kv ? k_off_v : k_off_k) + g * k_d) +
-              lane);
+    const float4 s0 = pdl_load_gpu_relaxed_f32x4(
+        reinterpret_cast<const float4*>(conv_st + 0 * k_conv_c + g * k_d) + lane);
+    const float4 s1 = pdl_load_gpu_relaxed_f32x4(
+        reinterpret_cast<const float4*>(conv_st + 1 * k_conv_c + g * k_d) + lane);
+    const float4 s2 = pdl_load_gpu_relaxed_f32x4(
+        reinterpret_cast<const float4*>(conv_st + 2 * k_conv_c + g * k_d) + lane);
+    const float4 xv = pdl_load_gpu_relaxed_f32x4(
+        reinterpret_cast<const float4*>(proj_row + (kv ? k_off_v : k_off_k) + g * k_d) + lane);
     const float t0[4] = {s0.x, s0.y, s0.z, s0.w};
     const float t1[4] = {s1.x, s1.y, s1.z, s1.w};
     const float t2[4] = {s2.x, s2.y, s2.z, s2.w};
     const float t3[4] = {xv.x, xv.y, xv.z, xv.w};
     float dyn[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if constexpr (Full) {
-        const float4 dv = __ldg(
+        const float4 dv = pdl_load_gpu_relaxed_f32x4(
             reinterpret_cast<const float4*>(proj_row + (kv ? k_off_vdyn : k_off_kdyn) + g * 4));
         dyn[0] = dv.x;
         dyn[1] = dv.y;
@@ -69,15 +68,15 @@ __device__ __forceinline__ void eval_conv_and_norm_warp(
         const float tap[4] = {t3[e], t2[e], t1[e], t0[e]};
         if constexpr (Full) {
             const float wv[4] = {
-                __ldg(conv_w + 0 * k_conv_c + g * k_d + ch),
-                __ldg(conv_w + 1 * k_conv_c + g * k_d + ch),
-                __ldg(conv_w + 2 * k_conv_c + g * k_d + ch),
-                __ldg(conv_w + 3 * k_conv_c + g * k_d + ch),
+                ld_ro_weight_f32(conv_w + 0 * k_conv_c + g * k_d + ch),
+                ld_ro_weight_f32(conv_w + 1 * k_conv_c + g * k_d + ch),
+                ld_ro_weight_f32(conv_w + 2 * k_conv_c + g * k_d + ch),
+                ld_ro_weight_f32(conv_w + 3 * k_conv_c + g * k_d + ch),
             };
             yf[e] = conv_tap4_full(tap, wv, dyn);
         } else {
             yf[e] = conv_tap4_sliding(
-                tap, __ldg(reinterpret_cast<const float4*>(conv_w + (g * k_d + ch) * 4)));
+                tap, ld_ro_weight_f32x4(reinterpret_cast<const float4*>(conv_w + (g * k_d + ch) * 4)));
         }
     }
     if (write_state) {
@@ -138,18 +137,19 @@ decode_paged_std_kernel(DecodePaged p, uint32_t zero_opaque) {
     if (warp < k_gqa) {
         const float tau = log_scale_tau(pos0, p.log_scaling);
         const int i = warp;
-        const float4 qa =
-            __ldg(reinterpret_cast<const float4*>(proj_row + (g * k_gqa + i) * k_d) + lane);
-        const float4 qs =
-            __ldg(reinterpret_cast<const float4*>(p.q_scale + (g * k_gqa + i) * k_d) + lane);
+        const float4 qa = pdl_load_gpu_relaxed_f32x4(
+            reinterpret_cast<const float4*>(proj_row + (g * k_gqa + i) * k_d) + lane);
+        const float4 qs = ld_ro_weight_f32x4(
+            reinterpret_cast<const float4*>(p.q_scale + (g * k_gqa + i) * k_d) + lane);
         float x[4];
         q_post(x, qa, qs, tau, p.log_scaling);
         reinterpret_cast<float4*>(&s_q[i][0])[lane] =
             make_float4(x[0] * k_q_scale, x[1] * k_q_scale, x[2] * k_q_scale, x[3] * k_q_scale);
-        if (lane == 0) s_sink[i] = __ldg(proj_row + k_off_sink + g * k_gqa + i);
+        if (lane == 0) s_sink[i] = pdl_load_gpu_relaxed_f32(proj_row + k_off_sink + g * k_gqa + i);
         if (lane < k_rel_dim) {
-            const float r = __ldg(proj_row + k_off_rel + (g * k_gqa + i) * k_rel_dim + lane);
-            const float rs = __ldg(p.r_scale + (g * k_gqa + i) * k_rel_dim + lane);
+            const float r =
+                pdl_load_gpu_relaxed_f32(proj_row + k_off_rel + (g * k_gqa + i) * k_rel_dim + lane);
+            const float rs = ld_ro_weight_f32(p.r_scale + (g * k_gqa + i) * k_rel_dim + lane);
             s_rel[i][lane] = rel_post(r * rs, tau, p.log_scaling);
         }
     } else {
@@ -289,7 +289,9 @@ decode_paged_std_kernel(DecodePaged p, uint32_t zero_opaque) {
             }
         } else {
             const int rslot = idx;
-            kp = (rslot == (pos0 & (k_window - 1))) ? pos0 : static_cast<int>(__ldg(kpos + rslot));
+            kp = (rslot == (pos0 & (k_window - 1)))
+                     ? pos0
+                     : static_cast<int>(pdl_load_gpu_relaxed_i64(kpos + rslot));
             const int dist_check = pos0 - kp;
             if (kp < 0 || dist_check < 0 || dist_check >= k_window) continue;
             if (kp == pos0) {
@@ -313,8 +315,9 @@ decode_paged_std_kernel(DecodePaged p, uint32_t zero_opaque) {
         }
 
         const int dist = pos0 - kp;
-        const float rp =
-            (dist < k_rel_extent && lane < k_rel_dim) ? __ldg(p.rel_proj + lane * k_rel_extent + dist) : 0.0f;
+        const float rp = (dist < k_rel_extent && lane < k_rel_dim)
+                             ? ld_ro_weight_f32(p.rel_proj + lane * k_rel_extent + dist)
+                             : 0.0f;
 #pragma unroll
         for (int i = 0; i < k_gqa; ++i) {
             float sc = warp_reduce_sum(
@@ -363,7 +366,8 @@ decode_paged_std_kernel(DecodePaged p, uint32_t zero_opaque) {
             o.w = fmaf(a.w, f, o.w);
         }
         const int hq = g * k_gqa + i;
-        const float4 gl = __ldg(reinterpret_cast<const float4*>(proj_row + k_off_gate + hq * k_d) + lane);
+        const float4 gl = pdl_load_gpu_relaxed_f32x4(
+            reinterpret_cast<const float4*>(proj_row + k_off_gate + hq * k_d) + lane);
         auto* const out_ptr =
             static_cast<__nv_bfloat16*>(p.out) + (static_cast<int64_t>(row0) * k_hq + hq) * k_d;
         store_gated_bf16x4(o, l > 0.0f ? __fdividef(1.0f, l) : 0.0f, gl, out_ptr + 4 * lane);
@@ -416,21 +420,22 @@ decode_paged_lb_kernel(DecodePaged p, uint32_t zero_opaque) {
     if (warp < k_gqa) {
         const float tau = log_scale_tau(pos0, p.log_scaling);
         const int i = warp;
-        const float4 qa =
-            __ldg(reinterpret_cast<const float4*>(proj_row + (g * k_gqa + i) * k_d) + lane);
-        const float4 qs =
-            __ldg(reinterpret_cast<const float4*>(p.q_scale + (g * k_gqa + i) * k_d) + lane);
+        const float4 qa = pdl_load_gpu_relaxed_f32x4(
+            reinterpret_cast<const float4*>(proj_row + (g * k_gqa + i) * k_d) + lane);
+        const float4 qs = ld_ro_weight_f32x4(
+            reinterpret_cast<const float4*>(p.q_scale + (g * k_gqa + i) * k_d) + lane);
         float x[4];
         q_post(x, qa, qs, tau, p.log_scaling);
         rotate_row(x, lane);
         const float qsum = store_f16_row(x, &s_qh[i][0], lane);
         if (lane == 0) {
             s_qsum[i] = koff_of<Codec>(qsum);
-            s_sink[i] = __ldg(proj_row + k_off_sink + g * k_gqa + i);
+            s_sink[i] = pdl_load_gpu_relaxed_f32(proj_row + k_off_sink + g * k_gqa + i);
         }
         if (lane < k_rel_dim) {
-            const float r = __ldg(proj_row + k_off_rel + (g * k_gqa + i) * k_rel_dim + lane);
-            const float rs = __ldg(p.r_scale + (g * k_gqa + i) * k_rel_dim + lane);
+            const float r =
+                pdl_load_gpu_relaxed_f32(proj_row + k_off_rel + (g * k_gqa + i) * k_rel_dim + lane);
+            const float rs = ld_ro_weight_f32(p.r_scale + (g * k_gqa + i) * k_rel_dim + lane);
             s_rel[i][lane] = rel_post(r * rs, tau, p.log_scaling);
         }
     } else {
@@ -495,7 +500,8 @@ decode_paged_lb_kernel(DecodePaged p, uint32_t zero_opaque) {
                     float bias = 0.0f;
 #pragma unroll
                     for (int rc = 0; rc < k_rel_dim; ++rc) {
-                        bias = fmaf(s_rel[row][rc], __ldg(p.rel_proj + rc * k_rel_extent + dist), bias);
+                        bias = fmaf(s_rel[row][rc],
+                                    ld_ro_weight_f32(p.rel_proj + rc * k_rel_extent + dist), bias);
                     }
                     sc = fmaf(round_bf16(bias), k_log2e, sc);
                 }
@@ -552,7 +558,8 @@ decode_paged_lb_kernel(DecodePaged p, uint32_t zero_opaque) {
             static_cast<__nv_bfloat16*>(p.out) + (static_cast<int64_t>(row0) * k_hq + hq) * k_d;
         write_lb_row<Codec>(
             x, out_ptr,
-            [&](int dim) { return __ldg(proj_row + k_off_gate + hq * k_d + dim); }, lane);
+            [&](int dim) { return pdl_load_gpu_relaxed_f32(proj_row + k_off_gate + hq * k_d + dim); },
+            lane);
     }
     pdl_launch_dependents();
 }
@@ -612,19 +619,20 @@ decode_paged_seal_kernel(DecodePaged p, uint32_t zero_opaque) {
     if (warp < k_gqa) {
         const float tau = log_scale_tau(pos0, p.log_scaling);
         const int i = warp;
-        const float4 qa =
-            __ldg(reinterpret_cast<const float4*>(proj_row + (g * k_gqa + i) * k_d) + lane);
-        const float4 qs =
-            __ldg(reinterpret_cast<const float4*>(p.q_scale + (g * k_gqa + i) * k_d) + lane);
+        const float4 qa = pdl_load_gpu_relaxed_f32x4(
+            reinterpret_cast<const float4*>(proj_row + (g * k_gqa + i) * k_d) + lane);
+        const float4 qs = ld_ro_weight_f32x4(
+            reinterpret_cast<const float4*>(p.q_scale + (g * k_gqa + i) * k_d) + lane);
         float x[4];
         q_post(x, qa, qs, tau, p.log_scaling);
         rotate_seal(x, lane);
         reinterpret_cast<float4*>(&s_q[i][0])[lane] =
             make_float4(x[0] * k_q_scale, x[1] * k_q_scale, x[2] * k_q_scale, x[3] * k_q_scale);
-        if (lane == 0) s_sink[i] = __ldg(proj_row + k_off_sink + g * k_gqa + i);
+        if (lane == 0) s_sink[i] = pdl_load_gpu_relaxed_f32(proj_row + k_off_sink + g * k_gqa + i);
         if (lane < k_rel_dim) {
-            const float r = __ldg(proj_row + k_off_rel + (g * k_gqa + i) * k_rel_dim + lane);
-            const float rs = __ldg(p.r_scale + (g * k_gqa + i) * k_rel_dim + lane);
+            const float r =
+                pdl_load_gpu_relaxed_f32(proj_row + k_off_rel + (g * k_gqa + i) * k_rel_dim + lane);
+            const float rs = ld_ro_weight_f32(p.r_scale + (g * k_gqa + i) * k_rel_dim + lane);
             s_rel[i][lane] = rel_post(r * rs, tau, p.log_scaling);
         }
     } else {
@@ -717,7 +725,8 @@ decode_paged_seal_kernel(DecodePaged p, uint32_t zero_opaque) {
             auto dec_bits = [&](const char* blk, int bits, int nw_tok, const float (&mu)[4],
                                 float (&out4)[4]) {
                 const auto* const words = reinterpret_cast<const uint32_t*>(blk + sub * bits * 16);
-                const uint32_t w_lane = (lane < nw_tok) ? __ldg(words + lane) : 0u;
+                const uint32_t w_lane =
+                    (lane < nw_tok) ? pdl_load_gpu_relaxed_u32(words + lane) : 0u;
                 const int bit0 = bits * 4 * lane;
                 const int wi0 = bit0 >> 5;
                 const int rel0 = bit0 & 31;
@@ -729,8 +738,9 @@ decode_paged_seal_kernel(DecodePaged p, uint32_t zero_opaque) {
                     const int wi2 = (wi1 + 1 < nw_tok) ? (wi1 + 1) : 0;
                     s2 = __shfl_sync(0xFFFFFFFFu, w_lane, wi2);
                 }
-                const float a_sc =
-                    bf16_bits_to_f32(__ldg(reinterpret_cast<const uint16_t*>(blk + bits * 256) + sub));
+                const float a_sc = bf16_bits_to_f32(
+                    pdl_load_gpu_relaxed_u16(reinterpret_cast<const uint16_t*>(blk + bits * 256) +
+                                             sub));
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
                     const uint32_t w10 = (bits == 4) ? extract_w10<4>(s0, s1, s2, rel0 + bits * e)
@@ -745,8 +755,9 @@ decode_paged_seal_kernel(DecodePaged p, uint32_t zero_opaque) {
         }
 
         const int dist = pos0 - tok;
-        const float rp =
-            (dist < k_rel_extent && lane < k_rel_dim) ? __ldg(p.rel_proj + lane * k_rel_extent + dist) : 0.0f;
+        const float rp = (dist < k_rel_extent && lane < k_rel_dim)
+                             ? ld_ro_weight_f32(p.rel_proj + lane * k_rel_extent + dist)
+                             : 0.0f;
 #pragma unroll
         for (int i = 0; i < k_gqa; ++i) {
             float sc = warp_reduce_sum(
@@ -799,7 +810,8 @@ decode_paged_seal_kernel(DecodePaged p, uint32_t zero_opaque) {
         for (int e = 0; e < 4; ++e) x[e] *= inv_l;
         unrotate_seal(x, lane);
         const int hq = g * k_gqa + i;
-        const float4 gl = __ldg(reinterpret_cast<const float4*>(proj_row + k_off_gate + hq * k_d) + lane);
+        const float4 gl = pdl_load_gpu_relaxed_f32x4(
+            reinterpret_cast<const float4*>(proj_row + k_off_gate + hq * k_d) + lane);
         auto* const out_ptr =
             static_cast<__nv_bfloat16*>(p.out) + (static_cast<int64_t>(row0) * k_hq + hq) * k_d;
         const float4 ov = make_float4(x[0], x[1], x[2], x[3]);

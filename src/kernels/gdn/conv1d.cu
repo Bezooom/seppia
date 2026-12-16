@@ -16,13 +16,15 @@ template <class WeightT, int k_conv>
 __device__ __forceinline__ void load_weights(const WeightT* __restrict__ weight, int c,
                                              float (&w)[k_conv]) {
     if constexpr (k_conv == 4 && std::is_same_v<WeightT, float>) {
-        const float4 v = __ldg(reinterpret_cast<const float4*>(weight + static_cast<std::size_t>(c) * 4));
+        const float4 v =
+            ld_ro_weight_f32x4(reinterpret_cast<const float4*>(weight + static_cast<std::size_t>(c) * 4));
         w[0] = v.x;
         w[1] = v.y;
         w[2] = v.z;
         w[3] = v.w;
     } else if constexpr (k_conv == 4 && std::is_same_v<WeightT, __nv_bfloat16>) {
-        const uint2 u = __ldg(reinterpret_cast<const uint2*>(weight + static_cast<std::size_t>(c) * 4));
+        const uint2 u =
+            ld_ro_weight_u32x2(reinterpret_cast<const uint2*>(weight + static_cast<std::size_t>(c) * 4));
         w[0] = bf16_lo_to_f32(u.x);
         w[1] = bf16_hi_to_f32(u.x);
         w[2] = bf16_lo_to_f32(u.y);
