@@ -1,5 +1,7 @@
 #pragma once
 
+#include "seppia/types.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -18,19 +20,16 @@
 
 namespace seppia::os {
 
+#ifdef _WIN32
+inline constexpr bool k_is_windows = true;
+#else
+inline constexpr bool k_is_windows = false;
+#endif
+
 using FileHandle = std::intptr_t;
 inline constexpr FileHandle k_invalid_file = -1;
 
-struct HostMemInfo {
-    std::size_t total_bytes = 0;
-    std::size_t available_bytes = 0;
-    std::size_t commit_available_bytes = 0;
-    std::size_t reclaimable_ws_bytes = 0;
-
-    std::size_t effective_available_bytes() const noexcept {
-        return total_bytes > 0 ? std::min(available_bytes, commit_available_bytes) : 0;
-    }
-};
+using seppia::HostMemInfo;
 
 struct DirectReadOp {
     std::size_t aligned_offset_bytes = 0;
@@ -158,6 +157,8 @@ void atomic_replace(const std::filesystem::path& tmp, const std::filesystem::pat
 
 void* open_library(std::initializer_list<const char*> names) noexcept;
 void* library_symbol(void* lib, const char* symbol) noexcept;
+void* open_cuda_driver_library() noexcept;
+void* load_nvml_library() noexcept;
 
 void* alloc_aligned(std::size_t bytes, std::size_t align_bytes = 64);
 void free_aligned(void* ptr) noexcept;
@@ -176,6 +177,7 @@ std::size_t page_size_bytes() noexcept;
 
 HostMemInfo host_mem_info() noexcept;
 std::size_t host_pin_limit_bytes() noexcept;
+bool has_host_pin_limit_override() noexcept;
 std::size_t host_pin_headroom_bytes() noexcept;
 void trim_working_set(std::size_t min_reclaimable_bytes = 0) noexcept;
 

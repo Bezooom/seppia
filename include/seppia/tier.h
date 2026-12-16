@@ -75,6 +75,7 @@ struct Stats {
 struct Settings {
     HostMode host_mode = HostMode::auto_size;
     std::size_t host_budget_bytes = 0;
+    std::optional<std::size_t> planned_host_budget_bytes;
     std::optional<std::filesystem::path> disk_dir;
     std::optional<std::size_t> disk_budget_bytes;
     int min_park_tokens = 256;

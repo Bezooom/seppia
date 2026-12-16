@@ -111,6 +111,27 @@ void* library_symbol(void* lib, const char* symbol) noexcept {
 #endif
 }
 
+void* open_cuda_driver_library() noexcept {
+    return open_library({"nvcuda.dll", "libcuda.so.1", "libcuda.so"});
+}
+
+void* load_nvml_library() noexcept {
+#ifdef _WIN32
+    if (void* lib = open_library({"nvml.dll"})) return lib;
+    try {
+        const std::string pf = env_var("ProgramFiles");
+        if (!pf.empty()) {
+            const std::string path = pf + "\\NVIDIA Corporation\\NVSMI\\nvml.dll";
+            return open_library({path.c_str()});
+        }
+    } catch (...) {
+    }
+    return nullptr;
+#else
+    return open_library({"libnvidia-ml.so.1"});
+#endif
+}
+
 std::string cpu_name() {
 #if defined(__linux__)
     std::ifstream in("/proc/cpuinfo");

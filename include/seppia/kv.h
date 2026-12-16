@@ -43,6 +43,15 @@ inline constexpr auto k_format_names = std::to_array<std::pair<std::string_view,
     {"seal2", Format::seal2},
 });
 
+inline constexpr std::size_t k_format_count = k_format_names.size();
+
+static_assert([]() constexpr noexcept {
+    for (std::size_t i = 0; i < k_format_count; ++i) {
+        if (static_cast<std::size_t>(k_format_names[i].second) != i) return false;
+    }
+    return true;
+}());
+
 inline constexpr int k_max_full_visits = 128;
 inline constexpr int k_seal_sink_tokens = 128;
 inline constexpr int k_seal_ring_tokens = 256;

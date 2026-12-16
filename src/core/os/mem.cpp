@@ -909,18 +909,15 @@ std::size_t pagefile_growth_bytes(std::span<const Pagefile> files) noexcept {
 
 }  // namespace detail
 
+bool has_host_pin_limit_override() noexcept {
+    return parse_env_mib("SEPPIA_HOST_PIN_LIMIT_MB").has_value();
+}
+
 std::size_t host_pin_limit_bytes() noexcept {
     if (const auto bytes = parse_env_mib("SEPPIA_HOST_PIN_LIMIT_MB")) return *bytes;
     const std::size_t total = ram_total_bytes();
     if (total == 0) return std::numeric_limits<std::size_t>::max();
-    constexpr std::size_t k_os_reserve_bytes = std::size_t{4} << 30;
-#ifdef _WIN32
-    // WDDM pins share the 50% physical RAM non-paged / GPU lock ceiling.
-    return total > k_os_reserve_bytes ? std::min(total / 2, total - k_os_reserve_bytes) : total / 2;
-#else
-    return total > k_os_reserve_bytes ? std::min((total / 4) * 3, total - k_os_reserve_bytes)
-                                      : total / 2;
-#endif
+    return seppia::default_host_pin_limit_bytes(total, k_is_windows);
 }
 
 std::size_t host_pin_headroom_bytes() noexcept {

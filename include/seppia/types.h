@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <optional>
@@ -12,6 +13,30 @@ struct CUstream_st;
 namespace seppia {
 
 using Stream = CUstream_st*;
+
+struct HostMemInfo {
+    std::size_t total_bytes = 0;
+    std::size_t available_bytes = 0;
+    std::size_t commit_available_bytes = 0;
+    std::size_t reclaimable_ws_bytes = 0;
+
+    constexpr std::size_t effective_available_bytes() const noexcept {
+        return total_bytes > 0 ? std::min(available_bytes, commit_available_bytes) : std::size_t{0};
+    }
+};
+
+static_assert(std::is_trivially_copyable_v<HostMemInfo>);
+
+constexpr std::size_t default_host_pin_limit_bytes(std::size_t total_bytes,
+                                                   bool is_windows) noexcept {
+    if (total_bytes == 0) return 0;
+    constexpr std::size_t k_os_reserve_bytes = std::size_t{4} << 30;
+    const std::size_t frac_bytes =
+        is_windows ? (total_bytes / 2)
+                   : ((total_bytes / 20) * 9 + ((total_bytes % 20) * 9) / 20);
+    return total_bytes > k_os_reserve_bytes ? std::min(frac_bytes, total_bytes - k_os_reserve_bytes)
+                                            : frac_bytes;
+}
 
 template <class Ptr>
 struct BasicDeviceSpan {
