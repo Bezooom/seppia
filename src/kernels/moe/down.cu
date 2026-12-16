@@ -316,6 +316,10 @@ void validate_down_args(const uint16_t* act_bf16, int m, const int32_t* idx, con
                      "moe::down: nvfp4 requires w2_scale and w2_factor");
     } else if (fmt == ExpertFormat::mxfp8) {
         SEPPIA_CHECK(expert.w2_scale != nullptr, "moe::down: mxfp8 requires w2_scale");
+    } else if (fmt == ExpertFormat::mxfp8_block32) {
+        SEPPIA_CHECK(expert.w2_scale != nullptr, "moe::down: mxfp8_block32 requires w2_scale");
+        SEPPIA_CHECK((shape.hidden % 32) == 0 && (shape.inter % 32) == 0,
+                     "moe::down: mxfp8_block32 requires hidden and inter divisible by 32");
     } else if (fmt == ExpertFormat::fp8_block) {
         SEPPIA_CHECK(expert.w2_scale != nullptr, "moe::down: fp8_block requires w2_scale");
         SEPPIA_CHECK((shape.hidden % 128) == 0 && (shape.inter % 128) == 0,
@@ -341,7 +345,7 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
         use_split = policy.split_down_nvfp4;
     } else if (fmt == ExpertFormat::mxfp8) {
         use_split = policy.split_down_mxfp8;
-    } else if (fmt == ExpertFormat::fp8_block) {
+    } else if (fmt == ExpertFormat::fp8_block || fmt == ExpertFormat::mxfp8_block32) {
         use_split = false;
     } else if (kH == 2048 && kI == 512 && kExperts == 256 && is_kquant_fast_format(fmt)) {
         use_split = false;

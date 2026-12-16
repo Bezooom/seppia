@@ -82,7 +82,8 @@ inline constexpr std::array<int8_t, 16> k_iq4nl_values = {
 
 using seppia::f16_to_f32;
 float ue4m3_to_f32(uint8_t bits) noexcept;
-float e8m0_to_f32_half(uint8_t bits) noexcept;
+
+void unpack_mxfp8_ggml_row(const void* src, int cols, uint8_t* out_codes, uint8_t* out_scales);
 
 void reorder_nvfp4_row(const void* ggml_blocks, int cols, uint8_t* out_codes, uint8_t* out_scales);
 void reorder_nvfp4_matrix(const void* ggml_data, int rows, int cols, uint8_t* out_codes, uint8_t* out_scales);

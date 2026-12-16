@@ -169,6 +169,15 @@ s8tc_gated_mix_split_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* 
         pdl_wait();
         mma_raw_tile_step<Fmt, 1, IsM1>(r0, q8_qs, q8_ds, 8, blk0 + 0, m_eff, gid, gth, acc);
         mma_raw_tile_step<Fmt, 1, IsM1>(r1, q8_qs, q8_ds, 8, blk0 + 1, m_eff, gid, gth, acc);
+    } else if constexpr (Fmt == weights::DenseFormat::iq3_xxs ||
+                         Fmt == weights::DenseFormat::iq3_s) {
+        pdl_wait();
+#pragma unroll 1
+        for (int i = 0; i < 4; ++i) {
+            const RawTile<Fmt> r =
+                fetch_raw_tile<Fmt, Evict>(tp + static_cast<std::size_t>(i) * k_tb, lane, gid, wpol);
+            mma_raw_tile_step<Fmt, 1, IsM1>(r, q8_qs, q8_ds, 8, blk0 + i, m_eff, gid, gth, acc);
+        }
     } else {
         const RawTile<Fmt> r0 = fetch_raw_tile<Fmt, Evict>(tp + 0u * k_tb, lane, gid, wpol);
         const RawTile<Fmt> r1 = fetch_raw_tile<Fmt, Evict>(tp + 1u * k_tb, lane, gid, wpol);

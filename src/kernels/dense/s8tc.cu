@@ -78,7 +78,17 @@ s8tc_gemv_16r_sk_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __re
     }
 
     if (wid < n_blks) {
-        if constexpr (BT >= 2) {
+        if constexpr (BT >= 2 && (Fmt == weights::DenseFormat::iq3_xxs ||
+                                  Fmt == weights::DenseFormat::iq3_s)) {
+            pdl_wait();
+#pragma unroll 1
+            for (int blk = wid; blk < n_blks; blk += Warps) {
+                const RawTile<Fmt> cur = fetch_raw_tile<Fmt, Evict>(
+                    tp + static_cast<std::size_t>(blk) * k_tb, lane, gid, wpol);
+                mma_raw_tile_step<Fmt, BT>(cur, q8_qs_sub, q8_ds_sub, n_blks, blk, loc_m, gid, gth,
+                                           acc);
+            }
+        } else if constexpr (BT >= 2) {
             RawTile<Fmt> cur = fetch_raw_tile<Fmt, Evict>(
                 tp + static_cast<std::size_t>(wid) * k_tb, lane, gid, wpol);
             pdl_wait();

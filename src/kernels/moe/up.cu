@@ -80,6 +80,12 @@ void validate_up_args(const uint16_t* x_bf16, int m, const int32_t* idx, const E
                      "moe::up: nvfp4 requires w13_scale and w13_factor");
     } else if (fmt == ExpertFormat::mxfp8) {
         SEPPIA_CHECK(expert.w13_scale != nullptr, "moe::up: mxfp8 requires w13_scale");
+    } else if (fmt == ExpertFormat::mxfp8_block32) {
+        SEPPIA_CHECK(expert.w13_scale != nullptr, "moe::up: mxfp8_block32 requires w13_scale");
+        SEPPIA_CHECK((shape.hidden % 32) == 0 && (shape.inter % 32) == 0,
+                     "moe::up: mxfp8_block32 requires hidden and inter divisible by 32");
+        SEPPIA_CHECK(expert.gate_up == GateUpLayout::split,
+                     "moe::up: mxfp8_block32 requires GateUpLayout::split");
     } else if (fmt == ExpertFormat::fp8_block) {
         SEPPIA_CHECK(expert.w13_scale != nullptr, "moe::up: fp8_block requires w13_scale");
         SEPPIA_CHECK((shape.hidden % 128) == 0 && (shape.inter % 128) == 0,
@@ -196,7 +202,7 @@ __global__ void dequant_mxfp8_kernel(const __nv_fp8_e4m3* __restrict__ codes,
     const int64_t slot = b / blocks_per_expert;
     const int64_t within = b % blocks_per_expert;
     const int64_t src = static_cast<int64_t>(experts[slot]) * blocks_per_expert + within;
-    const float s = exp2f(static_cast<float>(scales[src]) - 127.0f);
+    const float s = seppia::ue8m0_to_f32(scales[src]);
     const auto* c = reinterpret_cast<const uint4*>(codes + src * 32);
     auto* dst = reinterpret_cast<uint4*>(out + (slot * blocks_per_expert + within) * 32);
 #pragma unroll
@@ -423,6 +429,11 @@ void dequant_experts(const void* codes, const void* scales, const float* factor,
         return;
     }
 
+    if (format == ExpertFormat::mxfp8_block32) {
+        SEPPIA_CHECK(scales != nullptr, "moe::dequant_experts: mxfp8_block32 requires scales");
+        SEPPIA_CHECK((rows % 32) == 0 && (cols % 32) == 0,
+                     "moe::dequant_experts: mxfp8_block32 requires rows and cols divisible by 32");
+    }
     if (format == ExpertFormat::fp8_block) {
         SEPPIA_CHECK(scales != nullptr, "moe::dequant_experts: fp8_block requires scales");
         SEPPIA_CHECK((rows % 128) == 0 && (cols % 128) == 0,

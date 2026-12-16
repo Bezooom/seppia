@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kernels/common/iq_grids.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/mma.cuh"
 #include "kernels/common/quant_blocks.cuh"
@@ -76,6 +77,23 @@ struct alignas(16) S8tcTileIQ4_XS {
 };
 static_assert(sizeof(S8tcTileIQ4_XS) == 320);
 
+struct alignas(16) S8tcTileIQ3_XXS {
+    uint32_t ql[32];
+    uint16_t signs[32];
+    float d[16];
+};
+static_assert(sizeof(S8tcTileIQ3_XXS) == 256);
+static_assert(s8tc_tile_bytes(weights::DenseFormat::iq3_xxs) == sizeof(S8tcTileIQ3_XXS));
+
+struct alignas(16) S8tcTileIQ3_S {
+    uint32_t ql[32];
+    uint16_t signs[32];
+    uint8_t qh[32];
+    float d[16];
+};
+static_assert(sizeof(S8tcTileIQ3_S) == 288);
+static_assert(s8tc_tile_bytes(weights::DenseFormat::iq3_s) == sizeof(S8tcTileIQ3_S));
+
 template <weights::DenseFormat Fmt>
 __host__ __device__ constexpr std::size_t s8tc_tile_bytes_ct() noexcept {
     if constexpr (Fmt == weights::DenseFormat::q4_0) return sizeof(S8tcTileQ4_0);
@@ -87,7 +105,29 @@ __host__ __device__ constexpr std::size_t s8tc_tile_bytes_ct() noexcept {
     else if constexpr (Fmt == weights::DenseFormat::q6_k) return sizeof(S8tcTileQ6_K);
     else if constexpr (Fmt == weights::DenseFormat::iq4_nl) return sizeof(S8tcTileIQ4_NL);
     else if constexpr (Fmt == weights::DenseFormat::iq4_xs) return sizeof(S8tcTileIQ4_XS);
+    else if constexpr (Fmt == weights::DenseFormat::iq3_xxs) return sizeof(S8tcTileIQ3_XXS);
+    else if constexpr (Fmt == weights::DenseFormat::iq3_s) return sizeof(S8tcTileIQ3_S);
     else return 0;
+}
+
+__device__ __forceinline__ void unpack_iq3_xxs_4(uint32_t ql, uint16_t sg, uint32_t& a0,
+                                                 uint32_t& a1, uint32_t& a2, uint32_t& a3) {
+    a0 = apply_sign_nib4(__ldg(iq_dev::k_iq3xxs_grid + (ql & 0xFFu)), sg & 0x0Fu);
+    a2 = apply_sign_nib4(__ldg(iq_dev::k_iq3xxs_grid + ((ql >> 8) & 0xFFu)), (sg >> 4) & 0x0Fu);
+    a1 = apply_sign_nib4(__ldg(iq_dev::k_iq3xxs_grid + ((ql >> 16) & 0xFFu)), (sg >> 8) & 0x0Fu);
+    a3 = apply_sign_nib4(__ldg(iq_dev::k_iq3xxs_grid + (ql >> 24)), (sg >> 12) & 0x0Fu);
+}
+
+__device__ __forceinline__ void unpack_iq3_s_4(uint32_t ql, uint16_t sg, uint8_t qh, uint32_t& a0,
+                                               uint32_t& a1, uint32_t& a2, uint32_t& a3) {
+    const uint32_t h = static_cast<uint32_t>(qh);
+    a0 = apply_sign_nib4(__ldg(iq_dev::k_iq3s_grid + ((ql & 0xFFu) | ((h & 1u) << 8))), sg & 0x0Fu);
+    a2 = apply_sign_nib4(__ldg(iq_dev::k_iq3s_grid + (((ql >> 8) & 0xFFu) | (((h >> 1) & 1u) << 8))),
+                         (sg >> 4) & 0x0Fu);
+    a1 = apply_sign_nib4(__ldg(iq_dev::k_iq3s_grid + (((ql >> 16) & 0xFFu) | (((h >> 2) & 1u) << 8))),
+                         (sg >> 8) & 0x0Fu);
+    a3 = apply_sign_nib4(__ldg(iq_dev::k_iq3s_grid + ((ql >> 24) | (((h >> 3) & 1u) << 8))),
+                         (sg >> 12) & 0x0Fu);
 }
 
 template <weights::DenseFormat Fmt, l2::Evict Evict>
@@ -217,6 +257,25 @@ __device__ __forceinline__ void unpack_s8tc_tile(const void* __restrict__ tile_p
         a2 = static_cast<uint32_t>(iq4nl_decode4_nibbles((ql.x >> 4) & 0x0F0F0F0Fu));
         a1 = static_cast<uint32_t>(iq4nl_decode4_nibbles((ql.y >> 0) & 0x0F0F0F0Fu));
         a3 = static_cast<uint32_t>(iq4nl_decode4_nibbles((ql.y >> 4) & 0x0F0F0F0Fu));
+        dw0 = __ldg(&t->d[gid]);
+        dw1 = __ldg(&t->d[gid + 8]);
+        dm0 = 0.0f;
+        dm1 = 0.0f;
+    } else if constexpr (Fmt == weights::DenseFormat::iq3_xxs) {
+        const auto* t = static_cast<const S8tcTileIQ3_XXS*>(tile_ptr);
+        const uint32_t ql = l2::ld_stream_u32<Evict>(&t->ql[lane], wpol);
+        const uint16_t sg = __ldg(&t->signs[lane]);
+        unpack_iq3_xxs_4(ql, sg, a0, a1, a2, a3);
+        dw0 = __ldg(&t->d[gid]);
+        dw1 = __ldg(&t->d[gid + 8]);
+        dm0 = 0.0f;
+        dm1 = 0.0f;
+    } else if constexpr (Fmt == weights::DenseFormat::iq3_s) {
+        const auto* t = static_cast<const S8tcTileIQ3_S*>(tile_ptr);
+        const uint32_t ql = l2::ld_stream_u32<Evict>(&t->ql[lane], wpol);
+        const uint16_t sg = __ldg(&t->signs[lane]);
+        const uint8_t qh = __ldg(&t->qh[lane]);
+        unpack_iq3_s_4(ql, sg, qh, a0, a1, a2, a3);
         dw0 = __ldg(&t->d[gid]);
         dw1 = __ldg(&t->d[gid + 8]);
         dm0 = 0.0f;

@@ -446,17 +446,22 @@ void test_pruned_unembed_eligibility() {
     const float dummy_scale = 1.0f;
     const std::int32_t dummy_map = 0;
 
-    for (F fmt : {F::bf16, F::fp8, F::int8, F::int4, F::q4_0, F::q5_0, F::q8_0, F::q4_k, F::q5_k,
-                  F::q6_k, F::iq4_nl, F::iq4_xs, F::mxfp4}) {
+    for (F fmt : {F::bf16, F::fp8, F::int8, F::int4, F::q4_0, F::q5_0, F::q8_0, F::q2_k, F::q3_k,
+                  F::q4_k, F::q5_k, F::q6_k, F::iq4_nl, F::iq4_xs, F::mxfp4}) {
         SEPPIA_TEST_CHECK(kernels::head::pruned::supports_format(fmt, L::row_major));
     }
-    SEPPIA_TEST_CHECK(!kernels::head::pruned::supports_format(F::exl3, L::row_major));
+    for (F fmt : {F::exl3, F::mxfp8, F::mxfp8_block32, F::nvfp4, F::fp8_block, F::q4_1, F::q5_1,
+                  F::q2_0, F::iq1_s, F::iq1_m, F::iq2_xxs, F::iq2_xs, F::iq2_s, F::iq3_xxs,
+                  F::iq3_s}) {
+        SEPPIA_TEST_CHECK(!kernels::head::pruned::supports_format(fmt, L::row_major));
+    }
 
     for (F fmt : {F::q4_0, F::q5_0, F::q8_0, F::q3_k, F::q4_k, F::q5_k, F::q6_k, F::iq4_nl, F::iq4_xs}) {
         SEPPIA_TEST_CHECK(kernels::head::pruned::supports_format(fmt, L::s8tc_16x32));
     }
     for (F fmt : {F::bf16, F::fp8, F::int8, F::int4, F::q2_k, F::mxfp4, F::exl3, F::mxfp8,
-                  F::mxfp8_block32, F::nvfp4, F::fp8_block}) {
+                  F::mxfp8_block32, F::nvfp4, F::fp8_block, F::q4_1, F::q5_1, F::q2_0, F::iq1_s,
+                  F::iq1_m, F::iq2_xxs, F::iq2_xs, F::iq2_s, F::iq3_xxs, F::iq3_s}) {
         SEPPIA_TEST_CHECK(!kernels::head::pruned::supports_format(fmt, L::s8tc_16x32));
     }
 

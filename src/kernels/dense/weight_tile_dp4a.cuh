@@ -5,6 +5,7 @@
 #include "kernels/common/l2.cuh"
 #include "kernels/common/mma.cuh"
 #include "kernels/common/quant_blocks.cuh"
+#include "kernels/common/quant_decode.cuh"
 #include "seppia/weights.h"
 
 #include <cuda_bf16.h>
@@ -21,12 +22,14 @@ namespace seppia::kernels::dense {
 constexpr bool supports_dp4a_format(weights::DenseFormat fmt) noexcept {
     using F = weights::DenseFormat;
     return fmt == F::q8_0 || fmt == F::q2_k || fmt == F::q3_k || fmt == F::q4_k ||
-           fmt == F::q5_k || fmt == F::q6_k || fmt == F::iq4_xs;
+           fmt == F::q5_k || fmt == F::q6_k || fmt == F::iq4_xs || fmt == F::q4_1 ||
+           fmt == F::q5_1 || fmt == F::q2_0 || fmt == F::iq1_s || fmt == F::iq1_m ||
+           fmt == F::iq2_xxs || fmt == F::iq2_xs || fmt == F::iq2_s || fmt == F::iq3_xxs ||
+           fmt == F::iq3_s;
 }
 
 template <weights::DenseFormat Fmt>
-inline constexpr bool k_dp4a_needs_sum =
-    (Fmt == weights::DenseFormat::q4_k) || (Fmt == weights::DenseFormat::q5_k);
+inline constexpr bool k_dp4a_needs_sum = weights::dense_spec(Fmt).needs_q8_sum;
 
 namespace detail {
 
@@ -418,6 +421,42 @@ __device__ __forceinline__ void dot256_dp4a(const weights::Dense& w, int phys_ro
                                       __dp4a(q_lo, __ldg(q8_qs + b * 8 + g), 0));
             acc[m] = fmaf(dl * __ldg(q8_ds + b).x, static_cast<float>(dp), acc[m]);
         }
+    } else if constexpr (Fmt == F::q4_1) {
+        const auto* rp = static_cast<const uint8_t*>(w.data) +
+                         static_cast<std::size_t>(phys_row) * static_cast<std::size_t>(nchunks) *
+                             (8u * sizeof(BlockQ4_1));
+        qdec::dp4a_256_q4_1<M>(rp, chunk_idx, q8_qs, q8_ds, nblocks, lane, acc);
+    } else if constexpr (Fmt == F::q5_1) {
+        const auto* rp = static_cast<const uint8_t*>(w.data) +
+                         static_cast<std::size_t>(phys_row) * static_cast<std::size_t>(nchunks) *
+                             (8u * sizeof(BlockQ5_1));
+        qdec::dp4a_256_q5_1<M>(rp, chunk_idx, q8_qs, q8_ds, nblocks, lane, acc);
+    } else if constexpr (Fmt == F::q2_0) {
+        const auto* rp = static_cast<const uint8_t*>(w.data) +
+                         static_cast<std::size_t>(phys_row) * static_cast<std::size_t>(nchunks) *
+                             (4u * sizeof(BlockQ2_0));
+        qdec::dp4a_256_q2_0<M>(rp, chunk_idx, q8_qs, q8_ds, nblocks, lane, acc);
+    } else if constexpr (Fmt == F::iq1_s) {
+        const auto* bp = static_cast<const uint8_t*>(w.data) + global_blk * sizeof(BlockIQ1_S);
+        qdec::dp4a_256_iq1_s<M>(bp, blk_base, q8_qs, q8_ds, nblocks, lane, acc);
+    } else if constexpr (Fmt == F::iq1_m) {
+        const auto* bp = static_cast<const uint8_t*>(w.data) + global_blk * sizeof(BlockIQ1_M);
+        qdec::dp4a_256_iq1_m<M>(bp, blk_base, q8_qs, q8_ds, nblocks, lane, acc);
+    } else if constexpr (Fmt == F::iq2_xxs) {
+        const auto* bp = static_cast<const uint8_t*>(w.data) + global_blk * sizeof(BlockIQ2_XXS);
+        qdec::dp4a_256_iq2_xxs<M>(bp, blk_base, q8_qs, q8_ds, nblocks, lane, acc);
+    } else if constexpr (Fmt == F::iq2_xs) {
+        const auto* bp = static_cast<const uint8_t*>(w.data) + global_blk * sizeof(BlockIQ2_XS);
+        qdec::dp4a_256_iq2_xs<M>(bp, blk_base, q8_qs, q8_ds, nblocks, lane, acc);
+    } else if constexpr (Fmt == F::iq2_s) {
+        const auto* bp = static_cast<const uint8_t*>(w.data) + global_blk * sizeof(BlockIQ2_S);
+        qdec::dp4a_256_iq2_s<M>(bp, blk_base, q8_qs, q8_ds, nblocks, lane, acc);
+    } else if constexpr (Fmt == F::iq3_xxs) {
+        const auto* bp = static_cast<const uint8_t*>(w.data) + global_blk * sizeof(BlockIQ3_XXS);
+        qdec::dp4a_256_iq3_xxs<M>(bp, blk_base, q8_qs, q8_ds, nblocks, lane, acc);
+    } else if constexpr (Fmt == F::iq3_s) {
+        const auto* bp = static_cast<const uint8_t*>(w.data) + global_blk * sizeof(BlockIQ3_S);
+        qdec::dp4a_256_iq3_s<M>(bp, blk_base, q8_qs, q8_ds, nblocks, lane, acc);
     }
 }
 
@@ -830,8 +869,18 @@ void dispatch_dp4a_format(weights::DenseFormat fmt, const char* err, Fn&& fn) {
         case F::q3_k:   fn(std::integral_constant<F, F::q3_k>{}); break;
         case F::q4_k:   fn(std::integral_constant<F, F::q4_k>{}); break;
         case F::q5_k:   fn(std::integral_constant<F, F::q5_k>{}); break;
-        case F::q6_k:   fn(std::integral_constant<F, F::q6_k>{}); break;
-        case F::iq4_xs: fn(std::integral_constant<F, F::iq4_xs>{}); break;
+        case F::q6_k:    fn(std::integral_constant<F, F::q6_k>{}); break;
+        case F::iq4_xs:  fn(std::integral_constant<F, F::iq4_xs>{}); break;
+        case F::q4_1:    fn(std::integral_constant<F, F::q4_1>{}); break;
+        case F::q5_1:    fn(std::integral_constant<F, F::q5_1>{}); break;
+        case F::q2_0:    fn(std::integral_constant<F, F::q2_0>{}); break;
+        case F::iq1_s:   fn(std::integral_constant<F, F::iq1_s>{}); break;
+        case F::iq1_m:   fn(std::integral_constant<F, F::iq1_m>{}); break;
+        case F::iq2_xxs: fn(std::integral_constant<F, F::iq2_xxs>{}); break;
+        case F::iq2_xs:  fn(std::integral_constant<F, F::iq2_xs>{}); break;
+        case F::iq2_s:   fn(std::integral_constant<F, F::iq2_s>{}); break;
+        case F::iq3_xxs: fn(std::integral_constant<F, F::iq3_xxs>{}); break;
+        case F::iq3_s:   fn(std::integral_constant<F, F::iq3_s>{}); break;
         default: SEPPIA_CHECK(false, err);
     }
 }

@@ -16,22 +16,40 @@
 namespace seppia::kernels {
 
 inline constexpr int k_qk_q4_0 = 32;
+inline constexpr int k_qk_q4_1 = 32;
 inline constexpr int k_qk_q5_0 = 32;
+inline constexpr int k_qk_q5_1 = 32;
 inline constexpr int k_qk_q8_0 = 32;
+inline constexpr int k_qk_q2_0 = 64;
 inline constexpr int k_qk_q2_k = 256;
 inline constexpr int k_qk_q3_k = 256;
 inline constexpr int k_qk_q4_k = 256;
 inline constexpr int k_qk_q5_k = 256;
 inline constexpr int k_qk_q6_k = 256;
+inline constexpr int k_qk_iq1_s = 256;
+inline constexpr int k_qk_iq1_m = 256;
+inline constexpr int k_qk_iq2_xxs = 256;
+inline constexpr int k_qk_iq2_xs = 256;
+inline constexpr int k_qk_iq2_s = 256;
+inline constexpr int k_qk_iq3_xxs = 256;
+inline constexpr int k_qk_iq3_s = 256;
 inline constexpr int k_qk_iq4_nl = 32;
 inline constexpr int k_qk_iq4_xs = 256;
 inline constexpr int k_qk_mxfp4 = 32;
+inline constexpr int k_qk_mxfp8_ggml = 128;
 
 struct BlockQ4_0 {
     uint16_t d;
     uint8_t qs[16];
 };
 static_assert(sizeof(BlockQ4_0) == 18);
+
+struct BlockQ4_1 {
+    uint16_t d;
+    uint16_t m;
+    uint8_t qs[16];
+};
+static_assert(sizeof(BlockQ4_1) == 20);
 
 struct BlockQ5_0 {
     uint16_t d;
@@ -40,11 +58,25 @@ struct BlockQ5_0 {
 };
 static_assert(sizeof(BlockQ5_0) == 22);
 
+struct BlockQ5_1 {
+    uint16_t d;
+    uint16_t m;
+    uint8_t qh[4];
+    uint8_t qs[16];
+};
+static_assert(sizeof(BlockQ5_1) == 24);
+
 struct BlockQ8_0 {
     uint16_t d;
     int8_t qs[32];
 };
 static_assert(sizeof(BlockQ8_0) == 34);
+
+struct BlockQ2_0 {
+    uint16_t d;
+    uint8_t qs[16];
+};
+static_assert(sizeof(BlockQ2_0) == 18);
 
 struct BlockQ2_K {
     uint8_t scales[16];
@@ -106,6 +138,62 @@ struct BlockMXFP4 {
     uint8_t qs[16];
 };
 static_assert(sizeof(BlockMXFP4) == 17);
+
+struct BlockIQ1_S {
+    uint16_t d;
+    uint8_t qs[32];
+    uint16_t qh[8];
+};
+static_assert(sizeof(BlockIQ1_S) == 50);
+
+struct BlockIQ1_M {
+    uint8_t qs[32];
+    uint8_t qh[16];
+    uint8_t scales[8];
+};
+static_assert(sizeof(BlockIQ1_M) == 56);
+
+struct BlockIQ2_XXS {
+    uint16_t d;
+    uint16_t qs[32];
+};
+static_assert(sizeof(BlockIQ2_XXS) == 66);
+
+struct BlockIQ2_XS {
+    uint16_t d;
+    uint16_t qs[32];
+    uint8_t scales[8];
+};
+static_assert(sizeof(BlockIQ2_XS) == 74);
+
+struct BlockIQ2_S {
+    uint16_t d;
+    uint8_t qs[64];
+    uint8_t qh[8];
+    uint8_t scales[8];
+};
+static_assert(sizeof(BlockIQ2_S) == 82);
+
+struct BlockIQ3_XXS {
+    uint16_t d;
+    uint8_t qs[96];
+};
+static_assert(sizeof(BlockIQ3_XXS) == 98);
+
+struct BlockIQ3_S {
+    uint16_t d;
+    uint8_t qs[64];
+    uint8_t qh[8];
+    uint8_t signs[32];
+    uint8_t scales[4];
+};
+static_assert(sizeof(BlockIQ3_S) == 110);
+
+struct BlockMXFP8 {
+    uint8_t e[4];
+    uint8_t qs[128];
+};
+static_assert(sizeof(BlockMXFP8) == 132);
 
 SEPPIA_HD uint16_t load_u16_unaligned(const void* ptr) {
     const auto* p = static_cast<const uint8_t*>(ptr);
@@ -186,6 +274,92 @@ __device__ __forceinline__ int32_t iq4nl_decode4_nibbles(uint32_t nibs) {
 // Branchless 4-way (u-32) for [0..63]: +0x60 never carries across bytes, ^0x80 sign-extends.
 __device__ __forceinline__ uint32_t q6_sub32_u32(uint32_t u) {
     return (u + 0x60606060u) ^ 0x80808080u;
+}
+
+__device__ __forceinline__ uint16_t ld16_b2(const uint16_t* p) {
+    return __ldg(p);
+}
+
+__device__ __forceinline__ uint32_t ld32_b2(const uint16_t* p) {
+    return static_cast<uint32_t>(__ldg(p)) | (static_cast<uint32_t>(__ldg(p + 1)) << 16);
+}
+
+// 4 sign bits in nib[0..3] negate matching bytes of packed unsigned magnitudes (< 128).
+__device__ __forceinline__ uint32_t apply_sign_nib4(uint32_t mag4, uint32_t nib4) {
+    const uint32_t mask = static_cast<uint32_t>(
+        __vcmpne4(static_cast<int32_t>((nib4 * 0x01010101u) & 0x08040201u), 0));
+    return static_cast<uint32_t>(__vsub4(static_cast<int32_t>(mag4 ^ mask), static_cast<int32_t>(mask)));
+}
+
+// 7-bit IQ sign code -> 8-bit even-parity sign mask in bits [7:0].
+__device__ __forceinline__ uint32_t unpack_iq_ksigns(uint32_t v7) {
+    const uint32_t v = v7 & 0x7Fu;
+    return v | ((__popc(v) & 1u) << 7);
+}
+
+// 4 packed E2M1 nibbles -> 4 signed doubled int8 values in [-12, +12] via prmt LUT.
+__device__ __forceinline__ uint32_t e2m1x4_lut(uint32_t nib4) {
+    constexpr uint32_t k_lo = 0x03020100u;
+    constexpr uint32_t k_hi = 0x0C080604u;
+    const uint32_t mag = __byte_perm(k_lo, k_hi, nib4 & 0x7777u);
+    const uint32_t smask = __byte_perm(0x0000FF00u, 0u, (nib4 >> 3) & 0x1111u);
+    return static_cast<uint32_t>(__vsub4(static_cast<int32_t>(mag ^ smask), static_cast<int32_t>(smask)));
+}
+
+__device__ __forceinline__ uint32_t load_u32_tail_safe(const uint8_t* p, const uint8_t* row_end) {
+    const std::uintptr_t ua = reinterpret_cast<std::uintptr_t>(p);
+    const std::uintptr_t end_a = reinterpret_cast<std::uintptr_t>(row_end);
+    const unsigned rem = static_cast<unsigned>(ua & 3u);
+    if (rem == 0u) return __ldg(reinterpret_cast<const uint32_t*>(p));
+    const std::uintptr_t aligned = ua & ~std::uintptr_t{3};
+    const auto* a = reinterpret_cast<const uint32_t*>(aligned);
+    const uint32_t w0 = __ldg(a);
+    if (aligned + 7u < end_a) {
+        const uint32_t w1 = __ldg(a + 1);
+        return __funnelshift_r(w0, w1, rem * 8u);
+    }
+    uint32_t w1 = 0u;
+    const auto* tail = reinterpret_cast<const uint8_t*>(aligned + 4u);
+    for (unsigned i = 0u; i < rem; ++i) {
+        w1 |= static_cast<uint32_t>(__ldg(tail + i)) << (i * 8u);
+    }
+    return (w0 >> (rem * 8u)) | (w1 << ((4u - rem) * 8u));
+}
+
+__device__ __forceinline__ uint4 mxfp4_load_qs_u4_safe(const uint8_t* qs, const uint8_t* row_end) {
+    const std::uintptr_t ua = reinterpret_cast<std::uintptr_t>(qs);
+    const unsigned rem = static_cast<unsigned>(ua & 3u);
+    if (rem == 0u) {
+        const auto* p = reinterpret_cast<const uint32_t*>(qs);
+        return make_uint4(__ldg(p), __ldg(p + 1), __ldg(p + 2), __ldg(p + 3));
+    }
+    const std::uintptr_t aligned = ua & ~std::uintptr_t{3};
+    const auto* a = reinterpret_cast<const uint32_t*>(aligned);
+    const uint32_t w0 = __ldg(a);
+    const uint32_t w1 = __ldg(a + 1);
+    const uint32_t w2 = __ldg(a + 2);
+    const uint32_t w3 = __ldg(a + 3);
+    uint32_t w4 = 0u;
+    if (aligned + 19u < reinterpret_cast<std::uintptr_t>(row_end)) {
+        w4 = __ldg(a + 4);
+    } else {
+        const auto* tail = reinterpret_cast<const uint8_t*>(aligned + 16u);
+        if (rem >= 1u) w4 |= static_cast<uint32_t>(__ldg(tail));
+        if (rem >= 2u) w4 |= static_cast<uint32_t>(__ldg(tail + 1)) << 8;
+        if (rem >= 3u) w4 |= static_cast<uint32_t>(__ldg(tail + 2)) << 16;
+    }
+    const unsigned bits = rem * 8u;
+    return make_uint4(__funnelshift_r(w0, w1, bits), __funnelshift_r(w1, w2, bits),
+                      __funnelshift_r(w2, w3, bits), __funnelshift_r(w3, w4, bits));
+}
+
+__device__ __forceinline__ void mxfp4_load_qs_safe(const uint8_t* qs, const uint8_t* row_end,
+                                                   uint32_t (&w)[4]) {
+    const uint4 q = mxfp4_load_qs_u4_safe(qs, row_end);
+    w[0] = q.x;
+    w[1] = q.y;
+    w[2] = q.z;
+    w[3] = q.w;
 }
 #endif
 
@@ -272,6 +446,15 @@ SEPPIA_HD void dequant_block(const BlockQ4_0& blk, float* out) {
     }
 }
 
+SEPPIA_HD void dequant_block(const BlockQ4_1& blk, float* out) {
+    const float d = quant_f16_to_f32(blk.d);
+    const float m = quant_f16_to_f32(blk.m);
+    for (int j = 0; j < 16; ++j) {
+        out[j] = static_cast<float>(blk.qs[j] & 0x0Fu) * d + m;
+        out[j + 16] = static_cast<float>(blk.qs[j] >> 4) * d + m;
+    }
+}
+
 SEPPIA_HD void dequant_block(const BlockQ5_0& blk, float* out) {
     const float d = quant_f16_to_f32(blk.d);
     const uint32_t qh = load_u32_unaligned(blk.qh);
@@ -283,9 +466,29 @@ SEPPIA_HD void dequant_block(const BlockQ5_0& blk, float* out) {
     }
 }
 
+SEPPIA_HD void dequant_block(const BlockQ5_1& blk, float* out) {
+    const float d = quant_f16_to_f32(blk.d);
+    const float m = quant_f16_to_f32(blk.m);
+    const uint32_t qh = load_u32_unaligned(blk.qh);
+    for (int j = 0; j < 16; ++j) {
+        const uint8_t xh0 = static_cast<uint8_t>(((qh >> j) << 4) & 0x10u);
+        const uint8_t xh1 = static_cast<uint8_t>((qh >> (j + 12)) & 0x10u);
+        out[j] = static_cast<float>((blk.qs[j] & 0x0Fu) | xh0) * d + m;
+        out[j + 16] = static_cast<float>((blk.qs[j] >> 4) | xh1) * d + m;
+    }
+}
+
 SEPPIA_HD void dequant_block(const BlockQ8_0& blk, float* out) {
     const float d = quant_f16_to_f32(blk.d);
     for (int j = 0; j < 32; ++j) out[j] = static_cast<float>(blk.qs[j]) * d;
+}
+
+SEPPIA_HD void dequant_block(const BlockQ2_0& blk, float* out) {
+    const float d = quant_f16_to_f32(blk.d);
+    for (int j = 0; j < 64; ++j) {
+        const int q = static_cast<int>((blk.qs[j >> 2] >> ((j & 3) * 2)) & 3u);
+        out[j] = static_cast<float>(q - 1) * d;
+    }
 }
 
 SEPPIA_HD void dequant_block(const BlockIQ4_NL& blk, float* out) {

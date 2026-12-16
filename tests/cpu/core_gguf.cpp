@@ -423,6 +423,126 @@ void test_q2_k_and_q3_k_parse_and_dequant() {
     SEPPIA_TEST_EQ(t3.bytes, std::size_t{2 * 110});
 }
 
+void test_all_23_quant_types_and_storage_bytes() {
+    using S = weights::Storage;
+    struct Case {
+        uint32_t ggml_id;
+        S st;
+        std::size_t qk;
+        std::size_t block_bytes;
+    };
+    constexpr Case k_cases[] = {
+        {2,  S::q4_0,       32,  18},
+        {3,  S::q4_1,       32,  20},
+        {6,  S::q5_0,       32,  22},
+        {7,  S::q5_1,       32,  24},
+        {8,  S::q8_0,       32,  34},
+        {10, S::q2_k,       256, 84},
+        {11, S::q3_k,       256, 110},
+        {12, S::q4_k,       256, 144},
+        {13, S::q5_k,       256, 176},
+        {14, S::q6_k,       256, 210},
+        {16, S::iq2_xxs,    256, 66},
+        {17, S::iq2_xs,     256, 74},
+        {18, S::iq3_xxs,    256, 98},
+        {19, S::iq1_s,      256, 50},
+        {20, S::iq4_nl,     32,  18},
+        {21, S::iq3_s,      256, 110},
+        {22, S::iq2_s,      256, 82},
+        {23, S::iq4_xs,     256, 136},
+        {29, S::iq1_m,      256, 56},
+        {39, S::mxfp4,      32,  17},
+        {40, S::nvfp4_ggml, 64,  36},
+        {42, S::q2_0,       64,  18},
+        {43, S::fp8_e4m3,   1,   1},
+        {46, S::mxfp8_ggml, 128, 132},
+    };
+    for (const Case& tc : k_cases) {
+        const auto parsed = gguf::storage_from_ggml_type(tc.ggml_id);
+        SEPPIA_TEST_CHECK(parsed.has_value());
+        SEPPIA_TEST_EQ(static_cast<int>(*parsed), static_cast<int>(tc.st));
+        SEPPIA_TEST_EQ(weights::storage_bytes(tc.st, tc.qk, 1).value(), tc.block_bytes);
+        SEPPIA_TEST_EQ(weights::storage_bytes(tc.st, tc.qk * 2, 3).value(), tc.block_bytes * 6);
+        SEPPIA_TEST_EQ(weights::storage_bytes(tc.st, tc.qk, 0).value(), std::size_t{0});
+        if (tc.qk > 1) {
+            SEPPIA_TEST_CHECK(!weights::storage_bytes(tc.st, tc.qk / 2, 1).has_value());
+        }
+    }
+
+    for (uint32_t bad : {41u, 44u, 45u, 47u, 9999u}) {
+        SEPPIA_TEST_CHECK(!gguf::storage_from_ggml_type(bad).has_value());
+    }
+
+    constexpr S k_all_storages[] = {
+        S::f32, S::f16, S::bf16, S::fp8_e4m3, S::fp8_e5m2, S::fp8_e8m0, S::i8, S::u8, S::i16,
+        S::i32, S::i64, S::q4_0, S::q4_1, S::q5_0, S::q5_1, S::q8_0, S::q2_0, S::q2_k, S::q3_k,
+        S::q4_k, S::q5_k, S::q6_k, S::iq1_s, S::iq1_m, S::iq2_xxs, S::iq2_xs, S::iq2_s,
+        S::iq3_xxs, S::iq3_s, S::iq4_nl, S::iq4_xs, S::mxfp4, S::nvfp4_ggml, S::mxfp8_ggml,
+    };
+    for (S st : k_all_storages) {
+        SEPPIA_TEST_EQ(weights::storage_bytes(st, 256, 0).value(), std::size_t{0});
+        SEPPIA_TEST_CHECK(
+            !weights::storage_bytes(st, std::numeric_limits<std::size_t>::max() - 255u, 256)
+                 .has_value());
+    }
+
+    test::TempDir tmp("seppia_gguf_new_types");
+    const auto ok_path = tmp.child("new_types.gguf");
+    {
+        test::GgufWriter w;
+        w.raw("GGUF", 4);
+        w.pod<uint32_t>(3);
+        w.pod<uint64_t>(4);
+        w.pod<uint64_t>(0);
+        auto add_t = [&](std::string_view name, uint64_t n0, uint32_t tid, uint64_t off) {
+            w.str(name);
+            w.pod<uint32_t>(2);
+            w.pod<uint64_t>(n0);
+            w.pod<uint64_t>(2);
+            w.pod<uint32_t>(tid);
+            w.pod<uint64_t>(off);
+        };
+        add_t("q2_0.w", 64, 42, 0);
+        add_t("iq1_s.w", 256, 19, 64);
+        add_t("mxfp8.w", 128, 46, 192);
+        add_t("fp8.w", 32, 43, 480);
+        w.pad_to(32);
+        std::vector<uint8_t> zeros(544, 0u);
+        w.raw(zeros.data(), zeros.size());
+        w.write_to(ok_path);
+    }
+    gguf::File gf(ok_path);
+    SEPPIA_TEST_EQ(gf.require("q2_0.w").bytes, std::size_t{36});
+    SEPPIA_TEST_EQ(gf.require("iq1_s.w").bytes, std::size_t{100});
+    SEPPIA_TEST_EQ(gf.require("mxfp8.w").bytes, std::size_t{264});
+    SEPPIA_TEST_EQ(gf.require("fp8.w").bytes, std::size_t{64});
+    SEPPIA_TEST_THROWS((void)gf.read_f32("fp8.w"), std::runtime_error);
+
+    auto check_bad_gguf = [&](const char* fname, uint64_t ne0, uint32_t tid) {
+        const auto p = tmp.child(fname);
+        test::GgufWriter w;
+        w.raw("GGUF", 4);
+        w.pod<uint32_t>(3);
+        w.pod<uint64_t>(1);
+        w.pod<uint64_t>(0);
+        w.str("bad.w");
+        w.pod<uint32_t>(1);
+        w.pod<uint64_t>(ne0);
+        w.pod<uint32_t>(tid);
+        w.pod<uint64_t>(0);
+        w.pad_to(32);
+        std::vector<uint8_t> z(256, 0u);
+        w.raw(z.data(), z.size());
+        w.write_to(p);
+        SEPPIA_TEST_THROWS((void)gguf::File(p), std::runtime_error);
+    };
+    check_bad_gguf("bad_q2_0.gguf", 32, 42);
+    check_bad_gguf("bad_mxfp8.gguf", 64, 46);
+    check_bad_gguf("bad_iq1s.gguf", 128, 19);
+    check_bad_gguf("bad_q5_1.gguf", 16, 7);
+    check_bad_gguf("bad_unk41.gguf", 64, 41);
+}
+
 }  // namespace
 
 int main() {
@@ -431,5 +551,6 @@ int main() {
         test_default_alignment_and_rejections();
         test_split_and_external_gguf();
         test_q2_k_and_q3_k_parse_and_dequant();
+        test_all_23_quant_types_and_storage_bytes();
     });
 }

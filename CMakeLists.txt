@@ -453,6 +453,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/kernels/moe/up_kquant.cu
     src/kernels/moe/wgemm.cu
     src/kernels/moe/wgemm_120a.cu
+    src/kernels/moe/wgemm_mx_120a.cu
     src/kernels/moe/wgemm_fp8.cu
     src/kernels/moe/wgemm_int8.cu
     src/kernels/moe/wgemm_q8.cu
@@ -792,6 +793,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu serve_i18n tests/cpu/serve_i18n.cpp seppia_serve nlohmann_json::nlohmann_json)
   target_include_directories(test_serve_i18n PRIVATE "${CMAKE_BINARY_DIR}/generated")
   seppia_add_test(cpu concurrency tests/cpu/concurrency.cpp seppia_serve seppia_tier_host seppia_models_common_host seppia_model_inkling2_host seppia_model_qwen4_host httplib::httplib nlohmann_json::nlohmann_json)
+  seppia_add_test(cpu quant_concurrency tests/cpu/quant_concurrency.cpp seppia_models_common_host)
   seppia_add_test(cpu stack_headroom tests/cpu/stack_headroom.cpp seppia_serve seppia_engine_host seppia_model_inkling2_host seppia_model_qwen4_host seppia_models_common_host seppia_text nlohmann_json::nlohmann_json)
   target_sources(test_stack_headroom PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/args.cpp"
                  "${PROJECT_SOURCE_DIR}/src/cli/serve_args.cpp")
@@ -813,6 +815,7 @@ if(SEPPIA_BUILD_TESTS)
     core_os_net
     core_log_json
     concurrency
+    quant_concurrency
     core_load_plan_cpu
     core_os_memory
     expert_tier_policy
@@ -848,6 +851,7 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 nn_primitives tests/l0/nn_primitives.cpp seppia_models_common seppia_gpu_cuda)
     seppia_add_test(l0 models_lora_fold tests/l0/models_lora_fold.cpp seppia_lora seppia_gpu_cuda)
     seppia_add_test(l0 kernels_dense_gemv tests/l0/kernels_dense_gemv.cpp seppia_kernels_dense seppia_gpu_cuda seppia_models_common_host)
+    seppia_add_test(l0 kernels_quant_matrix tests/l0/kernels_quant_matrix.cpp seppia_nn seppia_kernels_dense seppia_kernels_moe seppia_gpu_cuda seppia_models_common_host)
     seppia_add_test(l0 kernels_moe_experts tests/l0/kernels_moe_experts.cpp seppia_nn seppia_kernels_moe seppia_gpu_cuda seppia_models_common_host)
     if(SEPPIA_HAS_SM120A_ENABLED)
       add_library(test_nvfp4_mma_probe_120a OBJECT tests/l0/nvfp4_mma_probe_120a.cu)
@@ -890,6 +894,7 @@ if(SEPPIA_BUILD_TESTS)
       core_dma_batch
       models_expert_tier
       kernels_moe_cache
+      kernels_quant_matrix
       kernels_pdl_graph
       kernels_vision_vit
       kernels_draft_block

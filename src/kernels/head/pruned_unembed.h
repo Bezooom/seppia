@@ -69,6 +69,16 @@ constexpr bool supports_format(
             case F::mxfp8_block32:
             case F::nvfp4:
             case F::fp8_block:
+            case F::q4_1:
+            case F::q5_1:
+            case F::q2_0:
+            case F::iq1_s:
+            case F::iq1_m:
+            case F::iq2_xxs:
+            case F::iq2_xs:
+            case F::iq2_s:
+            case F::iq3_xxs:
+            case F::iq3_s:
                 return false;
         }
         return false;
@@ -96,6 +106,16 @@ constexpr bool supports_format(
         case F::mxfp8_block32:
         case F::nvfp4:
         case F::fp8_block:
+        case F::q4_1:
+        case F::q5_1:
+        case F::q2_0:
+        case F::iq1_s:
+        case F::iq1_m:
+        case F::iq2_xxs:
+        case F::iq2_xs:
+        case F::iq2_s:
+        case F::iq3_xxs:
+        case F::iq3_s:
             return false;
     }
     return false;
@@ -106,20 +126,18 @@ constexpr bool supports_weights(const weights::Dense& w) noexcept {
         w.row_map != nullptr || !supports_format(w.format, w.layout)) {
         return false;
     }
-    using F = weights::DenseFormat;
+    const weights::FormatSpec spec = weights::dense_spec(w.format);
+    if (w.format != weights::DenseFormat::nvfp4 && w.global_scale != 1.0f) return false;
     if (w.layout == weights::DenseLayout::s8tc_16x32) {
         return w.scales == nullptr;
     }
-    if (w.format == F::int8 || w.format == F::fp8) {
-        return w.scales != nullptr;
-    }
-    if (w.format == F::int4) {
+    if (w.format == weights::DenseFormat::int4) {
         return w.scales != nullptr && w.group_elems == 128;
     }
-    if (w.format == F::q8_0) {
+    if (w.format == weights::DenseFormat::q8_0) {
         return true;
     }
-    return w.scales == nullptr;
+    return spec.needs_scales ? (w.scales != nullptr) : (w.scales == nullptr);
 }
 
 struct IndexBytes {

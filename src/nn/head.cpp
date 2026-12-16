@@ -1,6 +1,8 @@
 #include "nn/head.h"
 
+#include "core/perf.h"
 #include "kernels/dense/dense.h"
+#include "kernels/norm/norm.h"
 #include "nn/nn_internal.h"
 
 #include <stdexcept>
@@ -24,7 +26,26 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
                                   f.sms, c.stream);
         return;
     }
-    if (x.rows <= kernels::dense::k_max_decode_m && in_features() == kernels::dense::k_head_hidden) {
+    if (kernels::dense::supports_block_gemm_120a(w, x.rows, f, p)) {
+        auto tmp = c.scope();
+        auto y_bf16 = c.alloc<__nv_bfloat16>(x.rows, vocab_size());
+        auto ws = c.alloc_ws(kernels::dense::block_gemm_120a_scratch_bytes(w, x.rows));
+        if (c.is_measuring()) return;
+        kernels::dense::block_gemm_120a(x.data, x.rows, w, y_bf16.data, ws.data, ws.bytes, f, p,
+                                        c.stream);
+        kernels::norm::bf16_to_f32(y_bf16.data, logits.data, logits.numel(), c.stream);
+        return;
+    }
+    if (kernels::dense::supports_mx_mma(w, x.rows, f, p)) {
+        auto tmp = c.scope();
+        auto y_bf16 = c.alloc<__nv_bfloat16>(x.rows, vocab_size());
+        if (c.is_measuring()) return;
+        kernels::dense::mx_mma_bf16(x.data, x.rows, w, y_bf16.data, f, p, c.stream);
+        kernels::norm::bf16_to_f32(y_bf16.data, logits.data, logits.numel(), c.stream);
+        return;
+    }
+    if (x.rows <= kernels::dense::k_max_decode_m && in_features() == kernels::dense::k_head_hidden &&
+        kernels::dense::supports_gemv(w, x.rows)) {
         if (c.is_measuring()) return;
         kernels::dense::head(x.data, x.rows, w, logits.data, f, p, c.stream);
         return;
@@ -44,6 +65,7 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
 
     const void* w_bf16 = w.data;
     if (need_dequant) {
+        perf::state().note("head_dequant_fallback", "nn::LmHead fell back to bf16 dequant");
         kernels::dense::dequant_rows(w, w_dequant.data, c.stream);
         w_bf16 = w_dequant.data;
     }

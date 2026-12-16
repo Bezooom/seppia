@@ -8,6 +8,7 @@
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/moe/moe.h"
+#include "seppia/weights.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -86,8 +87,7 @@ constexpr bool is_kquant_fast_format(ExpertFormat fmt) noexcept {
 }
 
 template <ExpertFormat k_fmt>
-inline constexpr bool k_q8_needs_sum =
-    (k_fmt == ExpertFormat::q4_k || k_fmt == ExpertFormat::q5_k);
+inline constexpr bool k_q8_needs_sum = weights::expert_spec(k_fmt).needs_q8_sum;
 
 
 inline constexpr int k_fast_nvfp4 = 0;
@@ -161,24 +161,35 @@ __device__ __forceinline__ float swiglu_act(float gate_f32, float up_f32) {
 
 __host__ __device__ constexpr int expert_block_qk(ExpertFormat fmt) noexcept {
     switch (fmt) {
-        case ExpertFormat::nvfp4:  return 16;
-        case ExpertFormat::mxfp8:  return 32;
-        case ExpertFormat::bf16:      return 1;
-        case ExpertFormat::fp8:       return 1;
-        case ExpertFormat::fp8_block: return 128;
-        case ExpertFormat::int8:      return 1;
-        case ExpertFormat::q4_0:   return 32;
-        case ExpertFormat::q5_0:   return 32;
-        case ExpertFormat::q8_0:   return 32;
-        case ExpertFormat::q2_k:   return 256;
-        case ExpertFormat::q3_k:   return 256;
-        case ExpertFormat::q4_k:   return 256;
-        case ExpertFormat::q5_k:   return 256;
-        case ExpertFormat::q6_k:   return 256;
-        case ExpertFormat::iq4_nl: return 32;
-        case ExpertFormat::iq4_xs: return 256;
-        case ExpertFormat::mxfp4:  return 32;
-        case ExpertFormat::exl3:   return 128;
+        case ExpertFormat::nvfp4:         return 16;
+        case ExpertFormat::mxfp8:         return 32;
+        case ExpertFormat::mxfp8_block32: return 32;
+        case ExpertFormat::bf16:          return 1;
+        case ExpertFormat::fp8:           return 1;
+        case ExpertFormat::fp8_block:     return 128;
+        case ExpertFormat::int8:          return 1;
+        case ExpertFormat::q4_0:          return 32;
+        case ExpertFormat::q5_0:          return 32;
+        case ExpertFormat::q8_0:          return 32;
+        case ExpertFormat::q2_k:          return 256;
+        case ExpertFormat::q3_k:          return 256;
+        case ExpertFormat::q4_k:          return 256;
+        case ExpertFormat::q5_k:          return 256;
+        case ExpertFormat::q6_k:          return 256;
+        case ExpertFormat::iq4_nl:        return 32;
+        case ExpertFormat::iq4_xs:        return 256;
+        case ExpertFormat::mxfp4:         return 32;
+        case ExpertFormat::q4_1:          return 32;
+        case ExpertFormat::q5_1:          return 32;
+        case ExpertFormat::q2_0:          return 64;
+        case ExpertFormat::iq1_s:         return 256;
+        case ExpertFormat::iq1_m:         return 256;
+        case ExpertFormat::iq2_xxs:       return 256;
+        case ExpertFormat::iq2_xs:        return 256;
+        case ExpertFormat::iq2_s:         return 256;
+        case ExpertFormat::iq3_xxs:       return 256;
+        case ExpertFormat::iq3_s:         return 256;
+        case ExpertFormat::exl3:          return 128;
     }
     return 1;
 }
@@ -187,24 +198,35 @@ __host__ __device__ constexpr std::size_t expert_row_bytes(ExpertFormat fmt,
                                                            int cols) noexcept {
     const auto c = static_cast<std::size_t>(cols);
     switch (fmt) {
-        case ExpertFormat::nvfp4:  return c / 2;
-        case ExpertFormat::mxfp8:  return c;
-        case ExpertFormat::bf16:      return c * 2;
-        case ExpertFormat::fp8:       return c;
-        case ExpertFormat::fp8_block: return c;
-        case ExpertFormat::int8:      return c;
-        case ExpertFormat::q4_0:   return (c / 32) * sizeof(BlockQ4_0);
-        case ExpertFormat::q5_0:   return (c / 32) * sizeof(BlockQ5_0);
-        case ExpertFormat::q8_0:   return (c / 32) * sizeof(BlockQ8_0);
-        case ExpertFormat::q2_k:   return (c / 256) * sizeof(BlockQ2_K);
-        case ExpertFormat::q3_k:   return (c / 256) * sizeof(BlockQ3_K);
-        case ExpertFormat::q4_k:   return (c / 256) * sizeof(BlockQ4_K);
-        case ExpertFormat::q5_k:   return (c / 256) * sizeof(BlockQ5_K);
-        case ExpertFormat::q6_k:   return (c / 256) * sizeof(BlockQ6_K);
-        case ExpertFormat::iq4_nl: return (c / 32) * sizeof(BlockIQ4_NL);
-        case ExpertFormat::iq4_xs: return (c / 256) * sizeof(BlockIQ4_XS);
-        case ExpertFormat::mxfp4:  return (c / 32) * sizeof(BlockMXFP4);
-        case ExpertFormat::exl3:   return 0;
+        case ExpertFormat::nvfp4:         return c / 2;
+        case ExpertFormat::mxfp8:         return c;
+        case ExpertFormat::mxfp8_block32: return c;
+        case ExpertFormat::bf16:          return c * 2;
+        case ExpertFormat::fp8:           return c;
+        case ExpertFormat::fp8_block:     return c;
+        case ExpertFormat::int8:          return c;
+        case ExpertFormat::q4_0:          return (c / 32) * sizeof(BlockQ4_0);
+        case ExpertFormat::q5_0:          return (c / 32) * sizeof(BlockQ5_0);
+        case ExpertFormat::q8_0:          return (c / 32) * sizeof(BlockQ8_0);
+        case ExpertFormat::q2_k:          return (c / 256) * sizeof(BlockQ2_K);
+        case ExpertFormat::q3_k:          return (c / 256) * sizeof(BlockQ3_K);
+        case ExpertFormat::q4_k:          return (c / 256) * sizeof(BlockQ4_K);
+        case ExpertFormat::q5_k:          return (c / 256) * sizeof(BlockQ5_K);
+        case ExpertFormat::q6_k:          return (c / 256) * sizeof(BlockQ6_K);
+        case ExpertFormat::iq4_nl:        return (c / 32) * sizeof(BlockIQ4_NL);
+        case ExpertFormat::iq4_xs:        return (c / 256) * sizeof(BlockIQ4_XS);
+        case ExpertFormat::mxfp4:         return (c / 32) * sizeof(BlockMXFP4);
+        case ExpertFormat::q4_1:          return (c / 32) * sizeof(BlockQ4_1);
+        case ExpertFormat::q5_1:          return (c / 32) * sizeof(BlockQ5_1);
+        case ExpertFormat::q2_0:          return (c / 64) * sizeof(BlockQ2_0);
+        case ExpertFormat::iq1_s:         return (c / 256) * sizeof(BlockIQ1_S);
+        case ExpertFormat::iq1_m:         return (c / 256) * sizeof(BlockIQ1_M);
+        case ExpertFormat::iq2_xxs:       return (c / 256) * sizeof(BlockIQ2_XXS);
+        case ExpertFormat::iq2_xs:        return (c / 256) * sizeof(BlockIQ2_XS);
+        case ExpertFormat::iq2_s:         return (c / 256) * sizeof(BlockIQ2_S);
+        case ExpertFormat::iq3_xxs:       return (c / 256) * sizeof(BlockIQ3_XXS);
+        case ExpertFormat::iq3_s:         return (c / 256) * sizeof(BlockIQ3_S);
+        case ExpertFormat::exl3:          return 0;
     }
     return 0;
 }
@@ -666,9 +688,20 @@ inline void dispatch_expert_format(ExpertFormat fmt, Fn&& fn) {
         case ExpertFormat::q5_k:   fn(std::integral_constant<ExpertFormat, ExpertFormat::q5_k>{}); return;
         case ExpertFormat::q6_k:   fn(std::integral_constant<ExpertFormat, ExpertFormat::q6_k>{}); return;
         case ExpertFormat::iq4_nl: fn(std::integral_constant<ExpertFormat, ExpertFormat::iq4_nl>{}); return;
-        case ExpertFormat::iq4_xs: fn(std::integral_constant<ExpertFormat, ExpertFormat::iq4_xs>{}); return;
-        case ExpertFormat::mxfp4:  fn(std::integral_constant<ExpertFormat, ExpertFormat::mxfp4>{}); return;
-        case ExpertFormat::exl3:   break;
+        case ExpertFormat::iq4_xs:        fn(std::integral_constant<ExpertFormat, ExpertFormat::iq4_xs>{}); return;
+        case ExpertFormat::mxfp4:         fn(std::integral_constant<ExpertFormat, ExpertFormat::mxfp4>{}); return;
+        case ExpertFormat::q4_1:          fn(std::integral_constant<ExpertFormat, ExpertFormat::q4_1>{}); return;
+        case ExpertFormat::q5_1:          fn(std::integral_constant<ExpertFormat, ExpertFormat::q5_1>{}); return;
+        case ExpertFormat::q2_0:          fn(std::integral_constant<ExpertFormat, ExpertFormat::q2_0>{}); return;
+        case ExpertFormat::iq1_s:         fn(std::integral_constant<ExpertFormat, ExpertFormat::iq1_s>{}); return;
+        case ExpertFormat::iq1_m:         fn(std::integral_constant<ExpertFormat, ExpertFormat::iq1_m>{}); return;
+        case ExpertFormat::iq2_xxs:       fn(std::integral_constant<ExpertFormat, ExpertFormat::iq2_xxs>{}); return;
+        case ExpertFormat::iq2_xs:        fn(std::integral_constant<ExpertFormat, ExpertFormat::iq2_xs>{}); return;
+        case ExpertFormat::iq2_s:         fn(std::integral_constant<ExpertFormat, ExpertFormat::iq2_s>{}); return;
+        case ExpertFormat::iq3_xxs:       fn(std::integral_constant<ExpertFormat, ExpertFormat::iq3_xxs>{}); return;
+        case ExpertFormat::iq3_s:         fn(std::integral_constant<ExpertFormat, ExpertFormat::iq3_s>{}); return;
+        case ExpertFormat::mxfp8_block32: fn(std::integral_constant<ExpertFormat, ExpertFormat::mxfp8_block32>{}); return;
+        case ExpertFormat::exl3:          break;
     }
     SEPPIA_UNREACHABLE();
 }
