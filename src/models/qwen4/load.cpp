@@ -121,7 +121,37 @@ void check_exl3_vec(const checkpoint::TensorInfo& t, int expect_len, std::string
 
 bool has_hf_linear(const checkpoint::Bundle& bundle, std::string_view weight_name) {
     if (bundle.contains(weight_name)) return true;
-    return has_exl3_module(bundle, lora::strip_weight_suffix(weight_name));
+    const std::string_view stem = lora::strip_weight_suffix(weight_name);
+    return has_exl3_module(bundle, stem) || model::detect_ct_nvfp4(bundle, stem).has_value();
+}
+
+void quantize_f32_to_mxfp8_host(const float* src, int rows, int cols, std::vector<uint8_t>& codes,
+                                std::vector<uint8_t>& scales) {
+    const int n_blks = cols / 32;
+    codes.resize(static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols));
+    scales.resize(static_cast<std::size_t>(rows) * static_cast<std::size_t>(n_blks));
+    for (int r = 0; r < rows; ++r) {
+        const float* row = src + static_cast<std::size_t>(r) * static_cast<std::size_t>(cols);
+        uint8_t* c_row = codes.data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(cols);
+        uint8_t* s_row =
+            scales.data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(n_blks);
+        for (int b = 0; b < n_blks; ++b) {
+            const float* blk = row + static_cast<std::size_t>(b) * 32u;
+            float amax = 0.0f;
+            for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(blk[j]));
+            uint8_t e8m0 = 127u;
+            float inv = 1.0f;
+            if (amax > 0.0f) {
+                const int e = static_cast<int>(std::ceil(std::log2(amax / 448.0f)));
+                const int biased = std::clamp(e + 127, 1, 254);
+                e8m0 = static_cast<uint8_t>(biased);
+                inv = std::ldexp(1.0f, -(biased - 127));
+            }
+            s_row[b] = e8m0;
+            uint8_t* c_blk = c_row + static_cast<std::size_t>(b) * 32u;
+            for (int j = 0; j < 32; ++j) c_blk[j] = f32_to_fp8_e4m3(blk[j] * inv);
+        }
+    }
 }
 
 struct LoraMap {
@@ -882,6 +912,32 @@ class Loader {
         for (const StackedPart& p : parts) total_rows += p.rows;
         SEPPIA_CHECK(total_rows > 0 && cols > 0, "qwen4 load: invalid stacked float dims");
         const weights::DenseFormat req = force_fmt.value_or(target_dense_);
+        if (req == weights::DenseFormat::mxfp8 && total_rows >= 32 && (cols % 32) == 0) {
+            const std::size_t elems =
+                static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols);
+            std::vector<float> all_f32(elems);
+            int r_off = 0;
+            for (const StackedPart& p : parts) {
+                const std::size_t part_elems =
+                    static_cast<std::size_t>(p.rows) * static_cast<std::size_t>(cols);
+                const std::vector<float> vals = bundle_.read_f32(p.name);
+                SEPPIA_CHECK(vals.size() == part_elems,
+                             "qwen4 load: stacked mxfp8 numel mismatch for " + std::string(p.name));
+                std::memcpy(all_f32.data() + static_cast<std::size_t>(r_off) *
+                                                 static_cast<std::size_t>(cols),
+                            vals.data(), part_elems * sizeof(float));
+                r_off += p.rows;
+            }
+            std::vector<uint8_t> codes;
+            std::vector<uint8_t> scales;
+            quantize_f32_to_mxfp8_host(all_f32.data(), total_rows, cols, codes, scales);
+            void* q_dev = heap_.alloc(codes.size(), 256);
+            void* sc_dev = heap_.alloc(scales.size(), 256);
+            host_stage_.stage_bytes(q_dev, codes.data(), codes.size(), uploader_, stream_);
+            host_stage_.stage_bytes(sc_dev, scales.data(), scales.size(), uploader_, stream_);
+            return weights::Dense{q_dev, sc_dev, nullptr, nullptr, total_rows, cols, 0,
+                                  weights::DenseFormat::mxfp8};
+        }
         const bool quantize =
             (req == weights::DenseFormat::fp8 || req == weights::DenseFormat::int8) &&
             total_rows >= 32 && (cols % 16) == 0;
@@ -988,6 +1044,33 @@ class Loader {
         }
         if (!is_gguf_ && !bundle_.contains(name)) {
             const std::string_view stem = lora::strip_weight_suffix(name);
+            if (const auto ct = model::detect_ct_nvfp4(bundle_, stem); ct.has_value()) {
+                SEPPIA_CHECK(rows > 0 && cols > 0 && (cols % 16) == 0,
+                             "qwen4 load: CT-NVFP4 dense requires cols % 16 == 0 for " +
+                                 std::string(name));
+                const checkpoint::TensorInfo& tp = bundle_.require(ct->weight_packed);
+                const checkpoint::TensorInfo& ts = bundle_.require(ct->weight_scale);
+                const std::size_t expect_w =
+                    static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 2);
+                const std::size_t expect_s =
+                    static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 16);
+                SEPPIA_CHECK(tp.bytes == expect_w && ts.bytes == expect_s,
+                             "qwen4 load: CT-NVFP4 dense size mismatch for " + std::string(name));
+                const std::vector<float> gs = bundle_.read_f32(ct->weight_global_scale);
+                SEPPIA_CHECK(gs.size() == 1u && std::isfinite(gs[0]) && gs[0] > 0.0f,
+                             "qwen4 load: invalid CT-NVFP4 weight_global_scale for " +
+                                 std::string(name));
+                void* d_ptr = raw_upload(tp);
+                void* sc_ptr = raw_upload(ts);
+                weights::Dense out{};
+                out.data = d_ptr;
+                out.scales = sc_ptr;
+                out.rows = rows;
+                out.cols = cols;
+                out.format = weights::DenseFormat::nvfp4;
+                out.global_scale = 1.0f / gs[0];
+                return out;
+            }
             if (has_exl3_module(bundle_, stem)) {
                 if (allow_exl3_transcode && exl3_dense_mode_ == weights::Exl3DenseMode::q8_0) {
                     const std::string stem_s(stem);
@@ -1730,7 +1813,13 @@ class Loader {
             }
             if (model::has_modelopt_nvfp4_experts(bundle_, pfx)) {
                 return load_modelopt_nvfp4_experts(pfx, num_experts, inter, hidden, on_host,
-                                                   alloc_host);
+                                                   alloc_host, false);
+            }
+            if (model::detect_ct_nvfp4(bundle_, pfx + "0.gate_proj").has_value() &&
+                model::detect_ct_nvfp4(bundle_, pfx + "0.up_proj").has_value() &&
+                model::detect_ct_nvfp4(bundle_, pfx + "0.down_proj").has_value()) {
+                return load_modelopt_nvfp4_experts(pfx, num_experts, inter, hidden, on_host,
+                                                   alloc_host, true);
             }
 
             const checkpoint::TensorInfo& w13 = bundle_.require(pfx + "gate_up_proj");
@@ -1824,12 +1913,13 @@ class Loader {
 
     template <class AllocHostFn>
     weights::Expert load_modelopt_nvfp4_experts(const std::string& pfx, int num_experts, int inter,
-                                                int hidden, bool on_host, AllocHostFn&& alloc_host) {
+                                                int hidden, bool on_host, AllocHostFn&& alloc_host,
+                                                bool ct_nvfp4 = false) {
         weights::Expert ex{};
         const model::Nvfp4ExpertPlanes planes =
             model::nvfp4_expert_planes(num_experts, inter, hidden);
         SEPPIA_CHECK(planes.w13_total_bytes > 0,
-                     "qwen4 load: ModelOpt nvfp4 experts require inter and hidden % 16 == 0");
+                     "qwen4 load: nvfp4 experts require inter and hidden % 16 == 0");
 
         std::byte* w13_dst =
             alloc_expert_plane(planes.w13_total_bytes, pfx + "w13", on_host, alloc_host, ex.w13);
@@ -1853,34 +1943,36 @@ class Loader {
             const std::size_t expect_b =
                 ti.storage == weights::Storage::f32 ? sizeof(float) : sizeof(uint16_t);
             SEPPIA_CHECK(is_float_storage(ti.storage) && ti.bytes == expect_b,
-                         "qwen4 load: unexpected ModelOpt nvfp4 weight_scale_2 at " + ep);
+                         "qwen4 load: unexpected nvfp4 global scale at " + ep);
         };
 
+        const char* w_sfx = ct_nvfp4 ? ".weight_packed" : ".weight";
+        const char* s2_sfx = ct_nvfp4 ? ".weight_global_scale" : ".weight_scale_2";
         bool all_s2_f32 = true;
         for (int e = 0; e < num_experts; ++e) {
             const std::string ep = pfx + std::to_string(e) + ".";
-            const checkpoint::TensorInfo& tg = bundle_.require(ep + "gate_proj.weight");
+            const checkpoint::TensorInfo& tg = bundle_.require(ep + "gate_proj" + w_sfx);
             const checkpoint::TensorInfo& sg = bundle_.require(ep + "gate_proj.weight_scale");
-            const checkpoint::TensorInfo& sg2 = bundle_.require(ep + "gate_proj.weight_scale_2");
-            const checkpoint::TensorInfo& tu = bundle_.require(ep + "up_proj.weight");
+            const checkpoint::TensorInfo& sg2 = bundle_.require(ep + "gate_proj" + s2_sfx);
+            const checkpoint::TensorInfo& tu = bundle_.require(ep + "up_proj" + w_sfx);
             const checkpoint::TensorInfo& su = bundle_.require(ep + "up_proj.weight_scale");
-            const checkpoint::TensorInfo& su2 = bundle_.require(ep + "up_proj.weight_scale_2");
-            const checkpoint::TensorInfo& td = bundle_.require(ep + "down_proj.weight");
+            const checkpoint::TensorInfo& su2 = bundle_.require(ep + "up_proj" + s2_sfx);
+            const checkpoint::TensorInfo& td = bundle_.require(ep + "down_proj" + w_sfx);
             const checkpoint::TensorInfo& sd = bundle_.require(ep + "down_proj.weight_scale");
-            const checkpoint::TensorInfo& sd2 = bundle_.require(ep + "down_proj.weight_scale_2");
+            const checkpoint::TensorInfo& sd2 = bundle_.require(ep + "down_proj" + s2_sfx);
 
             SEPPIA_CHECK(tg.storage == weights::Storage::u8 && tg.bytes == planes.gate_w_bytes &&
                              tu.storage == weights::Storage::u8 &&
                              tu.bytes == planes.gate_w_bytes &&
                              td.storage == weights::Storage::u8 && td.bytes == planes.down_w_bytes,
-                         "qwen4 load: unexpected ModelOpt nvfp4 expert weight at " + ep);
+                         "qwen4 load: unexpected nvfp4 expert weight at " + ep);
             SEPPIA_CHECK(sg.storage == weights::Storage::fp8_e4m3 &&
                              sg.bytes == planes.gate_sc_bytes &&
                              su.storage == weights::Storage::fp8_e4m3 &&
                              su.bytes == planes.gate_sc_bytes &&
                              sd.storage == weights::Storage::fp8_e4m3 &&
                              sd.bytes == planes.down_sc_bytes,
-                         "qwen4 load: unexpected ModelOpt nvfp4 expert scale at " + ep);
+                         "qwen4 load: unexpected nvfp4 expert scale at " + ep);
             check_scalar_s2(sg2, ep);
             check_scalar_s2(su2, ep);
             check_scalar_s2(sd2, ep);
@@ -1916,13 +2008,19 @@ class Loader {
         } else {
             for (std::size_t i = 0; i < s2_list.size(); ++i) {
                 const std::vector<float> v = bundle_.read_f32(s2_list[i]->name);
-                SEPPIA_CHECK(v.size() == 1u, "qwen4 load: non-scalar ModelOpt weight_scale_2");
+                SEPPIA_CHECK(v.size() == 1u, "qwen4 load: non-scalar nvfp4 global scale");
                 s2_vals[i] = v[0];
             }
         }
-        for (float v : s2_vals) {
-            SEPPIA_CHECK(std::isfinite(v) && v >= 0.0f,
-                         "qwen4 load: invalid ModelOpt nvfp4 weight_scale_2 at " + pfx);
+        for (float& v : s2_vals) {
+            if (ct_nvfp4) {
+                SEPPIA_CHECK(std::isfinite(v) && v > 0.0f,
+                             "qwen4 load: invalid CT-NVFP4 weight_global_scale at " + pfx);
+                v = 1.0f / v;
+            } else {
+                SEPPIA_CHECK(std::isfinite(v) && v >= 0.0f,
+                             "qwen4 load: invalid ModelOpt nvfp4 weight_scale_2 at " + pfx);
+            }
         }
 
         const std::span<const float> gate_s2(s2_vals.data(), e_cnt);
@@ -2961,21 +3059,32 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
             layer_expert_plan_for(cfg.memory_plan, il, experts);
         std::vector<cuda::PinnedHost>* host_pool =
             is_layer_spilled(layer_plan, experts) ? &w->moe_pinned : nullptr;
+        const std::optional<weights::DenseFormat> shared_exp_fmt =
+            (cfg.facts.has_block_scaled_mma && dense_fmt == weights::DenseFormat::fp8 &&
+             (sh_inter % 32) == 0 && (hidden % 32) == 0)
+                ? std::optional<weights::DenseFormat>(weights::DenseFormat::mxfp8)
+                : std::nullopt;
         if (ld.is_gguf()) {
             lw.moe.router_w = ld.bf16_matrix(gp + "ffn_gate_inp.weight", experts, hidden);
             lw.moe.experts = ld.experts_for_layer(il, experts, moe_inter, hidden, {}, host_pool);
-            lw.moe.shared_gate = ld.dense(gp + "ffn_gate_shexp.weight", sh_inter, hidden);
-            lw.moe.shared_up = ld.dense(gp + "ffn_up_shexp.weight", sh_inter, hidden);
-            lw.moe.shared_down = ld.dense(gp + "ffn_down_shexp.weight", hidden, sh_inter);
+            lw.moe.shared_gate =
+                ld.dense(gp + "ffn_gate_shexp.weight", sh_inter, hidden, shared_exp_fmt);
+            lw.moe.shared_up =
+                ld.dense(gp + "ffn_up_shexp.weight", sh_inter, hidden, shared_exp_fmt);
+            lw.moe.shared_down =
+                ld.dense(gp + "ffn_down_shexp.weight", hidden, sh_inter, shared_exp_fmt);
             lw.moe.shared_gate_inp =
                 ld.dense(gp + "ffn_gate_inp_shexp.weight", 1, hidden, weights::DenseFormat::bf16);
         } else {
             const std::string mp = hp + "mlp.";
             lw.moe.router_w = ld.bf16_matrix(mp + "gate.weight", experts, hidden);
             lw.moe.experts = ld.experts_for_layer(il, experts, moe_inter, hidden, {}, host_pool);
-            lw.moe.shared_gate = ld.dense(mp + "shared_expert.gate_proj.weight", sh_inter, hidden);
-            lw.moe.shared_up = ld.dense(mp + "shared_expert.up_proj.weight", sh_inter, hidden);
-            lw.moe.shared_down = ld.dense(mp + "shared_expert.down_proj.weight", hidden, sh_inter);
+            lw.moe.shared_gate =
+                ld.dense(mp + "shared_expert.gate_proj.weight", sh_inter, hidden, shared_exp_fmt);
+            lw.moe.shared_up =
+                ld.dense(mp + "shared_expert.up_proj.weight", sh_inter, hidden, shared_exp_fmt);
+            lw.moe.shared_down =
+                ld.dense(mp + "shared_expert.down_proj.weight", hidden, sh_inter, shared_exp_fmt);
             lw.moe.shared_gate_inp = ld.dense(mp + "shared_expert_gate.weight", 1, hidden,
                                               weights::DenseFormat::bf16);
         }

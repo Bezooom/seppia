@@ -164,6 +164,66 @@ Qwen4Runtime::WideVerifyOut Qwen4Runtime::verify_wide_round(
                 kernels::head::sample_topk(ids_t.data, vals_t.data, m, sampler.params.top_k,
                                            sampler.params, batch_rng, state_->dev_argmax,
                                            stream_.get());
+            } else if (use_pruned_topk) {
+                constexpr int k_strip_rows = kernels::head::pruned::k_max_batch_rows;
+                for (int off = 0; off < m; off += k_strip_rows) {
+                    const int slice_m = std::min(k_strip_rows, m - off);
+                    nn::Ctx lm_ctx = nn::Ctx::over(
+                        state_->decode_scratch.data(), state_->decode_scratch.capacity_bytes(),
+                        stream_.get());
+                    const nn::Tensor<const __nv_bfloat16> h_slice{
+                        wp.final_h.data + static_cast<std::size_t>(off) * model_.hidden, slice_m,
+                        model_.hidden};
+                    kernels::head::SamplerRng slice_rng{rng.seed,
+                                                        rng_start + static_cast<uint64_t>(off)};
+                    const bool need_wide_ws = slice_m > kernels::head::pruned::k_max_rows;
+                    const std::size_t wide_ws_bytes =
+                        need_wide_ws
+                            ? kernels::head::pruned::workspace_bytes(slice_m, model_.vocab_size)
+                            : 0u;
+                    const bool can_wide_slice =
+                        !need_wide_ws ||
+                        (wide_ws_bytes +
+                             static_cast<std::size_t>(slice_m) *
+                                 static_cast<std::size_t>(sampler.params.top_k) * 8u +
+                             1024u <=
+                         state_->decode_scratch.capacity_bytes());
+                    if (can_wide_slice) {
+                        auto ids_t = lm_ctx.alloc<int32_t>(slice_m, sampler.params.top_k);
+                        auto vals_t = lm_ctx.alloc<float>(slice_m, sampler.params.top_k);
+                        auto wide_ws_buf = need_wide_ws ? lm_ctx.alloc_ws(wide_ws_bytes)
+                                                        : nn::Workspace{};
+                        const kernels::head::pruned::Workspace pws =
+                            need_wide_ws
+                                ? kernels::head::pruned::Workspace{wide_ws_buf.data,
+                                                                   wide_ws_buf.bytes}
+                                : state_->pruned_unembed.ws;
+                        kernels::head::pruned::topk(h_slice.data, slice_m, sampler.params.top_k,
+                                                    state_->pruned_unembed.weights,
+                                                    state_->pruned_unembed.index, ids_t.data,
+                                                    vals_t.data, pws, stream_.get(), nullptr,
+                                                    false);
+                        kernels::head::sample_topk(ids_t.data, vals_t.data, slice_m,
+                                                   sampler.params.top_k, sampler.params, slice_rng,
+                                                   state_->dev_argmax + off, stream_.get());
+                    } else {
+                        for (int sub = 0; sub < slice_m; sub += k_max_decode_m) {
+                            const int sub_m = std::min(k_max_decode_m, slice_m - sub);
+                            kernels::head::SamplerRng sub_rng{
+                                rng.seed, rng_start + static_cast<uint64_t>(off + sub)};
+                            kernels::head::pruned::topk(
+                                h_slice.data + static_cast<std::size_t>(sub) * model_.hidden, sub_m,
+                                sampler.params.top_k, state_->pruned_unembed.weights,
+                                state_->pruned_unembed.index, state_->dev_topk_ids,
+                                state_->dev_topk_vals, state_->pruned_unembed.ws, stream_.get(),
+                                nullptr, false);
+                            kernels::head::sample_topk(state_->dev_topk_ids, state_->dev_topk_vals,
+                                                       sub_m, sampler.params.top_k, sampler.params,
+                                                       sub_rng, state_->dev_argmax + off + sub,
+                                                       stream_.get());
+                        }
+                    }
+                }
             } else {
                 for (int off = 0; off < m; off += k_max_decode_m) {
                     const int slice_m = std::min(k_max_decode_m, m - off);
@@ -175,33 +235,17 @@ Qwen4Runtime::WideVerifyOut Qwen4Runtime::verify_wide_round(
                         model_.hidden};
                     kernels::head::SamplerRng slice_rng{rng.seed,
                                                         rng_start + static_cast<uint64_t>(off)};
-                    if (use_q6k_topk && kernels::dense::supports_s8tc_q6k_topk(
-                                            weights_->lm_head, slice_m, sampler.params.top_k)) {
-                        auto sc = lm_ctx.scope();
-                        auto ws = lm_ctx.alloc_ws(kernels::dense::s8tc_q6k_topk_scratch_bytes(
-                            slice_m, weights_->lm_head.cols, model_.vocab_size,
-                            sampler.params.top_k));
-                        kernels::dense::s8tc_q6k_topk(h_slice.data, slice_m, weights_->lm_head,
-                                                      model_.vocab_size, sampler.params.top_k,
-                                                      state_->dev_topk_ids, state_->dev_topk_vals,
-                                                      ws.data, ws.bytes, cfg_.facts,
-                                                      cfg_.profile.precision.paths, stream_.get());
-                        kernels::head::sample_topk(state_->dev_topk_ids, state_->dev_topk_vals,
-                                                   slice_m, sampler.params.top_k, sampler.params,
-                                                   slice_rng, state_->dev_argmax + off,
-                                                   stream_.get());
-                    } else {
-                        kernels::head::pruned::topk(h_slice.data, slice_m, sampler.params.top_k,
-                                                    state_->pruned_unembed.weights,
-                                                    state_->pruned_unembed.index,
-                                                    state_->dev_topk_ids, state_->dev_topk_vals,
-                                                    state_->pruned_unembed.ws, stream_.get(),
-                                                    nullptr, false);
-                        kernels::head::sample_topk(state_->dev_topk_ids, state_->dev_topk_vals,
-                                                   slice_m, sampler.params.top_k, sampler.params,
-                                                   slice_rng, state_->dev_argmax + off,
-                                                   stream_.get());
-                    }
+                    auto sc = lm_ctx.scope();
+                    auto ws = lm_ctx.alloc_ws(kernels::dense::s8tc_q6k_topk_scratch_bytes(
+                        slice_m, weights_->lm_head.cols, model_.vocab_size, sampler.params.top_k));
+                    kernels::dense::s8tc_q6k_topk(h_slice.data, slice_m, weights_->lm_head,
+                                                  model_.vocab_size, sampler.params.top_k,
+                                                  state_->dev_topk_ids, state_->dev_topk_vals,
+                                                  ws.data, ws.bytes, cfg_.facts,
+                                                  cfg_.profile.precision.paths, stream_.get());
+                    kernels::head::sample_topk(state_->dev_topk_ids, state_->dev_topk_vals,
+                                               slice_m, sampler.params.top_k, sampler.params,
+                                               slice_rng, state_->dev_argmax + off, stream_.get());
                 }
             }
         }
@@ -283,6 +327,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
         Qwen4Runtime* rt;
         ~DraftPromptSyncGuard() noexcept { rt->sync_pending_draft_prompt(); }
     } draft_prompt_guard{this};
+
+    sync_pending_draft_prompt();
+    flush_pending_gdn_commits(stream_.get());
 
     state_->cur_pos = start_pos;
     if (!state_->host_slot_pos.empty()) state_->host_slot_pos[0] = start_pos;
@@ -388,17 +435,17 @@ SpecStats Qwen4Runtime::run_spec_decode(
         state_->join_event.wait(stream_.get());
         tree_commit_pending = false;
     };
-    struct PendingTreeCommitGuard {
+    struct MegaCommitFlushGuard {
         State* st;
         Stream main_s;
         bool* pending;
-        ~PendingTreeCommitGuard() noexcept {
+        ~MegaCommitFlushGuard() noexcept {
             if (*pending) {
                 st->join_event.wait(main_s);
                 *pending = false;
             }
         }
-    } pending_commit_guard{state_.get(), stream_.get(), &tree_commit_pending};
+    } mega_commit_guard{state_.get(), stream_.get(), &tree_commit_pending};
 
     while (stats.generated_tokens < max_new_tokens) {
         if (cancel.is_requested()) {
@@ -458,42 +505,121 @@ SpecStats Qwen4Runtime::run_spec_decode(
         } else if (is_tree) {
             const auto* tree_spec_dev =
                 static_cast<const kernels::TreeSpec*>(prop.tree_spec_dev);
-            state_->host_pos_pinned[0] = static_cast<int64_t>(round_pos);
-            state_->host_pos_pinned[1] = static_cast<int64_t>(round_pos) + state_->rope_pos_delta;
-            state_->cur_pos = round_pos;
-            CUDA_CHECK(cudaMemcpyAsync(state_->dev_pos, state_->host_pos_pinned,
-                                       2 * sizeof(int64_t), cudaMemcpyHostToDevice, stream_.get()));
-
-            if (use_fast_greedy) {
-                (void)run_decode_impl(k_max_decode_m, true, true, models::HeadPath::pruned_argmax,
-                                      0, tree_spec_dev);
-                kernels::head::verify_accept_tree_greedy(
-                    state_->dev_argmax, tree_spec_dev, state_->dev_accept, state_->dev_tree_commit,
-                    state_->dev_emitted, stream_.get());
-            } else {
-                (void)run_decode_impl(k_max_decode_m, true, true, models::HeadPath::pruned_topk,
-                                      sampler.params.top_k, tree_spec_dev);
-                kernels::head::verify_accept_tree_topk(
-                    state_->dev_topk_ids, state_->dev_topk_vals, sampler.params.top_k,
-                    tree_spec_dev, sampler.params, rng.seed, rng.counter, state_->dev_accept,
-                    state_->dev_tree_commit, state_->dev_emitted, stream_.get());
+            ensure_kv_capacity(round_pos + k_max_decode_m);
+            if (tree_spec_dev != bound_tree_spec_dev_) {
+                graphs_.clear(stream_.get());
+                solo_mega_graphs_.clear(stream_.get());
+                bound_tree_spec_dev_ = tree_spec_dev;
             }
-            CUDA_CHECK(cudaMemcpyAsync(state_->host_accept_pinned, state_->dev_accept,
-                                       sizeof(kernels::head::AcceptResult), cudaMemcpyDeviceToHost,
+            const bool ple_uva = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
+            const int idx_budget = model_.indexer_budget > 0 ? model_.indexer_budget : k_idx_budget;
+            const int idx_ratio =
+                model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
+            const int top_blocks = idx_budget / idx_ratio;
+            const bool sparse_qsa =
+                top_blocks > 0 && ((round_pos + k_max_decode_m) / idx_ratio) > top_blocks;
+            const models::HeadPath head_mode =
+                use_fast_greedy ? models::HeadPath::pruned_argmax : models::HeadPath::pruned_topk;
+            const int pruned_top_k = use_fast_greedy ? 0 : sampler.params.top_k;
+            const bool d2h_in_graph = state_->io_pinned.is_pinned();
+
+            kernels_q4::SoloStepArgs& step_args = *state_->host_solo_step_args_pinned;
+            step_args = kernels_q4::SoloStepArgs{};
+            step_args.verify_pos[0] = static_cast<int64_t>(round_pos);
+            step_args.verify_pos[1] = static_cast<int64_t>(round_pos) + state_->rope_pos_delta;
+            step_args.commit_pos0 = static_cast<int64_t>(round_pos);
+            step_args.rng_seed = rng.seed;
+            step_args.rng_counter = rng.counter;
+            step_args.temperature = sampler.params.temperature;
+            step_args.top_p = sampler.params.top_p;
+            step_args.min_p = sampler.params.min_p;
+            step_args.softcap = sampler.params.softcap;
+            if (ple_uva) {
+                const int n_prev = std::min(
+                    k_max_ple_ngram - 1, std::max(0, weights_->ple_table.params().ngram_size - 1));
+                step_args.ple_prev_count = n_prev;
+                for (int i = 0; i < n_prev; ++i) {
+                    step_args.ple_prev[i] = state_->host_slot_ple_prev[0][static_cast<std::size_t>(i)];
+                }
+            }
+            state_->cur_pos = round_pos;
+            CUDA_CHECK(cudaMemcpyAsync(state_->dev_solo_step_args, state_->host_solo_step_args_pinned,
+                                       sizeof(kernels_q4::SoloStepArgs), cudaMemcpyHostToDevice,
                                        stream_.get()));
-            CUDA_CHECK(cudaMemcpyAsync(state_->host_emitted_pinned, state_->dev_emitted,
-                                       static_cast<std::size_t>(k_max_decode_m) * sizeof(int32_t),
-                                       cudaMemcpyDeviceToHost, stream_.get()));
+
+            const SoloMegaGraphKey mega_key{
+                .prev_acc = 0,
+                .sparse_qsa = sparse_qsa,
+                .head_mode = head_mode,
+                .pruned_top_k = pruned_top_k,
+                .paged = slot0_block_table() != nullptr,
+                .moe_cache_active = weights_->moe_cache_live_slots > 0,
+                .drafter_tier = prop.max_tokens,
+                .use_uva_ple = ple_uva,
+                .need_dflash_taps = need_dflash_taps && state_->dev_taps != nullptr,
+                .d2h_in_graph = d2h_in_graph,
+                .stochastic = !use_fast_greedy,
+            };
+
+            auto emit_solo_mega = [&]() {
+                Stream s = stream_.get();
+                kernels_q4::apply_solo_step_args(state_->dev_solo_step_args, state_->dev_pos,
+                                                 ple_uva ? state_->dev_ple_prev : nullptr,
+                                                 ple_uva ? (k_max_ple_ngram - 1) : 0, s);
+                nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
+                                          state_->decode_scratch.capacity_bytes(), s);
+                emit_decode_full(c, k_max_decode_m, true, sparse_qsa, head_mode, pruned_top_k,
+                                 tree_spec_dev);
+                if (use_fast_greedy) {
+                    kernels::head::verify_accept_tree_greedy(
+                        state_->dev_argmax, tree_spec_dev, &state_->dev_solo_step_out->accept,
+                        state_->dev_tree_commit, state_->dev_solo_step_out->emitted, s);
+                } else {
+                    kernels_q4::verify_accept_tree_topk_dev(
+                        state_->dev_topk_ids, state_->dev_topk_vals, pruned_top_k, tree_spec_dev,
+                        state_->dev_solo_step_args, &state_->dev_solo_step_out->accept,
+                        state_->dev_tree_commit, state_->dev_solo_step_out->emitted, s);
+                }
+                if (mega_key.need_dflash_taps) {
+                    kernels_q4::compact_rows_u16(state_->dev_taps, num_taps_ * model_.hidden,
+                                                 state_->dev_tree_commit, s);
+                }
+                if (d2h_in_graph) {
+                    CUDA_CHECK(cudaMemcpyAsync(state_->host_solo_step_out_pinned,
+                                               state_->dev_solo_step_out,
+                                               sizeof(kernels_q4::SoloStepOut),
+                                               cudaMemcpyDeviceToHost, s));
+                }
+            };
+
+            if (graphs_enabled_) {
+                const auto replay =
+                    model::capture_or_replay(solo_mega_graphs_, mega_key, stream_.get(),
+                                             emit_solo_mega);
+                if (replay.status == model::GraphReplay::fallback) emit_solo_mega();
+                model::record_graph_result(perf::state().spec_graph, replay);
+            } else {
+                perf::state().spec_graph.hit(false, "disabled by config", false);
+                emit_solo_mega();
+            }
+            if (!d2h_in_graph) {
+                CUDA_CHECK(cudaMemcpyAsync(state_->host_solo_step_out_pinned,
+                                           state_->dev_solo_step_out,
+                                           sizeof(kernels_q4::SoloStepOut), cudaMemcpyDeviceToHost,
+                                           stream_.get()));
+            }
             cuda::sync_download(stream_.get());
 
-            accepted = std::clamp(state_->host_accept_pinned->accepted, 0, k_max_decode_m - 1);
-            next_tok = state_->host_accept_pinned->next;
+            accepted = std::clamp(state_->host_solo_step_out_pinned->accept.accepted, 0,
+                                  k_max_decode_m - 1);
+            next_tok = state_->host_solo_step_out_pinned->accept.next;
             if (!use_fast_greedy) {
                 rng.counter += static_cast<uint64_t>(accepted + 1);
             }
             batch_tokens[0] = anchor;
             for (int i = 0; i < accepted; ++i) {
-                batch_tokens[static_cast<std::size_t>(i + 1)] = state_->host_emitted_pinned[i];
+                batch_tokens[static_cast<std::size_t>(i + 1)] =
+                    state_->host_solo_step_out_pinned->emitted[i];
             }
         } else {
             const int max_k_bound = std::min({k_max_decode_m - 1, rem_ctx - 1, rem_gen - 1});
@@ -692,19 +818,93 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                            state_->host_commit_count_pinned, sizeof(int32_t),
                                            cudaMemcpyHostToDevice, stream_.get()));
             }
-            if (!pre_terminal && state_->aux_stream) {
-                if (need_dflash_taps && state_->dev_taps != nullptr && keep_acc + 1 > 1) {
-                    kernels_q4::compact_rows_u16(state_->dev_taps, num_taps_ * model_.hidden,
-                                                 state_->dev_tree_commit, stream_.get());
+            const SoloCommitGraphKey commit_key{
+                .paged = slot0_block_table() != nullptr,
+                .has_ple = state_->has_ple && state_->ple_conv_in_stash != nullptr,
+                .need_dflash_taps = need_dflash_taps && state_->dev_taps != nullptr,
+                .compact_taps = false,
+                .has_qsa = state_->num_full > 0,
+            };
+            auto emit_solo_commit = [&](Stream cs) {
+                commit_decode_deferred(0, state_->dev_tree_commit, cs);
+                if (state_->num_full > 0) {
+                    kernels::attn::GqaCompactKv ckv{};
+                    ckv.format = state_->kv_fmt;
+                    ckv.pos0 = 0;
+                    ckv.pos_dev = &state_->dev_solo_step_args->commit_pos0;
+                    ckv.layers = state_->num_full;
+                    for (int f = 0; f < state_->num_full; ++f) {
+                        ckv.k_cache[f] = state_->kv_k[f];
+                        ckv.v_cache[f] = state_->kv_v[f];
+                        ckv.k_sink[f] = state_->kv_k_sink[f];
+                        ckv.v_sink[f] = state_->kv_v_sink[f];
+                        ckv.k_win[f] = state_->kv_k_win[f];
+                        ckv.v_win[f] = state_->kv_v_win[f];
+                    }
+                    ckv.block_table = slot0_block_table();
+                    ckv.max_pages = state_->max_pages_per_slot;
+                    ckv.shape = kernels::attn::GqaShape{
+                        .q_heads = model_.q_heads,
+                        .kv_heads = model_.kv_heads,
+                        .head_dim = model_.head_dim,
+                    };
+                    kernels::attn::gqa_compact_kv(ckv, state_->dev_tree_commit, cs);
+
+                    const int idx_kv_heads =
+                        model_.indexer_kv_heads > 0 ? model_.indexer_kv_heads : k_idx_kv_heads;
+                    const int idx_hd =
+                        model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
+                    const int idx_ratio = model_.indexer_compress_ratio > 0
+                                              ? model_.indexer_compress_ratio
+                                              : k_idx_compress;
+                    const int rotary_dim = model_.effective_rotary_dim();
+                    const int full_iv =
+                        model_.full_attn_interval > 0 ? model_.full_attn_interval : k_full_interval;
+                    if (state_->dev_qsa_k_idx_ptrs != nullptr) {
+                        kernels_q4::compact_batch_rows_u16(state_->dev_qsa_k_idx_ptrs,
+                                                           state_->num_full, idx_kv_heads * idx_hd,
+                                                           state_->dev_tree_commit, cs);
+                    }
+                    kernels::attn::QsaIndexAppendBatch batch{};
+                    batch.layers = state_->num_full;
+                    batch.norm_eps = model_.rms_norm_eps;
+                    batch.rotary_dim = rotary_dim;
+                    batch.rope_theta = model_.rope_theta;
+                    batch.head_dim = idx_hd;
+                    batch.compress_ratio = idx_ratio;
+                    batch.tokens = k_max_decode_m;
+                    batch.pos0 = 0;
+                    batch.pos_dev = &state_->dev_solo_step_args->commit_pos0;
+                    batch.tokens_dev = &state_->dev_tree_commit->count;
+                    batch.block_table = slot0_block_table();
+                    batch.max_pages = state_->max_pages_per_slot;
+                    for (int il = 0; il < model_.num_layers; ++il) {
+                        const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(il)];
+                        if (!lw.full_attn) continue;
+                        const int f = full_attn_index(il, full_iv);
+                        batch.k_raw[f] = state_->qsa_k_idx_stash[static_cast<std::size_t>(f)];
+                        batch.k_norm_weight[f] = lw.qsa.idx_k_norm;
+                        batch.k_raw_tail[f] = state_->qsa_k_tail[f];
+                        batch.k_pool_fp8[f] = state_->qsa_k_pool[f];
+                    }
+                    kernels::attn::qsa_index_append_batch(batch, cs);
                 }
+            };
+            if (!pre_terminal && state_->aux_stream) {
+                Stream aux_s = state_->aux_stream.get();
                 state_->fork_event.record(stream_.get());
-                state_->fork_event.wait(state_->aux_stream.get());
-                commit_decode_tree(keep_acc + 1, round_pos, need_dflash_taps,
-                                   state_->aux_stream.get(), true);
-                state_->join_event.record(state_->aux_stream.get());
+                state_->fork_event.wait(aux_s);
+                if (graphs_enabled_) {
+                    const auto crep = model::capture_or_replay(
+                        solo_commit_graphs_, commit_key, aux_s, [&] { emit_solo_commit(aux_s); });
+                    if (crep.status == model::GraphReplay::fallback) emit_solo_commit(aux_s);
+                } else {
+                    emit_solo_commit(aux_s);
+                }
+                state_->join_event.record(aux_s);
                 tree_commit_pending = true;
             } else {
-                commit_decode_tree(keep_acc + 1, round_pos, need_dflash_taps);
+                emit_solo_commit(stream_.get());
             }
         } else {
             commit_decode_deferred(keep_acc + 1, nullptr, nullptr, round_pos);

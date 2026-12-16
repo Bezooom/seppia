@@ -7,6 +7,7 @@
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/quant_blocks.cuh"
+#include "kernels/head/head_device.cuh"
 
 #include <cmath>
 #include <cstddef>
@@ -657,6 +658,196 @@ void qsa_idx_prep_slots_bf16(const __nv_bfloat16* qk_src, int src_row_stride,
                                    q_out, k_out, slots_dev, bucket_slots, idx_q_heads, idx_kv_heads,
                                    q_slots, total_slots, head_dim, rotary_dim, eps,
                                    neg_2_log_theta_over_d, 0u));
+}
+
+namespace {
+
+__global__ void __launch_bounds__(k_threads)
+copy_strided_bf16_kernel(const __nv_bfloat16* __restrict__ src, int src_row_stride,
+                         __nv_bfloat16* __restrict__ dst, int dst_row_stride, int rows, int cols,
+                         uint32_t zero_opaque) {
+    const int idx = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    kernels::pdl_wait_fenced(zero_opaque);
+    const int total = rows * cols;
+    if (idx < total) {
+        const int r = idx / cols;
+        const int c = idx - r * cols;
+        dst[static_cast<int64_t>(r) * dst_row_stride + c] =
+            src[static_cast<int64_t>(r) * src_row_stride + c];
+    }
+    kernels::pdl_launch_dependents();
+}
+
+__global__ void __launch_bounds__(32)
+apply_solo_step_args_kernel(const SoloStepArgs* __restrict__ args, int64_t* __restrict__ dev_pos,
+                            int32_t* __restrict__ dev_ple_prev, int ple_prev_cap,
+                            uint32_t zero_opaque) {
+    kernels::pdl_wait_fenced(zero_opaque);
+    if (threadIdx.x == 0) {
+        if (dev_pos != nullptr) {
+            dev_pos[0] = args->verify_pos[0];
+            dev_pos[1] = args->verify_pos[1];
+        }
+        if (dev_ple_prev != nullptr && ple_prev_cap > 0) {
+            const int n = min(args->ple_prev_count, min(ple_prev_cap, k_max_ple_ngram));
+            for (int i = 0; i < n; ++i) {
+                dev_ple_prev[i] = args->ple_prev[i];
+            }
+        }
+    }
+    kernels::pdl_launch_dependents();
+}
+
+__device__ __forceinline__ void solo_compute_sorted_topk_probs(const float* vals, int k,
+                                                               float temperature, float top_p,
+                                                               float min_p, float softcap,
+                                                               float* probs) {
+    const float inv_t = 1.0f / fmaxf(temperature, 1e-6f);
+    const float inv_sc = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
+    const float zmax = kernels::head::detail::transform_logit(vals[0], softcap, inv_sc, inv_t);
+    const float min_z =
+        (min_p > 0.0f) ? (min_p >= 1.0f ? zmax : fminf(zmax + logf(min_p), zmax)) : -CUDART_INF_F;
+    float sum = 0.0f;
+    for (int i = 0; i < k; ++i) {
+        const float z = kernels::head::detail::transform_logit(vals[i], softcap, inv_sc, inv_t);
+        const float w = (i == 0 || z >= min_z) ? expf(z - zmax) : 0.0f;
+        probs[i] = w;
+        sum += w;
+    }
+    if (sum > 0.0f && sum == sum) {
+        const float inv_sum = 1.0f / sum;
+        for (int i = 0; i < k; ++i) probs[i] *= inv_sum;
+    } else {
+        probs[0] = 1.0f;
+        for (int i = 1; i < k; ++i) probs[i] = 0.0f;
+    }
+    if (top_p > 0.0f && top_p < 1.0f) {
+        float cdf = 0.0f;
+        float kept_sum = 0.0f;
+        for (int i = 0; i < k; ++i) {
+            const float p = probs[i];
+            const bool keep = (i == 0) || (p > 0.0f && cdf < top_p);
+            cdf += p;
+            if (keep) {
+                kept_sum += p;
+            } else {
+                probs[i] = 0.0f;
+            }
+        }
+        if (kept_sum > 0.0f && kept_sum == kept_sum) {
+            const float inv_k = 1.0f / kept_sum;
+            for (int i = 0; i < k; ++i) probs[i] *= inv_k;
+        } else {
+            probs[0] = 1.0f;
+            for (int i = 1; i < k; ++i) probs[i] = 0.0f;
+        }
+    }
+}
+
+__device__ __forceinline__ int32_t solo_sample_cdf_topk(const int32_t* ids, const float* probs,
+                                                        int k, float u) {
+    float cdf = 0.0f;
+    int last_nz = 0;
+    for (int i = 0; i < k; ++i) {
+        const float p = probs[i];
+        if (p > 0.0f) {
+            last_nz = i;
+            cdf += p;
+            if (cdf > u) return ids[i];
+        }
+    }
+    return ids[last_nz];
+}
+
+__global__ void __launch_bounds__(32)
+verify_accept_tree_topk_dev_kernel(const int32_t* __restrict__ topk_ids,
+                                   const float* __restrict__ topk_vals, int top_k,
+                                   const kernels::TreeSpec* __restrict__ tree_spec,
+                                   const SoloStepArgs* __restrict__ args,
+                                   kernels::head::AcceptResult* __restrict__ accept_out,
+                                   kernels::TreeCommit* __restrict__ commit_out,
+                                   int32_t* __restrict__ emitted_out) {
+    __shared__ float probs[kernels::head::k_max_pruned_topk];
+    if (threadIdx.x != 0) return;
+    const int n_nodes = tree_spec->num_nodes;
+    const float temperature = args->temperature;
+    const float top_p = args->top_p;
+    const float min_p = args->min_p;
+    const float softcap = args->softcap;
+    const unsigned long long seed = static_cast<unsigned long long>(args->rng_seed);
+    const unsigned long long counter = static_cast<unsigned long long>(args->rng_counter);
+    int cur = 0;
+    int accepted = 0;
+    commit_out->path[0] = 0;
+    for (;;) {
+        const int32_t* ids = topk_ids + static_cast<std::size_t>(cur) * top_k;
+        const float* vals = topk_vals + static_cast<std::size_t>(cur) * top_k;
+        solo_compute_sorted_topk_probs(vals, top_k, temperature, top_p, min_p, softcap, probs);
+        const float u =
+            static_cast<float>(kernels::head::detail::random_bits(
+                seed, counter + static_cast<unsigned long long>(accepted), 0x544F504Bu, 0u)) *
+            (1.0f / 16777216.0f);
+        const int32_t pred = solo_sample_cdf_topk(ids, probs, top_k, u);
+        emitted_out[accepted] = pred;
+        int next_c = -1;
+        uint32_t cm = static_cast<uint32_t>(tree_spec->child_mask[cur]);
+        while (cm != 0u) {
+            const int c = __ffs(static_cast<int>(cm)) - 1;
+            cm &= (cm - 1u);
+            if (c > cur && c < n_nodes && tree_spec->tokens[c] == pred) {
+                next_c = c;
+                break;
+            }
+        }
+        if (next_c < 0 || accepted + 1 >= n_nodes) {
+            accept_out->accepted = accepted;
+            accept_out->next = pred;
+            commit_out->count = accepted + 1;
+            return;
+        }
+        ++accepted;
+        commit_out->path[accepted] = static_cast<int16_t>(next_c);
+        cur = next_c;
+    }
+}
+
+}  // namespace
+
+void copy_strided_bf16(const __nv_bfloat16* src, int src_row_stride, __nv_bfloat16* dst,
+                       int dst_row_stride, int rows, int cols, cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0) return;
+    SEPPIA_CHECK(src != nullptr && dst != nullptr && src_row_stride >= cols &&
+                     dst_row_stride >= cols,
+                 "qwen4::copy_strided_bf16: invalid arguments");
+    const int total = rows * cols;
+    const dim3 grid(static_cast<unsigned>(math::ceil_div(total, k_threads)));
+    CUDA_CHECK(kernels::pdl_launch(copy_strided_bf16_kernel, grid, dim3(k_threads), 0, stream,
+                                   kernels::pdl_device_enabled(), src, src_row_stride, dst,
+                                   dst_row_stride, rows, cols, 0u));
+}
+
+void apply_solo_step_args(const SoloStepArgs* args_dev, int64_t* dev_pos, int32_t* dev_ple_prev,
+                          int ple_prev_cap, cudaStream_t stream) {
+    SEPPIA_CHECK(args_dev != nullptr, "qwen4::apply_solo_step_args: null args");
+    CUDA_CHECK(kernels::pdl_launch(apply_solo_step_args_kernel, dim3(1), dim3(32), 0, stream,
+                                   kernels::pdl_device_enabled(), args_dev, dev_pos, dev_ple_prev,
+                                   ple_prev_cap, 0u));
+}
+
+void verify_accept_tree_topk_dev(const int32_t* topk_ids, const float* topk_vals, int top_k,
+                                 const kernels::TreeSpec* tree_spec_dev,
+                                 const SoloStepArgs* args_dev,
+                                 kernels::head::AcceptResult* accept_out,
+                                 kernels::TreeCommit* commit_out, int32_t* emitted_out,
+                                 cudaStream_t stream) {
+    SEPPIA_CHECK(topk_ids != nullptr && topk_vals != nullptr && tree_spec_dev != nullptr &&
+                     args_dev != nullptr && accept_out != nullptr && commit_out != nullptr &&
+                     emitted_out != nullptr && top_k > 0 &&
+                     top_k <= kernels::head::k_max_pruned_topk,
+                 "qwen4::verify_accept_tree_topk_dev: invalid arguments");
+    verify_accept_tree_topk_dev_kernel<<<1, 32, 0, stream>>>(
+        topk_ids, topk_vals, top_k, tree_spec_dev, args_dev, accept_out, commit_out, emitted_out);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 }  // namespace seppia::models::qwen4::kernels_q4

@@ -9,10 +9,13 @@
 #include "models/common/graph.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
+#include "nn/head.h"
 #include "nn/linear.h"
 #include "nn/mlp.h"
+#include "nn/moe.h"
 #include "nn/norm.h"
 #include "nn/tensor.h"
+#include "kernels/moe/nvfp4_decode.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -964,6 +967,127 @@ void test_linear_and_mlp_mx_paths(Rng& rng, const GpuContext& gpu) {
     }
 }
 
+void test_lm_head_wide_no_dequant_fallback(Rng& rng, const GpuContext& gpu) {
+    constexpr int k_vocab = 1024;
+    constexpr int k_hidden = 2048;
+
+    const auto w_bf = rand_bf16(rng, std::size_t(k_vocab) * k_hidden, 0.25);
+    DeviceArray<__nv_bfloat16> d_w_bf(w_bf);
+    DeviceArray<uint8_t> d_wi8(std::size_t(k_vocab) * k_hidden);
+    DeviceArray<uint8_t> d_wfp8(std::size_t(k_vocab) * k_hidden);
+    DeviceArray<float> d_sci8(k_vocab), d_scfp8(k_vocab);
+    kernels::dense::quantize_int8_rows(d_w_bf.get(), k_vocab, k_hidden, d_wi8.get(), d_sci8.get(),
+                                       gpu.stream.get());
+    kernels::dense::quantize_fp8_rows(d_w_bf.get(), k_vocab, k_hidden, d_wfp8.get(), d_scfp8.get(),
+                                      gpu.stream.get());
+    gpu.sync();
+
+    const std::array<weights::Dense, 2> cases{{
+        weights::Dense{d_wi8.get(), d_sci8.get(), nullptr, nullptr, k_vocab, k_hidden, 0,
+                       weights::DenseFormat::int8},
+        weights::Dense{d_wfp8.get(), d_scfp8.get(), nullptr, nullptr, k_vocab, k_hidden, 0,
+                       weights::DenseFormat::fp8},
+    }};
+
+    for (const weights::Dense& w_desc : cases) {
+        const nn::LmHead head{w_desc, &gpu.facts, &gpu.paths, std::size_t{4} << 20};
+        for (int m : {1, 8, 16, 32}) {
+            const auto x = rand_bf16(rng, std::size_t(m) * k_hidden, 0.35);
+            DeviceArray<__nv_bfloat16> d_x(x);
+            DeviceArray<float> d_logits(std::size_t(m) * k_vocab);
+
+            perf::state().reset_request();
+            nn::Ctx mc = nn::Ctx::measure();
+            head.forward(mc, {nullptr, m, k_hidden}, {nullptr, m, k_vocab});
+            SEPPIA_TEST_CHECK(perf::state().format_warnings().empty());
+
+            cuda::Arena scratch(std::max<std::size_t>(mc.total_bytes(), 256));
+            nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get());
+            head.forward(c, {d_x.get(), m, k_hidden}, {d_logits.get(), m, k_vocab});
+            gpu.sync();
+
+            SEPPIA_TEST_CHECK(perf::state().format_warnings().find("head_dequant_fallback") ==
+                              std::string::npos);
+            const auto got = d_logits.download();
+            const auto ref = cpu_gemm_ref(x, w_bf, m, k_vocab, k_hidden);
+            SEPPIA_TEST_CHECK(rel_l2(got, ref) < 3e-2);
+        }
+    }
+}
+
+void test_moe_nvfp4_fp16tc_outlier_and_batch_r32(Rng& rng, const GpuContext& gpu) {
+    const kernels::moe::Shape shape{
+        .hidden = 256,
+        .inter = 128,
+        .experts = 8,
+        .top_k = 2,
+    };
+    const std::size_t w13_bytes = std::size_t(shape.experts) * (2 * shape.inter) * (shape.hidden / 2);
+    const std::size_t w13_sc_bytes =
+        std::size_t(shape.experts) * (2 * shape.inter) * (shape.hidden / 16);
+    const std::size_t w2_bytes = std::size_t(shape.experts) * shape.hidden * (shape.inter / 2);
+    const std::size_t w2_sc_bytes = std::size_t(shape.experts) * shape.hidden * (shape.inter / 16);
+
+    std::vector<uint8_t> w13_q(w13_bytes, uint8_t{0x77});
+    std::vector<uint8_t> w13_s(w13_sc_bytes, f32_to_fp8_e4m3(1.0f));
+    std::vector<float> w13_f(shape.experts, 1.0f);
+    std::vector<uint8_t> w2_q(w2_bytes, uint8_t{0x22});
+    std::vector<uint8_t> w2_s(w2_sc_bytes, f32_to_fp8_e4m3(0.5f));
+    std::vector<float> w2_f(shape.experts, 0.01f);
+
+    std::vector<float> router_logits_host(std::size_t(32) * shape.experts, -10.0f);
+    for (int t = 0; t < 32; ++t) {
+        router_logits_host[std::size_t(t) * shape.experts + (t % shape.experts)] = 2.0f;
+        router_logits_host[std::size_t(t) * shape.experts + ((t + 3) % shape.experts)] = 1.5f;
+    }
+
+    DeviceArray<uint8_t> d_w13(w13_q), d_w13s(w13_s), d_w2(w2_q), d_w2s(w2_s);
+    DeviceArray<float> d_w13f(w13_f), d_w2f(w2_f), d_rlog(router_logits_host);
+
+    weights::Expert ex{};
+    ex.w13 = d_w13.get();
+    ex.w13_scale = d_w13s.get();
+    ex.w13_factor = d_w13f.get();
+    ex.w2 = d_w2.get();
+    ex.w2_scale = d_w2s.get();
+    ex.w2_factor = d_w2f.get();
+    ex.w13_format = weights::ExpertFormat::nvfp4;
+    ex.w2_format = weights::ExpertFormat::nvfp4;
+    ex.gate_up = weights::GateUpLayout::interleaved;
+
+    const nn::MoE moe{ex, nullptr, nullptr, &gpu.facts, &gpu.paths, shape};
+    const auto wb = moe.workspace_bytes(32, 32);
+    SEPPIA_TEST_CHECK(wb.scratch_bytes >= kernels::moe::nvfp4_fp16tc_scratch_bytes(32, shape));
+    DeviceArray<uint8_t> d_ws(wb.scratch_bytes);
+    DeviceArray<uint32_t> d_cnt(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 1u));
+    const kernels::moe::Workspace mws{d_ws.get(), wb.scratch_bytes, d_cnt.get(), wb.counter_bytes};
+
+    for (int r : {1, 8, 16, 24, 32}) {
+        std::vector<__nv_bfloat16> x(std::size_t(r) * shape.hidden);
+        for (int i = 0; i < r * shape.hidden; ++i) {
+            x[static_cast<std::size_t>(i)] =
+                __float2bfloat16_rn(1.0f + 0.02f * static_cast<float>(rng.normal()));
+        }
+        DeviceArray<__nv_bfloat16> d_x(x), d_out(std::size_t(r) * shape.hidden);
+
+        nn::Ctx mc = nn::Ctx::measure();
+        moe.prefill(mc, {nullptr, r, shape.hidden}, d_rlog.get(), {nullptr, r, shape.hidden}, mws,
+                    nullptr, RouterScore::softmax);
+        cuda::Arena scratch(std::max<std::size_t>(mc.total_bytes(), 256));
+        nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get());
+        moe.prefill(c, {d_x.get(), r, shape.hidden}, d_rlog.get(), {d_out.get(), r, shape.hidden},
+                    mws, nullptr, RouterScore::softmax);
+        gpu.sync();
+
+        const auto got = d_out.download();
+        for (const __nv_bfloat16 v : got) {
+            const float f = __bfloat162float(v);
+            SEPPIA_TEST_CHECK(std::isfinite(f));
+            SEPPIA_TEST_CHECK(f > 0.0f);
+        }
+    }
+}
+
 }
 
 int main() {
@@ -978,6 +1102,8 @@ int main() {
         test_bf16_gemm_odd_m_shapes(rng, gpu);
         test_large_int8_linear(rng, gpu);
         test_linear_and_mlp_mx_paths(rng, gpu);
+        test_lm_head_wide_no_dequant_fallback(rng, gpu);
+        test_moe_nvfp4_fp16tc_outlier_and_batch_r32(rng, gpu);
         test_mlp(rng, gpu);
         test_embedding(rng, gpu);
         test_ctx_and_graph_cache(rng, gpu);

@@ -3,6 +3,7 @@
 #include "core/arena.h"
 #include "core/dma_batch.h"
 #include "core/heap.h"
+#include "core/l2_window.h"
 #include "core/memory.h"
 #include "core/stream.h"
 #include "core/vmm.h"
@@ -81,13 +82,13 @@ struct HcWeights {
 };
 
 inline bool hc_down_is_dp4a(const HcWeights& hc, int tokens) noexcept {
-    if (tokens <= 0 || tokens > kernels::dense::k_max_decode_m) return false;
+    if (tokens <= 0 || tokens > kernels::dense::k_max_batch_decode_m) return false;
     const weights::Dense& w = hc.has_merged_down_inject() ? hc.down_inject : hc.down;
     return kernels::dense::can_prepare_q8_1(w, tokens);
 }
 
 inline bool any_dp4a_weight(int tokens, std::initializer_list<const weights::Dense*> ws) noexcept {
-    if (tokens <= 0 || tokens > kernels::dense::k_max_decode_m) return false;
+    if (tokens <= 0 || tokens > kernels::dense::k_max_batch_decode_m) return false;
     for (const weights::Dense* w : ws) {
         if (w != nullptr && w->data != nullptr && kernels::dense::can_prepare_q8_1(*w, tokens)) {
             return true;
@@ -98,7 +99,8 @@ inline bool any_dp4a_weight(int tokens, std::initializer_list<const weights::Den
 
 inline kernels::gdn::Shape make_gdn_shape(const ModelConfig& model, std::size_t num_gdn_layers,
                                           std::size_t l2_bytes,
-                                          kernels::gdn::HeadMap head_map) noexcept {
+                                          kernels::gdn::HeadMap head_map, int active_slots = 1,
+                                          bool l2_persist_enabled = true) noexcept {
     kernels::gdn::Shape shape{
         .k_heads = model.gdn_k_heads > 0 ? model.gdn_k_heads : k_gdn_k_heads,
         .v_heads = model.gdn_v_heads > 0 ? model.gdn_v_heads : k_gdn_v_heads,
@@ -107,9 +109,12 @@ inline kernels::gdn::Shape make_gdn_shape(const ModelConfig& model, std::size_t 
         .rms_eps = model.rms_norm_eps,
         .head_map = head_map,
     };
-    const std::size_t total_gdn_state_bytes =
+    const std::size_t slots_u = static_cast<std::size_t>(active_slots > 1 ? active_slots : 1);
+    const std::size_t per_slot_gdn_state_bytes =
         num_gdn_layers * (shape.recurrent_state_elems() + shape.conv_state_elems()) * sizeof(float);
-    shape.persist_state_l2 = l2_bytes > 0 && total_gdn_state_bytes * 10u <= l2_bytes * 9u;
+    shape.persist_state_l2 =
+        l2_persist_enabled && l2_bytes > 0 &&
+        slots_u * per_slot_gdn_state_bytes * 10u <= l2_bytes * 9u;
     return shape;
 }
 
@@ -286,6 +291,7 @@ struct BatchGraphKey {
     bool sparse_qsa = false;
     bool moe_cache_active = false;
     bool use_uva_ple = false;
+    uint8_t gdn_stash_parity = 0;
     constexpr bool operator==(const BatchGraphKey&) const noexcept = default;
 };
 
@@ -295,6 +301,40 @@ struct BatchCommitGraphKey {
     kv::Format kv_format = kv::Format::fp8;
     bool has_ple = false;
     constexpr bool operator==(const BatchCommitGraphKey&) const noexcept = default;
+};
+
+struct SoloMegaGraphKey {
+    int prev_acc = 0;
+    bool sparse_qsa = false;
+    models::HeadPath head_mode = models::HeadPath::dense_logits;
+    int pruned_top_k = 0;
+    bool paged = false;
+    bool moe_cache_active = false;
+    int drafter_tier = 0;
+    bool use_uva_ple = false;
+    bool need_dflash_taps = false;
+    bool d2h_in_graph = false;
+    bool stochastic = false;
+    constexpr bool operator==(const SoloMegaGraphKey&) const noexcept = default;
+};
+
+struct SoloCommitGraphKey {
+    bool paged = false;
+    bool has_ple = false;
+    bool need_dflash_taps = false;
+    bool compact_taps = false;
+    bool has_qsa = false;
+    constexpr bool operator==(const SoloCommitGraphKey&) const noexcept = default;
+};
+
+struct PendingBatchGdnCommit {
+    bool active = false;
+    uint8_t parity = 0;
+    int bucket_slots = 0;
+    int active_count = 0;
+    std::array<kernels::SlotInput, k_max_active_slots> slots{};
+    std::array<int32_t, k_max_active_slots> accepted{};
+    kernels::gdn::HeadMap head_map = kernels::gdn::HeadMap::grouped;
 };
 
 struct WideGraphPayload {
@@ -349,6 +389,10 @@ struct State {
     cuda::Arena gdn_arena;
     std::vector<float*> gdn_conv;
     std::vector<float*> gdn_rec;
+    float* gdn_rec_base = nullptr;
+    int64_t gdn_rec_layer_stride = 0;
+    cuda::L2PersistPartition l2_persist_partition;
+    std::size_t l2_persist_window_bytes = 0;
 
     cuda::Arena ple_state_arena;
     float* ple_conv = nullptr;
@@ -366,6 +410,8 @@ struct State {
     std::array<__nv_bfloat16*, kv::k_max_full_visits> qsa_k_idx_stash{};
     uint16_t** dev_qsa_k_idx_ptrs = nullptr;
     int32_t* dev_emitted = nullptr;
+    kernels_q4::SoloStepArgs* dev_solo_step_args = nullptr;
+    kernels_q4::SoloStepOut* dev_solo_step_out = nullptr;
     bool spec_deferred_ready = false;
 
     int max_slots = 1;
@@ -390,22 +436,32 @@ struct State {
     int32_t* host_batch_tokens_pinned = nullptr;
     int32_t* host_slot_ple_prev_pinned = nullptr;
     __nv_bfloat16* host_batch_embed_stage_pinned = nullptr;
+    int32_t* host_prev_gdn_offsets_pinned = nullptr;
+    int32_t* host_prev_gdn_accepted_pinned = nullptr;
+    kernels::SlotInput* host_flush_gdn_slots_pinned = nullptr;
+    int32_t* host_flush_gdn_accepted_pinned = nullptr;
     int32_t* dev_block_tables = nullptr;
     int32_t* dev_slot_ple_prev = nullptr;
     int32_t* dev_batch_tokens = nullptr;
     __nv_bfloat16* dev_batch_embed_stage = nullptr;
     float* dev_batch_logits = nullptr;
     uint16_t* dev_batch_taps = nullptr;
+    int32_t* dev_prev_gdn_offsets = nullptr;
+    int32_t* dev_prev_gdn_accepted = nullptr;
+    kernels::SlotInput* dev_flush_gdn_slots = nullptr;
+    int32_t* dev_flush_gdn_accepted = nullptr;
     int batch_logits_rows = 0;
 
     cuda::Arena batch_spec_arena;
-    std::vector<__nv_bfloat16*> batch_gdn_qkv_stash;
-    std::vector<__nv_bfloat16*> batch_gdn_conv_in_stash;
-    std::vector<__nv_bfloat16*> batch_gdn_ba_stash;
+    std::array<std::vector<__nv_bfloat16*>, 2> batch_gdn_qkv_stash{};
+    std::array<std::vector<__nv_bfloat16*>, 2> batch_gdn_conv_in_stash{};
+    std::array<std::vector<__nv_bfloat16*>, 2> batch_gdn_ba_stash{};
     __nv_bfloat16* batch_ple_conv_in_stash = nullptr;
     std::array<__nv_bfloat16*, kv::k_max_full_visits> batch_qsa_k_idx_stash{};
     std::array<void*, kv::k_max_full_visits> batch_seal_kv_stash{};
-    kernels::gdn::CommitLayerDesc* dev_batch_gdn_commit_descs = nullptr;
+    std::array<kernels::gdn::CommitLayerDesc*, 2> dev_batch_gdn_commit_descs{};
+    uint8_t batch_gdn_stash_parity = 0;
+    PendingBatchGdnCommit pending_batch_gdn{};
 
     std::vector<std::vector<int32_t>> host_slot_pages;
     std::vector<std::array<int32_t, k_max_ple_ngram - 1>> host_slot_ple_prev{1, {-1, -1}};
@@ -488,6 +544,8 @@ struct State {
     int32_t* host_commit_count_pinned = nullptr;
     int32_t* host_wide_tokens_pinned[2] = {nullptr, nullptr};
     WideCommitArgs* host_wide_commit_args_pinned = nullptr;
+    kernels_q4::SoloStepArgs* host_solo_step_args_pinned = nullptr;
+    kernels_q4::SoloStepOut* host_solo_step_out_pinned = nullptr;
     uint32_t* host_bitmask_pinned = nullptr;
 
     model::PrunedHead pruned_unembed;
@@ -646,10 +704,13 @@ class Qwen4Runtime final : public ModelRuntime {
         wide_graphs_.clear(stream_.get());
         wide_commit_graphs_.clear(stream_.get());
         batch_graphs_.clear(stream_.get());
+        solo_mega_graphs_.clear(stream_.get());
         if (state_ && state_->aux_stream) {
             batch_commit_graphs_.clear(state_->aux_stream.get());
+            solo_commit_graphs_.clear(state_->aux_stream.get());
         } else {
             batch_commit_graphs_.clear(stream_.get());
+            solo_commit_graphs_.clear(stream_.get());
         }
     }
     bool can_use_pruned_unembed() const noexcept;
@@ -755,6 +816,7 @@ class Qwen4Runtime final : public ModelRuntime {
     std::size_t kv_page_bytes_total() const noexcept;
     void allocate_batch_state(const PoolConfig& cfg);
     void populate_batch_gdn_commit_descs();
+    void flush_pending_gdn_commits(Stream stream);
     WideVerifyOut verify_wide_round(std::span<const int32_t> batch_tokens, int round_pos,
                                     bool need_dflash_taps, const nn::Sampler& sampler,
                                     kernels::head::SamplerRng& rng,
@@ -789,6 +851,8 @@ class Qwen4Runtime final : public ModelRuntime {
     model::GraphCache<WideCommitGraphKey, std::monostate, 16> wide_commit_graphs_;
     model::GraphCache<BatchGraphKey, std::monostate, 64> batch_graphs_;
     model::GraphCache<BatchCommitGraphKey, std::monostate, 16> batch_commit_graphs_;
+    model::GraphCache<SoloMegaGraphKey, std::monostate, 64> solo_mega_graphs_;
+    model::GraphCache<SoloCommitGraphKey, std::monostate, 16> solo_commit_graphs_;
     std::vector<int> verify_widths_;
     bool graphs_enabled_ = true;
 };

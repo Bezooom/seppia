@@ -2,6 +2,7 @@
 
 #include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
+#include "kernels/head/head.h"
 #include "models/qwen4/arch.h"
 #include "seppia/weights.h"
 
@@ -192,5 +193,41 @@ void qsa_idx_prep_slots_bf16(const __nv_bfloat16* qk_src, int src_row_stride,
                              int idx_q_heads, int idx_kv_heads, int head_dim, int rotary_dim,
                              float eps, float rope_theta, bool prepare_q, bool copy_k,
                              cudaStream_t stream);
+
+void copy_strided_bf16(const __nv_bfloat16* src, int src_row_stride, __nv_bfloat16* dst,
+                       int dst_row_stride, int rows, int cols, cudaStream_t stream);
+
+struct SoloStepArgs {
+    int64_t verify_pos[2]{};
+    int64_t commit_pos0 = 0;
+    uint64_t rng_seed = 0;
+    uint64_t rng_counter = 0;
+    float temperature = 0.0f;
+    float top_p = 1.0f;
+    float min_p = 0.0f;
+    float softcap = 0.0f;
+    int32_t ple_prev[k_max_ple_ngram]{};
+    int32_t ple_prev_count = 0;
+    int32_t pad = 0;
+};
+static_assert(std::is_trivially_copyable_v<SoloStepArgs>);
+static_assert(!std::is_polymorphic_v<SoloStepArgs>);
+
+struct SoloStepOut {
+    kernels::head::AcceptResult accept{};
+    int32_t emitted[k_max_decode_m]{};
+};
+static_assert(std::is_trivially_copyable_v<SoloStepOut>);
+static_assert(!std::is_polymorphic_v<SoloStepOut>);
+
+void apply_solo_step_args(const SoloStepArgs* args_dev, int64_t* dev_pos, int32_t* dev_ple_prev,
+                          int ple_prev_cap, cudaStream_t stream);
+
+void verify_accept_tree_topk_dev(const int32_t* topk_ids, const float* topk_vals, int top_k,
+                                 const kernels::TreeSpec* tree_spec_dev,
+                                 const SoloStepArgs* args_dev,
+                                 kernels::head::AcceptResult* accept_out,
+                                 kernels::TreeCommit* commit_out, int32_t* emitted_out,
+                                 cudaStream_t stream);
 
 }  // namespace seppia::models::qwen4::kernels_q4

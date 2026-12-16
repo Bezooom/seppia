@@ -1,6 +1,7 @@
 #include "core/os.h"
 #include "core/safetensors.h"
 #include "models/common/registry.h"
+#include "models/common/weight_helpers.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/mtp_window.h"
 #include "models/qwen4/ple.h"
@@ -1099,6 +1100,36 @@ void test_ple_params_split_gguf_reads_shard0_metadata() {
     }
 }
 
+void test_ct_nvfp4_and_storage_u8_guard() {
+    SEPPIA_TEST_CHECK(!model::storage_to_dense(weights::Storage::u8).has_value());
+    SEPPIA_TEST_CHECK(!model::storage_to_expert(weights::Storage::u8).has_value());
+
+    test::TempDir tmp("seppia_qwen4_ct_nvfp4");
+    const std::filesystem::path sf = tmp.child("model.safetensors");
+    const std::string hdr =
+        R"({"model.layers.0.self_attn.o_proj.weight_packed":{"dtype":"U8","shape":[16,8],"data_offsets":[0,128]},)"
+        R"("model.layers.0.self_attn.o_proj.weight_scale":{"dtype":"F8_E4M3","shape":[16,1],"data_offsets":[128,144]},)"
+        R"("model.layers.0.self_attn.o_proj.weight_global_scale":{"dtype":"F32","shape":[1],"data_offsets":[144,148]}})";
+    std::ofstream out(sf, std::ios::binary);
+    const uint64_t hdr_len = hdr.size();
+    out.write(reinterpret_cast<const char*>(&hdr_len), sizeof(hdr_len));
+    out.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+    std::vector<uint8_t> payload(148, 0u);
+    const float gs = 4.0f;
+    std::memcpy(payload.data() + 144, &gs, sizeof(gs));
+    out.write(reinterpret_cast<const char*>(payload.data()),
+              static_cast<std::streamsize>(payload.size()));
+    out.close();
+
+    const checkpoint::Bundle bundle(sf);
+    const auto ct = model::detect_ct_nvfp4(bundle, "model.layers.0.self_attn.o_proj");
+    SEPPIA_TEST_CHECK(ct.has_value());
+    SEPPIA_TEST_EQ(ct->weight_packed, "model.layers.0.self_attn.o_proj.weight_packed");
+    SEPPIA_TEST_EQ(ct->weight_scale, "model.layers.0.self_attn.o_proj.weight_scale");
+    SEPPIA_TEST_EQ(ct->weight_global_scale, "model.layers.0.self_attn.o_proj.weight_global_scale");
+    SEPPIA_TEST_CHECK(!model::detect_ct_nvfp4(bundle, "model.layers.0.self_attn.q_proj").has_value());
+}
+
 }  // namespace
 
 int main() {
@@ -1114,5 +1145,6 @@ int main() {
         test_ple_prefetch_worker_lifecycle();
         test_memory_math_and_profiles();
         test_mtp_window();
+        test_ct_nvfp4_and_storage_u8_guard();
     });
 }

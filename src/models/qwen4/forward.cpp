@@ -12,6 +12,7 @@
 #include "kernels/dense/small_gemm.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/moe/moe.h"
+#include "kernels/moe/nvfp4_decode.h"
 #include "kernels/norm/norm.h"
 #include "models/common/weight_helpers.h"
 #include "nn/moe.h"
@@ -34,7 +35,9 @@ namespace {
 
 bool prepare_shared_x(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
                       std::initializer_list<const weights::Dense*> ws) {
-    if (c.is_measuring() || x.rows <= 0 || x.rows > kernels::dense::k_max_decode_m) return false;
+    if (c.is_measuring() || x.rows <= 0 || x.rows > kernels::dense::k_max_batch_decode_m) {
+        return false;
+    }
     int n_dp4a = 0;
     bool needs_sum = false;
     for (const weights::Dense* w : ws) {
@@ -243,6 +246,21 @@ void Qwen4Runtime::run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
     if (x.rows <= 0 || w.rows <= 0 || w.cols <= 0) return;
     SEPPIA_CHECK(x.cols == w.cols && out.rows == x.rows && out.cols == w.rows,
                  "qwen4::run_linear_bf16: shape mismatch");
+    if (kernels::dense::supports_block_gemm_120a(w, x.rows, cfg_.facts,
+                                                 cfg_.profile.precision.paths)) {
+        auto sc = c.scope();
+        auto ws = c.alloc_ws(kernels::dense::block_gemm_120a_scratch_bytes(w, x.rows));
+        if (c.is_measuring()) return;
+        kernels::dense::block_gemm_120a(x.data, x.rows, w, out.data, ws.data, ws.bytes, cfg_.facts,
+                                        cfg_.profile.precision.paths, c.stream);
+        return;
+    }
+    if (kernels::dense::supports_mx_mma(w, x.rows, cfg_.facts, cfg_.profile.precision.paths)) {
+        if (c.is_measuring()) return;
+        kernels::dense::mx_mma_bf16(x.data, x.rows, w, out.data, cfg_.facts,
+                                    cfg_.profile.precision.paths, c.stream);
+        return;
+    }
     if (kernels::dense::supports_bf16_row1_dot(w) &&
         (c.is_measuring() || (reinterpret_cast<std::uintptr_t>(x.data) & 15u) == 0u)) {
         if (c.is_measuring()) return;
@@ -616,7 +634,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
     const weights::Dense& down_w = hc.has_merged_down_inject() ? hc.down_inject : hc.down;
     const int tail_rows = (inject_out != nullptr && hc.has_merged_down_inject()) ? hc_count : 0;
     const bool use_small_hc_mix =
-        cfg_.facts.cc_major >= 8 && !emit_x_q8 &&
+        cfg_.facts.cc_major >= 8 &&
+        (!emit_x_q8 || tokens <= kernels::dense::k_max_batch_decode_m) &&
         (inject_out == nullptr || hc.has_merged_down_inject()) &&
         kernels::dense::supports_small_gemm_hc_mix(down_w, hc.up, tokens, hc_lowrank, tail_rows,
                                                    hc_count, hidden);
@@ -632,7 +651,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
                 mixed.data, want_tap ? taps : nullptr,
                 want_tap ? static_cast<std::size_t>(num_taps) * hidden : 0u,
                 want_tap ? static_cast<std::size_t>(tap_slot) * hidden : 0u, hws.data, hws.bytes,
-                cfg_.facts, cfg_.profile.precision.paths, c.stream);
+                cfg_.facts, cfg_.profile.precision.paths, c.stream, emit_x_q8 ? 0 : -1);
+            x_q8_ready = emit_x_q8;
         }
         return mixed;
     }
@@ -807,8 +827,11 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
                                                       int slot_id) const {
     const int tokens = x.rows;
     const int hidden = model_.hidden;
+    const bool l2_persist_on =
+        cfg_.profile.precision.paths.l2_persist == gpu::L2PersistMode::active_state;
     const kernels::gdn::Shape shape =
-        make_gdn_shape(model_, state_->gdn_rec.size(), cfg_.facts.l2_bytes, lw.gdn.head_map);
+        make_gdn_shape(model_, state_->gdn_rec.size(), cfg_.facts.l2_bytes, lw.gdn.head_map, 1,
+                       l2_persist_on);
     const int qkv_dim = shape.qkv_dim();
     const int val_dim = shape.value_dim();
     const int key_dim = shape.key_dim();
@@ -843,10 +866,26 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
                                    (merged_qkvz_ba || merged_ba) ? nullptr : &lw.gdn.a})
             : QuantAct{};
 
-    const bool par_ba = !is_prefill && !c.is_measuring() && state_->aux_stream && q8_x &&
-                        merged_qkvz && merged_ba && !merged_qkvz_ba &&
-                        (qkvz_w.format == weights::DenseFormat::q5_k ||
-                         qkvz_w.format == weights::DenseFormat::q6_k);
+    const auto is_par_ba_fmt = [](weights::DenseFormat f) noexcept {
+        return f == weights::DenseFormat::fp8 || f == weights::DenseFormat::int8 ||
+               f == weights::DenseFormat::bf16 || f == weights::DenseFormat::q5_k ||
+               f == weights::DenseFormat::q6_k || f == weights::DenseFormat::q4_k ||
+               f == weights::DenseFormat::q8_0;
+    };
+    const int eff_sms = cfg_.facts.sms > 0 ? cfg_.facts.sms : 82;
+    const bool qkvz_no_splitk = (qkvz_w.layout == weights::DenseLayout::s8tc_16x32)
+                                    ? ((qkvz_w.rows / 16) >= 3 * eff_sms)
+                                    : ((qkvz_w.rows / 16) >= eff_sms);
+    const bool qkvz_q8_ok = kernels::dense::is_native_format(qkvz_w.format) || q8_x;
+    const bool ba_q8_ok = kernels::dense::is_native_format(lw.gdn.ba.format) || q8_x;
+    const bool par_ba = !is_prefill && !c.is_measuring() && state_->aux_stream && qkvz_q8_ok &&
+                        ba_q8_ok && merged_qkvz && merged_ba && !merged_qkvz_ba &&
+                        is_par_ba_fmt(qkvz_w.format) && is_par_ba_fmt(lw.gdn.ba.format) &&
+                        (kernels::dense::supports_gemv(qkvz_w, tokens) ||
+                         kernels::dense::can_prepare_q8_1(qkvz_w, tokens)) &&
+                        (kernels::dense::supports_gemv(lw.gdn.ba, tokens) ||
+                         kernels::dense::can_prepare_q8_1(lw.gdn.ba, tokens)) &&
+                        qkvz_no_splitk;
     const cudaStream_t gdn_main_stream = c.stream;
     const __nv_bfloat16* qkv_in = nullptr;
     const __nv_bfloat16* z_in = nullptr;
@@ -875,12 +914,9 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
             ba_stride = row_stride;
             if (use_deferred && !c.is_measuring() && deferred->gdn_ba != nullptr &&
                 deferred->gdn_ba[gdn_idx] != nullptr) {
-                CUDA_CHECK(cudaMemcpy2DAsync(
-                    deferred->gdn_ba[gdn_idx],
-                    static_cast<std::size_t>(2 * shape.v_heads) * sizeof(__nv_bfloat16), ba.data,
-                    static_cast<std::size_t>(row_stride) * sizeof(__nv_bfloat16),
-                    static_cast<std::size_t>(2 * shape.v_heads) * sizeof(__nv_bfloat16),
-                    static_cast<std::size_t>(tokens), cudaMemcpyDeviceToDevice, c.stream));
+                kernels_q4::copy_strided_bf16(ba.data, row_stride, deferred->gdn_ba[gdn_idx],
+                                              2 * shape.v_heads, tokens, 2 * shape.v_heads,
+                                              c.stream);
             }
             if (tokens == 1) {
                 b = {ba.data, 1, shape.v_heads};
@@ -1146,18 +1182,32 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
     const int kv_dim = kv_heads * head_dim;
     const bool merged_qkv = (lw.qsa.qkv.data != nullptr);
     const bool stash_k_idx = (deferred != nullptr && deferred->qsa_k_idx != nullptr);
+    const auto is_par_idx_w = [&](const weights::Dense& w) noexcept {
+        const bool fmt_ok = w.format == weights::DenseFormat::bf16 ||
+                            w.format == weights::DenseFormat::fp8 ||
+                            w.format == weights::DenseFormat::int8 ||
+                            w.format == weights::DenseFormat::q5_k ||
+                            w.format == weights::DenseFormat::q6_k ||
+                            w.format == weights::DenseFormat::q4_k ||
+                            w.format == weights::DenseFormat::q8_0;
+        const bool q8_ok = kernels::dense::is_native_format(w.format) || q8_x;
+        return fmt_ok && q8_ok &&
+               (kernels::dense::supports_gemv(w, tokens) ||
+                kernels::dense::can_prepare_q8_1(w, tokens));
+    };
+    const int eff_sms_qsa = cfg_.facts.sms > 0 ? cfg_.facts.sms : 82;
+    const bool qkv_no_splitk = (lw.qsa.qkv.layout == weights::DenseLayout::s8tc_16x32)
+                                   ? ((lw.qsa.qkv.rows / 16) >= 3 * eff_sms_qsa)
+                                   : ((lw.qsa.qkv.rows / 16) >= eff_sms_qsa);
     const bool fork_idx =
-        !is_prefill && !c.is_measuring() && state_->aux_stream && merged_qkv &&
+        !is_prefill && !c.is_measuring() && state_->aux_stream && merged_qkv && qkv_no_splitk &&
+        (kernels::dense::is_native_format(lw.qsa.qkv.format) || q8_x) &&
         (kernels::dense::supports_gemv(lw.qsa.qkv, tokens) ||
          kernels::dense::can_prepare_q8_1(lw.qsa.qkv, tokens)) &&
         lw.qsa.qkv.format != weights::DenseFormat::exl3 && lw.qsa.qkv.rows > 2048 &&
-        (run_merged_idx_qk
-             ? (kernels::dense::supports_gemv(lw.qsa.idx_qk, tokens) &&
-                lw.qsa.idx_qk.format == weights::DenseFormat::bf16)
-             : ((!need_idx_q || (kernels::dense::supports_gemv(lw.qsa.idx_q, tokens) &&
-                                 lw.qsa.idx_q.format == weights::DenseFormat::bf16)) &&
-                kernels::dense::supports_gemv(idx_k_w, tokens) &&
-                idx_k_w.format == weights::DenseFormat::bf16));
+        (run_merged_idx_qk ? is_par_idx_w(lw.qsa.idx_qk)
+                           : ((!need_idx_q || is_par_idx_w(lw.qsa.idx_q)) &&
+                              is_par_idx_w(idx_k_w)));
     const cudaStream_t main_stream = c.stream;
     if (fork_idx) state_->fork_event.record(main_stream);
 
@@ -1604,8 +1654,13 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         !is_prefill && tokens > kernels::dense::k_max_decode_m &&
         tokens <= kernels::moe::k_s8tc_max_decode_m &&
         kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, tokens, shape);
+    const bool use_fused_nvfp4_wide =
+        !is_prefill && tokens > kernels::dense::k_max_decode_m &&
+        tokens <= kernels::moe::k_nvfp4_max_decode_m &&
+        kernels::moe::supports_nvfp4_fp16tc_decode(lw.moe.experts, tokens, shape);
     const bool use_prefill_moe =
-        is_prefill || (tokens > kernels::dense::k_max_decode_m && !use_fused_s8tc_wide);
+        is_prefill ||
+        (tokens > kernels::dense::k_max_decode_m && !use_fused_s8tc_wide && !use_fused_nvfp4_wide);
     const bool piggyback_gate =
         !use_prefill_moe && lw.moe.shared_gate_inp.format == weights::DenseFormat::bf16 &&
         lw.moe.shared_gate_inp.rows == 1 && lw.moe.shared_gate_inp.cols == shape.hidden &&
@@ -1621,11 +1676,14 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     const kernels::moe::cache::Table& cache = lw.moe.cache;
     const bool fused_s8tc =
         !use_prefill_moe && kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, tokens, shape);
+    const bool fused_nvfp4 =
+        !use_prefill_moe && !fused_s8tc &&
+        kernels::moe::supports_nvfp4_fp16tc_decode(lw.moe.experts, tokens, shape);
     if (!use_prefill_moe) {
         top_idx = c.alloc<int32_t>(tokens, shape.top_k);
         slot_idx = cache.is_backed() ? c.alloc<int32_t>(tokens, shape.top_k) : top_idx;
         top_wts = c.alloc<float>(tokens, shape.top_k);
-        if (!fused_s8tc) {
+        if (!fused_s8tc && !fused_nvfp4) {
             up_act = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.inter);
             moe_acc = c.alloc<float>(tokens, hidden);
         }
@@ -1646,8 +1704,17 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         const bool want_gate_q8 = kernels::dense::can_prepare_q8_1(lw.moe.shared_down, tokens) &&
                                   kernels::dense::can_gemv_swiglu_q8(lw.moe.shared_gate,
                                                                      lw.moe.shared_up, tokens);
-        if ((q8_x || kernels::dense::is_native_format(lw.moe.shared_gate.format)) &&
-            kernels::dense::supports_gemv_swiglu(lw.moe.shared_gate, lw.moe.shared_up, tokens)) {
+        if (kernels::dense::supports_mx_mma_pair(lw.moe.shared_gate, lw.moe.shared_up, tokens,
+                                                 cfg_.facts, cfg_.profile.precision.paths)) {
+            gate_buf = c.alloc<__nv_bfloat16>(tokens, lw.moe.shared_gate.rows);
+            if (!c.is_measuring()) {
+                kernels::dense::mx_mma_gate_up_bf16(x.data, tokens, lw.moe.shared_gate,
+                                                    lw.moe.shared_up, gate_buf.data, cfg_.facts,
+                                                    cfg_.profile.precision.paths, c.stream);
+            }
+        } else if ((q8_x || kernels::dense::is_native_format(lw.moe.shared_gate.format)) &&
+                   kernels::dense::supports_gemv_swiglu(lw.moe.shared_gate, lw.moe.shared_up,
+                                                        tokens)) {
             gate_q8_ready = want_gate_q8;
             gate_q8_slot = want_gate_q8 ? 1 : 0;
             if (!want_gate_q8) {
@@ -1737,6 +1804,12 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 moe_slots_f32 = kernels::moe::up_down_s8tc_slots(
                     x_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, mws, mpol, c.stream,
                     shape, nullptr, q8_in.qs, q8_in.ds);
+            } else if (fused_nvfp4) {
+                kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
+                                            state_->moe_counters, state_->moe_counter_bytes};
+                moe_slots_f32 = kernels::moe::up_down_nvfp4_slots(
+                    x_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, mws, mpol, c.stream,
+                    shape, nullptr);
             } else {
                 kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
                                             state_->moe_counters, state_->moe_counter_bytes};
@@ -2025,6 +2098,8 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
                                            models::HeadPath head_mode, int pruned_top_k,
                                            const kernels::TreeSpec* tree_spec_dev) {
     SEPPIA_CHECK(m >= 1 && m <= k_max_decode_m, "qwen4: decode width out of range");
+    sync_pending_draft_prompt();
+    flush_pending_gdn_commits(stream_.get());
     ensure_kv_capacity(state_->cur_pos + m);
 
     const bool is_tree = (tree_spec_dev != nullptr);
@@ -2205,8 +2280,11 @@ void Qwen4Runtime::commit_decode_deferred(int linear_count,
                 break;
             }
         }
+        const bool l2_persist_on =
+            cfg_.profile.precision.paths.l2_persist == gpu::L2PersistMode::active_state;
         const kernels::gdn::Shape shape =
-            make_gdn_shape(model_, state_->gdn_rec.size(), cfg_.facts.l2_bytes, hm);
+            make_gdn_shape(model_, state_->gdn_rec.size(), cfg_.facts.l2_bytes, hm, 1,
+                           l2_persist_on);
         kernels::gdn::commit_all_layers(shape, state_->dev_gdn_commit_descs, state_->num_gdn,
                                         commit_dev, linear_count, s);
     }
@@ -2310,14 +2388,25 @@ void Qwen4Runtime::emit_wide_greedy_head(nn::Ctx& c, nn::Tensor<const __nv_bfloa
                                           state_->dev_argmax, nullptr, ws.data, ws.bytes,
                                           cfg_.facts, cfg_.profile.precision.paths, c.stream);
         }
-    } else if (state_->pruned_unembed.ready) {
+    } else if (state_->pruned_unembed.ready || (c.is_measuring() && can_use_pruned_unembed())) {
+        auto sc = c.scope();
+        constexpr int k_strip_rows = kernels::head::pruned::k_max_batch_rows;
+        const int max_chunk = std::min(k_strip_rows, n);
+        const bool need_wide_ws = max_chunk > kernels::head::pruned::k_max_rows;
+        auto wide_ws_buf = need_wide_ws
+                               ? c.alloc_ws(kernels::head::pruned::workspace_bytes(
+                                     max_chunk, model_.vocab_size))
+                               : nn::Workspace{};
         if (!c.is_measuring()) {
-            for (int off = 0; off < n; off += k_max_decode_m) {
-                const int slice_m = std::min(k_max_decode_m, n - off);
+            const kernels::head::pruned::Workspace pws =
+                need_wide_ws ? kernels::head::pruned::Workspace{wide_ws_buf.data, wide_ws_buf.bytes}
+                             : state_->pruned_unembed.ws;
+            for (int off = 0; off < n; off += k_strip_rows) {
+                const int slice_m = std::min(k_strip_rows, n - off);
                 kernels::head::pruned::argmax(
                     final_h.data + static_cast<std::size_t>(off) * model_.hidden, slice_m,
                     state_->pruned_unembed.weights, state_->pruned_unembed.index,
-                    state_->dev_argmax + off, state_->pruned_unembed.ws, c.stream, nullptr, 0.0f);
+                    state_->dev_argmax + off, pws, c.stream, nullptr, 0.0f);
             }
         }
     } else {
@@ -2351,8 +2440,11 @@ void Qwen4Runtime::commit_wide_deferred(int total_tokens, int keep_tokens, int r
                     break;
                 }
             }
+            const bool l2_persist_on =
+                cfg_.profile.precision.paths.l2_persist == gpu::L2PersistMode::active_state;
             const kernels::gdn::Shape shape =
-                make_gdn_shape(model_, state_->gdn_rec.size(), cfg_.facts.l2_bytes, hm);
+                make_gdn_shape(model_, state_->gdn_rec.size(), cfg_.facts.l2_bytes, hm, 1,
+                               l2_persist_on);
             kernels::gdn::commit_all_layers(
                 shape, state_->dev_wide_commit_descs[static_cast<std::size_t>(bucket)],
                 state_->num_gdn, nullptr, use_dev_args ? 0 : keep_tokens, stream_.get(), keep_dev);
@@ -2613,6 +2705,9 @@ void Qwen4Runtime::sync_pending_draft_prompt() noexcept {
 
 PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
     sync_pending_draft_prompt();
+    flush_pending_gdn_commits(stream_.get());
+    cuda::L2PersistSuspendGuard l2_suspend(
+        stream_.get(), state_->aux_stream ? state_->aux_stream.get() : nullptr);
     const int total = static_cast<int>(req.tokens.size());
     const int slot_id = req.slot_id;
     SEPPIA_CHECK(total > 0, "qwen4::prefill: empty prompt");

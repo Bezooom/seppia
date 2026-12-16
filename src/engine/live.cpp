@@ -618,7 +618,14 @@ class LiveEngine final : public Engine {
         }
         (void)cudaSetDevice(device_index_);
         if (aux_park_stream_.get() != nullptr) cuda::drain_teardown(aux_park_stream_.get());
-        if (runtime_) cuda::drain_teardown(runtime_->stream());
+        if (runtime_) {
+            cuda::drain_teardown(runtime_->stream());
+            try {
+                runtime_->bind_drafter(nullptr);
+            } catch (...) {
+            }
+        }
+        drafter_.reset();
     }
 
     std::string_view model_id() const noexcept override { return model_id_; }

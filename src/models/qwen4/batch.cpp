@@ -47,6 +47,12 @@ std::size_t Qwen4Runtime::measure_batch_scratch_bytes(int max_rows) const {
         return ctx.total_bytes();
     };
     std::size_t peak = measure_one(models::HeadPath::dense_logits, 0);
+    if (can_use_pruned_unembed()) {
+        peak = std::max(peak, measure_one(models::HeadPath::pruned_argmax, 1));
+        peak = std::max(
+            peak, measure_one(models::HeadPath::pruned_topk,
+                              static_cast<uint16_t>(kernels::head::pruned::k_max_top_k)));
+    }
     if (kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, max_rows,
                                                kernels::head::pruned::k_max_top_k)) {
         peak = std::max(
@@ -81,6 +87,10 @@ void Qwen4Runtime::emit_batch_full(nn::Ctx& c, const BatchRequest& req,
     const kernels::attn::GqaShape gqa_shape{q_heads, kv_heads, head_dim};
     const SlotInput* const slots_dev = state_->batch_sampler.slot_inputs_dev();
     const bool is_sealed = kv::is_sealed(state_->kv_fmt);
+    const uint8_t cur_parity = key.gdn_stash_parity & 1u;
+    const uint8_t prev_parity = cur_parity ^ 1u;
+    const bool l2_persist_on =
+        cfg_.profile.precision.paths.l2_persist == gpu::L2PersistMode::active_state;
 
     if (!c.is_measuring()) {
         kernels::attn::patch_block_tables(state_->dev_block_tables, state_->max_pages_per_slot,
@@ -178,12 +188,34 @@ void Qwen4Runtime::emit_batch_full(nn::Ctx& c, const BatchRequest& req,
         {
             auto attn_scope = c.scope();
             auto inj = c.alloc<float>(batch_rows, hc_count);
+            bool want_attn_q8 = false;
+            if (!lw.full_attn) {
+                const bool merged_qkvz = (lw.gdn.qkv_z.data != nullptr);
+                const bool merged_qkvz_ba = merged_qkvz && lw.gdn.qkv_z_has_ba;
+                const bool merged_ba = (lw.gdn.ba.data != nullptr);
+                want_attn_q8 = any_dp4a_weight(
+                    batch_rows,
+                    {merged_qkvz ? &lw.gdn.qkv_z : &lw.gdn.qkv,
+                     merged_qkvz ? nullptr : &lw.gdn.z,
+                     merged_qkvz_ba ? nullptr : (merged_ba ? &lw.gdn.ba : &lw.gdn.b),
+                     (merged_qkvz_ba || merged_ba) ? nullptr : &lw.gdn.a});
+            } else {
+                const bool merged_qkv = (lw.qsa.qkv.data != nullptr);
+                const bool merged_idx_qk = (lw.qsa.idx_qk.data != nullptr);
+                want_attn_q8 = any_dp4a_weight(
+                    batch_rows,
+                    {merged_qkv ? &lw.qsa.qkv : &lw.qsa.q,
+                     merged_qkv ? nullptr : &lw.qsa.k,
+                     merged_qkv ? nullptr : &lw.qsa.v,
+                     merged_idx_qk ? &lw.qsa.idx_qk : (key.sparse_qsa ? &lw.qsa.idx_q : nullptr),
+                     merged_idx_qk ? nullptr : &lw.qsa.idx_k});
+            }
             bool x_q8_ready = false;
             auto x = run_hc_mix(c, lw.hc_attn, hc_state,
                                 hc_norm_valid ? nn::Tensor<const __nv_bfloat16>(hc_norm)
                                               : nn::Tensor<const __nv_bfloat16>{},
-                                inj.data, hc_q8_valid, false, attn_taps, num_taps_, prev_tap_slot,
-                                x_q8_ready);
+                                inj.data, hc_q8_valid, want_attn_q8, attn_taps, num_taps_,
+                                prev_tap_slot, x_q8_ready);
             auto attn_out = c.alloc<__nv_bfloat16>(batch_rows, hidden);
             if (!lw.full_attn) {
                 auto gdn_scope = c.scope();
@@ -191,19 +223,43 @@ void Qwen4Runtime::emit_batch_full(nn::Ctx& c, const BatchRequest& req,
                     static_cast<std::size_t>(gdn_index(layer_idx, full_attn_interval));
                 const kernels::gdn::Shape gshape =
                     make_gdn_shape(model_, state_->gdn_rec.size(), cfg_.facts.l2_bytes,
-                                   lw.gdn.head_map);
+                                   lw.gdn.head_map, bucket_slots, l2_persist_on);
                 const int qkv_dim = gshape.qkv_dim();
                 const int val_dim = gshape.value_dim();
                 const int key_dim = gshape.key_dim();
                 const bool merged_qkvz = (lw.gdn.qkv_z.data != nullptr);
                 const bool merged_qkvz_ba = merged_qkvz && lw.gdn.qkv_z_has_ba;
                 const bool merged_ba = (lw.gdn.ba.data != nullptr);
-                const QuantAct qx_gdn = prepare_prefill_act(
-                    c, x,
-                    {merged_qkvz ? &lw.gdn.qkv_z : &lw.gdn.qkv,
-                     merged_qkvz ? nullptr : &lw.gdn.z,
-                     merged_qkvz_ba ? nullptr : (merged_ba ? &lw.gdn.ba : &lw.gdn.b),
-                     (merged_qkvz_ba || merged_ba) ? nullptr : &lw.gdn.a});
+                const bool q8_x =
+                    x_q8_ready ||
+                    (want_attn_q8 &&
+                     [&]() {
+                         if (!c.is_measuring()) {
+                             bool needs_sum = false;
+                             for (const weights::Dense* w :
+                                  {merged_qkvz ? &lw.gdn.qkv_z : &lw.gdn.qkv,
+                                   merged_qkvz ? nullptr : &lw.gdn.z,
+                                   merged_qkvz_ba ? nullptr : (merged_ba ? &lw.gdn.ba : &lw.gdn.b),
+                                   (merged_qkvz_ba || merged_ba) ? nullptr : &lw.gdn.a}) {
+                                 if (w != nullptr && w->data != nullptr &&
+                                     kernels::dense::can_prepare_q8_1(*w, batch_rows) &&
+                                     kernels::dense::q8_1_needs_sum(w->format)) {
+                                     needs_sum = true;
+                                 }
+                             }
+                             kernels::dense::prepare_q8_1(x.data, batch_rows, x.cols, needs_sum,
+                                                          c.stream, 0);
+                         }
+                         return true;
+                     }());
+                const QuantAct qx_gdn =
+                    q8_x ? QuantAct{}
+                         : prepare_prefill_act(
+                               c, x,
+                               {merged_qkvz ? &lw.gdn.qkv_z : &lw.gdn.qkv,
+                                merged_qkvz ? nullptr : &lw.gdn.z,
+                                merged_qkvz_ba ? nullptr : (merged_ba ? &lw.gdn.ba : &lw.gdn.b),
+                                (merged_qkvz_ba || merged_ba) ? nullptr : &lw.gdn.a});
                 const __nv_bfloat16* qkv_in = nullptr;
                 const __nv_bfloat16* z_in = nullptr;
                 int qkv_stride = qkv_dim;
@@ -212,8 +268,11 @@ void Qwen4Runtime::emit_batch_full(nn::Ctx& c, const BatchRequest& req,
                 nn::Tensor<__nv_bfloat16> ba{};
                 nn::Tensor<__nv_bfloat16> b_t{};
                 nn::Tensor<__nv_bfloat16> a_t{};
+                const auto& cur_ba_stash = state_->batch_gdn_ba_stash[cur_parity];
+                const auto& cur_qkv_stash = state_->batch_gdn_qkv_stash[cur_parity];
+                const auto& cur_conv_in_stash = state_->batch_gdn_conv_in_stash[cur_parity];
                 if (merged_qkvz) {
-                    auto qkvz = run_linear_bf16(c, lw.gdn.qkv_z, x, &qx_gdn);
+                    auto qkvz = run_linear_bf16_prepared(c, lw.gdn.qkv_z, x, q8_x, &qx_gdn);
                     const int row_stride =
                         qkv_dim + val_dim + (merged_qkvz_ba ? 2 * gshape.v_heads : 0);
                     qkv_in = qkvz.data;
@@ -225,18 +284,15 @@ void Qwen4Runtime::emit_batch_full(nn::Ctx& c, const BatchRequest& req,
                               2 * gshape.v_heads};
                         ba_stride = row_stride;
                         if (is_spec && !c.is_measuring()) {
-                            CUDA_CHECK(cudaMemcpy2DAsync(
-                                state_->batch_gdn_ba_stash[gdn_layer_idx],
-                                static_cast<std::size_t>(2 * gshape.v_heads) * sizeof(__nv_bfloat16),
-                                ba.data, static_cast<std::size_t>(row_stride) * sizeof(__nv_bfloat16),
-                                static_cast<std::size_t>(2 * gshape.v_heads) * sizeof(__nv_bfloat16),
-                                static_cast<std::size_t>(batch_rows), cudaMemcpyDeviceToDevice,
-                                c.stream));
+                            kernels_q4::copy_strided_bf16(ba.data, row_stride,
+                                                          cur_ba_stash[gdn_layer_idx],
+                                                          2 * gshape.v_heads, batch_rows,
+                                                          2 * gshape.v_heads, c.stream);
                         }
                     }
                 } else {
-                    auto qkv = run_linear_bf16(c, lw.gdn.qkv, x, &qx_gdn);
-                    auto z = run_linear_bf16(c, lw.gdn.z, x, &qx_gdn);
+                    auto qkv = run_linear_bf16_prepared(c, lw.gdn.qkv, x, q8_x, &qx_gdn);
+                    auto z = run_linear_bf16_prepared(c, lw.gdn.z, x, q8_x, &qx_gdn);
                     qkv_in = qkv.data;
                     z_in = z.data;
                 }
@@ -244,76 +300,101 @@ void Qwen4Runtime::emit_batch_full(nn::Ctx& c, const BatchRequest& req,
                     if (merged_ba) {
                         if (is_spec) {
                             __nv_bfloat16* const ba_ptr =
-                                gdn_layer_idx < state_->batch_gdn_ba_stash.size()
-                                    ? state_->batch_gdn_ba_stash[gdn_layer_idx]
-                                    : nullptr;
+                                gdn_layer_idx < cur_ba_stash.size() ? cur_ba_stash[gdn_layer_idx]
+                                                                    : nullptr;
                             ba = {ba_ptr, batch_rows, 2 * gshape.v_heads};
-                            run_linear_bf16(c, lw.gdn.ba, x, ba, &qx_gdn);
+                            run_linear_bf16_prepared(c, lw.gdn.ba, x, ba, q8_x, &qx_gdn);
                         } else {
-                            ba = run_linear_bf16(c, lw.gdn.ba, x, &qx_gdn);
+                            ba = run_linear_bf16_prepared(c, lw.gdn.ba, x, q8_x, &qx_gdn);
                         }
                     } else if (is_spec) {
                         const int max_rows =
                             std::max(state_->max_slots, state_->fitted_spec_verify_rows);
                         __nv_bfloat16* const ba_ptr =
-                            gdn_layer_idx < state_->batch_gdn_ba_stash.size()
-                                ? state_->batch_gdn_ba_stash[gdn_layer_idx]
-                                : nullptr;
+                            gdn_layer_idx < cur_ba_stash.size() ? cur_ba_stash[gdn_layer_idx]
+                                                                : nullptr;
                         b_t = {ba_ptr, batch_rows, gshape.v_heads};
                         a_t = {ba_ptr ? (ba_ptr + static_cast<std::size_t>(max_rows) *
                                                       static_cast<std::size_t>(gshape.v_heads))
                                       : nullptr,
                                batch_rows, gshape.v_heads};
-                        run_linear_bf16(c, lw.gdn.b, x, b_t, &qx_gdn);
-                        run_linear_bf16(c, lw.gdn.a, x, a_t, &qx_gdn);
+                        run_linear_bf16_prepared(c, lw.gdn.b, x, b_t, q8_x, &qx_gdn);
+                        run_linear_bf16_prepared(c, lw.gdn.a, x, a_t, q8_x, &qx_gdn);
                     } else {
-                        b_t = run_linear_bf16(c, lw.gdn.b, x, &qx_gdn);
-                        a_t = run_linear_bf16(c, lw.gdn.a, x, &qx_gdn);
+                        b_t = run_linear_bf16_prepared(c, lw.gdn.b, x, q8_x, &qx_gdn);
+                        a_t = run_linear_bf16_prepared(c, lw.gdn.a, x, q8_x, &qx_gdn);
                     }
                 }
                 __nv_bfloat16* const qkv_stash_ptr =
-                    gdn_layer_idx < state_->batch_gdn_qkv_stash.size()
-                        ? state_->batch_gdn_qkv_stash[gdn_layer_idx]
-                        : nullptr;
+                    gdn_layer_idx < cur_qkv_stash.size() ? cur_qkv_stash[gdn_layer_idx] : nullptr;
                 nn::Tensor<__nv_bfloat16> qkv_conv =
                     is_spec ? nn::Tensor<__nv_bfloat16>{qkv_stash_ptr, batch_rows, qkv_dim}
                             : c.alloc<__nv_bfloat16>(batch_rows, qkv_dim);
                 auto core_out = c.alloc<__nv_bfloat16>(batch_rows, val_dim);
+                bool out_q8_ready = false;
                 if (!c.is_measuring()) {
                     const __nv_bfloat16* const a_ptr =
                         (merged_ba || merged_qkvz_ba) ? (ba.data + gshape.v_heads) : a_t.data;
                     const __nv_bfloat16* const b_ptr =
                         (merged_ba || merged_qkvz_ba) ? ba.data : b_t.data;
+                    const bool want_out_q8 =
+                        kernels::dense::can_prepare_q8_1(lw.gdn.out, batch_rows) &&
+                        !kernels::dense::q8_1_needs_sum(lw.gdn.out.format);
+                    const kernels::dense::Q8Scratch q8 =
+                        want_out_q8 ? kernels::dense::q8_1_scratch() : kernels::dense::Q8Scratch{};
                     if (is_spec) {
+                        const auto& prev_qkv_stash = state_->batch_gdn_qkv_stash[prev_parity];
+                        const auto& prev_conv_in_stash =
+                            state_->batch_gdn_conv_in_stash[prev_parity];
+                        const auto& prev_ba_stash = state_->batch_gdn_ba_stash[prev_parity];
                         kernels::gdn::conv1d_silu_deferred_slots(
                             qkv_in, qkv_stride, lw.gdn.conv_w, state_->gdn_conv[gdn_layer_idx],
                             state_->gdn_conv_slot_stride, qkv_conv.data,
-                            state_->batch_gdn_conv_in_stash[gdn_layer_idx], slots_dev, bucket_slots,
-                            qkv_dim, gshape.conv_k, c.stream);
-                        kernels::gdn::recurrent_step_deferred_norm_gated_slots(
+                            cur_conv_in_stash[gdn_layer_idx], slots_dev, bucket_slots, qkv_dim,
+                            gshape.conv_k, prev_conv_in_stash[gdn_layer_idx],
+                            state_->dev_prev_gdn_offsets, state_->dev_prev_gdn_accepted, c.stream);
+                        const int max_rows =
+                            std::max(state_->max_slots, state_->fitted_spec_verify_rows);
+                        const __nv_bfloat16* const prev_b = prev_ba_stash[gdn_layer_idx];
+                        const __nv_bfloat16* const prev_a =
+                            (merged_ba || merged_qkvz_ba)
+                                ? (prev_b + gshape.v_heads)
+                                : (prev_b + static_cast<std::size_t>(max_rows) *
+                                                static_cast<std::size_t>(gshape.v_heads));
+                        const kernels::gdn::DeferredCommitInputs deferred_in{
+                            .prev_qkv = prev_qkv_stash[gdn_layer_idx],
+                            .prev_a = prev_a,
+                            .prev_b = prev_b,
+                            .prev_slot_offsets = state_->dev_prev_gdn_offsets,
+                            .prev_slot_accepted = state_->dev_prev_gdn_accepted,
+                            .prev_qkv_stride = qkv_dim,
+                            .prev_ba_stride =
+                                (merged_ba || merged_qkvz_ba) ? (2 * gshape.v_heads) : gshape.v_heads,
+                        };
+                        out_q8_ready = kernels::gdn::recurrent_step_deferred_norm_gated_slots(
                             gshape, qkv_conv.data, qkv_conv.data + key_dim,
                             qkv_conv.data + 2 * key_dim, qkv_dim, qkv_dim, qkv_dim, a_ptr, b_ptr,
                             lw.gdn.a_log, lw.gdn.dt_bias, lw.gdn.a_is_neg_exp,
                             state_->gdn_rec[gdn_layer_idx], state_->gdn_rec_slot_stride, z_in,
-                            z_stride, lw.gdn.norm_w, core_out.data, nullptr, nullptr,
-                            state_->batch_gdn_norm_counters, slots_dev, bucket_slots, batch_rows,
-                            c.stream, ba_stride);
+                            z_stride, lw.gdn.norm_w, core_out.data, want_out_q8 ? q8.qs : nullptr,
+                            want_out_q8 ? q8.ds : nullptr, state_->batch_gdn_norm_counters,
+                            slots_dev, bucket_slots, batch_rows, c.stream, ba_stride, deferred_in);
                     } else {
                         kernels::gdn::conv1d_silu_slots(
                             qkv_in, qkv_stride, lw.gdn.conv_w, state_->gdn_conv[gdn_layer_idx],
                             state_->gdn_conv_slot_stride, qkv_conv.data, slots_dev, bucket_slots,
                             qkv_dim, gshape.conv_k, c.stream);
-                        kernels::gdn::recurrent_step_fused_norm_gated_slots(
+                        out_q8_ready = kernels::gdn::recurrent_step_fused_norm_gated_slots(
                             gshape, qkv_conv.data, qkv_conv.data + key_dim,
                             qkv_conv.data + 2 * key_dim, qkv_dim, qkv_dim, qkv_dim, a_ptr, b_ptr,
                             lw.gdn.a_log, lw.gdn.dt_bias, lw.gdn.a_is_neg_exp,
                             state_->gdn_rec[gdn_layer_idx], state_->gdn_rec_slot_stride, z_in,
-                            z_stride, lw.gdn.norm_w, core_out.data, nullptr, nullptr,
-                            state_->batch_gdn_norm_counters, slots_dev, bucket_slots, c.stream,
-                            ba_stride);
+                            z_stride, lw.gdn.norm_w, core_out.data, want_out_q8 ? q8.qs : nullptr,
+                            want_out_q8 ? q8.ds : nullptr, state_->batch_gdn_norm_counters,
+                            slots_dev, bucket_slots, c.stream, ba_stride);
                     }
                 }
-                run_linear_bf16(c, lw.gdn.out, core_out, attn_out);
+                run_linear_bf16_prepared(c, lw.gdn.out, core_out, attn_out, out_q8_ready);
             } else {
                 auto qsa_scope = c.scope();
                 const int full_idx = full_attn_index(layer_idx, full_attn_interval);
@@ -324,13 +405,40 @@ void Qwen4Runtime::emit_batch_full(nn::Ctx& c, const BatchRequest& req,
                 const int idx_k_dim = idx_kv_heads * idx_head_dim;
                 const bool merged_qkv = (lw.qsa.qkv.data != nullptr);
                 const bool merged_idx_qk = (lw.qsa.idx_qk.data != nullptr);
-                const QuantAct qx_qsa = prepare_prefill_act(
-                    c, x,
-                    {merged_qkv ? &lw.qsa.qkv : &lw.qsa.q,
-                     merged_qkv ? nullptr : &lw.qsa.k,
-                     merged_qkv ? nullptr : &lw.qsa.v,
-                     merged_idx_qk ? &lw.qsa.idx_qk : (key.sparse_qsa ? &lw.qsa.idx_q : nullptr),
-                     merged_idx_qk ? nullptr : &lw.qsa.idx_k});
+                const bool q8_x =
+                    x_q8_ready ||
+                    (want_attn_q8 &&
+                     [&]() {
+                         if (!c.is_measuring()) {
+                             bool needs_sum = false;
+                             for (const weights::Dense* w :
+                                  {merged_qkv ? &lw.qsa.qkv : &lw.qsa.q,
+                                   merged_qkv ? nullptr : &lw.qsa.k,
+                                   merged_qkv ? nullptr : &lw.qsa.v,
+                                   merged_idx_qk ? &lw.qsa.idx_qk
+                                                 : (key.sparse_qsa ? &lw.qsa.idx_q : nullptr),
+                                   merged_idx_qk ? nullptr : &lw.qsa.idx_k}) {
+                                 if (w != nullptr && w->data != nullptr &&
+                                     kernels::dense::can_prepare_q8_1(*w, batch_rows) &&
+                                     kernels::dense::q8_1_needs_sum(w->format)) {
+                                     needs_sum = true;
+                                 }
+                             }
+                             kernels::dense::prepare_q8_1(x.data, batch_rows, x.cols, needs_sum,
+                                                          c.stream, 0);
+                         }
+                         return true;
+                     }());
+                const QuantAct qx_qsa =
+                    q8_x ? QuantAct{}
+                         : prepare_prefill_act(
+                               c, x,
+                               {merged_qkv ? &lw.qsa.qkv : &lw.qsa.q,
+                                merged_qkv ? nullptr : &lw.qsa.k,
+                                merged_qkv ? nullptr : &lw.qsa.v,
+                                merged_idx_qk ? &lw.qsa.idx_qk
+                                              : (key.sparse_qsa ? &lw.qsa.idx_q : nullptr),
+                                merged_idx_qk ? nullptr : &lw.qsa.idx_k});
                 const __nv_bfloat16* qg_ptr = nullptr;
                 const __nv_bfloat16* k_src_ptr = nullptr;
                 const __nv_bfloat16* v_src_ptr = nullptr;
@@ -340,7 +448,7 @@ void Qwen4Runtime::emit_batch_full(nn::Ctx& c, const BatchRequest& req,
                 auto k_buf = c.alloc<__nv_bfloat16>(batch_rows, kv_dim);
                 auto v_buf = c.alloc<__nv_bfloat16>(batch_rows, kv_dim);
                 if (merged_qkv) {
-                    auto qkv = run_linear_bf16(c, lw.qsa.qkv, x, &qx_qsa);
+                    auto qkv = run_linear_bf16_prepared(c, lw.qsa.qkv, x, q8_x, &qx_qsa);
                     const int row_stride = qg_dim + 2 * kv_dim;
                     qg_ptr = qkv.data;
                     k_src_ptr = qkv.data ? (qkv.data + qg_dim) : nullptr;
@@ -349,9 +457,9 @@ void Qwen4Runtime::emit_batch_full(nn::Ctx& c, const BatchRequest& req,
                     k_stride = row_stride;
                     v_stride = row_stride;
                 } else {
-                    auto qg = run_linear_bf16(c, lw.qsa.q, x, &qx_qsa);
-                    run_linear_bf16(c, lw.qsa.k, x, k_buf, &qx_qsa);
-                    run_linear_bf16(c, lw.qsa.v, x, v_buf, &qx_qsa);
+                    auto qg = run_linear_bf16_prepared(c, lw.qsa.q, x, q8_x, &qx_qsa);
+                    run_linear_bf16_prepared(c, lw.qsa.k, x, k_buf, q8_x, &qx_qsa);
+                    run_linear_bf16_prepared(c, lw.qsa.v, x, v_buf, q8_x, &qx_qsa);
                     qg_ptr = qg.data;
                     k_src_ptr = k_buf.data;
                     v_src_ptr = v_buf.data;
@@ -362,16 +470,16 @@ void Qwen4Runtime::emit_batch_full(nn::Ctx& c, const BatchRequest& req,
                 const __nv_bfloat16* idx_src_ptr = nullptr;
                 int idx_src_stride = idx_q_dim;
                 if (merged_idx_qk) {
-                    auto qki = run_linear_bf16(c, lw.qsa.idx_qk, x, &qx_qsa);
+                    auto qki = run_linear_bf16_prepared(c, lw.qsa.idx_qk, x, q8_x, &qx_qsa);
                     idx_src_ptr = qki.data;
                     idx_src_stride = idx_q_dim + idx_k_dim;
                     if (key.sparse_qsa) q_idx = c.alloc<__nv_bfloat16>(batch_rows, idx_q_dim);
                 } else {
                     if (key.sparse_qsa) {
-                        q_idx = run_linear_bf16(c, lw.qsa.idx_q, x, &qx_qsa);
+                        q_idx = run_linear_bf16_prepared(c, lw.qsa.idx_q, x, q8_x, &qx_qsa);
                         idx_src_ptr = q_idx.data;
                     }
-                    run_linear_bf16(c, lw.qsa.idx_k, x, k_idx, &qx_qsa);
+                    run_linear_bf16_prepared(c, lw.qsa.idx_k, x, k_idx, q8_x, &qx_qsa);
                 }
                 auto q_buf = c.alloc<__nv_bfloat16>(batch_rows, q_heads * head_dim);
                 nn::Tensor<int32_t> sel_blocks{};
@@ -507,7 +615,7 @@ void Qwen4Runtime::emit_batch_full(nn::Ctx& c, const BatchRequest& req,
             auto inj = c.alloc<float>(batch_rows, hc_count);
             const bool want_mlp_q8 =
                 any_dp4a_weight(batch_rows, {&lw.moe.shared_gate, &lw.moe.shared_up}) ||
-                (batch_rows <= kernels::dense::k_max_decode_m &&
+                (batch_rows <= kernels::moe::k_s8tc_max_decode_m &&
                  kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, batch_rows,
                                                           nn::moe_shape(model_)));
             bool x_q8_ready = false;
@@ -546,15 +654,24 @@ void Qwen4Runtime::emit_batch_full(nn::Ctx& c, const BatchRequest& req,
     if (head_path == models::HeadPath::pruned_argmax) {
         auto head_scope = c.scope();
         auto argmax_ids = c.alloc<int32_t>(batch_rows, 1);
+        constexpr int k_strip_rows = kernels::head::pruned::k_max_batch_rows;
+        const int max_chunk = std::min(k_strip_rows, batch_rows);
+        const bool need_wide_ws = max_chunk > kernels::head::pruned::k_max_rows;
+        auto wide_ws_buf = need_wide_ws
+                               ? c.alloc_ws(kernels::head::pruned::workspace_bytes(
+                                     max_chunk, model_.vocab_size))
+                               : nn::Workspace{};
         if (!c.is_measuring()) {
-            constexpr int k_strip_rows = kernels::head::pruned::k_max_rows;
+            const kernels::head::pruned::Workspace pws =
+                need_wide_ws ? kernels::head::pruned::Workspace{wide_ws_buf.data, wide_ws_buf.bytes}
+                             : state_->pruned_unembed.ws;
             for (int row = 0; row < batch_rows; row += k_strip_rows) {
                 const int chunk_rows = std::min(k_strip_rows, batch_rows - row);
                 kernels::head::pruned::argmax(
                     final_h.data +
                         static_cast<std::size_t>(row) * static_cast<std::size_t>(model_.hidden),
                     chunk_rows, state_->pruned_unembed.weights, state_->pruned_unembed.index,
-                    argmax_ids.data + row, state_->pruned_unembed.ws, c.stream, nullptr, 0.0f);
+                    argmax_ids.data + row, pws, c.stream, nullptr, 0.0f);
             }
             state_->batch_sampler.emit_sample_argmax(argmax_ids.data, req, c.stream);
         }
@@ -562,8 +679,17 @@ void Qwen4Runtime::emit_batch_full(nn::Ctx& c, const BatchRequest& req,
         auto head_scope = c.scope();
         auto topk_ids = c.alloc<int32_t>(batch_rows, requested_top_k);
         auto topk_vals = c.alloc<float>(batch_rows, requested_top_k);
+        constexpr int k_strip_rows = kernels::head::pruned::k_max_batch_rows;
+        const int max_chunk = std::min(k_strip_rows, batch_rows);
+        const bool need_wide_ws = max_chunk > kernels::head::pruned::k_max_rows;
+        auto wide_ws_buf = need_wide_ws
+                               ? c.alloc_ws(kernels::head::pruned::workspace_bytes(
+                                     max_chunk, model_.vocab_size))
+                               : nn::Workspace{};
         if (!c.is_measuring()) {
-            constexpr int k_strip_rows = kernels::head::pruned::k_max_rows;
+            const kernels::head::pruned::Workspace pws =
+                need_wide_ws ? kernels::head::pruned::Workspace{wide_ws_buf.data, wide_ws_buf.bytes}
+                             : state_->pruned_unembed.ws;
             for (int row = 0; row < batch_rows; row += k_strip_rows) {
                 const int chunk_rows = std::min(k_strip_rows, batch_rows - row);
                 const std::size_t topk_offset =
@@ -573,8 +699,7 @@ void Qwen4Runtime::emit_batch_full(nn::Ctx& c, const BatchRequest& req,
                         static_cast<std::size_t>(row) * static_cast<std::size_t>(model_.hidden),
                     chunk_rows, requested_top_k, state_->pruned_unembed.weights,
                     state_->pruned_unembed.index, topk_ids.data + topk_offset,
-                    topk_vals.data + topk_offset, state_->pruned_unembed.ws, c.stream, nullptr,
-                    false);
+                    topk_vals.data + topk_offset, pws, c.stream, nullptr, false);
             }
             state_->batch_sampler.emit_sample_topk(topk_ids.data, topk_vals.data, requested_top_k,
                                                    req, c.stream);
@@ -631,20 +756,6 @@ void Qwen4Runtime::emit_batch_commit(const BatchCommitGraphKey& key, Stream stre
     const SlotInput* const slots_dev = state_->batch_sampler.slot_inputs_dev();
     const int32_t* const accepted_dev = state_->batch_sampler.slot_accepted_tokens_dev();
 
-    if (is_spec && state_->num_gdn > 0) {
-        kernels::gdn::HeadMap head_map = kernels::gdn::HeadMap::grouped;
-        for (const LayerWeights& lw : weights_->layers) {
-            if (!lw.full_attn) {
-                head_map = lw.gdn.head_map;
-                break;
-            }
-        }
-        const kernels::gdn::Shape gshape =
-            make_gdn_shape(model_, state_->gdn_rec.size(), cfg_.facts.l2_bytes, head_map);
-        kernels::gdn::commit_all_layers_slots(gshape, state_->dev_batch_gdn_commit_descs,
-                                              state_->num_gdn, slots_dev, accepted_dev,
-                                              bucket_slots, stream);
-    }
     if (is_spec && key.has_ple && state_->batch_ple_conv_in_stash != nullptr) {
         kernels_q4::ple_dilated_conv1d_commit_slots(
             state_->batch_ple_conv_in_stash, state_->ple_conv, state_->ple_conv_slot_stride, hc_dim,
@@ -762,7 +873,7 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
     }
 
     auto warm_one_forward = [&](int bucket_slots, int verify_rows, bool stochastic,
-                                bool record_taps) -> bool {
+                                bool record_taps, uint8_t gdn_parity) -> bool {
         const int batch_rows = verify_rows > 0 ? verify_rows : bucket_slots;
         if (batch_rows > state_->batch_logits_rows) return true;
         const auto& sampling_src = stochastic ? stochastic_sampling : greedy_sampling;
@@ -790,6 +901,7 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
         key.sparse_qsa = false;
         key.moe_cache_active = weights_->moe_cache_live_slots > 0;
         key.use_uva_ple = use_uva_ple;
+        key.gdn_stash_parity = gdn_parity;
         if (batch_graphs_.contains(key)) return true;
         if (!has_warm_headroom()) return false;
         const auto replay = model::capture_only(batch_graphs_, key, stream, [&] {
@@ -827,14 +939,18 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
             if (!warm_one_commit(bucket_slots, true)) return;
         }
         if (!warm_one_commit(bucket_slots, false)) return;
-        if (!warm_one_forward(bucket_slots, 0, false, has_taps)) return;
-        if (has_taps && !warm_one_forward(bucket_slots, 0, false, false)) return;
+        if (!warm_one_forward(bucket_slots, 0, false, has_taps, 0)) return;
+        if (has_taps && !warm_one_forward(bucket_slots, 0, false, false, 0)) return;
         if (state_->fitted_spec_verify_rows > 0) {
             const int bucket_max_rows =
                 std::min(state_->fitted_spec_verify_rows, bucket_slots * max_slot_rows);
             for (int verify_rows : verify_row_buckets) {
                 if (verify_rows < bucket_slots || verify_rows > bucket_max_rows) continue;
-                if (!warm_one_forward(bucket_slots, verify_rows, false, has_taps)) return;
+                for (uint8_t parity : {uint8_t{0}, uint8_t{1}}) {
+                    if (!warm_one_forward(bucket_slots, verify_rows, false, has_taps, parity)) {
+                        return;
+                    }
+                }
             }
         }
     }
@@ -842,14 +958,19 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
     for (int bucket_slots : slot_buckets) {
         if (bucket_slots < 2 || bucket_slots > state_->max_slots) continue;
         if (batch_graphs_.entries.size() >= 56) break;
-        if (!warm_one_forward(bucket_slots, 0, true, has_taps)) return;
+        if (!warm_one_forward(bucket_slots, 0, true, has_taps, 0)) return;
         if (state_->fitted_spec_verify_rows > 0) {
             const int bucket_max_rows =
                 std::min(state_->fitted_spec_verify_rows, bucket_slots * max_slot_rows);
             for (int verify_rows : verify_row_buckets) {
                 if (batch_graphs_.entries.size() >= 56) break;
                 if (verify_rows < bucket_slots || verify_rows > bucket_max_rows) continue;
-                if (!warm_one_forward(bucket_slots, verify_rows, true, has_taps)) return;
+                for (uint8_t parity : {uint8_t{0}, uint8_t{1}}) {
+                    if (batch_graphs_.entries.size() >= 56) break;
+                    if (!warm_one_forward(bucket_slots, verify_rows, true, has_taps, parity)) {
+                        return;
+                    }
+                }
             }
         }
     }
@@ -871,6 +992,79 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
                  "qwen4::step_batch: bucket dimensions out of range");
 
     Stream stream = stream_.get();
+    const bool is_spec_step = effective_req.is_spec_verify();
+    uint8_t cur_gdn_parity = 0;
+    if (!is_spec_step || state_->num_gdn <= 0) {
+        flush_pending_gdn_commits(stream);
+    } else {
+        cur_gdn_parity = state_->batch_gdn_stash_parity & 1u;
+        if (state_->pending_batch_gdn.active) {
+            bool all_present = (cur_gdn_parity == (state_->pending_batch_gdn.parity ^ 1u));
+            for (int pi = 0; all_present && pi < state_->pending_batch_gdn.bucket_slots; ++pi) {
+                const int32_t sid =
+                    state_->pending_batch_gdn.slots[static_cast<std::size_t>(pi)].slot_id;
+                const int32_t acc =
+                    state_->pending_batch_gdn.accepted[static_cast<std::size_t>(pi)];
+                if (sid < 0 || acc <= 0) continue;
+                bool found = false;
+                for (int bi = 0; bi < req.active_slots; ++bi) {
+                    if (req.slots[static_cast<std::size_t>(bi)].slot_id == sid) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) all_present = false;
+            }
+            if (!all_present) {
+                flush_pending_gdn_commits(stream);
+            }
+        }
+        std::memset(state_->host_prev_gdn_offsets_pinned, 0,
+                    static_cast<std::size_t>(bucket_slots) * sizeof(int32_t));
+        std::memset(state_->host_prev_gdn_accepted_pinned, 0,
+                    static_cast<std::size_t>(bucket_slots) * sizeof(int32_t));
+        if (state_->pending_batch_gdn.active) {
+            for (int bi = 0; bi < req.active_slots; ++bi) {
+                const int32_t sid = req.slots[static_cast<std::size_t>(bi)].slot_id;
+                if (sid < 0) continue;
+                for (int pi = 0; pi < state_->pending_batch_gdn.bucket_slots; ++pi) {
+                    const SlotInput& ps =
+                        state_->pending_batch_gdn.slots[static_cast<std::size_t>(pi)];
+                    const int32_t acc =
+                        state_->pending_batch_gdn.accepted[static_cast<std::size_t>(pi)];
+                    if (ps.slot_id == sid && acc > 0) {
+                        state_->host_prev_gdn_offsets_pinned[bi] = ps.offset_rows;
+                        state_->host_prev_gdn_accepted_pinned[bi] = acc;
+                        break;
+                    }
+                }
+            }
+            state_->pending_batch_gdn.active = false;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(state_->dev_prev_gdn_offsets,
+                                   state_->host_prev_gdn_offsets_pinned,
+                                   static_cast<std::size_t>(bucket_slots) * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(state_->dev_prev_gdn_accepted,
+                                   state_->host_prev_gdn_accepted_pinned,
+                                   static_cast<std::size_t>(bucket_slots) * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream));
+    }
+
+    const std::size_t per_slot_gdn_bytes =
+        (static_cast<std::size_t>(state_->gdn_rec_slot_stride) +
+         static_cast<std::size_t>(state_->num_gdn) *
+             static_cast<std::size_t>(state_->gdn_conv_slot_stride)) *
+        sizeof(float);
+    const bool suspend_l2 =
+        state_->l2_persist_window_bytes > 0 && bucket_slots > 1 &&
+        static_cast<std::size_t>(bucket_slots) * per_slot_gdn_bytes * 10u >
+            cfg_.facts.l2_bytes * 9u;
+    std::optional<cuda::L2PersistSuspendGuard> l2_suspend;
+    if (suspend_l2) {
+        l2_suspend.emplace(stream, state_->aux_stream ? state_->aux_stream.get() : nullptr);
+    }
+
     state_->batch_sampler.stage_request(effective_req, stream);
 
     std::memset(state_->host_batch_tokens_pinned, 0,
@@ -986,6 +1180,7 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
     key.sparse_qsa = sparse_qsa;
     key.moe_cache_active = weights_->moe_cache_live_slots > 0;
     key.use_uva_ple = use_uva_ple;
+    key.gdn_stash_parity = is_spec_step ? cur_gdn_parity : 0;
 
     bool was_capture = false;
     const bool use_graph =
@@ -1037,6 +1232,17 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
         emit_batch_commit(commit_key, stream);
     }
 
+    const float* const logits_for_logprobs =
+        (key.sampler.head_path == models::HeadPath::dense_logits) ? state_->dev_batch_logits
+                                                                  : nullptr;
+    BatchResult result = state_->batch_sampler.download_and_commit(
+        effective_req, stream, logits_for_logprobs, model_.vocab_size);
+    result.was_graph_capture = was_capture;
+    if (key.record_taps && state_->dev_batch_taps != nullptr) {
+        result.verified_taps_bf16_dev = state_->dev_batch_taps;
+        result.tap_row_stride_elems = num_taps_ * model_.hidden;
+    }
+
     for (int slot_idx = 0; slot_idx < req.active_slots; ++slot_idx) {
         const SlotInput& slot_input = req.slots[static_cast<std::size_t>(slot_idx)];
         if (slot_input.slot_id >= 0 && slot_input.new_page_id >= 0 &&
@@ -1050,15 +1256,39 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
         }
     }
 
-    const float* const logits_for_logprobs =
-        (key.sampler.head_path == models::HeadPath::dense_logits) ? state_->dev_batch_logits
-                                                                  : nullptr;
-    BatchResult result = state_->batch_sampler.download_and_commit(
-        effective_req, stream, logits_for_logprobs, model_.vocab_size);
-    result.was_graph_capture = was_capture;
-    if (key.record_taps && state_->dev_batch_taps != nullptr) {
-        result.verified_taps_bf16_dev = state_->dev_batch_taps;
-        result.tap_row_stride_elems = num_taps_ * model_.hidden;
+    if (is_spec_step && state_->num_gdn > 0) {
+        PendingBatchGdnCommit next_pending{};
+        next_pending.parity = cur_gdn_parity;
+        next_pending.bucket_slots = bucket_slots;
+        next_pending.active_count = req.active_slots;
+        for (const LayerWeights& lw : weights_->layers) {
+            if (!lw.full_attn) {
+                next_pending.head_map = lw.gdn.head_map;
+                break;
+            }
+        }
+        bool any_accepted = false;
+        for (int b = 0; b < bucket_slots; ++b) {
+            const auto bu = static_cast<std::size_t>(b);
+            if (b < req.active_slots) {
+                next_pending.slots[bu] = req.slots[bu];
+                const int32_t acc =
+                    b < static_cast<int>(result.slot_accepted_tokens.size())
+                        ? result.slot_accepted_tokens[bu]
+                        : 0;
+                next_pending.accepted[bu] = acc;
+                if (next_pending.slots[bu].slot_id >= 0 && acc > 0) any_accepted = true;
+            } else {
+                next_pending.slots[bu] = SlotInput{};
+                next_pending.slots[bu].slot_id = -1;
+                next_pending.accepted[bu] = 0;
+            }
+        }
+        if (any_accepted) {
+            next_pending.active = true;
+            state_->pending_batch_gdn = next_pending;
+            state_->batch_gdn_stash_parity = cur_gdn_parity ^ 1u;
+        }
     }
 
     for (int slot_idx = 0; slot_idx < req.active_slots; ++slot_idx) {
