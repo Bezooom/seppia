@@ -191,7 +191,8 @@ void test_split_gguf_and_hf_symlinks() {
     }
 #endif
 
-    write_bytes(s2, build_gguf_shard_bytes("t2", {3.0f, 4.0f, 9.0f}, false, 1, 3, std::nullopt));
+    write_bytes(s2, build_gguf_shard_bytes("t2", {3.0f, 4.0f, 9.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f},
+                                           false, 1, 3, std::nullopt));
     SEPPIA_TEST_CHECK(qcache::fingerprint(s1) != fp1);
 
     fs::remove(s2);
