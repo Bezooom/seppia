@@ -86,7 +86,7 @@ Uploader::Uploader(std::size_t bounce_bytes, int reader_threads)
         stop_workers();
         threads_ = 1;
         stop_ = false;
-        perf::state().note("uploader_unpinned", "worker_thread_failed");
+        perf::state().note_engine("uploader_unpinned", "worker_thread_failed");
     }
 }
 
@@ -105,7 +105,7 @@ bool Uploader::ensure_gpu() {
     gpu_init_attempted_ = true;
     const std::size_t alloc_bytes = bounce_bytes_ + 2 * k_direct_align_bytes;
     auto fail = [&](const char* reason, bool clear) {
-        perf::state().note("uploader_unpinned", reason);
+        perf::state().note_engine("uploader_unpinned", reason);
         if (clear) clear_gpu_buffers();
         return false;
     };

@@ -973,7 +973,7 @@ void test_thinking_answer_reserve_and_loop_guard() {
     auto note_count = []() -> std::size_t {
         std::lock_guard<std::mutex> lk(perf::state().notes_mu);
         const auto it = perf::state().notes.find("thinking_loop_cut");
-        return it == perf::state().notes.end() ? std::size_t{0} : it->second.first;
+        return it == perf::state().notes.end() ? std::size_t{0} : it->second.count;
     };
     auto measure_budget = [&](TokenConstraint& c, int expected_budget) {
         perf::state().reset_request();

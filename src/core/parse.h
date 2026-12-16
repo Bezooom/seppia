@@ -5,6 +5,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <limits>
 #include <optional>
@@ -51,6 +52,66 @@ inline bool starts_with_icase(std::string_view text, std::string_view prefix) no
         if (std::tolower(a) != std::tolower(b)) return false;
     }
     return true;
+}
+
+inline bool ends_with_icase(std::string_view text, std::string_view suffix) noexcept {
+    if (text.size() < suffix.size()) return false;
+    const std::size_t offset = text.size() - suffix.size();
+    for (std::size_t i = 0; i < suffix.size(); ++i) {
+        const auto a = static_cast<unsigned char>(text[offset + i]);
+        const auto b = static_cast<unsigned char>(suffix[i]);
+        if (std::tolower(a) != std::tolower(b)) return false;
+    }
+    return true;
+}
+
+struct NumberedShard {
+    std::string prefix;
+    uint32_t index = 0;
+    uint32_t total = 0;
+    uint32_t width = 5;
+};
+
+inline std::optional<NumberedShard> numbered_shard(std::string_view filename,
+                                                   std::string_view expected_suffix) noexcept {
+    if (expected_suffix.empty() || filename.size() <= expected_suffix.size()) return std::nullopt;
+    if (!ends_with_icase(filename, expected_suffix)) return std::nullopt;
+
+    const std::string_view stem = filename.substr(0, filename.size() - expected_suffix.size());
+    const std::size_t of_pos = stem.rfind("-of-");
+    if (of_pos == std::string_view::npos || of_pos < 2) return std::nullopt;
+
+    const std::string_view total_sv = stem.substr(of_pos + 4);
+    if (total_sv.empty() || total_sv.size() > 5) return std::nullopt;
+    uint32_t total = 0;
+    for (const char ch : total_sv) {
+        if (ch < '0' || ch > '9') return std::nullopt;
+        total = total * 10u + static_cast<uint32_t>(ch - '0');
+    }
+    if (total == 0) return std::nullopt;
+
+    const std::size_t width = total_sv.size();
+    if (of_pos < width + 2 || stem[of_pos - width - 1] != '-') return std::nullopt;
+    const std::string_view idx_sv = stem.substr(of_pos - width, width);
+    uint32_t index = 0;
+    for (const char ch : idx_sv) {
+        if (ch < '0' || ch > '9') return std::nullopt;
+        index = index * 10u + static_cast<uint32_t>(ch - '0');
+    }
+    if (index == 0 || index > total) return std::nullopt;
+
+    const std::string_view prefix_sv = stem.substr(0, of_pos - width - 1);
+    if (prefix_sv.empty()) return std::nullopt;
+    try {
+        return NumberedShard{
+            .prefix = std::string(prefix_sv),
+            .index = index,
+            .total = total,
+            .width = static_cast<uint32_t>(width),
+        };
+    } catch (...) {
+        return std::nullopt;
+    }
 }
 
 inline std::vector<std::string_view> split(std::string_view text, char delim = ',') {

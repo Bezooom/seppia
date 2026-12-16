@@ -2,11 +2,13 @@
 
 #include "core/log.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <format>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace seppia::perf {
 namespace {
@@ -70,14 +72,22 @@ void State::reset_request() {
     decode_graph.reset_request();
     spec_graph.reset_request();
     std::lock_guard<std::mutex> lk(notes_mu);
-    notes.clear();
+    std::erase_if(notes, [](const auto& kv) { return !kv.second.persist; });
 }
 
 void State::note(const char* tag, const char* reason) {
     std::lock_guard<std::mutex> lk(notes_mu);
     auto& entry = notes[tag ? tag : "unknown"];
-    ++entry.first;
-    if (entry.second.empty() && reason && *reason) entry.second = reason;
+    ++entry.count;
+    if (entry.reason.empty() && reason && *reason) entry.reason = reason;
+}
+
+void State::note_engine(const char* tag, const char* reason) {
+    std::lock_guard<std::mutex> lk(notes_mu);
+    auto& entry = notes[tag ? tag : "unknown"];
+    ++entry.count;
+    if (entry.reason.empty() && reason && *reason) entry.reason = reason;
+    entry.persist = true;
 }
 
 void set_sink(Sink sink) {
@@ -131,10 +141,18 @@ std::string State::format_warnings() const {
     }
     {
         std::lock_guard<std::mutex> lk(notes_mu);
-        for (const auto& [tag, info] : notes) {
-            add_warn(std::format("{}(x{}: {})", tag, info.first,
-                                 info.second.empty() ? std::string_view("fallback")
-                                                     : std::string_view(info.second)));
+        std::vector<const std::pair<const std::string, NoteEntry>*> entries;
+        entries.reserve(notes.size());
+        for (const auto& kv : notes) {
+            entries.push_back(&kv);
+        }
+        std::sort(entries.begin(), entries.end(),
+                  [](const auto* a, const auto* b) { return a->first < b->first; });
+        for (const auto* kv : entries) {
+            const NoteEntry& info = kv->second;
+            add_warn(std::format("{}(x{}: {})", kv->first, info.count,
+                                 info.reason.empty() ? std::string_view("fallback")
+                                                     : std::string_view(info.reason)));
         }
     }
     return warns;

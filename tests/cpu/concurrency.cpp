@@ -1044,7 +1044,7 @@ void test_thinking_guard_concurrent_stress() {
         std::lock_guard<std::mutex> lk(perf::state().notes_mu);
         const auto it = perf::state().notes.find("thinking_loop_cut");
         SEPPIA_TEST_CHECK(it != perf::state().notes.end());
-        SEPPIA_TEST_EQ(it->second.first, static_cast<std::size_t>(k_threads * 4));
+        SEPPIA_TEST_EQ(it->second.count, static_cast<std::size_t>(k_threads * 4));
     }
     perf::state().reset();
 }

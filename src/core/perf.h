@@ -130,6 +130,12 @@ struct Summary {
     std::size_t vram_total_bytes = 0;
 };
 
+struct NoteEntry {
+    std::size_t count = 0;
+    std::string reason;
+    bool persist = false;
+};
+
 struct State {
     GraphStats decode_graph;
     GraphStats spec_graph;
@@ -138,11 +144,12 @@ struct State {
     Gate sliding_l2_split;
     Gate moe_mma;
     mutable std::mutex notes_mu;
-    std::unordered_map<std::string, std::pair<std::size_t, std::string>> notes;
+    std::unordered_map<std::string, NoteEntry> notes;
 
     void reset();
     void reset_request();
     void note(const char* tag, const char* reason);
+    void note_engine(const char* tag, const char* reason);
     std::string format_summary(const Summary& summary) const;
     std::string format_warnings() const;
     void emit(const Summary& summary) const;
