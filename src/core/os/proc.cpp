@@ -3,7 +3,10 @@
 #include "core/parse.h"
 
 #include <array>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -12,7 +15,10 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -29,6 +35,8 @@
 #endif
 #else
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <sys/sysctl.h>
@@ -282,6 +290,172 @@ std::string local_time_hms_ms() {
     const int n = std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d.%03d", tm_buf.tm_hour,
                                 tm_buf.tm_min, tm_buf.tm_sec, static_cast<int>(ms.count()));
     return n > 0 ? std::string(buf, static_cast<std::size_t>(n)) : std::string();
+}
+
+namespace {
+
+std::mutex g_sig_mu;
+std::atomic<bool> g_sig_flag{false};
+
+#ifdef _WIN32
+std::atomic<void*> g_sig_event{nullptr};
+
+void win_crt_signal_handler(int) noexcept {
+    g_sig_flag.store(true, std::memory_order_release);
+    if (void* ev = g_sig_event.load(std::memory_order_acquire)) {
+        (void)SetEvent(static_cast<HANDLE>(ev));
+    }
+}
+
+BOOL WINAPI win_console_ctrl_handler(DWORD) noexcept {
+    win_crt_signal_handler(SIGINT);
+    return TRUE;
+}
+#else
+std::atomic<int> g_sig_write_fd{-1};
+
+void posix_signal_handler(int) noexcept {
+    g_sig_flag.store(true, std::memory_order_release);
+    const int fd = g_sig_write_fd.load(std::memory_order_acquire);
+    if (fd >= 0) {
+        const char ch = 's';
+        const ssize_t r = ::write(fd, &ch, 1);
+        (void)r;
+    }
+}
+#endif
+
+}  // namespace
+
+struct SignalWaiter::Impl {
+#ifdef _WIN32
+    HANDLE event = nullptr;
+    void (*prev_sigint)(int) = SIG_DFL;
+    void (*prev_sigterm)(int) = SIG_DFL;
+    bool ctrl_installed = false;
+
+    Impl() {
+        std::lock_guard lk(g_sig_mu);
+        event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (event == nullptr) throw std::runtime_error("os::SignalWaiter: CreateEventW failed");
+        g_sig_flag.store(false, std::memory_order_release);
+        g_sig_event.store(event, std::memory_order_release);
+        ctrl_installed = SetConsoleCtrlHandler(win_console_ctrl_handler, TRUE) != 0;
+        prev_sigint = std::signal(SIGINT, win_crt_signal_handler);
+        prev_sigterm = std::signal(SIGTERM, win_crt_signal_handler);
+    }
+
+    ~Impl() noexcept {
+        std::lock_guard lk(g_sig_mu);
+        (void)std::signal(SIGINT, prev_sigint);
+        (void)std::signal(SIGTERM, prev_sigterm);
+        if (ctrl_installed) (void)SetConsoleCtrlHandler(win_console_ctrl_handler, FALSE);
+        g_sig_event.store(nullptr, std::memory_order_release);
+        if (event != nullptr) CloseHandle(event);
+    }
+
+    bool wait(int timeout_ms) noexcept {
+        if (g_sig_flag.load(std::memory_order_acquire)) return true;
+        const DWORD ms = timeout_ms < 0 ? INFINITE : static_cast<DWORD>(timeout_ms);
+        const DWORD r = WaitForSingleObject(event, ms);
+        return r == WAIT_OBJECT_0 || g_sig_flag.load(std::memory_order_acquire);
+    }
+
+    bool is_signaled() const noexcept { return g_sig_flag.load(std::memory_order_acquire); }
+
+    void trigger() noexcept {
+        g_sig_flag.store(true, std::memory_order_release);
+        if (event != nullptr) (void)SetEvent(event);
+    }
+#else
+    int pipe_fd[2] = {-1, -1};
+    struct sigaction prev_sigint{};
+    struct sigaction prev_sigterm{};
+    bool installed = false;
+
+    Impl() {
+        std::lock_guard lk(g_sig_mu);
+#if defined(__linux__)
+        if (::pipe2(pipe_fd, O_NONBLOCK | O_CLOEXEC) != 0) {
+            throw std::runtime_error("os::SignalWaiter: pipe2 failed");
+        }
+#else
+        if (::pipe(pipe_fd) != 0) {
+            throw std::runtime_error("os::SignalWaiter: pipe failed");
+        }
+        for (int fd : pipe_fd) {
+            const int fl = ::fcntl(fd, F_GETFL, 0);
+            if (fl >= 0) (void)::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+            const int dfl = ::fcntl(fd, F_GETFD, 0);
+            if (dfl >= 0) (void)::fcntl(fd, F_SETFD, dfl | FD_CLOEXEC);
+        }
+#endif
+        g_sig_flag.store(false, std::memory_order_release);
+        g_sig_write_fd.store(pipe_fd[1], std::memory_order_release);
+        (void)std::signal(SIGPIPE, SIG_IGN);
+        struct sigaction sa{};
+        sa.sa_handler = posix_signal_handler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0;
+        (void)::sigaction(SIGINT, &sa, &prev_sigint);
+        (void)::sigaction(SIGTERM, &sa, &prev_sigterm);
+        installed = true;
+    }
+
+    ~Impl() noexcept {
+        std::lock_guard lk(g_sig_mu);
+        if (installed) {
+            (void)::sigaction(SIGINT, &prev_sigint, nullptr);
+            (void)::sigaction(SIGTERM, &prev_sigterm, nullptr);
+        }
+        g_sig_write_fd.store(-1, std::memory_order_release);
+        if (pipe_fd[0] >= 0) ::close(pipe_fd[0]);
+        if (pipe_fd[1] >= 0) ::close(pipe_fd[1]);
+    }
+
+    bool wait(int timeout_ms) noexcept {
+        if (g_sig_flag.load(std::memory_order_acquire)) return true;
+        pollfd pfd{pipe_fd[0], POLLIN, 0};
+        for (;;) {
+            const int n = ::poll(&pfd, 1, timeout_ms);
+            if (n < 0 && errno == EINTR) {
+                if (g_sig_flag.load(std::memory_order_acquire)) return true;
+                continue;
+            }
+            if (n > 0) {
+                char buf[32];
+                while (::read(pipe_fd[0], buf, sizeof(buf)) > 0) {
+                }
+                return true;
+            }
+            return g_sig_flag.load(std::memory_order_acquire);
+        }
+    }
+
+    bool is_signaled() const noexcept { return g_sig_flag.load(std::memory_order_acquire); }
+
+    void trigger() noexcept {
+        g_sig_flag.store(true, std::memory_order_release);
+        if (pipe_fd[1] >= 0) {
+            const char ch = 's';
+            const ssize_t r = ::write(pipe_fd[1], &ch, 1);
+            (void)r;
+        }
+    }
+#endif
+};
+
+SignalWaiter::SignalWaiter() : impl_(std::make_unique<Impl>()) {}
+SignalWaiter::~SignalWaiter() noexcept = default;
+SignalWaiter::SignalWaiter(SignalWaiter&& other) noexcept = default;
+SignalWaiter& SignalWaiter::operator=(SignalWaiter&& other) noexcept = default;
+
+bool SignalWaiter::wait(int timeout_ms) noexcept { return impl_ && impl_->wait(timeout_ms); }
+
+bool SignalWaiter::is_signaled() const noexcept { return impl_ && impl_->is_signaled(); }
+
+void SignalWaiter::trigger() noexcept {
+    if (impl_) impl_->trigger();
 }
 
 }  // namespace seppia::os

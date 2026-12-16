@@ -1,5 +1,7 @@
 #pragma once
 
+#include "seppia/types.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -39,6 +41,12 @@ class Heap {
     std::size_t granularity_bytes() const noexcept { return granularity_bytes_; }
     bool is_fallback() const noexcept { return is_fallback_; }
 
+    bool can_park_to_host() const noexcept;
+    bool park_to_host(Stream stream, std::size_t ram_floor_bytes);
+    bool restore_from_host(Stream stream);
+    std::size_t parked_bytes() const noexcept { return parked_bytes_; }
+    bool is_parked() const noexcept { return is_parked_; }
+
   private:
     struct Slab {
         std::uintptr_t base = 0;
@@ -67,6 +75,10 @@ class Heap {
     std::vector<unsigned long long> handles_;
     std::vector<std::size_t> chunk_bytes_;
     std::vector<Slab> slabs_;
+    void* parked_host_ = nullptr;
+    std::size_t parked_bytes_ = 0;
+    std::vector<std::size_t> parked_chunk_bytes_;
+    bool is_parked_ = false;
 };
 
 }  // namespace seppia::cuda

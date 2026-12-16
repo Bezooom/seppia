@@ -969,4 +969,12 @@ SwapInfo swap_info() noexcept {
 #endif
 }
 
+bool supports_vmm_ram_parking() noexcept {
+#if defined(__linux__)
+    return true;
+#else
+    return false;
+#endif
+}
+
 }  // namespace seppia::os

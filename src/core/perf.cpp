@@ -13,6 +13,8 @@ namespace {
 
 constexpr double k_gib_bytes = 1024.0 * 1024.0 * 1024.0;
 
+thread_local RequestScope* t_current_scope = nullptr;
+
 void write_stderr(std::string_view line) {
     std::string out(line);
     out += '\n';
@@ -30,12 +32,182 @@ PerfSinkState& active_sink() {
     return st;
 }
 
+std::string format_scoped_graph(bool seen, int replays, bool is_off,
+                                const std::string& reason, const GraphStats* fallback) {
+    if (!seen) return fallback ? fallback->format() : std::string("N/A");
+    const std::string& r = reason.empty() ? std::string("unknown") : reason;
+    if (replays > 0) {
+        if (is_off) return std::format("ON(replays={},partial={})", replays, r);
+        return std::format("ON(replays={})", replays);
+    }
+    if (is_off) return std::format("OFF({})", r);
+    return "ON";
+}
+
+void emit_formatted(const Summary& s, const std::string& summary_line, const std::string& warns) {
+    bool echo = true;
+    {
+        auto& sink_st = active_sink();
+        std::lock_guard<std::mutex> lk(sink_st.mu);
+        if (sink_st.sink) sink_st.sink(s);
+        echo = sink_st.echo.load(std::memory_order_acquire);
+    }
+    if (echo) {
+        write_stderr(summary_line);
+        if (!warns.empty()) {
+            const std::string warn_line = "[seppia:perf:warn] " + warns;
+            write_stderr(warn_line);
+            log::record("warn", warn_line);
+        }
+    } else if (!warns.empty()) {
+        log::warn("[seppia:perf:warn] " + warns);
+    }
+}
+
+}  // namespace
+
+RequestScope::RequestScope(EnginePerf* engine_perf_in) noexcept
+    : engine_perf(engine_perf_in), prev_(t_current_scope) {
+    t_current_scope = this;
+}
+
+RequestScope::~RequestScope() noexcept { t_current_scope = prev_; }
+
+RequestScope* RequestScope::current() noexcept { return t_current_scope; }
+
+void RequestScope::record_note(const char* tag, const char* reason) {
+    const std::string_view key = (tag && *tag) ? std::string_view(tag) : std::string_view("unknown");
+    for (int i = 0; i < note_count; ++i) {
+        if (notes[static_cast<std::size_t>(i)].tag == key) {
+            ++notes[static_cast<std::size_t>(i)].count;
+            if (notes[static_cast<std::size_t>(i)].reason.empty() && reason && *reason) {
+                notes[static_cast<std::size_t>(i)].reason = reason;
+            }
+            return;
+        }
+    }
+    if (note_count >= k_max_notes) {
+        ++dropped_notes;
+        return;
+    }
+    NoteEntry& entry = notes[static_cast<std::size_t>(note_count++)];
+    entry.tag = std::string(key);
+    entry.count = 1;
+    entry.reason = (reason && *reason) ? std::string(reason) : std::string();
+}
+
+void Gate::hit(bool active, std::string_view off_reason, bool is_warn) {
+    if (RequestScope* sc = t_current_scope; sc != nullptr && sc->engine_perf != nullptr) {
+        State& st = state();
+        if (this == &st.l2_hints) {
+            sc->engine_perf->l2_hints.hit_direct(active, off_reason, is_warn);
+            return;
+        }
+        if (this == &st.prefill_gemm_pin) {
+            sc->engine_perf->prefill_gemm_pin.hit_direct(active, off_reason, is_warn);
+            return;
+        }
+        if (this == &st.sliding_l2_split) {
+            sc->engine_perf->sliding_l2_split.hit_direct(active, off_reason, is_warn);
+            return;
+        }
+        if (this == &st.moe_mma) {
+            sc->engine_perf->moe_mma.hit_direct(active, off_reason, is_warn);
+            return;
+        }
+    }
+    hit_direct(active, off_reason, is_warn);
 }
 
 std::string Gate::format() const {
     if (!seen.load(std::memory_order_acquire)) return "N/A";
     if (!off.load(std::memory_order_acquire)) return "ON";
     return std::format("OFF({})", reason_str());
+}
+
+void GraphStats::record_capture() noexcept {
+    if (RequestScope* sc = t_current_scope; sc != nullptr) {
+        State& st = state();
+        if (this == &st.decode_graph) {
+            ++sc->decode_captures;
+            sc->decode_seen = true;
+            if (sc->engine_perf) {
+                sc->engine_perf->decode_graph.captures.fetch_add(1, std::memory_order_relaxed);
+                sc->engine_perf->decode_graph.seen.store(true, std::memory_order_release);
+            }
+            return;
+        }
+        if (this == &st.spec_graph) {
+            ++sc->spec_captures;
+            sc->spec_seen = true;
+            if (sc->engine_perf) {
+                sc->engine_perf->spec_graph.captures.fetch_add(1, std::memory_order_relaxed);
+                sc->engine_perf->spec_graph.seen.store(true, std::memory_order_release);
+            }
+            return;
+        }
+    }
+    captures.fetch_add(1, std::memory_order_relaxed);
+    if (!seen.load(std::memory_order_relaxed)) seen.store(true, std::memory_order_release);
+}
+
+void GraphStats::record_replay() noexcept {
+    if (RequestScope* sc = t_current_scope; sc != nullptr) {
+        State& st = state();
+        if (this == &st.decode_graph) {
+            ++sc->decode_replays;
+            sc->decode_seen = true;
+            if (sc->engine_perf) {
+                sc->engine_perf->decode_graph.replays.fetch_add(1, std::memory_order_relaxed);
+                sc->engine_perf->decode_graph.seen.store(true, std::memory_order_release);
+            }
+            return;
+        }
+        if (this == &st.spec_graph) {
+            ++sc->spec_replays;
+            sc->spec_seen = true;
+            if (sc->engine_perf) {
+                sc->engine_perf->spec_graph.replays.fetch_add(1, std::memory_order_relaxed);
+                sc->engine_perf->spec_graph.seen.store(true, std::memory_order_release);
+            }
+            return;
+        }
+    }
+    replays.fetch_add(1, std::memory_order_relaxed);
+    if (!seen.load(std::memory_order_relaxed)) seen.store(true, std::memory_order_release);
+}
+
+void GraphStats::record_off(std::string_view off_reason, bool is_warn) {
+    if (RequestScope* sc = t_current_scope; sc != nullptr) {
+        State& st = state();
+        if (this == &st.decode_graph) {
+            sc->decode_seen = true;
+            if (!sc->decode_off || (is_warn && !sc->decode_warn_off)) {
+                sc->decode_off = true;
+                if (is_warn) sc->decode_warn_off = true;
+                sc->decode_off_reason =
+                    off_reason.empty() ? std::string("unknown") : std::string(off_reason);
+            }
+            if (sc->engine_perf) {
+                sc->engine_perf->decode_graph.hit_direct(false, off_reason, is_warn);
+            }
+            return;
+        }
+        if (this == &st.spec_graph) {
+            sc->spec_seen = true;
+            if (!sc->spec_off || (is_warn && !sc->spec_warn_off)) {
+                sc->spec_off = true;
+                if (is_warn) sc->spec_warn_off = true;
+                sc->spec_off_reason =
+                    off_reason.empty() ? std::string("unknown") : std::string(off_reason);
+            }
+            if (sc->engine_perf) {
+                sc->engine_perf->spec_graph.hit_direct(false, off_reason, is_warn);
+            }
+            return;
+        }
+    }
+    hit_direct(false, off_reason, is_warn);
 }
 
 std::string GraphStats::format() const {
@@ -74,6 +246,10 @@ void State::reset_request() {
 }
 
 void State::note(const char* tag, const char* reason) {
+    if (RequestScope* sc = t_current_scope; sc != nullptr) {
+        sc->record_note(tag, reason);
+        return;
+    }
     std::lock_guard<std::mutex> lk(notes_mu);
     auto& entry = notes[tag ? tag : "unknown"];
     ++entry.first;
@@ -86,7 +262,9 @@ void set_sink(Sink sink) {
     st.sink = std::move(sink);
 }
 
-void set_console_echo(bool enabled) { active_sink().echo.store(enabled, std::memory_order_release); }
+void set_console_echo(bool enabled) {
+    active_sink().echo.store(enabled, std::memory_order_release);
+}
 
 std::string State::format_summary(const Summary& s) const {
     const double accept = s.spec_rounds > 0
@@ -141,24 +319,86 @@ std::string State::format_warnings() const {
 }
 
 void State::emit(const Summary& s) const {
-    bool echo = true;
-    {
-        auto& sink_st = active_sink();
-        std::lock_guard<std::mutex> lk(sink_st.mu);
-        if (sink_st.sink) sink_st.sink(s);
-        echo = sink_st.echo.load(std::memory_order_acquire);
-    }
-    const std::string warns = format_warnings();
-    if (echo) {
-        write_stderr(format_summary(s));
-        if (!warns.empty()) {
-            const std::string warn_line = "[seppia:perf:warn] " + warns;
-            write_stderr(warn_line);
-            log::record("warn", warn_line);
-        }
-    } else if (!warns.empty()) {
-        log::warn("[seppia:perf:warn] " + warns);
-    }
+    emit_formatted(s, format_summary(s), format_warnings());
 }
 
+std::string format_summary(const RequestScope& scope, const Summary& s) {
+    const EnginePerf* ep = scope.engine_perf;
+    const State& g = state();
+    const double accept = s.spec_rounds > 0
+                              ? static_cast<double>(s.spec_accepted_tokens) /
+                                    static_cast<double>(s.spec_rounds)
+                              : 0.0;
+    const double total_s = s.prefill_s + s.decode_s;
+    const std::string dec_str = format_scoped_graph(
+        scope.decode_seen, scope.decode_replays, scope.decode_off, scope.decode_off_reason,
+        ep ? &ep->decode_graph : &g.decode_graph);
+    const std::string spec_str = format_scoped_graph(
+        scope.spec_seen, scope.spec_replays, scope.spec_off, scope.spec_off_reason,
+        ep ? &ep->spec_graph : &g.spec_graph);
+    const Gate& l2 = ep ? ep->l2_hints : g.l2_hints;
+    const Gate& pfp = ep ? ep->prefill_gemm_pin : g.prefill_gemm_pin;
+    const Gate& sl2 = ep ? ep->sliding_l2_split : g.sliding_l2_split;
+    const Gate& moe = ep ? ep->moe_mma : g.moe_mma;
+
+    std::string line = std::format(
+        "[seppia:perf] decode_graph={} spec_graph={} l2_hints={} prefill_gemm_pin={} "
+        "sliding_l2_split={} moe_mma={} kv_format={} reuse={} reused={} prefilled={} "
+        "generated={} accept={:.2f}/rnd prefill={:.3f}s decode={:.3f}s ttft={:.3f}s total={:.3f}s",
+        dec_str, spec_str, l2.format(), pfp.format(), sl2.format(), moe.format(), s.kv_format,
+        s.reuse_mode, s.reused_tokens, s.prompt_tokens - s.reused_tokens, s.generated_tokens,
+        accept, s.prefill_s, s.decode_s, s.ttft_s, total_s);
+    if (s.vram_total_bytes > 0) {
+        line += std::format(" vram={:.2f}/{:.2f}GiB",
+                            static_cast<double>(s.vram_used_bytes) / k_gib_bytes,
+                            static_cast<double>(s.vram_total_bytes) / k_gib_bytes);
+    }
+    return line;
 }
+
+std::string format_warnings(const RequestScope& scope) {
+    std::string warns;
+    auto add_warn = [&](std::string_view item) {
+        if (!warns.empty()) warns += "; ";
+        warns += item;
+    };
+    if (scope.decode_warn_off) {
+        add_warn(std::format("decode_graph=OFF({})",
+                             scope.decode_off_reason.empty() ? std::string("unknown")
+                                                             : scope.decode_off_reason));
+    }
+    if (scope.spec_warn_off) {
+        add_warn(std::format("spec_graph=OFF({})",
+                             scope.spec_off_reason.empty() ? std::string("unknown")
+                                                           : scope.spec_off_reason));
+    }
+    if (scope.engine_perf != nullptr) {
+        const std::pair<const char*, const Gate*> gates[] = {
+            {"l2_hints", &scope.engine_perf->l2_hints},
+            {"prefill_gemm_pin", &scope.engine_perf->prefill_gemm_pin},
+            {"sliding_l2_split", &scope.engine_perf->sliding_l2_split},
+            {"moe_mma", &scope.engine_perf->moe_mma},
+        };
+        for (const auto& [name, g] : gates) {
+            if (g->warn_off.load(std::memory_order_acquire)) {
+                add_warn(std::format("{}=OFF({})", name, g->reason_str()));
+            }
+        }
+    }
+    for (int i = 0; i < scope.note_count; ++i) {
+        const NoteEntry& e = scope.notes[static_cast<std::size_t>(i)];
+        add_warn(std::format("{}(x{}: {})", e.tag, e.count,
+                             e.reason.empty() ? std::string_view("fallback")
+                                              : std::string_view(e.reason)));
+    }
+    if (scope.dropped_notes > 0) {
+        add_warn(std::format("notes_dropped(x{})", scope.dropped_notes));
+    }
+    return warns;
+}
+
+void emit(const RequestScope& scope, const Summary& s) {
+    emit_formatted(s, format_summary(scope, s), format_warnings(scope));
+}
+
+}  // namespace seppia::perf

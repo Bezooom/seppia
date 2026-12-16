@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <functional>
@@ -38,7 +39,13 @@ struct Gate {
         reason.clear();
     }
 
-    void hit(bool active, std::string_view off_reason = {}, bool is_warn = true) {
+    void hit(bool active, std::string_view off_reason = {}, bool is_warn = true);
+
+    void hit(bool active, const char* off_reason, bool is_warn = true) {
+        hit(active, off_reason ? std::string_view(off_reason) : std::string_view{}, is_warn);
+    }
+
+    void hit_direct(bool active, std::string_view off_reason = {}, bool is_warn = true) {
         if (!seen.load(std::memory_order_relaxed)) seen.store(true, std::memory_order_release);
         if (active) return;
         std::lock_guard<std::mutex> lk(reason_mu);
@@ -49,10 +56,6 @@ struct Gate {
             if (is_warn) warn_off.store(true, std::memory_order_release);
             off.store(true, std::memory_order_release);
         }
-    }
-
-    void hit(bool active, const char* off_reason, bool is_warn = true) {
-        hit(active, off_reason ? std::string_view(off_reason) : std::string_view{}, is_warn);
     }
 
     std::string reason_str() const {
@@ -86,29 +89,72 @@ struct GraphStats : Gate {
         }
     }
 
-    void record_capture() noexcept {
-        captures.fetch_add(1, std::memory_order_relaxed);
-        if (!seen.load(std::memory_order_relaxed)) seen.store(true, std::memory_order_release);
-    }
-
-    void record_replay() noexcept {
-        replays.fetch_add(1, std::memory_order_relaxed);
-        if (!seen.load(std::memory_order_relaxed)) seen.store(true, std::memory_order_release);
-    }
-
-    void record_off(std::string_view off_reason, bool is_warn = false) {
-        hit(false, off_reason, is_warn);
-    }
+    void record_capture() noexcept;
+    void record_replay() noexcept;
+    void record_off(std::string_view off_reason, bool is_warn = false);
 
     void record_off(const char* off_reason, bool is_warn = false) {
-        hit(false, off_reason, is_warn);
+        record_off(off_reason ? std::string_view(off_reason) : std::string_view{}, is_warn);
     }
 
     std::string format() const;
 };
 
+struct EnginePerf {
+    GraphStats decode_graph;
+    GraphStats spec_graph;
+    Gate l2_hints;
+    Gate prefill_gemm_pin;
+    Gate sliding_l2_split;
+    Gate moe_mma;
+};
+
 static_assert(!std::is_polymorphic_v<Gate>);
 static_assert(!std::is_polymorphic_v<GraphStats>);
+static_assert(!std::is_polymorphic_v<EnginePerf>);
+
+struct NoteEntry {
+    std::string tag;
+    std::size_t count = 0;
+    std::string reason;
+};
+
+class RequestScope {
+  public:
+    static constexpr int k_max_notes = 16;
+
+    explicit RequestScope(EnginePerf* engine_perf_in = nullptr) noexcept;
+    ~RequestScope() noexcept;
+
+    RequestScope(const RequestScope&) = delete;
+    RequestScope& operator=(const RequestScope&) = delete;
+    RequestScope(RequestScope&&) = delete;
+    RequestScope& operator=(RequestScope&&) = delete;
+
+    static RequestScope* current() noexcept;
+
+    void record_note(const char* tag, const char* reason);
+
+    EnginePerf* engine_perf = nullptr;
+    std::array<NoteEntry, k_max_notes> notes{};
+    int note_count = 0;
+    int dropped_notes = 0;
+    int decode_captures = 0;
+    int decode_replays = 0;
+    bool decode_seen = false;
+    bool decode_off = false;
+    bool decode_warn_off = false;
+    std::string decode_off_reason;
+    int spec_captures = 0;
+    int spec_replays = 0;
+    bool spec_seen = false;
+    bool spec_off = false;
+    bool spec_warn_off = false;
+    std::string spec_off_reason;
+
+  private:
+    RequestScope* prev_ = nullptr;
+};
 
 using Sink = std::function<void(const struct Summary&)>;
 
@@ -150,6 +196,10 @@ struct State {
 
 State& state();
 
+std::string format_summary(const RequestScope& scope, const Summary& summary);
+std::string format_warnings(const RequestScope& scope);
+void emit(const RequestScope& scope, const Summary& summary);
+
 struct Range {
 #ifdef SEPPIA_HAS_NVTX
     explicit Range(const char* name) noexcept { nvtxRangePushA(name); }
@@ -161,4 +211,4 @@ struct Range {
     Range& operator=(const Range&) = delete;
 };
 
-}
+}  // namespace seppia::perf
