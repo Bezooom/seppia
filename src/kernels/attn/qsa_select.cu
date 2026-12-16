@@ -1,0 +1,394 @@
+#include "kernels/attn/qsa_radix.cuh"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+
+namespace seppia::kernels::attn {
+namespace {
+
+using namespace detail;
+
+int cached_device_sms() {
+    static std::array<std::atomic<int>, k_max_cuda_devices> cache{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= static_cast<int>(cache.size())) {
+        (void)cudaGetLastError();
+        return 128;
+    }
+    int sms = cache[static_cast<std::size_t>(dev)].load(std::memory_order_relaxed);
+    if (sms > 0) return sms;
+    int queried = 0;
+    if (cudaDeviceGetAttribute(&queried, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+        queried <= 0) {
+        (void)cudaGetLastError();
+        queried = 128;
+    }
+    cache[static_cast<std::size_t>(dev)].store(queried, std::memory_order_relaxed);
+    return queried;
+}
+
+__global__ void __launch_bounds__(k_fused_topk_nt, 2)
+qsa_select_hist_kernel(const float* __restrict__ scores, int compress_ratio, int top_blocks,
+                       int64_t pos0_val, const int64_t* __restrict__ pos_dev, int max_blocks,
+                       char* __restrict__ aux_base, int32_t* __restrict__ selected_blocks,
+                       int32_t* __restrict__ selected_counts, bool tree_mode, bool sort_output) {
+    __shared__ uint32_t hist[k_topk_par_hist_bins];
+    __shared__ uint64_t top_items[k_qsa_max_top_blocks];
+    __shared__ uint64_t cand_eq[k_topk_smem_eq_cap];
+    __shared__ uint32_t warp_buf[k_fused_topk_nw];
+    __shared__ uint32_t meta[8];
+
+    const int p = static_cast<int>(blockIdx.x);
+    const int parts = static_cast<int>(gridDim.x);
+    const int mi = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
+    const int64_t n_vis = (tree_mode ? p0 : (p0 + mi + 1)) / compress_ratio;
+    const int n_blocks = n_vis < max_blocks ? static_cast<int>(n_vis) : max_blocks;
+    const int k = n_blocks < top_blocks ? n_blocks : top_blocks;
+
+    const int eff_parts = par_eff_parts(n_blocks, parts);
+    if (p >= eff_parts) return;
+
+    auto* const row = reinterpret_cast<ParRowAux*>(
+        aux_base + static_cast<std::size_t>(mi) * k_fused_aux_bytes_per_row);
+    const float* const score_row = scores + static_cast<std::size_t>(mi) * max_blocks;
+    int32_t* const out_row = selected_blocks + static_cast<std::size_t>(mi) * top_blocks;
+
+    if (eff_parts == 1) {
+        if (tid == 0) {
+            row->single_cta_done = 1u;
+            if (selected_counts != nullptr) selected_counts[mi] = k;
+        }
+        select_single_cta_512(score_row, n_blocks, k, top_blocks, sort_output, out_row, hist,
+                              top_items, cand_eq, warp_buf, meta, tid, warp, lane);
+        return;
+    }
+
+#pragma unroll
+    for (int i = 0; i < k_topk_par_hist_bins / k_fused_topk_nt; ++i) {
+        hist[tid + i * k_fused_topk_nt] = 0u;
+    }
+    __syncthreads();
+
+    const int chunk = (n_blocks + eff_parts - 1) / eff_parts;
+    const int lo = p * chunk;
+    const int hi = (lo + chunk < n_blocks) ? (lo + chunk) : n_blocks;
+
+    const bool aligned4 = (reinterpret_cast<uintptr_t>(score_row) & 15u) == 0u;
+    const int lo4 = aligned4 ? ((lo + 3) & ~3) : hi;
+    const int hi4 = aligned4 ? (hi & ~3) : hi;
+    const int head_end = (lo4 < hi) ? lo4 : hi;
+
+    uint32_t zero_cnt = 0u;
+    auto hist_add = [&](float val) {
+        const uint32_t bin = ieee_bin12(val);
+        if (bin != 0u) atomicAdd(&hist[bin], 1u);
+        else ++zero_cnt;
+    };
+    for (int b = lo + tid; b < head_end; b += k_fused_topk_nt) {
+        hist_add(__ldg(score_row + b));
+    }
+    if (hi4 > lo4) {
+        const auto* const row4 = reinterpret_cast<const float4*>(score_row + lo4);
+        const int vec_iters = (hi4 - lo4) >> 2;
+        for (int i = tid; i < vec_iters; i += k_fused_topk_nt) {
+            const float4 v = __ldg(row4 + i);
+            hist_add(v.x);
+            hist_add(v.y);
+            hist_add(v.z);
+            hist_add(v.w);
+        }
+        for (int b = hi4 + tid; b < hi; b += k_fused_topk_nt) {
+            hist_add(__ldg(score_row + b));
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        zero_cnt += __shfl_xor_sync(0xFFFFFFFFu, zero_cnt, off);
+    }
+    if (lane == 0 && zero_cnt != 0u) atomicAdd(&hist[0], zero_cnt);
+    __syncthreads();
+
+#pragma unroll
+    for (int i = 0; i < k_topk_par_hist_bins / k_fused_topk_nt; ++i) {
+        const int idx = tid + i * k_fused_topk_nt;
+        const uint32_t c = hist[idx];
+        if (c != 0u) atomicAdd(&row->g_hist[idx], c);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        // GPU-scope acq_rel orders all g_hist atomicAdds before the final CTA reads g_hist.
+        const uint32_t done = atomic_add_acq_rel(&row->hist_done, 1u);
+        meta[7] = (done + 1u == static_cast<uint32_t>(eff_parts)) ? 1u : 0u;
+    }
+    __syncthreads();
+    if (meta[7] == 0u) return;
+
+#pragma unroll
+    for (int i = 0; i < k_topk_par_hist_bins / k_fused_topk_nt; ++i) {
+        const int idx = tid + i * k_fused_topk_nt;
+        hist[idx] = __ldcg(&row->g_hist[idx]);
+    }
+    __syncthreads();
+
+    find_hist_thresh_512<8>(hist, warp_buf, meta, k, tid, warp, lane);
+    if (tid == 0) {
+        row->thresh_bin = meta[0];
+        row->eq_total = meta[2];
+        row->single_cta_done = 0u;
+    }
+}
+
+__global__ void __launch_bounds__(k_fused_topk_nt, 2)
+qsa_select_emit_kernel(const float* __restrict__ scores, int compress_ratio, int top_blocks,
+                       int64_t pos0_val, const int64_t* __restrict__ pos_dev, int max_blocks,
+                       char* __restrict__ aux_base, int32_t* __restrict__ selected_blocks,
+                       int32_t* __restrict__ selected_counts, bool tree_mode, bool sort_output) {
+    __shared__ uint32_t hist[k_topk_hist_bins];
+    __shared__ uint64_t top_items[k_qsa_max_top_blocks];
+    __shared__ uint64_t cand_eq[k_topk_smem_eq_cap];
+    __shared__ uint32_t warp_buf[k_fused_topk_nw];
+    __shared__ uint32_t meta[8];
+
+    const int p = static_cast<int>(blockIdx.x);
+    const int parts = static_cast<int>(gridDim.x);
+    const int mi = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    auto* const row = reinterpret_cast<ParRowAux*>(
+        aux_base + static_cast<std::size_t>(mi) * k_fused_aux_bytes_per_row);
+    if (row->single_cta_done != 0u) return;
+
+    const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
+    const int64_t n_vis = (tree_mode ? p0 : (p0 + mi + 1)) / compress_ratio;
+    const int n_blocks = n_vis < max_blocks ? static_cast<int>(n_vis) : max_blocks;
+    const int k = n_blocks < top_blocks ? n_blocks : top_blocks;
+    const int eff_parts = par_eff_parts(n_blocks, parts);
+    if (p >= eff_parts) return;
+
+    const float* const score_row = scores + static_cast<std::size_t>(mi) * max_blocks;
+    int32_t* const out_row = selected_blocks + static_cast<std::size_t>(mi) * top_blocks;
+
+    const uint32_t tb = row->thresh_bin;
+    if (row->eq_total > static_cast<uint32_t>(k_topk_par_eq_cap)) {
+        if (p != 0) return;
+        if (tid == 0 && selected_counts != nullptr) selected_counts[mi] = k;
+        select_slice_unsorted_512(score_row, 0, n_blocks, k, hist, top_items, cand_eq, warp_buf,
+                                  meta, tid, warp, lane);
+        finalize_topk_out_512(top_items, hist, out_row, k, top_blocks, sort_output, tid);
+        __syncthreads();
+        return;
+    }
+
+    const int chunk = (n_blocks + eff_parts - 1) / eff_parts;
+    const int lo = p * chunk;
+    const int hi = (lo + chunk < n_blocks) ? (lo + chunk) : n_blocks;
+    const bool aligned4 = (reinterpret_cast<uintptr_t>(score_row) & 15u) == 0u;
+    const int lo4 = aligned4 ? ((lo + 3) & ~3) : hi;
+    const int hi4 = aligned4 ? (hi & ~3) : hi;
+    const int head_end = (lo4 < hi) ? lo4 : hi;
+
+    auto emit_val = [&](float val, int b, bool valid) {
+        const uint32_t key = valid ? nonneg_score_key(val) : 0u;
+        const uint32_t bin = (key >> 19) & 0xFFFu;
+        const uint64_t item = valid ? pack_score_block(key, b) : 0ULL;
+        warp_emit_u64<true>(valid && (bin > tb), item, &row->gt_count, row->g_gt,
+                            static_cast<uint32_t>(k), lane);
+        warp_emit_u64<true>(valid && (bin == tb), item, &row->eq_count, row->g_eq,
+                            static_cast<uint32_t>(k_topk_par_eq_cap), lane);
+    };
+
+    for (int base = lo; base < head_end; base += k_fused_topk_nt) {
+        const int b = base + tid;
+        const bool valid = (b < head_end);
+        emit_val(valid ? __ldg(score_row + b) : 0.0f, b, valid);
+    }
+    if (hi4 > lo4) {
+        const auto* const row4 = reinterpret_cast<const float4*>(score_row + lo4);
+        const int vec_iters = (hi4 - lo4) >> 2;
+        for (int base = 0; base < vec_iters; base += k_fused_topk_nt) {
+            const int i = base + tid;
+            const bool valid = (i < vec_iters);
+            const float4 v = valid ? __ldg(row4 + i) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const int b0 = lo4 + (i << 2);
+            emit_val(v.x, b0, valid);
+            emit_val(v.y, b0 + 1, valid);
+            emit_val(v.z, b0 + 2, valid);
+            emit_val(v.w, b0 + 3, valid);
+        }
+        for (int base = hi4; base < hi; base += k_fused_topk_nt) {
+            const int b = base + tid;
+            const bool valid = (b < hi);
+            emit_val(valid ? __ldg(score_row + b) : 0.0f, b, valid);
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        // GPU-scope acq_rel orders all __stcg writes to g_gt/g_eq before the final CTA reads them.
+        const uint32_t done = atomic_add_acq_rel(&row->emit_done, 1u);
+        meta[7] = (done + 1u == static_cast<uint32_t>(eff_parts)) ? 1u : 0u;
+    }
+    __syncthreads();
+    if (meta[7] == 0u) return;
+
+    if (tid == 0 && selected_counts != nullptr) selected_counts[mi] = k;
+    const uint32_t raw_gt = __ldcg(&row->gt_count);
+    const uint32_t raw_eq = __ldcg(&row->eq_count);
+    const uint32_t n_gt = raw_gt < static_cast<uint32_t>(k) ? raw_gt : static_cast<uint32_t>(k);
+    const uint32_t n_eq = raw_eq < static_cast<uint32_t>(k_topk_par_eq_cap)
+                              ? raw_eq
+                              : static_cast<uint32_t>(k_topk_par_eq_cap);
+    if (static_cast<uint32_t>(tid) < n_gt) {
+        top_items[tid] = __ldcg(row->g_gt + tid);
+    }
+    __syncthreads();
+
+    const uint32_t need = static_cast<uint32_t>(k) - n_gt;
+    if (need > 0u) {
+        if (n_eq <= need) {
+            for (uint32_t i = static_cast<uint32_t>(tid); i < n_eq; i += k_fused_topk_nt) {
+                top_items[n_gt + i] = __ldcg(row->g_eq + i);
+            }
+            __syncthreads();
+        } else if (n_eq <= static_cast<uint32_t>(k_fused_topk_nt)) {
+            int pad_eq = 1;
+            while (pad_eq < static_cast<int>(n_eq)) pad_eq <<= 1;
+            if (tid < pad_eq) {
+                cand_eq[tid] = (tid < static_cast<int>(n_eq)) ? __ldcg(row->g_eq + tid) : 0ULL;
+            }
+            __syncthreads();
+            bitonic_sort_512<uint64_t, false>(cand_eq, pad_eq, tid);
+            if (static_cast<uint32_t>(tid) < need) {
+                top_items[n_gt + static_cast<uint32_t>(tid)] = cand_eq[tid];
+            }
+            __syncthreads();
+        } else {
+            radix_select_u64_512<true, false>(row->g_eq, n_eq, 0u, n_gt, k, hist, top_items,
+                                              warp_buf, meta, tid, warp, lane);
+        }
+    }
+
+    finalize_topk_out_512(top_items, hist, out_row, k, top_blocks, sort_output, tid);
+    __syncthreads();
+}
+
+__global__ void __launch_bounds__(k_fused_topk_nt, 2)
+qsa_select_single_kernel(const float* __restrict__ scores, int compress_ratio, int top_blocks,
+                         int64_t pos0_val, const int64_t* __restrict__ pos_dev, int max_blocks,
+                         int32_t* __restrict__ selected_blocks,
+                         int32_t* __restrict__ selected_counts, bool tree_mode, bool sort_output) {
+    __shared__ uint32_t hist[k_topk_hist_bins];
+    __shared__ uint64_t top_items[k_qsa_max_top_blocks];
+    __shared__ uint64_t cand_eq[k_topk_smem_eq_cap];
+    __shared__ uint32_t warp_buf[k_fused_topk_nw];
+    __shared__ uint32_t meta[8];
+
+    const int mi = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
+    const int64_t n_vis = (tree_mode ? p0 : (p0 + mi + 1)) / compress_ratio;
+    const int n_blocks = n_vis < max_blocks ? static_cast<int>(n_vis) : max_blocks;
+    const int k = n_blocks < top_blocks ? n_blocks : top_blocks;
+
+    if (tid == 0 && selected_counts != nullptr) selected_counts[mi] = k;
+    select_single_cta_512(scores + static_cast<std::size_t>(mi) * max_blocks, n_blocks, k,
+                          top_blocks, sort_output,
+                          selected_blocks + static_cast<std::size_t>(mi) * top_blocks, hist,
+                          top_items, cand_eq, warp_buf, meta, tid, warp, lane);
+}
+
+}  // namespace
+
+std::size_t qsa_index_select_scratch_bytes(int max_m, int max_blocks) noexcept {
+    if (max_m <= 0 || max_blocks <= 0) return 0;
+    const std::size_t score_b =
+        static_cast<std::size_t>(max_m) * static_cast<std::size_t>(max_blocks) * sizeof(float);
+    if (max_blocks <= k_fused_part_min_blocks) return score_b;
+    const std::size_t aligned_score_b = (score_b + 127u) & ~std::size_t{127};
+    const int aux_rows = std::min(max_m, k_topk_multi_max_m);
+    return aligned_score_b + static_cast<std::size_t>(aux_rows) * k_fused_aux_bytes_per_row;
+}
+
+void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
+    SEPPIA_CHECK(args.m >= 1, "qsa_index_select: invalid m");
+    SEPPIA_CHECK(args.q_heads >= 1 && args.q_heads <= k_max_qsa_heads,
+                 "qsa_index_select: invalid q_heads");
+    SEPPIA_CHECK(args.head_dim == k_qsa_head_dim, "qsa_index_select: head_dim must be 128");
+    SEPPIA_CHECK(args.compress_ratio >= 1 && args.budget_tokens >= args.compress_ratio,
+                 "qsa_index_select: invalid compress_ratio or budget_tokens");
+    const int top_blocks = args.budget_tokens / args.compress_ratio;
+    SEPPIA_CHECK(top_blocks >= 1 && top_blocks <= k_qsa_max_top_blocks,
+                 "qsa_index_select: top_blocks exceeds limit");
+    SEPPIA_CHECK(args.q_idx != nullptr && args.k_pool_fp8 != nullptr &&
+                     args.selected_blocks != nullptr,
+                 "qsa_index_select: null pointer");
+
+    const int max_blocks =
+        args.max_blocks > 0
+            ? args.max_blocks
+            : static_cast<int>((args.pos0 + args.m) / args.compress_ratio);
+    const std::size_t score_bytes =
+        static_cast<std::size_t>(args.m) * static_cast<std::size_t>(max_blocks) * sizeof(float);
+    const std::size_t need = qsa_index_select_scratch_bytes(args.m, max_blocks);
+    SEPPIA_CHECK(max_blocks == 0 || (args.scratch != nullptr && args.scratch_bytes >= score_bytes),
+                 "qsa_index_select: insufficient scratch");
+
+    auto s = static_cast<cudaStream_t>(stream);
+    auto* const scores = static_cast<float*>(args.scratch);
+    const int grid_blocks =
+        args.pos_dev != nullptr
+            ? max_blocks
+            : std::min<int>(max_blocks,
+                            static_cast<int>((args.pos0 + args.m) / args.compress_ratio));
+
+    const bool has_fused_aux =
+        (args.m <= k_topk_multi_max_m && grid_blocks > k_fused_part_min_blocks &&
+         args.scratch_bytes >= need);
+    const std::size_t aux_off = (score_bytes + 127u) & ~std::size_t{127};
+    char* const fused_aux_base =
+        has_fused_aux ? (static_cast<char*>(args.scratch) + aux_off) : nullptr;
+
+    const int sms = cached_device_sms();
+    if (grid_blocks > 0) {
+        launch_qsa_score_blocks(args, max_blocks, grid_blocks, sms, scores, fused_aux_base, s);
+    }
+
+    if (has_fused_aux) {
+        const int target_parts = std::clamp(sms / 2, 16, k_par_max_parts);
+        const int parts = std::clamp(grid_blocks / 512, 2, target_parts);
+        const dim3 pgrid(static_cast<unsigned>(parts), static_cast<unsigned>(args.m));
+        qsa_select_hist_kernel<<<pgrid, k_fused_topk_nt, 0, s>>>(
+            scores, args.compress_ratio, top_blocks, args.pos0, args.pos_dev, max_blocks,
+            fused_aux_base, args.selected_blocks, args.selected_counts, args.tree_mode,
+            args.sort_output);
+        CUDA_CHECK(cudaGetLastError());
+        qsa_select_emit_kernel<<<pgrid, k_fused_topk_nt, 0, s>>>(
+            scores, args.compress_ratio, top_blocks, args.pos0, args.pos_dev, max_blocks,
+            fused_aux_base, args.selected_blocks, args.selected_counts, args.tree_mode,
+            args.sort_output);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
+    const dim3 fgrid(1u, static_cast<unsigned>(args.m));
+    qsa_select_single_kernel<<<fgrid, k_fused_topk_nt, 0, s>>>(
+        scores, args.compress_ratio, top_blocks, args.pos0, args.pos_dev, max_blocks,
+        args.selected_blocks, args.selected_counts, args.tree_mode, args.sort_output);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+}  // namespace seppia::kernels::attn

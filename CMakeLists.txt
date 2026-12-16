@@ -391,11 +391,17 @@ if(SEPPIA_ENABLE_CUDA)
     src/kernels/attn/decode_tc.cu
     src/kernels/attn/dispatch.cpp
     src/kernels/attn/gqa_decode.cu
+    src/kernels/attn/gqa_decode_tc.cu
+    src/kernels/attn/gqa_pack.cu
     src/kernels/attn/gqa_prefill.cu
+    src/kernels/attn/gqa_prefill_seal.cu
+    src/kernels/attn/gqa_prefill_sparse.cu
     src/kernels/attn/prefill.cu
     src/kernels/attn/prefill_lb.cu
     src/kernels/attn/prefill_seal.cu
-    src/kernels/attn/qsa_indexer.cu
+    src/kernels/attn/qsa_append.cu
+    src/kernels/attn/qsa_score.cu
+    src/kernels/attn/qsa_select.cu
     src/kernels/attn/seal_pack.cu
   )
   target_link_libraries(seppia_kernels_attn PUBLIC seppia_kernels_common seppia_core_cuda)
