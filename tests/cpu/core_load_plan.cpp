@@ -3,6 +3,7 @@
 #include "core/perf.h"
 #include "test_support.h"
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
