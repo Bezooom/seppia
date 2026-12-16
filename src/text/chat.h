@@ -36,6 +36,25 @@ enum class EffortPolicy : uint8_t {
     quantized_four_tier,
 };
 
+struct TagToolSpec {
+    std::string_view invoke_open;
+    std::string_view invoke_name_close;
+    std::string_view invoke_close;
+    std::string_view param_open;
+    std::string_view param_name_close;
+    std::string_view param_close;
+    std::string_view param_string_true_attr;
+    std::string_view param_string_false_attr;
+
+    constexpr bool active() const noexcept {
+        return !invoke_open.empty() && !invoke_name_close.empty() && !invoke_close.empty() &&
+               !param_open.empty() && !param_name_close.empty() && !param_close.empty();
+    }
+};
+
+static_assert(std::is_trivially_copyable_v<TagToolSpec>);
+static_assert(!std::is_polymorphic_v<TagToolSpec>);
+
 struct ChatDialect {
     std::string_view name;
     ChatFraming framing = ChatFraming::structured_header;
@@ -70,6 +89,7 @@ struct ChatDialect {
     std::string_view image_placeholder;
     int32_t fallback_image_placeholder_id = -1;
     std::string_view fallback_template{};
+    TagToolSpec tag_tools{};
 };
 
 static_assert(std::is_trivially_copyable_v<ChatDialect>);
@@ -185,6 +205,7 @@ class StreamParser {
         std::size_t scanned = 0;
         bool any_function = false;
         bool any_param = false;
+        std::optional<bool> param_is_string;
     };
 
     struct Trim {
@@ -295,6 +316,9 @@ class ChatFormat {
         std::optional<int32_t> turn_open_token;
         std::optional<int32_t> tool_json_channel_token;
         bool is_inline_tags = false;
+        std::string_view tool_open;
+        std::string_view tool_close;
+        TagToolSpec tag_tools{};
     };
 
     std::vector<int32_t> stop_ids() const;

@@ -148,6 +148,10 @@ class Drafter {
         return true;
     }
     virtual bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) = 0;
+
+    virtual bool sleep_to_ram(std::size_t /*ram_floor_bytes*/) { return false; }
+    virtual bool wake_from_ram() { return false; }
+    virtual void clear_caches() {}
 };
 
 constexpr std::string_view name_of(Kind kind) noexcept { return lookup_name(k_kind_names, kind); }

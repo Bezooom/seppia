@@ -5,6 +5,7 @@
 #include "seppia/kv.h"
 
 #include <algorithm>
+#include <array>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -29,6 +30,7 @@ bool Session::park_checkpoint(bool warmed_prefix, uint64_t protected_id) {
     tier::Entry entry;
     entry.tokens = checkpoint_ids_;
     entry.warmed_prefix = warmed_prefix;
+    entry.tenant_ns = checkpoint_tenant_ns_;
     entry.runtime_metadata = runtime_.checkpoint_metadata();
     if (drafter_ != nullptr) {
         const std::span<const int32_t> ctx = drafter_->context_tokens();
@@ -51,6 +53,8 @@ void Session::reset_all() {
     if (drafter_ != nullptr) drafter_->reset(runtime_.stream());
     tokens_in_state_.clear();
     checkpoint_ids_.clear();
+    active_tenant_ns_ = 0;
+    checkpoint_tenant_ns_ = 0;
     has_checkpoint_ = false;
     checkpoint_parked_ = false;
     drafter_in_step_ = true;
@@ -60,15 +64,16 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
     const std::span<const int32_t> ids = prompt.ids;
     SEPPIA_CHECK(!ids.empty(), "Session::prepare_and_prefill: prompt is empty");
     const std::size_t n = ids.size();
+    const uint64_t tenant_ns = prompt.tenant_ns;
 
     const bool can_extend =
-        !tokens_in_state_.empty() && (drafter_ == nullptr || drafter_in_step_) &&
-        tokens_in_state_.size() < n &&
+        !tokens_in_state_.empty() && active_tenant_ns_ == tenant_ns &&
+        (drafter_ == nullptr || drafter_in_step_) && tokens_in_state_.size() < n &&
         std::equal(tokens_in_state_.begin(), tokens_in_state_.end(), ids.begin());
 
     const bool can_checkpoint =
-        !can_extend && has_checkpoint_ && !checkpoint_ids_.empty() &&
-        checkpoint_ids_.size() <= n &&
+        !can_extend && has_checkpoint_ && checkpoint_tenant_ns_ == tenant_ns &&
+        !checkpoint_ids_.empty() && checkpoint_ids_.size() <= n &&
         std::equal(checkpoint_ids_.begin(), checkpoint_ids_.end(), ids.begin());
 
     const std::size_t live_matched =
@@ -77,7 +82,7 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
     std::optional<tier::PrefixMatch> parked_match;
     if (store_ != nullptr) {
         const int min_tokens = std::max(min_park_tokens_, static_cast<int>(live_matched) + 1);
-        parked_match = store_->find_prefix(ids, min_tokens);
+        parked_match = store_->find_prefix(ids, min_tokens, tenant_ns);
     }
 
     int start = 0;
@@ -87,8 +92,8 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
     std::shared_ptr<const tier::Meta> parked_meta;
     if (parked_match.has_value()) {
         const std::shared_ptr<const tier::Meta> meta = store_->meta(parked_match->id);
-        const bool len_ok = meta != nullptr && !meta->entry.tokens.empty() &&
-                            meta->entry.tokens.size() <= n &&
+        const bool len_ok = meta != nullptr && meta->entry.tenant_ns == tenant_ns &&
+                            !meta->entry.tokens.empty() && meta->entry.tokens.size() <= n &&
                             meta->entry.tokens.size() <=
                                 static_cast<std::size_t>(runtime_.max_ctx_tokens());
         if (len_ok &&
@@ -145,7 +150,9 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
                 runtime_.restore_device_checkpoint();
                 if (drafter_ != nullptr) drafter_->restore_checkpoint(runtime_.stream());
                 checkpoint_ids_ = parked_meta->entry.tokens;
+                checkpoint_tenant_ns_ = tenant_ns;
                 tokens_in_state_ = checkpoint_ids_;
+                active_tenant_ns_ = tenant_ns;
                 has_checkpoint_ = true;
                 checkpoint_parked_ = true;
                 drafter_in_step_ = true;
@@ -170,6 +177,7 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
         runtime_.restore_device_checkpoint();
         if (drafter_ != nullptr) drafter_->restore_checkpoint(runtime_.stream());
         tokens_in_state_ = checkpoint_ids_;
+        active_tenant_ns_ = tenant_ns;
         drafter_in_step_ = true;
         start = static_cast<int>(checkpoint_ids_.size());
         last_logits_dev = runtime_.checkpoint_logits_dev();
@@ -182,16 +190,28 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
     }
 
     const int reused_tokens = start;
+    int highest_saved_split = 0;
     if (static_cast<std::size_t>(start) < n) {
         const int min_split = std::max(min_park_tokens_, kv::k_seal_sink_tokens);
-        const int split = prompt.checkpoint_split;
-        bool use_split = split > 0 && static_cast<std::size_t>(split) < n && split >= min_split;
-        if (use_split) {
-            for (const PromptImage& img : prompt.images) {
-                if (img.token_pos >= split) {
-                    use_split = false;
-                    break;
+        std::array<int, 4> valid_splits{};
+        int valid_count = 0;
+        const int raw_count = std::clamp(prompt.checkpoint_split_count, 0, 4);
+        int prev_s = 0;
+        for (int i = 0; i < raw_count; ++i) {
+            const int s = prompt.checkpoint_splits[static_cast<std::size_t>(i)];
+            if (s <= prev_s || static_cast<std::size_t>(s) > n || s < min_split) continue;
+            bool image_blocks = false;
+            if (static_cast<std::size_t>(s) < n) {
+                for (const PromptImage& img : prompt.images) {
+                    if (img.token_pos >= s) {
+                        image_blocks = true;
+                        break;
+                    }
                 }
+            }
+            if (!image_blocks) {
+                valid_splits[static_cast<std::size_t>(valid_count++)] = s;
+                prev_s = s;
             }
         }
 
@@ -199,53 +219,70 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
             runtime_.save_device_checkpoint();
             if (drafter_ != nullptr) runtime_.save_drafter_checkpoint(*drafter_);
             checkpoint_ids_.assign(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(ckpt_len));
+            checkpoint_tenant_ns_ = tenant_ns;
             has_checkpoint_ = true;
             checkpoint_parked_ = false;
         };
 
         const bool record_taps = drafter_ != nullptr && drafter_->has_taps();
-        if (use_split && start < split) {
-            if (reuse == ReuseMode::checkpoint && has_checkpoint_ && !checkpoint_parked_ &&
-                (split - start) >= min_park_tokens_) {
-                park_checkpoint();
+        bool images_consumed = false;
+        int last_intermediate_split = 0;
+        for (int i = 0; i < valid_count; ++i) {
+            const int split = valid_splits[static_cast<std::size_t>(i)];
+            if (static_cast<std::size_t>(split) >= n) {
+                highest_saved_split = std::max(highest_saved_split, split);
+                continue;
             }
-            const models::PrefillRequest head_req{
-                .tokens = ids.subspan(static_cast<std::size_t>(start),
-                                      static_cast<std::size_t>(split - start)),
-                .images = prompt.images,
-                .start_pos = start,
-                .record_taps = record_taps,
-                .cancel = cancel,
-            };
-            const models::PrefillResult head_pre = runtime_.prefill(head_req, drafter_);
-            if (head_pre.cancelled) {
-                return PrefillOutcome{nullptr, reused_tokens, reuse, true};
+            if (start < split) {
+                if (has_checkpoint_ && !checkpoint_parked_ &&
+                    (split - static_cast<int>(checkpoint_ids_.size())) >= min_park_tokens_) {
+                    park_checkpoint();
+                }
+                const models::PrefillRequest head_req{
+                    .tokens = ids.subspan(static_cast<std::size_t>(start),
+                                          static_cast<std::size_t>(split - start)),
+                    .images = images_consumed ? std::span<const PromptImage>{} : prompt.images,
+                    .start_pos = start,
+                    .record_taps = record_taps,
+                    .cancel = cancel,
+                };
+                const models::PrefillResult head_pre = runtime_.prefill(head_req, drafter_);
+                if (head_pre.cancelled) {
+                    return PrefillOutcome{nullptr, reused_tokens, 0, reuse, true};
+                }
+                images_consumed = true;
+                save_checkpoint_at(static_cast<std::size_t>(split));
+                highest_saved_split = std::max(highest_saved_split, split);
+                last_intermediate_split = split;
+                start = split;
             }
-            save_checkpoint_at(static_cast<std::size_t>(split));
-            start = split;
         }
 
         const models::PrefillRequest req{
             .tokens = ids.subspan(static_cast<std::size_t>(start)),
-            .images = use_split ? std::span<const PromptImage>{} : prompt.images,
+            .images = images_consumed ? std::span<const PromptImage>{} : prompt.images,
             .start_pos = start,
             .record_taps = record_taps,
             .cancel = cancel,
         };
         const models::PrefillResult pre = runtime_.prefill(req, drafter_);
         if (pre.cancelled) {
-            return PrefillOutcome{nullptr, reused_tokens, reuse, true};
+            return PrefillOutcome{nullptr, reused_tokens, 0, reuse, true};
         }
         last_logits_dev = pre.last_logits_dev;
         tokens_in_state_.assign(ids.begin(), ids.end());
+        active_tenant_ns_ = tenant_ns;
         drafter_in_step_ = true;
 
-        if (!use_split || !has_checkpoint_ || start > split) {
+        if (last_intermediate_split == 0 || !has_checkpoint_ ||
+            static_cast<std::size_t>(highest_saved_split) == n) {
             save_checkpoint_at(n);
         }
     }
 
-    return PrefillOutcome{last_logits_dev, reused_tokens, reuse, false};
+    const int cache_created =
+        highest_saved_split > reused_tokens ? (highest_saved_split - reused_tokens) : 0;
+    return PrefillOutcome{last_logits_dev, reused_tokens, cache_created, reuse, false};
 }
 
 void Session::note_decoded(std::span<const int32_t> materialized_tokens, bool drafter_synced) {
@@ -259,6 +296,8 @@ void Session::note_decoded(std::span<const int32_t> materialized_tokens, bool dr
 void Session::forget_state() noexcept {
     tokens_in_state_.clear();
     checkpoint_ids_.clear();
+    active_tenant_ns_ = 0;
+    checkpoint_tenant_ns_ = 0;
     has_checkpoint_ = false;
     checkpoint_parked_ = false;
     drafter_in_step_ = true;
@@ -266,6 +305,16 @@ void Session::forget_state() noexcept {
         runtime_.reset_state();
         if (drafter_ != nullptr) drafter_->reset(runtime_.stream());
     } catch (...) {
+    }
+}
+
+void Session::clear_caches() noexcept {
+    forget_state();
+    if (store_ != nullptr) {
+        try {
+            store_->clear();
+        } catch (...) {
+        }
     }
 }
 

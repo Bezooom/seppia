@@ -21,8 +21,9 @@ namespace seppia::tier::disk {
 namespace {
 
 constexpr std::array<char, 4> k_magic = {'S', 'P', 'K', 'V'};
-constexpr uint32_t k_version = 2;
-constexpr std::size_t k_header_bytes = 88;
+constexpr uint32_t k_version = 3;
+constexpr std::size_t k_header_bytes = 96;
+static_assert(k_header_bytes == 96);
 constexpr char k_warm_prefix_suffix[] = ".warm.kv";
 constexpr uint64_t k_max_tokens = uint64_t{1} << 22;
 constexpr uint64_t k_max_drafter_context_tokens = uint64_t{1} << 20;
@@ -35,6 +36,7 @@ struct FileHeader {
     uint64_t runtime_metadata_count = 0;
     uint64_t payload_bytes = 0;
     uint64_t last_used_tick = 0;
+    uint64_t tenant_ns = 0;
 };
 
 template <class T>
@@ -68,6 +70,7 @@ std::array<std::byte, k_header_bytes> encode_header(const FileHeader& h) noexcep
     write_le<uint64_t>(buf.data() + 64, h.runtime_metadata_count);
     write_le<uint64_t>(buf.data() + 72, h.payload_bytes);
     write_le<uint64_t>(buf.data() + 80, h.last_used_tick);
+    write_le<uint64_t>(buf.data() + 88, h.tenant_ns);
     return buf;
 }
 
@@ -87,12 +90,14 @@ std::optional<FileHeader> decode_header(std::span<const std::byte, k_header_byte
     h.runtime_metadata_count = read_le<uint64_t>(buf.data() + 64);
     h.payload_bytes = read_le<uint64_t>(buf.data() + 72);
     h.last_used_tick = read_le<uint64_t>(buf.data() + 80);
+    h.tenant_ns = read_le<uint64_t>(buf.data() + 88);
     return h;
 }
 
-uint64_t hash_tokens(std::span<const int32_t> tokens) noexcept {
+uint64_t hash_tokens(std::span<const int32_t> tokens, uint64_t tenant_ns) noexcept {
     uint64_t h = math::fnv1a64(tokens.data(), tokens.size() * sizeof(int32_t));
-    return math::hash_combine(h, static_cast<uint64_t>(tokens.size()));
+    h = math::hash_combine(h, static_cast<uint64_t>(tokens.size()));
+    return tenant_ns == 0 ? h : math::hash_combine(h, tenant_ns);
 }
 
 bool write_atomic(const std::filesystem::path& file_path, const FileHeader& hdr,
@@ -168,9 +173,10 @@ class DiskStore final : public Store {
     Kind kind() const noexcept override { return Kind::disk; }
 
     std::optional<PrefixMatch> find_prefix(std::span<const int32_t> prompt,
-                                           int min_tokens) const override {
+                                           int min_tokens,
+                                           uint64_t tenant_ns = 0) const override {
         std::lock_guard lock(mu_);
-        return find_longest_prefix(slots_, prompt, min_tokens, Location::disk, true);
+        return find_longest_prefix(slots_, prompt, min_tokens, Location::disk, true, tenant_ns);
     }
 
     std::shared_ptr<const Meta> meta(uint64_t id) const override {
@@ -196,21 +202,23 @@ class DiskStore final : public Store {
         if (blob.size() > budget_bytes_) return std::nullopt;
         const std::size_t remaining_bytes = budget_bytes_ - blob.size();
 
-        const std::filesystem::path target = entry_path(entry.tokens, entry.warmed_prefix);
+        const std::filesystem::path target =
+            entry_path(entry.tokens, entry.tenant_ns, entry.warmed_prefix);
         std::size_t pinned_bytes = 0;
         for (const Slot& slot : slots_) {
             const bool is_prot = (protected_id != 0 && slot.id == protected_id);
             const bool is_warm = !entry.warmed_prefix && slot.is_restorable &&
                                  slot.meta->entry.warmed_prefix;
+            const bool same_key = slot.meta->entry.tenant_ns == entry.tenant_ns &&
+                                  slot.meta->entry.tokens == entry.tokens;
             if (is_prot) {
-                if (slot.meta->entry.tokens == entry.tokens &&
-                    (!entry.warmed_prefix || slot.meta->entry.warmed_prefix)) {
+                if (same_key && (!entry.warmed_prefix || slot.meta->entry.warmed_prefix)) {
                     return slot.id;
                 }
                 if (slot.file_path == target) return std::nullopt;
                 pinned_bytes += slot.meta->payload_bytes;
             } else if (is_warm) {
-                if (slot.meta->entry.tokens == entry.tokens) return slot.id;
+                if (same_key) return slot.id;
                 pinned_bytes += slot.meta->payload_bytes;
             }
         }
@@ -228,6 +236,7 @@ class DiskStore final : public Store {
         hdr.runtime_metadata_count = static_cast<uint64_t>(entry.runtime_metadata.size());
         hdr.payload_bytes = static_cast<uint64_t>(blob.size());
         hdr.last_used_tick = tick;
+        hdr.tenant_ns = entry.tenant_ns;
 
         const uint64_t payload_offset =
             k_header_bytes + entry.tokens.size() * sizeof(int32_t) +
@@ -316,10 +325,11 @@ class DiskStore final : public Store {
         Entry entry;
     };
 
-    std::filesystem::path entry_path(std::span<const int32_t> tokens, bool warmed_prefix) const {
+    std::filesystem::path entry_path(std::span<const int32_t> tokens, uint64_t tenant_ns,
+                                     bool warmed_prefix) const {
         const char* suffix = warmed_prefix ? k_warm_prefix_suffix : ".kv";
         return dir_ / (os::hex_u64(fingerprint_.model_hash) + "_" +
-                       os::hex_u64(hash_tokens(tokens)) + suffix);
+                       os::hex_u64(hash_tokens(tokens, tenant_ns)) + suffix);
     }
 
     std::optional<std::size_t> prepare_admission_locked(const Entry& entry,
@@ -337,7 +347,8 @@ class DiskStore final : public Store {
             }
             const Entry& stored = slot.meta->entry;
             const bool superseded = !stored.warmed_prefix &&
-                                    is_superseded_by(stored.tokens, entry.tokens);
+                                    is_superseded_by(stored.tokens, entry.tokens,
+                                                     stored.tenant_ns, entry.tenant_ns);
             if (superseded && !erase_at_locked(idx)) return std::nullopt;
         }
         while (used_bytes_ - replaced_bytes > remaining_bytes) {
@@ -411,6 +422,7 @@ class DiskStore final : public Store {
 
         Entry entry{};
         entry.warmed_prefix = os::path_utf8(p.filename()).ends_with(k_warm_prefix_suffix);
+        entry.tenant_ns = hdr->tenant_ns;
         entry.tokens.resize(static_cast<std::size_t>(hdr->token_count));
         if (tok_bytes > 0) {
             in.read(reinterpret_cast<char*>(entry.tokens.data()), static_cast<std::streamsize>(tok_bytes));
@@ -446,12 +458,18 @@ class DiskStore final : public Store {
         std::unordered_map<std::string, const LoadedEntry*> warmed;
         for (const LoadedEntry& item : found) {
             if (!item.entry.warmed_prefix) continue;
-            warmed.emplace(os::path_utf8(entry_path(item.entry.tokens, false).filename()), &item);
+            warmed.emplace(
+                os::path_utf8(entry_path(item.entry.tokens, item.entry.tenant_ns, false).filename()),
+                &item);
         }
         for (LoadedEntry& item : found) {
             if (item.entry.warmed_prefix) continue;
             const auto match = warmed.find(os::path_utf8(item.file_path.filename()));
-            if (match == warmed.end() || match->second->entry.tokens != item.entry.tokens) continue;
+            if (match == warmed.end() ||
+                match->second->entry.tenant_ns != item.entry.tenant_ns ||
+                match->second->entry.tokens != item.entry.tokens) {
+                continue;
+            }
             std::error_code ec;
             std::filesystem::remove(item.file_path, ec);
             if (!ec) item.file_path.clear();

@@ -12,6 +12,7 @@
 #include "qwen4_chat_fixture.h"
 #include "serve/http.h"
 #include "serve/telemetry.h"
+#include "serve_test_helpers.h"
 #include "test_support.h"
 #include "text/grammar.h"
 #include "tier/disk.h"
@@ -406,7 +407,8 @@ void test_serve_http_sse_concurrent_stress() {
     serve::ServerOptions opts;
     opts.max_queue = 32;
     opts.model_id = "qwen4-concurrency";
-    serve::Server server(engine, fmt, std::move(opts));
+    auto router = test::make_single_model_router(engine, fmt, opts);
+    serve::Server server(*router, std::move(opts));
     SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
     server.start();
     const int port = server.port();
@@ -425,6 +427,8 @@ void test_serve_http_sse_concurrent_stress() {
     std::atomic<int> failures{0};
     std::mutex ids_mu;
     std::vector<std::string> completion_ids;
+
+    (void)make_client(port).Get("/health");
 
     std::vector<std::thread> clients;
     clients.reserve(k_clients);
@@ -590,7 +594,8 @@ void test_serve_backpressure_and_shutdown() {
         serve::ServerOptions opts;
         opts.max_queue = 2;
         opts.model_id = "qwen4-queue";
-        serve::Server server(engine, fmt, std::move(opts));
+        auto router = test::make_single_model_router(engine, fmt, opts);
+        serve::Server server(*router, std::move(opts));
         SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
         server.start();
         const int port = server.port();
@@ -693,7 +698,8 @@ void test_serve_backpressure_and_shutdown() {
         serve::ServerOptions opts;
         opts.max_queue = 8;
         opts.model_id = "qwen4-stop";
-        serve::Server server(engine, fmt, std::move(opts));
+        auto router = test::make_single_model_router(engine, fmt, opts);
+        serve::Server server(*router, std::move(opts));
         SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
         server.start();
         const int port = server.port();
@@ -1156,6 +1162,48 @@ void test_r5_perf_engine_notes_and_pack_stress() {
     SEPPIA_TEST_CHECK(perf::state().format_warnings().empty());
 }
 
+void test_request_scope_16_thread_and_overflow() {
+    perf::EnginePerf ep;
+    constexpr int k_threads = 16;
+    StartGate gate(k_threads);
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    threads.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+        threads.emplace_back([&, t] {
+            gate.arrive_and_wait();
+            try {
+                perf::RequestScope outer(&ep);
+                perf::state().note("outer_key", "v");
+                try {
+                    perf::RequestScope inner(&ep);
+                    static constexpr std::array<const char*, 20> k_keys = {
+                        "k0",  "k1",  "k2",  "k3",  "k4",  "k5",  "k6",  "k7",  "k8",  "k9",
+                        "k10", "k11", "k12", "k13", "k14", "k15", "k16", "k17", "k18", "k19",
+                    };
+                    for (const char* k : k_keys) {
+                        perf::state().note(k, "d");
+                    }
+                    if (inner.dropped_notes != 4) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (t % 2 == 0) throw std::runtime_error("unwind");
+                } catch (const std::runtime_error&) {
+                }
+                if (outer.note_count != 1 || outer.dropped_notes != 0) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+                (void)perf::format_warnings(outer);
+                (void)serve::telemetry::sample(t % 4);
+            } catch (...) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    join_all(threads);
+    SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
+}
+
 void test_os_direct_io_and_stream_parser_concurrent_stress() {
     test::TempDir tmp("seppia_conc_os_stream");
     const std::filesystem::path file_path = tmp.child("direct_stress.bin");
@@ -1318,6 +1366,7 @@ int main() {
         test_disk_tier_concurrent_stress();
         test_ple_prefetch_worker_concurrent_stress();
         test_r5_perf_engine_notes_and_pack_stress();
+        test_request_scope_16_thread_and_overflow();
         test_os_direct_io_and_stream_parser_concurrent_stress();
     });
 }

@@ -747,11 +747,30 @@ void add_flags(ArgParser& ap, ServeFlags& f) {
     ap.section("serve options");
     ap.option("--host", "ADDR", "address to bind (default: 127.0.0.1)", &f.host);
     ap.option("--port", "PORT", "port to listen on (default: 8003)", &f.port);
-    ap.option("--api-key", "KEY", "require this key on every /v1/* route (default: no auth)", &f.api_key);
+    ap.option("--listen", "HOST:PORT", "combined host:port or [ipv6]:port listen address", &f.listen);
+    ap.option("--admin-host", "ADDR", "address for isolated admin/HUD/metrics listener (default: 127.0.0.1)",
+              &f.admin_host);
+    ap.option("--admin-port", "PORT", "isolated port for admin/HUD/metrics routes (default: 0 = shared)",
+              &f.admin_port);
+    ap.option("--api-key", "KEY", "require this key on protected API/admin routes (default: no auth)",
+              &f.api_key);
     ap.option("--api-key-file", "PATH", "read the key from a file, keeping it out of the process list",
               &f.api_key_file);
-    ap.advanced_option("--max-queue", "N", "waiting requests allowed behind active job (default: 4)",
+    ap.option("--model", "ID=PATH[:cards=0]", "repeatable multi-model catalog entry", &f.models);
+    ap.option("--models-config", "JSON", "JSON catalog file describing multiple models", &f.models_config);
+    ap.option("--max-loaded-models", "N", "maximum simultaneously loaded models (default: 1)",
+              &f.max_loaded_models);
+    ap.option("--model-cache", "SIZE", "Linux VMM RAM parking budget for evicted models (default: 0)",
+              &f.model_cache);
+    ap.option("--queue-timeout-s", "S", "max wait seconds for queued model swap (default: 60)",
+              &f.queue_timeout_s);
+    ap.option("--drain-timeout-s", "S", "graceful shutdown drain timeout in seconds (default: 30)",
+              &f.drain_timeout_s);
+    ap.advanced_option("--max-connections", "N", "maximum concurrent TCP connections (default: 1024)",
+                       &f.max_connections);
+    ap.advanced_option("--max-queue", "N", "waiting requests allowed behind active job (default: 64)",
                        &f.max_queue);
+    ap.flag("--zdr", "zero data retention: disable request logging and KV disk cache", &f.zdr);
     ap.advanced_option("--max-model-len", "N", "override API context limit", &f.max_model_len);
     ap.option("--model-id", "NAME", "model name reported by API", &f.model_id);
     ap.option("--log-level", "LEVEL", "TRACE, DEBUG, INFO, WARN, ERROR, OFF (default: INFO)", &f.log_level);
@@ -824,6 +843,19 @@ void check_flags(const ArgParser& ap, const ServeFlags& f, int max_single_image_
     if (f.max_queue < 0 || f.port < 0 || f.port > 65535) {
         throw std::invalid_argument("invalid --port or --max-queue");
     }
+    if (f.admin_port < 0 || f.admin_port > 65535) {
+        throw std::invalid_argument("--admin-port must be in [0, 65535]");
+    }
+    if (!f.listen.empty()) (void)parse_listen_addr(f.listen);
+    if (f.max_connections < 1) throw std::invalid_argument("--max-connections must be >= 1");
+    if (f.max_loaded_models < 1) throw std::invalid_argument("--max-loaded-models must be >= 1");
+    if (!(f.queue_timeout_s > 0.0) || !std::isfinite(f.queue_timeout_s)) {
+        throw std::invalid_argument("--queue-timeout-s must be > 0");
+    }
+    if (f.drain_timeout_s < 0.0 || !std::isfinite(f.drain_timeout_s)) {
+        throw std::invalid_argument("--drain-timeout-s must be >= 0");
+    }
+    if (!f.model_cache.empty()) (void)parse::bytes("--model-cache", f.model_cache);
     if (!one_of(parse::trim_ascii(f.structured_outputs_opt), {"on", "off"})) {
         throw std::invalid_argument("--structured-outputs must be 'on' or 'off'");
     }
@@ -831,6 +863,33 @@ void check_flags(const ArgParser& ap, const ServeFlags& f, int max_single_image_
         throw std::invalid_argument("--thinking-answer-reserve must be >= 0");
     }
     (void)parse_thinking_loop_guard(f.thinking_loop_guard_opt);
+}
+
+std::pair<std::string, int> parse_listen_addr(std::string_view addr) {
+    const std::string_view trimmed = parse::trim_ascii(addr);
+    if (trimmed.empty()) throw std::invalid_argument("--listen requires <host:port>");
+    std::string host;
+    std::string_view port_sv;
+    if (trimmed.front() == '[') {
+        const std::size_t close = trimmed.find(']');
+        if (close == std::string_view::npos || close + 2 > trimmed.size() ||
+            trimmed[close + 1] != ':') {
+            throw std::invalid_argument("--listen IPv6 address must be [host]:port");
+        }
+        host = std::string(trimmed.substr(1, close - 1));
+        port_sv = trimmed.substr(close + 2);
+    } else {
+        const std::size_t colon = trimmed.rfind(':');
+        if (colon == std::string_view::npos) {
+            throw std::invalid_argument("--listen requires <host:port>");
+        }
+        host = std::string(trimmed.substr(0, colon));
+        port_sv = trimmed.substr(colon + 1);
+    }
+    if (host.empty()) host = "0.0.0.0";
+    const int port = parse::number<int>("--listen", trimmed, port_sv);
+    if (port < 0 || port > 65535) throw std::invalid_argument("--listen port must be in 0..65535");
+    return {std::move(host), port};
 }
 
 int parse_thinking_loop_guard(std::string_view value) {

@@ -153,7 +153,7 @@ class ResponsesSseWriter final : public SseWriter {
 
     void finish(const std::optional<std::string>& finish_reason,
                 const std::optional<std::string>&, int output_tokens, int cached_tokens,
-                int reasoning_tokens, const std::optional<GenerateStats>&) override {
+                int reasoning_tokens, const std::optional<GenerateStats>&, int) override {
         const bool is_incomplete = finish_reason.has_value() && *finish_reason == "length";
         if (item_ == Item::none && completed_output_.empty()) {
             ++output_index_;

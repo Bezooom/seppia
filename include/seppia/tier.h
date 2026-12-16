@@ -36,7 +36,7 @@ struct Fingerprint {
     uint64_t edit_hash = 0;
     uint64_t drafter_hash = 0;
     kv::Format kv_format = kv::Format::int8;
-    uint32_t layout_version = 3;
+    uint32_t layout_version = 4;
 
     constexpr bool operator==(const Fingerprint&) const noexcept = default;
 };
@@ -46,6 +46,7 @@ struct Entry {
     std::vector<int32_t> drafter_context;
     std::vector<int32_t> runtime_metadata;
     bool warmed_prefix = false;
+    uint64_t tenant_ns = 0;
 };
 
 struct Meta {
@@ -86,7 +87,8 @@ class Store {
 
     virtual Kind kind() const noexcept = 0;
     virtual std::optional<PrefixMatch> find_prefix(std::span<const int32_t> prompt,
-                                                   int min_tokens) const = 0;
+                                                   int min_tokens,
+                                                   uint64_t tenant_ns = 0) const = 0;
     virtual std::shared_ptr<const Meta> meta(uint64_t id) const = 0;
 
     virtual std::optional<uint64_t> park(Entry entry, std::span<const ConstDeviceSpan> src,

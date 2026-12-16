@@ -185,10 +185,11 @@ class SpyStore final : public tier::Store {
   public:
     tier::Kind kind() const noexcept override { return tier::Kind::host_ram; }
 
-    std::optional<tier::PrefixMatch> find_prefix(std::span<const int32_t> prompt,
-                                                 int min_tokens) const override {
+    std::optional<tier::PrefixMatch> find_prefix(std::span<const int32_t> prompt, int min_tokens,
+                                                 uint64_t tenant_ns = 0) const override {
         std::optional<tier::PrefixMatch> best;
         for (const auto& [id, meta] : entries_) {
+            if (meta->entry.tenant_ns != tenant_ns) continue;
             const auto& toks = meta->entry.tokens;
             if (static_cast<int>(toks.size()) < min_tokens || toks.size() > prompt.size()) continue;
             if (!std::equal(toks.begin(), toks.end(), prompt.begin())) continue;
@@ -341,7 +342,8 @@ void test_checkpoint_split_and_metadata_rejection() {
     const int split_pos = std::max(16, kv::k_seal_sink_tokens) + 32;
     const std::vector<int32_t> sys_plus_user = make_seq(500, split_pos + 32);
     Prompt split_prompt{sys_plus_user, {}};
-    split_prompt.checkpoint_split = split_pos;
+    split_prompt.checkpoint_splits[0] = split_pos;
+    split_prompt.checkpoint_split_count = 1;
     const auto o1 = sess.prepare_and_prefill(split_prompt, {});
     SEPPIA_TEST_EQ(o1.reuse, ReuseMode::none);
     SEPPIA_TEST_EQ(store.park_calls, 0);
@@ -380,7 +382,8 @@ void test_checkpoint_split_short_advance_skips_sync_park() {
     const int split1 = 512;
     const std::vector<int32_t> turn1 = make_seq(100, split1 + 24);
     Prompt p1{turn1, {}};
-    p1.checkpoint_split = split1;
+    p1.checkpoint_splits[0] = split1;
+    p1.checkpoint_split_count = 1;
     const auto o1 = sess.prepare_and_prefill(p1, {});
     SEPPIA_TEST_EQ(o1.reuse, ReuseMode::none);
     SEPPIA_TEST_EQ(store.park_calls, 0);
@@ -392,7 +395,8 @@ void test_checkpoint_split_short_advance_skips_sync_park() {
     const std::vector<int32_t> short_delta = make_seq(5000, 48);
     turn2.insert(turn2.end(), short_delta.begin(), short_delta.end());
     Prompt p2{turn2, {}};
-    p2.checkpoint_split = split1 + 30;
+    p2.checkpoint_splits[0] = split1 + 30;
+    p2.checkpoint_split_count = 1;
     const auto o2 = sess.prepare_and_prefill(p2, {});
     SEPPIA_TEST_EQ(o2.reuse, ReuseMode::checkpoint);
     SEPPIA_TEST_EQ(o2.reused_tokens, split1);
@@ -405,7 +409,8 @@ void test_checkpoint_split_short_advance_skips_sync_park() {
     const std::vector<int32_t> large_delta = make_seq(6000, k_min_park + 40);
     turn3.insert(turn3.end(), large_delta.begin(), large_delta.end());
     Prompt p3{turn3, {}};
-    p3.checkpoint_split = split1 + 30 + k_min_park;
+    p3.checkpoint_splits[0] = split1 + 30 + k_min_park;
+    p3.checkpoint_split_count = 1;
     const auto o3 = sess.prepare_and_prefill(p3, {});
     SEPPIA_TEST_EQ(o3.reuse, ReuseMode::checkpoint);
     SEPPIA_TEST_EQ(o3.reused_tokens, split1 + 30);
@@ -476,6 +481,32 @@ void test_select_head_path_crossover() {
     }
 }
 
+void test_tenant_ns_isolation() {
+    StubRuntime rt(4096);
+    SpyStore store;
+    Session sess(rt, nullptr, &store, 16);
+
+    const std::vector<int32_t> shared = make_seq(300, 128);
+    Prompt p1{shared, {}};
+    p1.tenant_ns = 1;
+    p1.checkpoint_splits[0] = 64;
+    p1.checkpoint_split_count = 1;
+    const auto o1 = sess.prepare_and_prefill(p1, {});
+    SEPPIA_TEST_EQ(o1.reuse, ReuseMode::none);
+
+    Prompt p2{shared, {}};
+    p2.tenant_ns = 2;
+    const auto o2 = sess.prepare_and_prefill(p2, {});
+    SEPPIA_TEST_EQ(o2.reuse, ReuseMode::none);
+    SEPPIA_TEST_EQ(o2.reused_tokens, 0);
+
+    Prompt p1_again{shared, {}};
+    p1_again.tenant_ns = 1;
+    const auto o3 = sess.prepare_and_prefill(p1_again, {});
+    SEPPIA_TEST_EQ(o3.reuse, ReuseMode::parked);
+    SEPPIA_TEST_EQ(o3.reused_tokens, 128);
+}
+
 }  // namespace
 
 int main() {
@@ -485,5 +516,6 @@ int main() {
         test_checkpoint_split_and_metadata_rejection();
         test_checkpoint_split_short_advance_skips_sync_park();
         test_select_head_path_crossover();
+        test_tenant_ns_isolation();
     });
 }

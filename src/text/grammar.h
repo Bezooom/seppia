@@ -65,11 +65,13 @@ struct ThinkingGuardOptions {
 
 class GrammarEngine {
   public:
-    explicit GrammarEngine(const ChatFormat& fmt);
+    explicit GrammarEngine(ChatFormat fmt);
     ~GrammarEngine();
 
     GrammarEngine(const GrammarEngine&) = delete;
     GrammarEngine& operator=(const GrammarEngine&) = delete;
+    GrammarEngine(GrammarEngine&&) noexcept;
+    GrammarEngine& operator=(GrammarEngine&&) noexcept;
 
     std::shared_ptr<TokenConstraint> create_constraint(const ResponseFormat& format,
                                                        std::span<const int32_t> prefill_ids);
@@ -88,7 +90,7 @@ class GrammarEngine {
     struct Impl;
     void ensure_initialized();
 
-    const ChatFormat& fmt_;
+    ChatFormat fmt_;
     std::unique_ptr<Impl> impl_;
 };
 

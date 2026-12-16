@@ -203,7 +203,8 @@ void fuzz_http_corpus(const fs::path& dir) {
     opts.max_queue = 2;
     opts.model_id = "fuzz-http";
     FakeEngine engine(std::move(cfg));
-    serve::Server server(engine, fmt, opts);
+    auto router = test::make_single_model_router(engine, fmt, opts);
+    serve::Server server(*router, opts);
     SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
     server.start();
 
@@ -216,6 +217,7 @@ void fuzz_http_corpus(const fs::path& dir) {
             SEPPIA_TEST_CHECK(r != nullptr);
             SEPPIA_TEST_EQ(r->status, 400);
         } else {
+            (void)serve::parse_http_request_head(bytes, 65536, 65536);
             test::raw_send_and_close(server.port(), bytes);
         }
     }

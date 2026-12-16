@@ -542,6 +542,9 @@ ChatFormat::GrammarSpec ChatFormat::grammar_spec() const {
     GrammarSpec spec{};
     spec.is_inline_tags = data_->is_inline_tags();
     spec.hard_stop_ids = data_->grammar_hard_stop_ids;
+    spec.tool_open = data_->tool_open_tag();
+    spec.tool_close = data_->tool_close_tag();
+    spec.tag_tools = data_->dialect.tag_tools;
     if (data_->is_inline_tags()) {
         if (data_->think_open_id >= 0) spec.think_open_token = data_->think_open_id;
         if (data_->think_close_id >= 0) {

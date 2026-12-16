@@ -183,12 +183,15 @@ void test_http_endpoints_and_completions() {
                                !d["content"].get_ref<const std::string&>().empty();
             if (has_r) reasoning += d["reasoning_content"].get<std::string>();
             if (has_c) content += d["content"].get<std::string>();
-            if (has_r || has_c) {
-                SEPPIA_TEST_CHECK(chunk.contains("usage") && chunk["usage"].is_null() &&
-                                  chunk.contains("x_completion_tokens"));
+            if (chunk.contains("x_completion_tokens")) {
+                SEPPIA_TEST_CHECK(chunk.contains("usage") && chunk["usage"].is_null());
                 const int xt = chunk.at("x_completion_tokens").get<int>();
                 SEPPIA_TEST_CHECK(xt > 0 && xt >= last_xt);
                 last_xt = xt;
+            }
+            if (has_r || has_c) {
+                SEPPIA_TEST_CHECK(chunk.contains("usage") && chunk["usage"].is_null() &&
+                                  chunk.contains("x_completion_tokens"));
                 ++x_chunks;
             }
         }

@@ -292,6 +292,47 @@ void test_multi_batch_emit_and_buffer_reuse() {
     SEPPIA_TEST_EQ(out[70], 999);
 }
 
+void test_wake_callback_reentrancy_and_late_bind() {
+    FakeConfig cfg;
+    cfg.chunk_tokens = 2;
+    cfg.default_tokens = {10, 20, 30, 999};
+    FakeEngine engine(std::move(cfg));
+    Scheduler sched(engine, {999}, 2);
+
+    auto job = std::make_shared<Job>(std::vector<int32_t>{1, 2}, 16, Sampling{});
+    std::atomic<int> wake_hits{0};
+    std::vector<int32_t> collected;
+    std::mutex col_mu;
+    std::condition_variable col_cv;
+    bool finished = false;
+    job->set_wake_callback([&] {
+        wake_hits.fetch_add(1, std::memory_order_acq_rel);
+        (void)job->is_cancelled();
+        for (;;) {
+            const JobBatch batch = job->try_take();
+            if (batch.tokens.empty() && !batch.end) break;
+            std::lock_guard lk(col_mu);
+            collected.insert(collected.end(), batch.tokens.begin(), batch.tokens.end());
+            if (batch.end) {
+                finished = true;
+                col_cv.notify_all();
+                break;
+            }
+        }
+    });
+    SEPPIA_TEST_CHECK(sched.submit(job));
+    {
+        std::unique_lock lk(col_mu);
+        SEPPIA_TEST_CHECK(col_cv.wait_for(lk, std::chrono::seconds(5), [&] { return finished; }));
+    }
+    SEPPIA_TEST_CHECK(wake_hits.load(std::memory_order_acquire) >= 1);
+    SEPPIA_TEST_EQ(collected.size(), std::size_t{4});
+
+    std::atomic<int> late_hits{0};
+    job->set_wake_callback([&] { late_hits.fetch_add(1, std::memory_order_acq_rel); });
+    SEPPIA_TEST_EQ(late_hits.load(std::memory_order_acquire), 1);
+}
+
 }  // namespace
 
 int main() {
@@ -303,5 +344,6 @@ int main() {
         test_logprob_batch_atomicity_and_stop_filter();
         test_logprob_stop_token_never_pops_prior_row();
         test_multi_batch_emit_and_buffer_reuse();
+        test_wake_callback_reentrancy_and_late_bind();
     });
 }

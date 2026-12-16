@@ -7,8 +7,8 @@
 #include <cstdio>
 #include <exception>
 #include <functional>
-#include <random>
 #include <iterator>
+#include <random>
 #include <span>
 #include <string>
 #include <utility>
@@ -29,14 +29,34 @@ std::string random_hex32() {
 }  // namespace
 
 Job::Job(std::vector<int32_t>&& prompt_ids_in, int max_new_tokens_in, Sampling sampling_in,
-         std::vector<PromptImage>&& images_in, int checkpoint_split_in)
+         std::vector<PromptImage>&& images_in, std::array<int, 4> checkpoint_splits_in,
+         int checkpoint_split_count_in, uint64_t tenant_ns_in, std::string request_id_in,
+         std::string prefix_hash_hex_in)
     : id("chatcmpl-" + random_hex32()),
+      request_id(std::move(request_id_in)),
+      prefix_hash_hex(std::move(prefix_hash_hex_in)),
       prompt_ids(std::move(prompt_ids_in)),
       images(std::move(images_in)),
-      checkpoint_split(checkpoint_split_in),
+      checkpoint_splits(checkpoint_splits_in),
+      checkpoint_split_count(std::clamp(checkpoint_split_count_in, 0, 4)),
+      tenant_ns(tenant_ns_in),
       max_new_tokens(max_new_tokens_in),
-      sampling(sampling_in),
+      sampling(std::move(sampling_in)),
       submitted_at(Clock::now()) {}
+
+void Job::set_wake_callback(std::function<void()> cb) {
+    bool should_fire = false;
+    std::function<void()> fire_cb;
+    {
+        std::lock_guard lock(mu_);
+        wake_cb_ = std::move(cb);
+        should_fire = wake_cb_ && (!tokens_.empty() || !logprobs_.empty() || failure_.has_value() ||
+                                   end_ || finished_ ||
+                                   prefill_done_.load(std::memory_order_acquire));
+        if (should_fire) fire_cb = wake_cb_;
+    }
+    if (should_fire && fire_cb) fire_cb();
+}
 
 std::optional<Clock::time_point> Job::started_at() const {
     std::lock_guard lock(mu_);
@@ -50,13 +70,22 @@ GenerateStats Job::wait_stats() const {
     GenerateStats fallback{};
     fallback.prompt_tokens = static_cast<int>(prompt_ids.size());
     fallback.reused_tokens = reused_tokens_.load(std::memory_order_acquire);
+    fallback.cache_created_tokens = cache_created_tokens_.load(std::memory_order_acquire);
     return fallback;
 }
 
-JobBatch Job::take(Clock::duration timeout) {
-    std::unique_lock lock(mu_);
-    cv_.wait_for(lock, timeout,
-                 [&] { return !tokens_.empty() || !logprobs_.empty() || failure_.has_value() || end_; });
+std::optional<GenerateStats> Job::try_stats() const {
+    std::lock_guard lock(mu_);
+    if (stats_.has_value()) return stats_;
+    if (!finished_) return std::nullopt;
+    GenerateStats fallback{};
+    fallback.prompt_tokens = static_cast<int>(prompt_ids.size());
+    fallback.reused_tokens = reused_tokens_.load(std::memory_order_acquire);
+    fallback.cache_created_tokens = cache_created_tokens_.load(std::memory_order_acquire);
+    return fallback;
+}
+
+JobBatch Job::drain_locked() {
     JobBatch batch;
     batch.tokens.assign(tokens_.begin(), tokens_.end());
     tokens_.clear();
@@ -68,9 +97,35 @@ JobBatch Job::take(Clock::duration timeout) {
     return batch;
 }
 
+JobBatch Job::take(Clock::duration timeout) {
+    std::unique_lock lock(mu_);
+    cv_.wait_for(lock, timeout, [&] {
+        return !tokens_.empty() || !logprobs_.empty() || failure_.has_value() || end_;
+    });
+    return drain_locked();
+}
+
+JobBatch Job::try_take() {
+    std::lock_guard lock(mu_);
+    return drain_locked();
+}
+
 void Job::mark_started() {
     std::lock_guard lock(mu_);
     started_at_ = Clock::now();
+}
+
+void Job::record_prefill(int reused, int created) {
+    reused_tokens_.store(reused > 0 ? reused : 0, std::memory_order_release);
+    cache_created_tokens_.store(created > 0 ? created : 0, std::memory_order_release);
+    prefill_done_.store(true, std::memory_order_release);
+    std::function<void()> cb;
+    {
+        std::lock_guard lock(mu_);
+        cb = wake_cb_;
+    }
+    cv_.notify_all();
+    if (cb) cb();
 }
 
 void Job::record_stats(const GenerateStats& stats) {
@@ -78,35 +133,46 @@ void Job::record_stats(const GenerateStats& stats) {
     stats_ = stats;
     reused_tokens_.store(stats.reused_tokens > 0 ? stats.reused_tokens : 0,
                          std::memory_order_release);
+    cache_created_tokens_.store(stats.cache_created_tokens > 0 ? stats.cache_created_tokens : 0,
+                                std::memory_order_release);
 }
 
 void Job::push(std::span<const int32_t> tokens, std::span<TokenLogprob> logprobs) {
     if (tokens.empty() && logprobs.empty()) return;
+    std::function<void()> cb;
     {
         std::lock_guard lock(mu_);
         tokens_.insert(tokens_.end(), tokens.begin(), tokens.end());
         logprobs_.insert(logprobs_.end(),
                          std::make_move_iterator(logprobs.begin()),
                          std::make_move_iterator(logprobs.end()));
+        cb = wake_cb_;
     }
     cv_.notify_all();
+    if (cb) cb();
 }
 
 void Job::fail(std::string message) {
+    std::function<void()> cb;
     {
         std::lock_guard lock(mu_);
         failure_ = std::move(message);
+        cb = wake_cb_;
     }
     cv_.notify_all();
+    if (cb) cb();
 }
 
 void Job::finish() {
+    std::function<void()> cb;
     {
         std::lock_guard lock(mu_);
         end_ = true;
         finished_ = true;
+        cb = wake_cb_;
     }
     cv_.notify_all();
+    if (cb) cb();
 }
 
 Scheduler::Scheduler(Engine& engine, std::vector<int32_t> stop_ids, int max_queue)
@@ -149,23 +215,24 @@ SchedulerStats Scheduler::stats() const {
     std::lock_guard lock(mu_);
     return SchedulerStats{
         static_cast<int>(waiting_.size()),
-        active_ != nullptr,
+        active_ != nullptr ? 1 : 0,
         max_queue_,
     };
 }
 
 void Scheduler::close() {
     std::lock_guard close_lock(close_mu_);
+    std::deque<std::shared_ptr<Job>> drained;
     {
         std::lock_guard lock(mu_);
         closed_ = true;
-        for (auto& job : waiting_) {
-            job->cancel();
-            job->fail("server shutting down");
-            job->finish();
-        }
-        waiting_.clear();
+        drained.swap(waiting_);
         if (active_) active_->cancel();
+    }
+    for (auto& job : drained) {
+        job->cancel();
+        job->fail("server shutting down");
+        job->finish();
     }
     cv_.notify_all();
     if (worker_.joinable()) worker_.join();
@@ -194,6 +261,9 @@ void Scheduler::worker_loop() {
 void Scheduler::run_job(Job& job) {
     if (job.is_cancelled()) return;
     job.mark_started();
+    const double queue_wait_s =
+        std::chrono::duration<double>(job.started_at().value_or(Clock::now()) - job.submitted_at)
+            .count();
 
     {
         char started[128];
@@ -274,16 +344,19 @@ void Scheduler::run_job(Job& job) {
     };
 
     try {
-        const Prompt prompt{job.prompt_ids, job.images, job.checkpoint_split};
-        const auto on_prefill = [&](int reused) {
-            job.record_reused_tokens(reused);
-            char done[96];
-            std::snprintf(done, sizeof(done), "id=%s reused=%d", job.id.c_str(), reused);
+        const Prompt prompt{job.prompt_ids, job.images, job.checkpoint_splits,
+                            job.checkpoint_split_count, job.tenant_ns};
+        const auto on_prefill = [&](int reused, int created) {
+            job.record_prefill(reused, created);
+            char done[128];
+            std::snprintf(done, sizeof(done), "id=%s reused=%d created=%d", job.id.c_str(), reused,
+                          created);
             log::progress("prefilled", done);
         };
-        const GenerateStats st = engine_.generate(
+        GenerateStats st = engine_.generate(
             prompt, job.max_new_tokens, job.sampling, stop_list_, on_tokens, job.cancel_token(),
             on_prefill, on_token_logprobs);
+        st.queue_wait_s = queue_wait_s;
         job.record_stats(st);
         char fields[256];
         std::snprintf(fields, sizeof(fields),

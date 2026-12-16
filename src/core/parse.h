@@ -65,6 +65,10 @@ inline bool ends_with_icase(std::string_view text, std::string_view suffix) noex
     return true;
 }
 
+inline bool iequals_ascii(std::string_view a, std::string_view b) noexcept {
+    return a.size() == b.size() && starts_with_icase(a, b);
+}
+
 struct NumberedShard {
     std::string prefix;
     uint32_t index = 0;

@@ -182,6 +182,10 @@ class ModelRuntime {
     virtual const float* checkpoint_logits_dev() const noexcept = 0;
 
     virtual void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const = 0;
+
+    virtual bool sleep_to_ram(std::size_t /*ram_floor_bytes*/) { return false; }
+    virtual bool wake_from_ram() { return false; }
+    virtual void clear_caches() {}
 };
 
 inline uint64_t resolve_seed(std::optional<uint64_t> seed) {
