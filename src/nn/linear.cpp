@@ -91,8 +91,10 @@ LinearPath pick_linear_path(const weights::Dense& w, int step, const gpu::Facts&
 bool is_unexpected_dequant_fallback(const weights::Dense& w, int step,
                                     const gpu::Facts& facts) noexcept {
     if (w.format == weights::DenseFormat::bf16) return false;
-    return step <= kernels::dense::k_max_decode_m || facts.has_block_scaled_mma ||
-           w.row_map != nullptr;
+    const bool is_block_scaled_fmt =
+        w.format == weights::DenseFormat::nvfp4 || w.format == weights::DenseFormat::mxfp8;
+    return step <= kernels::dense::k_max_decode_m ||
+           (facts.has_block_scaled_mma && is_block_scaled_fmt) || w.row_map != nullptr;
 }
 
 void run_gemv_chunk(const Linear& lin, Ctx& c, Tensor<const __nv_bfloat16> in, int n,

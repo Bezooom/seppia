@@ -263,13 +263,8 @@ bool pick_fp8_tile_candidate(const cublasLtMatmulHeuristicResult_t* picks, int f
     return false;
 }
 
-bool qualifies_for_sm120_fp8_tile(const Gemm& g, int cc) noexcept {
-    return cc >= 120 && g.trans_w && g.ab_type == CUDA_R_8F_E4M3 && g.k >= k_pinned_min_k &&
-           g.m >= 128 && g.n >= 256;
-}
-
 CachedAlgo select_algo(const Gemm& g, Descs& d, std::size_t ws_bytes, bool want_pinned,
-                       bool scan_fp8_tile, const Int8Pin& sm86_pin) {
+                       const Int8Pin& sm86_pin) {
     CachedAlgo entry{};
     if (want_pinned && g.ab_type == CUDA_R_16BF) {
         if (try_pinned_algo(handle(), d, CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_16BF, CUDA_R_16BF,
@@ -305,7 +300,7 @@ CachedAlgo select_algo(const Gemm& g, Descs& d, std::size_t ws_bytes, bool want_
               "PREF_REDUCTION");
     };
     if (ws_bytes > 0) set_workspace(ws_bytes);
-    const bool scan_fp8 = scan_fp8_tile && g.ab_type == CUDA_R_8F_E4M3;
+    const bool scan_fp8 = want_pinned && g.ab_type == CUDA_R_8F_E4M3;
     const int req_count = scan_fp8 ? k_fp8_heuristic_candidates : 1;
     cublasLtMatmulHeuristicResult_t picks[k_fp8_heuristic_candidates]{};
     int found = 0;
@@ -358,8 +353,7 @@ bool run_gemm(const Gemm& g, Stream stream) {
     const int cc = device_cc(device);
     const Int8Pin sm86_pin = (cc == 86) ? pick_sm86_int8_pin(g) : Int8Pin{};
     const std::size_t ws_bytes = g.workspace != nullptr ? g.workspace_bytes : 0;
-    const bool want_pinned = qualifies_for_pinned(g) || sm86_pin.valid;
-    const bool scan_fp8_tile = want_pinned || qualifies_for_sm120_fp8_tile(g, cc);
+    const bool want_pinned = (cc < 120) && (qualifies_for_pinned(g) || sm86_pin.valid);
     const AlgoKey key{device,
                       g.m,
                       g.n,
@@ -372,7 +366,7 @@ bool run_gemm(const Gemm& g, Stream stream) {
                       static_cast<int>(g.compute),
                       ws_bytes,
                       g.fast_accum,
-                      scan_fp8_tile,
+                      want_pinned,
                       g.trans_w};
 
     thread_local std::unordered_map<AlgoKey, CachedAlgo, AlgoKeyHash> algo_cache;
@@ -380,7 +374,7 @@ bool run_gemm(const Gemm& g, Stream stream) {
     if (it == algo_cache.end()) {
         Descs built;
         build_descs(g, built, ldw, ldx, ldy);
-        CachedAlgo entry = select_algo(g, built, ws_bytes, want_pinned, scan_fp8_tile, sm86_pin);
+        CachedAlgo entry = select_algo(g, built, ws_bytes, want_pinned, sm86_pin);
         if (entry.found) {
             if (built.pref != nullptr) {
                 cublasLtMatmulPreferenceDestroy(built.pref);

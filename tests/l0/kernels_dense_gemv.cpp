@@ -2102,7 +2102,7 @@ int main() {
         for (F fmt : {F::bf16, F::fp8, F::int8}) {
             for (int m : {1, 4, 8}) {
                 for (const auto& [r, c] : std::initializer_list<std::pair<int, int>>{
-                         {2048, 4096}, {512, 2048}, {2048, 512}, {64, 2048}, {260, 8192}}) {
+                         {2048, 4096}, {512, 2048}, {2048, 512}, {128, 2048}, {64, 2048}, {260, 8192}}) {
                     ok &= test_gemv_any(ctx, r2a_rng, m, r, c, fmt, true);
                 }
             }

@@ -126,6 +126,7 @@ int main() {
         SEPPIA_TEST_CHECK(p.precision.paths.moe_mma == MoeMmaPath::block_scaled_120a);
         SEPPIA_TEST_CHECK(p.precision.paths.dense_mma == DenseMmaPath::block_scaled_120a);
         SEPPIA_TEST_CHECK(p.precision.paths.dense_m1 == DenseM1Path::auto_pick);
+        SEPPIA_TEST_CHECK(p.precision.paths.prefill_gemm == PrefillGemmPath::heuristic);
         SEPPIA_TEST_CHECK(p.precision.paths.pdl == PdlMode::on);
         SEPPIA_TEST_CHECK(p.precision.paths.l2_hints == L2HintMode::evict_first);
         SEPPIA_TEST_CHECK(p.precision.paths.gates_router == GatesRouterPath::non_coop);
@@ -215,6 +216,7 @@ int main() {
         SEPPIA_TEST_CHECK(p.prefill_chunk_tokens == 8192);
         SEPPIA_TEST_CHECK(p.precision.paths.gates_router == GatesRouterPath::non_coop);
         SEPPIA_TEST_CHECK(p.precision.paths.attn == AttnPath::cluster_reduce);
+        SEPPIA_TEST_CHECK(p.precision.paths.prefill_gemm == PrefillGemmPath::heuristic);
         SEPPIA_TEST_CHECK(p.precision.paths.pdl == PdlMode::on);
         SEPPIA_TEST_CHECK(is_supported(p.precision.paths, rtx_pro_6000));
     }

@@ -927,7 +927,6 @@ void test_linear_and_mlp_mx_paths(Rng& rng, const GpuContext& gpu) {
             rel_l2(d_mlp.download(), cpu_gemm_ref(act_ref, wd_ref, m, k_out, k_hid)) < 2e-2);
     }
 
-    // Verify unexpected fallback note emits on decode when forced off mx_mma via dense_m1=cuda_core.
     gpu::Paths fb_paths = gpu.paths;
     fb_paths.dense_m1 = gpu::DenseM1Path::cuda_core;
     const nn::Linear lin_fb = make_lin(d_wg_q.get(), d_wg_s.get(), k_hid, k_in, &fb_paths);
@@ -941,9 +940,28 @@ void test_linear_and_mlp_mx_paths(Rng& rng, const GpuContext& gpu) {
     nn::Ctx c_fb = nn::Ctx::over(scratch_fb.at(0), scratch_fb.capacity_bytes(), gpu.stream.get());
     lin_fb.forward(c_fb, {d_x1.get(), 1, k_in}, {d_y1.get(), 1, k_hid});
     gpu.sync();
-    const std::string warns = perf::state().format_warnings();
-    SEPPIA_TEST_CHECK(warns.find("dense_dequant_fallback") != std::string::npos);
+    SEPPIA_TEST_CHECK(perf::state().format_warnings().find("dense_dequant_fallback") != std::string::npos);
     SEPPIA_TEST_CHECK(rel_l2(d_y1.download(), cpu_gemm_ref(x1, wg_ref, 1, k_hid, k_in)) < 1e-2);
+
+    gpu::Facts sm120_facts = gpu.facts;
+    sm120_facts.has_block_scaled_mma = true;
+    gpu::Paths non_mx_paths = gpu.paths;
+    non_mx_paths.dense_mma = gpu::DenseMmaPath::bf16_dequant;
+    DeviceArray<uint8_t> d_w8(std::vector<uint8_t>(std::size_t(k_hid) * k_in, uint8_t{1}));
+    DeviceArray<float> d_s8(std::vector<float>(k_hid, 1.0f));
+    DeviceArray<__nv_bfloat16> d_x16(rand_bf16(rng, std::size_t(16) * k_in, 0.25)), d_y16(std::size_t(16) * k_hid);
+    for (weights::DenseFormat fmt : {weights::DenseFormat::int8, weights::DenseFormat::fp8}) {
+        nn::Linear l8{{.data = d_w8.get(), .scales = d_s8.get(), .rows = k_hid, .cols = k_in, .format = fmt},
+                      nullptr, &sm120_facts, &non_mx_paths, 4096, std::size_t{4} << 20};
+        perf::state().reset_request();
+        nn::Ctx mc8 = nn::Ctx::measure();
+        l8.forward(mc8, {nullptr, 16, k_in}, {nullptr, 16, k_hid});
+        cuda::Arena sc8(mc8.total_bytes());
+        nn::Ctx c8 = nn::Ctx::over(sc8.at(0), sc8.capacity_bytes(), gpu.stream.get());
+        l8.forward(c8, {d_x16.get(), 16, k_in}, {d_y16.get(), 16, k_hid});
+        gpu.sync();
+        SEPPIA_TEST_CHECK(perf::state().format_warnings().find("dense_dequant_fallback") == std::string::npos);
+    }
 }
 
 }

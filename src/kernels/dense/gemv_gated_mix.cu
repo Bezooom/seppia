@@ -748,7 +748,7 @@ gemv_gated_mix_native_kernel(const uint8_t* __restrict__ w, const float* __restr
 }
 
 template <weights::DenseFormat Fmt, l2::Evict Evict>
-__global__ void __launch_bounds__(128, 4)
+__global__ void __launch_bounds__(64, 8)
 gemv_gated_mix_native_mma_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales,
                                  const __nv_bfloat16* __restrict__ x,
                                  const __nv_bfloat16* __restrict__ xn,
@@ -756,29 +756,32 @@ gemv_gated_mix_native_mma_kernel(const uint8_t* __restrict__ w, const float* __r
                                  std::size_t tap_row_elems, std::size_t tap_col_offset,
                                  int group_dim, int active_m, uint32_t zero_opaque) {
     constexpr int k_groups = 4;
+    constexpr int k_warps = 2;
     constexpr int k_cols = 256;
+    constexpr int k_ks = k_cols / k_warps;
     constexpr int k_cpl = (Fmt != weights::DenseFormat::bf16) ? 16 : 8;
     constexpr int k_span = 4 * k_cpl;
-    constexpr int k_nj = k_cols / k_span;
-    constexpr int k_u = 4;
+    constexpr int k_nj = k_ks / k_span;
+    constexpr int k_u = 2;
     constexpr std::size_t k_elem_bytes = (Fmt != weights::DenseFormat::bf16) ? 1 : 2;
     constexpr std::size_t k_row_bytes = static_cast<std::size_t>(k_cols) * k_elem_bytes;
-    // Stride 17 avoids 2-way SMEM bank conflicts between MMA store and 16-row coalesced read.
-    __shared__ float sm[k_groups][8][17];
+    // Stride 17 avoids 2-way SMEM bank conflicts between MMA store and epilogue read.
+    __shared__ float sm[k_warps][8][17];
 
     const int tid = static_cast<int>(threadIdx.x);
-    const int c_grp = tid >> 5;
+    const int warp = tid >> 5;
     const int lane = tid & 31;
     const int g = lane >> 2;
     const int t = lane & 3;
-    const int d0 = static_cast<int>(blockIdx.x) * 16;
-    const int da = d0 + g;
-    const int db = d0 + g + 8;
-    const bool la = (da < group_dim);
-    const bool lb = (db < group_dim);
-    const std::size_t wra = static_cast<std::size_t>(c_grp) * group_dim + (la ? da : 0);
-    const std::size_t wrb = static_cast<std::size_t>(c_grp) * group_dim + (lb ? db : 0);
-    const std::size_t c0 = static_cast<std::size_t>(t * k_cpl);
+    const int d0 = static_cast<int>(blockIdx.x) * 4;
+    const int d_off = g & 3;
+    const int d_cur = d0 + d_off;
+    const bool valid_d = (d_cur < group_dim);
+    const int grp_a = g >> 2;
+    const int grp_b = grp_a + 2;
+    const std::size_t wra = static_cast<std::size_t>(grp_a) * group_dim + (valid_d ? d_cur : 0);
+    const std::size_t wrb = static_cast<std::size_t>(grp_b) * group_dim + (valid_d ? d_cur : 0);
+    const std::size_t c0 = static_cast<std::size_t>(warp * k_ks + t * k_cpl);
     const std::size_t c0_bytes = c0 * k_elem_bytes;
     const uint8_t* wa = w + wra * k_row_bytes + c0_bytes;
     const uint8_t* wb = w + wrb * k_row_bytes + c0_bytes;
@@ -788,34 +791,40 @@ gemv_gated_mix_native_mma_kernel(const uint8_t* __restrict__ w, const float* __r
 
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     bool waited = false;
-    if (d0 + 16 <= group_dim) {
+    if (d0 + 4 <= group_dim) {
         mma_k_loop<Fmt, k_nj, k_u, Evict, false, true>(acc, wa, wb, xp, true, true, lx, wpol,
                                                        zero_opaque, waited);
     } else {
-        mma_k_loop<Fmt, k_nj, k_u, Evict, true, true>(acc, wa, wb, xp, la, lb, lx, wpol,
+        mma_k_loop<Fmt, k_nj, k_u, Evict, true, true>(acc, wa, wb, xp, valid_d, valid_d, lx, wpol,
                                                       zero_opaque, waited);
     }
 
-    mma_store_tile_smem(sm[c_grp], acc, g, t);
+    mma_store_tile_smem(sm[warp], acc, g, t);
     __syncthreads();
 
-    const int pm = tid >> 4;
-    const int pr = tid & 15;
-    const int d = d0 + pr;
-    if (pm < active_m && d < group_dim) {
-        float mix = 0.0f;
+    if (tid < 32) {
+        const int pm = tid >> 2;
+        const int pd = tid & 3;
+        const int d = d0 + pd;
+        if (pm < active_m && d < group_dim) {
+            float mix = 0.0f;
 #pragma unroll
-        for (int grp = 0; grp < k_groups; ++grp) {
-            const float sc =
-                native_row_scale<Fmt>(scales, static_cast<std::size_t>(grp) * group_dim + d);
-            const float gate = sigmoid_f32(round_bf16(sm[grp][pm][pr] * sc));
-            const std::size_t xn_off = (static_cast<std::size_t>(pm) * k_groups + grp) * group_dim + d;
-            mix = fmaf(__bfloat162float(pdl_ldg_dep_bf16(xn + xn_off)), gate, mix);
-        }
-        const uint16_t bf_bits = f32_to_bf16_bits(mix * 0.25f);
-        out_bf16[static_cast<std::size_t>(pm) * group_dim + d] = bf_bits;
-        if (tap_out != nullptr) {
-            tap_out[static_cast<std::size_t>(pm) * tap_row_elems + tap_col_offset + d] = bf_bits;
+            for (int grp = 0; grp < k_groups; ++grp) {
+                const int srow = grp * 4 + pd;
+                const float dot = sm[0][pm][srow] + sm[1][pm][srow];
+                const float sc =
+                    native_row_scale<Fmt>(scales, static_cast<std::size_t>(grp) * group_dim + d);
+                const float gate = sigmoid_f32(round_bf16(dot * sc));
+                const std::size_t xn_off =
+                    (static_cast<std::size_t>(pm) * k_groups + grp) * group_dim + d;
+                mix = fmaf(__bfloat162float(pdl_ldg_dep_bf16(xn + xn_off)), gate, mix);
+            }
+            const uint16_t bf_bits = f32_to_bf16_bits(mix * 0.25f);
+            out_bf16[static_cast<std::size_t>(pm) * group_dim + d] = bf_bits;
+            if (tap_out != nullptr) {
+                tap_out[static_cast<std::size_t>(pm) * tap_row_elems + tap_col_offset + d] =
+                    bf_bits;
+            }
         }
     }
 }
@@ -871,11 +880,11 @@ void gemv_gated_mix(const void* x_bf16, const void* xn_bf16, int m, int cols,
             });
             return;
         }
-        const dim3 grid(static_cast<unsigned>((spec.group_dim + 15) / 16));
+        const dim3 grid(static_cast<unsigned>((spec.group_dim + 3) / 4));
         dispatch_native_mma(w.format, use_l2, [&](auto fc, auto ec) {
             launch_dense(
                 gemv_gated_mix_native_mma_kernel<decltype(fc)::value, decltype(ec)::value>, grid,
-                128, 0, 1, false, use_pdl, stream, static_cast<const uint8_t*>(w.data),
+                64, 0, 1, false, use_pdl, stream, static_cast<const uint8_t*>(w.data),
                 static_cast<const float*>(w.scales), xp, xn, out_u16,
                 static_cast<uint16_t*>(spec.tap_out), spec.tap_row_elems, spec.tap_col_offset,
                 spec.group_dim, m, 0u);

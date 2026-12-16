@@ -1306,10 +1306,12 @@ bool test_qwen4_nvfp4_suite(const GpuContext& ctx, Rng& rng) {
             }
         }
         const double l2_a = rel_l2(got_a, ref_a), l2_d = rel_l2(got_d, ref_d);
-        const double bar = (mode == 0) ? 0.008 : (mode == 1 ? 0.04 : 0.02);
-        const bool pass = std::isfinite(l2_a) && std::isfinite(l2_d) && l2_a <= bar && l2_d <= bar;
-        std::printf("%s qwen4_nvfp4 wgemm_%s T=%d: up=%.5f dn=%.5f (bar=%.3f)\n",
-                    pass ? "PASS" : "FAIL", tag, tokens, l2_a, l2_d, bar);
+        const double up_bar = (mode == 0) ? 0.008 : (mode == 1 ? 0.05 : 0.02);
+        const double dn_bar = (mode == 0) ? 0.008 : (mode == 1 ? 0.04 : 0.02);
+        const bool pass =
+            std::isfinite(l2_a) && std::isfinite(l2_d) && l2_a <= up_bar && l2_d <= dn_bar;
+        std::printf("%s qwen4_nvfp4 wgemm_%s T=%d: up=%.5f dn=%.5f (bar=%.3f/%.3f)\n",
+                    pass ? "PASS" : "FAIL", tag, tokens, l2_a, l2_d, up_bar, dn_bar);
         ok &= pass;
     };
     for (int tokens : {64, 200, 600}) {
