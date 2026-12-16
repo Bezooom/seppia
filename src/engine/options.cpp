@@ -299,8 +299,23 @@ Options options_from_env(Options base) {
     }
     apply_env_enum("SEPPIA_PROFILE", base.preset, gpu::parse,
                    "must be one of auto, 3090, 4090, 5090, none");
-    apply_env_enum("SEPPIA_DENSE", base.overrides.dense, weights::parse_dense,
-                   "unknown dense weight format");
+    if (const std::string v = env::str("SEPPIA_DENSE"); !v.empty()) {
+        const std::string lo = parse::ascii_lower(parse::trim_ascii(v));
+        if (lo == "native") {
+            base.overrides.dense.reset();
+            base.overrides.dense_repack = gpu::DenseRepackMode::native;
+        } else if (lo == "auto") {
+            base.overrides.dense.reset();
+            base.overrides.dense_repack = gpu::DenseRepackMode::auto_pick;
+        } else {
+            const auto parsed = weights::parse_dense(lo);
+            if (!parsed.has_value()) parse::fail("SEPPIA_DENSE", v, "unknown dense weight format");
+            base.overrides.dense = *parsed;
+            base.overrides.dense_repack = (*parsed == weights::DenseFormat::fp8)
+                                              ? gpu::DenseRepackMode::fp8
+                                              : gpu::DenseRepackMode::native;
+        }
+    }
     apply_env_enum("SEPPIA_DRAFT_QUANT", base.overrides.draft, weights::parse_dense,
                    "unknown draft weight format");
     apply_env_enum("SEPPIA_KV", base.overrides.kv, kv::parse, "unknown KV format");
@@ -701,6 +716,7 @@ gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_dr
     req.is_embed_host = resolved.options.overrides.is_embed_host;
     req.vision_mode = resolved.profile.vision_mode;
     req.has_drafter = has_drafter;
+    req.dense_repack = resolved.options.overrides.dense_repack;
     req.peer_gpu_ids = resolved.options.peer_gpu_ids;
     req.reclaim_bytes = resolved.options.plan_reclaim_bytes;
     return req;

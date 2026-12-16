@@ -151,6 +151,7 @@ gpu::MemoryPlan plan_engine_memory(const Options& options, bool enable_spec,
     resolved.profile.precision.kv = plan.resolved_kv_format;
     resolved.weight_policy =
         weights::resolve(resolved.profile.precision.dense, plan.is_embed_host, options.weight_overrides);
+    resolved.weight_policy.dense_fp8_repack = plan.dense_fp8_repack;
 
     if (resolved_out != nullptr) *resolved_out = std::move(resolved);
     if (facts_out != nullptr) *facts_out = devices[0].facts;

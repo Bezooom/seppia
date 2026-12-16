@@ -69,27 +69,4 @@ const float* up_down_nvfp4_slots(const uint16_t* x_bf16, int m, const int32_t* i
                                  const LaunchPolicy& policy, cudaStream_t stream,
                                  const Shape& shape = {}, const float2* delta_gu = nullptr);
 
-constexpr std::size_t nvfp4_fp16tc_scratch_bytes(int max_m, const Shape& shape = {}) noexcept {
-    return nvfp4_bf16tc_scratch_bytes(max_m, shape);
-}
-
-inline bool supports_nvfp4_fp16tc_decode(const Expert& expert, int m,
-                                         const Shape& shape) noexcept {
-    return supports_nvfp4_bf16tc_decode(expert, m, shape);
-}
-
-inline void up_nvfp4_fp16tc(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
-                            uint16_t* out_bf16, const Workspace* ws, const LaunchPolicy& policy,
-                            cudaStream_t stream, const Shape& shape = {},
-                            const float2* delta_gu = nullptr) {
-    up_nvfp4_bf16tc(x_bf16, m, idx, expert, out_bf16, ws, policy, stream, shape, delta_gu);
-}
-
-inline void down_nvfp4_fp16tc_slots(const uint16_t* act_bf16, int m, const int32_t* idx,
-                                    const float* wts, const Expert& expert, float* slots_f32,
-                                    const Workspace& ws, const LaunchPolicy& policy,
-                                    cudaStream_t stream, const Shape& shape = {}) {
-    down_nvfp4_bf16tc_slots(act_bf16, m, idx, wts, expert, slots_f32, ws, policy, stream, shape);
-}
-
 }  // namespace seppia::kernels::moe

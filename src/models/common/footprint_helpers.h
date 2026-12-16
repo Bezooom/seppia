@@ -151,6 +151,42 @@ inline bool is_moe_expert_tensor_name(std::string_view name) noexcept {
            name.find(".experts.") != std::string_view::npos;
 }
 
+inline bool is_lowbit_gguf_storage(weights::Storage st) noexcept {
+    switch (st) {
+        case weights::Storage::q2_0:
+        case weights::Storage::q2_k:
+        case weights::Storage::q3_k:
+        case weights::Storage::q4_0:
+        case weights::Storage::q4_1:
+        case weights::Storage::q4_k:
+        case weights::Storage::q5_0:
+        case weights::Storage::q5_1:
+        case weights::Storage::q5_k:
+        case weights::Storage::q6_k:
+        case weights::Storage::iq1_s:
+        case weights::Storage::iq1_m:
+        case weights::Storage::iq2_xxs:
+        case weights::Storage::iq2_xs:
+        case weights::Storage::iq2_s:
+        case weights::Storage::iq3_xxs:
+        case weights::Storage::iq3_s:
+        case weights::Storage::iq4_xs:
+        case weights::Storage::iq4_nl:
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline bool is_excluded_fp8_repack_tensor(std::string_view name) noexcept {
+    return is_embed_tensor_name(name) || is_head_tensor_name(name) ||
+           name.find("ffn_gate_inp") != std::string_view::npos ||
+           name.find(".mlp.gate.") != std::string_view::npos ||
+           name.find("shared_expert_gate") != std::string_view::npos ||
+           name.starts_with("output_hc_") ||
+           name.find("hyper_connection_mixer") != std::string_view::npos;
+}
+
 inline gpu::ModelFootprint probe_standard_footprint(
     const std::filesystem::path& model_path, const ModelConfig& cfg,
     const gpu::Profile& profile,
@@ -227,6 +263,29 @@ inline gpu::ModelFootprint probe_standard_footprint(
             }
         }
         fp.static_dense_bytes += storage_tensor_bytes(*ti, profile.precision.dense);
+        if (bundle.gguf() != nullptr && ti->shape.size() == 2 &&
+            !is_excluded_fp8_repack_tensor(name)) {
+            const bool is_float = ti->storage == weights::Storage::bf16 ||
+                                  ti->storage == weights::Storage::f16 ||
+                                  ti->storage == weights::Storage::f32;
+            const std::size_t cols =
+                ti->shape[0] > 0 ? static_cast<std::size_t>(ti->shape[0]) : 0u;
+            const std::size_t rows =
+                ti->shape[1] > 0 ? static_cast<std::size_t>(ti->shape[1]) : 0u;
+            if (!is_float && rows >= 32 && cols >= 16 && (cols % 16) == 0) {
+                fp.has_gguf_quant_dense = true;
+                if (is_lowbit_gguf_storage(ti->storage)) {
+                    fp.has_lowbit_gguf_dense = true;
+                    const std::size_t fp8_bytes =
+                        math::align_up(rows * cols, std::size_t{256}) +
+                        math::align_up(rows * sizeof(float), std::size_t{256});
+                    const std::size_t orig_bytes = math::align_up(ti->bytes, std::size_t{256});
+                    if (fp8_bytes > orig_bytes) {
+                        fp.dense_fp8_repack_delta_bytes += (fp8_bytes - orig_bytes);
+                    }
+                }
+            }
+        }
     }
 
     if (has_separate_head) {

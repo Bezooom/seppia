@@ -1555,7 +1555,7 @@ void run_wave4_bench(const GpuContext& ctx) {
             dact.poison(0x3c, ctx.stream.get());
             const auto wb = moe::workspace_bytes(pol, r, 0, sh);
             const std::size_t ws_bytes =
-                std::max(wb.scratch_bytes, moe::nvfp4_fp16tc_scratch_bytes(r, sh));
+                std::max(wb.scratch_bytes, moe::nvfp4_bf16tc_scratch_bytes(r, sh));
             DeviceArray<uint8_t> dws(ws_bytes);
             DeviceArray<uint32_t> dcnt(std::max<std::size_t>(wb.counter_bytes / 4, 256u));
             dcnt.zero(ctx.stream.get());
@@ -2631,7 +2631,7 @@ bool test_moe_nvfp4_fp16tc_outlier_and_spills(const GpuContext& ctx, Rng& rng) {
             const weights::Expert ex = make_expert_desc(w13, w2, layout);
 
             for (int r : {1, 8, 16, 24, 32}) {
-                SEPPIA_TEST_CHECK(moe::supports_nvfp4_fp16tc_decode(ex, r, sh));
+                SEPPIA_TEST_CHECK(moe::supports_nvfp4_bf16tc_decode(ex, r, sh));
                 const std::vector<int32_t> idx = make_routing(rng, r, sh.top_k, k_e_alloc);
                 const std::vector<float> wts = rand_uniform_vec(rng, sz(r, sh.top_k), 0.2, 1.5);
                 std::vector<float> x = randn_bf16(rng, sz(r, sh.hidden), 0.5);
@@ -2657,7 +2657,7 @@ bool test_moe_nvfp4_fp16tc_outlier_and_spills(const GpuContext& ctx, Rng& rng) {
                 DeviceArray<float> dout_down(sz(r, sh.hidden));
                 DeviceArray<float> dslots(sz(r, sh.top_k, sh.hidden));
 
-                const std::size_t ws_bytes = moe::nvfp4_fp16tc_scratch_bytes(r, sh);
+                const std::size_t ws_bytes = moe::nvfp4_bf16tc_scratch_bytes(r, sh);
                 DeviceArray<uint8_t> dws(ws_bytes);
                 moe::Workspace ws{dws.get(), dws.bytes(), nullptr, 0};
 
@@ -2670,7 +2670,7 @@ bool test_moe_nvfp4_fp16tc_outlier_and_spills(const GpuContext& ctx, Rng& rng) {
                         nullptr, &ws);
                 moe::down(dact_ext.get(), r, didx.get(), dwts.get(), ex, nullptr, nullptr,
                           dout_down.get(), nullptr, ws, pol, ctx.stream.get(), sh);
-                moe::down_nvfp4_fp16tc_slots(dact_ext.get(), r, didx.get(), dwts.get(), ex,
+                moe::down_nvfp4_bf16tc_slots(dact_ext.get(), r, didx.get(), dwts.get(), ex,
                                              dslots.get(), ws, pol, ctx.stream.get(), sh);
                 ctx.sync();
 
@@ -2881,7 +2881,7 @@ bool test_nvfp4_and_s8tc_multilayer_pdl_graph_parity(const GpuContext& ctx, Rng&
 
         const auto wb = moe::workspace_bytes(pol, r, 0, sh);
         const std::size_t shared_bytes =
-            std::max(moe::nvfp4_fp16tc_scratch_bytes(r, sh), wb.scratch_bytes);
+            std::max(moe::nvfp4_bf16tc_scratch_bytes(r, sh), wb.scratch_bytes);
         DeviceArray<uint8_t> d_shared_scratch(shared_bytes);
         DeviceArray<uint32_t> d_shared_counters(
             std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 256u));

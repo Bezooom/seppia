@@ -453,7 +453,7 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.section("engine options");
     ap.option("--quant", "COMP=FMT[,...]",
               "quantization spec (repeatable):\n"
-              "                        dense={bf16,fp8,int8,int4}\n"
+              "                        dense={auto,native,bf16,fp8,int8,int4}\n"
               "                        exl3_dense={" + join_names(weights::k_exl3_dense_names) + "}\n"
               "                        draft={int4,int8,bf16}\n"
               "                        kv={" + join_names(kv::k_format_names) + "}\n"
@@ -597,7 +597,20 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
             const std::string comp = parse::ascii_lower(parse::trim_ascii(part.substr(0, eq)));
             const std::string fmt = parse::ascii_lower(parse::trim_ascii(part.substr(eq + 1)));
             if (comp == "dense") {
-                opt.overrides.dense = parse::named("--quant", raw, weights::k_dense_names, fmt);
+                if (fmt == "native") {
+                    opt.overrides.dense.reset();
+                    opt.overrides.dense_repack = gpu::DenseRepackMode::native;
+                } else if (fmt == "auto") {
+                    opt.overrides.dense.reset();
+                    opt.overrides.dense_repack = gpu::DenseRepackMode::auto_pick;
+                } else {
+                    const weights::DenseFormat df =
+                        parse::named("--quant", raw, weights::k_dense_names, fmt);
+                    opt.overrides.dense = df;
+                    opt.overrides.dense_repack = (df == weights::DenseFormat::fp8)
+                                                     ? gpu::DenseRepackMode::fp8
+                                                     : gpu::DenseRepackMode::native;
+                }
             } else if (comp == "exl3_dense") {
                 opt.overrides.exl3_dense =
                     parse::named("--quant", raw, weights::k_exl3_dense_names, fmt);

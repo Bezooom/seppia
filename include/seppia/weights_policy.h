@@ -31,6 +31,7 @@ struct Policy {
     DenseFormat head = DenseFormat::bf16;
     DenseFormat embed = DenseFormat::bf16;
     bool is_embed_host = false;
+    bool dense_fp8_repack = false;
     std::optional<std::filesystem::path> quant_override_dir;
 
     int num_layers() const noexcept { return static_cast<int>(wproj.size()); }

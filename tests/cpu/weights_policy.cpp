@@ -88,6 +88,12 @@ int main() {
         Policy diff_dir = host_off;
         diff_dir.quant_override_dir = "/tmp/gptq_int4";
         SEPPIA_TEST_CHECK(hash(host_off) != hash(diff_dir));
+
+        Policy diff_repack = host_off;
+        diff_repack.dense_fp8_repack = true;
+        SEPPIA_TEST_CHECK(hash(host_off) != hash(diff_repack));
+        SEPPIA_TEST_CHECK(summarize(diff_repack).find("dense_fp8_repack") != std::string::npos);
+        SEPPIA_TEST_CHECK(summarize(host_off).find("dense_fp8_repack") == std::string::npos);
     }
 
     SEPPIA_TEST_THROWS((void)parse_overrides("L0-24:bf16");, std::invalid_argument);

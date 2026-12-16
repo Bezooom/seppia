@@ -272,7 +272,7 @@ kernels::moe::WorkspaceBytes MoE::workspace_bytes(int max_m,
         experts.w2_format == weights::ExpertFormat::nvfp4) {
         const int nv_m = std::max(max_m, std::min(max_prefill_tokens, kernels::moe::k_nvfp4_max_decode_m));
         wb.scratch_bytes =
-            std::max(wb.scratch_bytes, kernels::moe::nvfp4_fp16tc_scratch_bytes(nv_m, shape));
+            std::max(wb.scratch_bytes, kernels::moe::nvfp4_bf16tc_scratch_bytes(nv_m, shape));
     }
     return wb;
 }
@@ -285,7 +285,7 @@ void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
     const bool has_lora_down = (lora != nullptr && lora->has_down());
     const bool wide_nvfp4 =
         conv_w == nullptr && tree_mask == nullptr && !has_lora_down &&
-        kernels::moe::supports_nvfp4_fp16tc_decode(experts, x.rows, shape);
+        kernels::moe::supports_nvfp4_bf16tc_decode(experts, x.rows, shape);
     const int max_decode_rows =
         wide_nvfp4 ? kernels::moe::k_nvfp4_max_decode_m : kernels::dense::k_max_decode_m;
     if (x.rows > max_decode_rows || x.cols != shape.hidden) {
@@ -374,11 +374,11 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
     const bool use_cache = (cache != nullptr && cache->active());
     const bool has_lora_up = (lora != nullptr && lora->has_up());
     const bool has_lora_down = (lora != nullptr && lora->has_down());
-    const bool use_nvfp4_fp16tc =
+    const bool use_nvfp4_bf16tc =
         !use_cache && !has_lora_up && !has_lora_down &&
         tokens <= kernels::moe::k_nvfp4_max_decode_m &&
-        kernels::moe::supports_nvfp4_fp16tc_decode(experts, tokens, shape);
-    if (use_nvfp4_fp16tc) {
+        kernels::moe::supports_nvfp4_bf16tc_decode(experts, tokens, shape);
+    if (use_nvfp4_bf16tc) {
         auto tmp = c.scope();
         auto idx = c.alloc<std::int32_t>(tokens, shape.top_k);
         auto wts = c.alloc<float>(tokens, shape.top_k);
@@ -413,10 +413,11 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
                            alt_bias_mask);
         const auto* x_u16 = reinterpret_cast<const std::uint16_t*>(x.data);
         auto* act_u16 = reinterpret_cast<std::uint16_t*>(act.data);
-        kernels::moe::up(x_u16, tokens, idx.data, experts, act_u16, pol, c.stream, shape, nullptr,
-                         &mws);
-        kernels::moe::down(act_u16, tokens, idx.data, wts.data, experts, nullptr, nullptr,
-                           out_f32.data, nullptr, mws, pol, c.stream, shape);
+        kernels::moe::up_nvfp4_bf16tc(x_u16, tokens, idx.data, experts, act_u16, &mws, pol,
+                                      c.stream, shape);
+        kernels::moe::down_nvfp4_bf16tc(act_u16, tokens, idx.data, wts.data, experts, nullptr,
+                                        nullptr, out_f32.data, nullptr, nullptr, mws, pol, c.stream,
+                                        shape);
         kernels::norm::f32_to_bf16(out_f32.data, out.data, out.numel(), c.stream);
         perf::state().moe_mma.hit(true);
         return;

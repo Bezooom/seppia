@@ -93,8 +93,15 @@ struct Precision {
     constexpr bool operator==(const Precision&) const noexcept = default;
 };
 
+enum class DenseRepackMode : uint8_t {
+    auto_pick = 0,
+    native = 1,
+    fp8 = 2,
+};
+
 struct Overrides {
     std::optional<weights::DenseFormat> dense;
+    DenseRepackMode dense_repack = DenseRepackMode::auto_pick;
     std::optional<weights::DenseFormat> draft;
     std::optional<kv::Format> kv;
     std::optional<VisionFormat> vision;

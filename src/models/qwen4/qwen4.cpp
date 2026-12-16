@@ -575,7 +575,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
             std::max(k_max_step_rows, kernels::moe::k_s8tc_max_decode_m), 0, mshape);
         mwb.scratch_bytes = std::max(
             mwb.scratch_bytes,
-            kernels::moe::nvfp4_fp16tc_scratch_bytes(kernels::moe::k_nvfp4_max_decode_m, mshape));
+            kernels::moe::nvfp4_bf16tc_scratch_bytes(kernels::moe::k_nvfp4_max_decode_m, mshape));
         const kernels::dense::WorkspaceBytes rwb = kernels::dense::workspace_bytes(
             cfg_.facts, cfg_.profile.precision.paths, kernels::dense::k_max_batch_decode_m,
             mshape.experts);

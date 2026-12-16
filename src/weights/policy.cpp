@@ -168,7 +168,9 @@ std::string summarize(const Policy& policy) {
     }
 
     if (all_same_proj && policy.head == first && policy.embed == DenseFormat::bf16) {
-        return std::string(name_of(first));
+        std::string out(name_of(first));
+        if (policy.dense_fp8_repack) out.append(",dense_fp8_repack");
+        return out;
     }
 
     std::string out;
@@ -185,6 +187,7 @@ std::string summarize(const Policy& policy) {
         out.append(",embed:");
         out.append(name_of(policy.embed));
     }
+    if (policy.dense_fp8_repack) out.append(",dense_fp8_repack");
     return out;
 }
 
@@ -198,6 +201,7 @@ uint64_t hash(const Policy& policy) noexcept {
     for (ExpertFormat f : policy.w2_expert) mix_byte(static_cast<uint8_t>(f));
     mix_byte(static_cast<uint8_t>(policy.head));
     mix_byte(static_cast<uint8_t>(policy.embed));
+    mix_byte(static_cast<uint8_t>(policy.dense_fp8_repack ? 1 : 0));
     mix_byte(static_cast<uint8_t>(policy.quant_override_dir.has_value() ? 1 : 0));
     if (policy.quant_override_dir) {
         const auto& native = policy.quant_override_dir->native();

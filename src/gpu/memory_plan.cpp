@@ -471,7 +471,7 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                                 host.pin_headroom_bytes, host.has_pin_limit_override,
                                 host.is_windows, primary.is_unified_memory);
 
-    const std::size_t static_no_embed = vram::sat_add(
+    const std::size_t base_static_no_embed = vram::sat_add(
         vram::sat_add(fp.static_dense_bytes, fp.lm_head_bytes),
         vram::sat_add(fp.lora_bytes,
                       vram::sat_add(req.vision_mode == VisionMode::resident ? fp.vision_bytes : 0,
@@ -503,6 +503,67 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
     }
 
     const bool force_host_offload = req.moe_host_bytes.has_value() && *req.moe_host_bytes > 0;
+    const std::size_t repack_reserve_bytes =
+        fp.has_lowbit_gguf_dense
+            ? std::max(fp.dense_fp8_repack_delta_bytes, k_dense_fp8_repack_reserve_bytes)
+            : fp.dense_fp8_repack_delta_bytes;
+    if (req.dense_repack == DenseRepackMode::fp8) {
+        if (!primary.facts.has_fp8) {
+            plan.reject_reason = "dense FP8 repack requires an FP8-capable GPU (sm_89+)";
+            return plan;
+        }
+        if (fp.has_lowbit_gguf_dense || fp.has_gguf_quant_dense) {
+            plan.dense_fp8_repack = true;
+            plan.dense_fp8_repack_bytes = repack_reserve_bytes;
+        }
+    } else if (req.dense_repack == DenseRepackMode::auto_pick && fp.has_lowbit_gguf_dense &&
+               primary.facts.has_fp8 && primary.total_vram_bytes >= 30 * k_gib) {
+        const std::size_t test_static_no_embed =
+            vram::sat_add(base_static_no_embed, repack_reserve_bytes);
+        const bool test_embed_host = req.is_embed_host.value_or(false);
+        const std::size_t test_static =
+            vram::sat_add(test_static_no_embed, test_embed_host ? 0 : fp.embed_bytes);
+        const std::size_t test_uma_host =
+            primary.is_unified_memory
+                ? vram::sat_add(fp.aux_pinned_ram_bytes, test_embed_host ? fp.embed_bytes : 0)
+                : 0;
+        const std::size_t test_usable = vram::sat_sub(res_budgets[0].usable_bytes, test_uma_host);
+        const bool is_fixed = req.ctx.mode == CtxMode::fixed || req.kv_pool_tokens.has_value();
+        const int test_upfront_pages =
+            (!req.kv_grow && is_fixed)
+                ? static_cast<int>(ceil_div_size(static_cast<std::size_t>(target_ctx_tokens),
+                                                 static_cast<std::size_t>(kvf.page_tokens)))
+                : plan.kv_floor_pages;
+        const std::size_t test_upfront_kv = kv_bytes_for_pages(kvf, test_upfront_pages);
+        const std::size_t test_need =
+            vram::sat_add(test_static, vram::sat_add(scratch_and_graph, test_upfront_kv));
+        if (test_usable >= test_need) {
+            bool moe_ok = true;
+            if (!fp.moe_layers.empty() && !force_host_offload) {
+                const std::size_t base_static =
+                    vram::sat_add(base_static_no_embed, test_embed_host ? 0 : fp.embed_bytes);
+                const std::size_t base_need =
+                    vram::sat_add(base_static, vram::sat_add(scratch_and_graph, test_upfront_kv));
+                std::vector<LayerExpertPlan> probe_layers;
+                std::vector<CardAllocation> probe_cards(active_devices.size());
+                const bool base_fits_res =
+                    test_usable >= base_need &&
+                    try_full_resident_moe(active_devices, res_budgets, test_usable - base_need, fp,
+                                          probe_layers, probe_cards);
+                if (base_fits_res) {
+                    moe_ok = try_full_resident_moe(active_devices, res_budgets,
+                                                   test_usable - test_need, fp, probe_layers,
+                                                   probe_cards);
+                }
+            }
+            if (moe_ok) {
+                plan.dense_fp8_repack = true;
+                plan.dense_fp8_repack_bytes = repack_reserve_bytes;
+            }
+        }
+    }
+    const std::size_t static_no_embed =
+        vram::sat_add(base_static_no_embed, plan.dense_fp8_repack_bytes);
     if (primary.is_unified_memory) {
         plan.is_embed_host = req.is_embed_host.value_or(false);
     } else if (req.is_embed_host.has_value()) {
@@ -841,6 +902,8 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
         j["reject_reason"] = plan.reject_reason;
         j["resolved_kv_format"] = kv::name_of(plan.resolved_kv_format);
         j["is_embed_host"] = plan.is_embed_host;
+        j["dense_fp8_repack"] = plan.dense_fp8_repack;
+        j["dense_fp8_repack_bytes"] = plan.dense_fp8_repack_bytes;
         j["vision_mode"] = name_of(plan.vision_mode);
         j["fitted_ctx_tokens"] = plan.fitted_ctx_tokens;
         j["expert_ram_bytes"] = plan.expert_ram_bytes;
@@ -897,6 +960,7 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
     out += "  kv_format=" + std::string(kv::name_of(plan.resolved_kv_format)) +
            " ctx=" + std::to_string(plan.fitted_ctx_tokens) +
            " embed_host=" + (plan.is_embed_host ? "on" : "off") +
+           " dense_fp8_repack=" + (plan.dense_fp8_repack ? "on" : "off") +
            " vision=" + std::string(name_of(plan.vision_mode)) +
            " rec_max_slots=" + std::to_string(plan.recommended_max_slots) + "\n";
     out += "  host_ram: expert_pinned=" + format_gib(plan.expert_ram_bytes) +

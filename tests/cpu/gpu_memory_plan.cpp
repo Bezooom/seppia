@@ -727,6 +727,82 @@ void test_probe_footprint_and_cli_plan() {
     }
 }
 
+void test_dense_fp8_repack_planning() {
+    gpu::ModelFootprint fp = make_moe_footprint(40, 256, 8, 1600 * k_kib);
+    fp.has_lowbit_gguf_dense = true;
+    fp.has_gguf_quant_dense = true;
+    fp.dense_fp8_repack_delta_bytes = 400 * k_mib;
+
+    const auto host = make_host(64, 48, false);
+    gpu::PlanRequest req{};
+    req.kv_format = kv::Format::fp8;
+    req.ctx = gpu::CtxLimit{gpu::CtxMode::auto_fit, 65536};
+    req.kv_grow = true;
+    req.max_decode_m = 4;
+    req.max_batch_slots = 8;
+
+    const auto dev5090 = make_dev(0, 32, 31, false, false, true);
+    const std::array<gpu::DeviceSnapshot, 1> d32{dev5090};
+
+    const auto plan_auto_32 = gpu::plan_memory(d32, host, fp, req);
+    assert_plan_conservation(plan_auto_32, d32, fp);
+    SEPPIA_TEST_CHECK(plan_auto_32.dense_fp8_repack);
+    SEPPIA_TEST_EQ(plan_auto_32.dense_fp8_repack_bytes, gpu::k_dense_fp8_repack_reserve_bytes);
+
+    gpu::PlanRequest req_native = req;
+    req_native.dense_repack = gpu::DenseRepackMode::native;
+    const auto plan_native_32 = gpu::plan_memory(d32, host, fp, req_native);
+    assert_plan_conservation(plan_native_32, d32, fp);
+    SEPPIA_TEST_CHECK(!plan_native_32.dense_fp8_repack);
+    SEPPIA_TEST_EQ(plan_native_32.dense_fp8_repack_bytes, std::size_t{0});
+    SEPPIA_TEST_EQ(plan_auto_32.cards[0].static_weights_bytes -
+                       plan_native_32.cards[0].static_weights_bytes,
+                   gpu::k_dense_fp8_repack_reserve_bytes);
+
+    const auto dev4090 = make_dev(0, 24, 23, false, false, true);
+    const std::array<gpu::DeviceSnapshot, 1> d24{dev4090};
+    const auto plan_auto_24 = gpu::plan_memory(d24, host, fp, req);
+    assert_plan_conservation(plan_auto_24, d24, fp);
+    SEPPIA_TEST_CHECK(!plan_auto_24.dense_fp8_repack);
+    SEPPIA_TEST_EQ(plan_auto_24.dense_fp8_repack_bytes, std::size_t{0});
+
+    gpu::PlanRequest req_fp8 = req;
+    req_fp8.dense_repack = gpu::DenseRepackMode::fp8;
+    const auto plan_fp8_24 = gpu::plan_memory(d24, host, fp, req_fp8);
+    assert_plan_conservation(plan_fp8_24, d24, fp);
+    SEPPIA_TEST_CHECK(plan_fp8_24.dense_fp8_repack);
+    SEPPIA_TEST_EQ(plan_fp8_24.dense_fp8_repack_bytes, gpu::k_dense_fp8_repack_reserve_bytes);
+
+    auto dev3090_big = make_dev(0, 32, 31, false, false, true);
+    dev3090_big.facts.cc_major = 8;
+    dev3090_big.facts.cc_minor = 6;
+    dev3090_big.facts.has_fp8 = false;
+    const std::array<gpu::DeviceSnapshot, 1> d_nofp8{dev3090_big};
+    const auto plan_nofp8_auto = gpu::plan_memory(d_nofp8, host, fp, req);
+    assert_plan_conservation(plan_nofp8_auto, d_nofp8, fp);
+    SEPPIA_TEST_CHECK(!plan_nofp8_auto.dense_fp8_repack);
+    const auto plan_nofp8_force = gpu::plan_memory(d_nofp8, host, fp, req_fp8);
+    SEPPIA_TEST_CHECK(!plan_nofp8_force.is_feasible);
+
+    const std::size_t tight_free =
+        plan_native_32.cards[0].static_weights_bytes + plan_native_32.cards[0].expert_vram_bytes +
+        plan_native_32.cards[0].kv_initial_mapped_bytes +
+        plan_native_32.cards[0].scratch_and_graph_bytes + plan_native_32.cards[0].vram_floor_bytes +
+        128 * k_mib;
+    auto dev_tight = dev5090;
+    dev_tight.cuda_free_bytes = tight_free;
+    const std::array<gpu::DeviceSnapshot, 1> d_tight{dev_tight};
+    const auto plan_tight = gpu::plan_memory(d_tight, host, fp, req);
+    assert_plan_conservation(plan_tight, d_tight, fp);
+    SEPPIA_TEST_CHECK(!plan_tight.dense_fp8_repack);
+    SEPPIA_TEST_EQ(plan_tight.expert_ram_bytes, std::size_t{0});
+
+    const auto j = nlohmann::json::parse(gpu::format_plan(plan_auto_32, true));
+    SEPPIA_TEST_CHECK(j.at("dense_fp8_repack").get<bool>());
+    SEPPIA_TEST_EQ(j.at("dense_fp8_repack_bytes").get<std::size_t>(),
+                   gpu::k_dense_fp8_repack_reserve_bytes);
+}
+
 }  // namespace
 
 int main() {
@@ -736,5 +812,6 @@ int main() {
         test_mutation_proof_and_conservation_invariants();
         test_recommended_max_slots_oracle();
         test_probe_footprint_and_cli_plan();
+        test_dense_fp8_repack_planning();
     });
 }

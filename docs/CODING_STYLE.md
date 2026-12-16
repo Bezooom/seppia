@@ -76,6 +76,7 @@ core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> ser
 - **Rewrite, never wrap:** When `nn::Ctx`, `nn::Linear`, `nn::Mlp`, `cuda::Arena`, `cuda::Heap`, or `models/common/` replaces manual scratch structs or raw CUDA handles, delete the legacy allocator, buffers, and shims in the same change. Never pass a fake 0-byte `nn::Ctx::over(ptr, 0, stream)`.
 - **Single-source-of-truth scratch sizing:** Size every scratch arena through `nn::Ctx::measure()` and execute through `nn::Ctx::over(ptr, bytes, stream)` with scoped `c.scope()` LIFO lifetimes.
 - **Complete cache keys:** Every topology, precision, pointer, stride, LoRA/edit hash, and device property that affects output MUST be a member of the owning cache key (`model::GraphCache`, `kernels::blas` plan cache, `tier::Fingerprint`, `weights::Policy::hash`) — zero `memcmp` on padded structs.
+- **One forward loop + one graph cache per model family:** Never duplicate the transformer forward loop or maintain separate `GraphCache` instances per execution mode (linear decode, wide verify, batch verify, drafter mega-graph). Every model family MUST emit all decode/verify/batch/mega steps through a single unified `emit_step()` backed by a single `step_graphs_` cache keyed by a complete `StepGraphKey` (bucket rows, head kind, step mode, flags).
 
 ---
 

@@ -217,8 +217,35 @@ void test_cli_quant_flags() {
     {
         const Options opt = parse_engine_args({"seppia", "model", "--quant=dense=bf16,kv=fp8,vision=bf16"});
         SEPPIA_TEST_CHECK(opt.overrides.dense == weights::DenseFormat::bf16 &&
+                          opt.overrides.dense_repack == gpu::DenseRepackMode::native &&
                           opt.overrides.kv == kv::Format::fp8 &&
                           opt.overrides.vision == gpu::VisionFormat::bf16);
+    }
+    {
+        const Options opt_def = parse_engine_args({"seppia", "model"});
+        SEPPIA_TEST_CHECK(!opt_def.overrides.dense.has_value() &&
+                          opt_def.overrides.dense_repack == gpu::DenseRepackMode::auto_pick);
+
+        const Options opt_native = parse_engine_args({"seppia", "model", "--quant", "dense=native"});
+        SEPPIA_TEST_CHECK(!opt_native.overrides.dense.has_value() &&
+                          opt_native.overrides.dense_repack == gpu::DenseRepackMode::native);
+
+        const Options opt_fp8 = parse_engine_args({"seppia", "model", "--quant", "dense=fp8"});
+        SEPPIA_TEST_CHECK(opt_fp8.overrides.dense == weights::DenseFormat::fp8 &&
+                          opt_fp8.overrides.dense_repack == gpu::DenseRepackMode::fp8);
+
+        const Options opt_auto =
+            parse_engine_args({"seppia", "model", "--quant", "dense=fp8", "--quant", "dense=auto"});
+        SEPPIA_TEST_CHECK(!opt_auto.overrides.dense.has_value() &&
+                          opt_auto.overrides.dense_repack == gpu::DenseRepackMode::auto_pick);
+
+        const gpu::Facts f5090 = make_5090_facts();
+        SEPPIA_TEST_CHECK(build_plan_request(resolve_options(opt_native, f5090), false).dense_repack ==
+                          gpu::DenseRepackMode::native);
+        SEPPIA_TEST_CHECK(build_plan_request(resolve_options(opt_fp8, f5090), false).dense_repack ==
+                          gpu::DenseRepackMode::fp8);
+        SEPPIA_TEST_CHECK(build_plan_request(resolve_options(opt_auto, f5090), false).dense_repack ==
+                          gpu::DenseRepackMode::auto_pick);
     }
     {
         SEPPIA_TEST_CHECK(parse_engine_args({"seppia", "model", "--quant", "kv=tq4"}).overrides.kv == kv::Format::tq4);
@@ -894,7 +921,7 @@ void test_cli_flag_fixes_and_subcommands() {
         SEPPIA_TEST_CHECK(h.find("--no-vision") != std::string::npos &&
                           h.find("--no-kv-grow") != std::string::npos &&
                           h.find("--mmproj") == std::string::npos &&
-                          h.find("dense={bf16,fp8,int8,int4}") != std::string::npos &&
+                          h.find("dense={auto,native,bf16,fp8,int8,int4}") != std::string::npos &&
                           h.find("q4_0") == std::string::npos);
 
         cli::ArgParser ap_sb("seppia suffix-build", "test");

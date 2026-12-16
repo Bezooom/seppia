@@ -460,13 +460,15 @@ class Loader {
   public:
     Loader(const checkpoint::Bundle& bundle, cuda::Uploader& uploader, cuda::Heap& heap,
            Stream stream, weights::DenseFormat target_dense,
-           weights::Exl3DenseMode exl3_dense_mode = weights::Exl3DenseMode::native)
+           weights::Exl3DenseMode exl3_dense_mode = weights::Exl3DenseMode::native,
+           bool dense_fp8_repack = false)
         : bundle_(bundle),
           uploader_(uploader),
           heap_(heap),
           stream_(stream),
           target_dense_(target_dense),
           exl3_dense_mode_(exl3_dense_mode),
+          dense_fp8_repack_(dense_fp8_repack),
           is_gguf_(bundle.container() == weights::Container::gguf) {
         if (!is_gguf_) {
             if (bundle_.contains("model.language_model.embed_tokens.weight")) {
@@ -501,6 +503,7 @@ class Loader {
 
     void release_scratch() noexcept {
         quant_stage_.reset();
+        fp8_raw_stage_.reset();
         q8_stage_.reset();
         q8_stage_used_ = 0;
         exl3_stage_.reset();
@@ -524,6 +527,8 @@ class Loader {
 
     int mixed_gate_up_layers() const noexcept { return mixed_gate_up_layers_; }
     std::size_t mixed_gate_up_bytes() const noexcept { return mixed_gate_up_bytes_; }
+    int fp8_repack_count() const noexcept { return fp8_repack_count_; }
+    std::size_t fp8_repack_bytes() const noexcept { return fp8_repack_bytes_; }
 
     int exl3_dense_count() const noexcept { return exl3_dense_count_; }
     int exl3_transcoded_count() const noexcept { return exl3_transcoded_count_; }
@@ -1038,9 +1043,10 @@ class Loader {
 
     weights::Dense dense(std::string_view name, int rows, int cols,
                          std::optional<weights::DenseFormat> force_fmt = std::nullopt,
-                         bool allow_exl3_transcode = true, bool allow_s8tc = true) {
+                         bool allow_exl3_transcode = true, bool allow_s8tc = true,
+                         bool allow_fp8_repack = true) {
         if (has_lora(name)) {
-            return dense_lora(name, rows, cols, force_fmt);
+            return dense_lora(name, rows, cols, force_fmt, allow_fp8_repack);
         }
         if (!is_gguf_ && !bundle_.contains(name)) {
             const std::string_view stem = lora::strip_weight_suffix(name);
@@ -1091,6 +1097,14 @@ class Loader {
             const auto fmt = model::storage_to_dense(t.storage);
             SEPPIA_CHECK(fmt.has_value(),
                          "qwen4 load: unsupported quantized dense format for " + std::string(name));
+            if (dense_fp8_repack_ && allow_fp8_repack && force_fmt != weights::DenseFormat::bf16 &&
+                rows >= 32 && cols >= 16 && (cols % 16) == 0) {
+                const std::array<std::pair<const checkpoint::TensorInfo*, int>, 1> part{
+                    std::pair{&t, rows}};
+                if (const auto repacked = upload_fp8_repack(part, rows, cols, *fmt, t.bytes)) {
+                    return *repacked;
+                }
+            }
             if (allow_s8tc && kernels::dense::s8tc_matrix_bytes(*fmt, rows, cols) > 0) {
                 const std::array<std::pair<const checkpoint::TensorInfo*, int>, 1> part{
                     std::pair{&t, rows}};
@@ -1127,7 +1141,8 @@ class Loader {
     }
 
     weights::Dense dense_lora(std::string_view name, int rows, int cols,
-                              std::optional<weights::DenseFormat> force_fmt) {
+                              std::optional<weights::DenseFormat> force_fmt,
+                              bool allow_fp8_repack = true) {
         const std::string nm(name);
         SEPPIA_CHECK(rows > 0 && cols > 0 && (cols % 32) == 0,
                      "qwen4 load: LoRA target needs cols % 32 == 0: " + nm);
@@ -1236,7 +1251,19 @@ class Loader {
                         lora_fold_scratch_.bytes());
 
         weights::Dense out{};
-        if (!float_base && force_fmt != weights::DenseFormat::bf16) {
+        if (!float_base && force_fmt != weights::DenseFormat::bf16 && dense_fp8_repack_ &&
+            allow_fp8_repack && rows >= 32 && (cols % 16) == 0) {
+            void* q_dev = heap_.alloc(elems, 256);
+            void* sc_dev = heap_.alloc(static_cast<std::size_t>(rows) * sizeof(float), 256);
+            kernels::dense::quantize_fp8_rows(wbf_ptr, rows, cols, q_dev,
+                                              static_cast<float*>(sc_dev), stream_);
+            out = weights::Dense{q_dev, sc_dev, nullptr, nullptr, rows, cols, 0,
+                                 weights::DenseFormat::fp8};
+            const std::size_t bytes = elems + static_cast<std::size_t>(rows) * sizeof(float);
+            lora_bytes_ += bytes;
+            ++fp8_repack_count_;
+            fp8_repack_bytes_ += bytes;
+        } else if (!float_base && force_fmt != weights::DenseFormat::bf16) {
             const std::size_t qs_b = elems;
             const std::size_t ds_b = (elems / 32) * sizeof(uint16_t);
             auto* d = static_cast<std::byte*>(heap_.alloc(qs_b + ds_b, 256));
@@ -1391,8 +1418,75 @@ class Loader {
                               weights::DenseFormat::q8_0};
     }
 
+    std::optional<weights::Dense> upload_fp8_repack(
+        std::span<const std::pair<const checkpoint::TensorInfo*, int>> parts, int total_rows,
+        int cols, weights::DenseFormat fmt, std::size_t total_bytes) {
+        if (total_rows < 32 || cols < 16 || (cols % 16) != 0) return std::nullopt;
+        if (fmt == weights::DenseFormat::fp8 || fmt == weights::DenseFormat::bf16) {
+            return std::nullopt;
+        }
+        const std::size_t elems =
+            static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols);
+        if (fmt == weights::DenseFormat::q8_0 && total_bytes != (elems / 32) * 34) {
+            return std::nullopt;
+        }
+        for (const auto& [tp, rp] : parts) {
+            if (tp == nullptr || (tp->mapped == nullptr && tp->data == nullptr) || rp < 0) {
+                return std::nullopt;
+            }
+        }
+        const std::size_t raw_a = math::align_up(total_bytes, std::size_t{256});
+        const std::size_t split_a =
+            (fmt == weights::DenseFormat::q8_0)
+                ? math::align_up(elems + (elems / 32) * sizeof(uint16_t), std::size_t{256})
+                : 0u;
+        const std::size_t bf16_bytes = elems * sizeof(uint16_t);
+        cuda::DeviceBuffer temp_raw;
+        cuda::DeviceBuffer temp_bf16;
+        auto* raw_base = static_cast<std::byte*>(
+            acquire_stage(fp8_raw_stage_, raw_a + split_a, k_quant_stage_retain_bytes, temp_raw));
+        void* bf16_ptr =
+            acquire_stage(quant_stage_, bf16_bytes, k_quant_stage_retain_bytes, temp_bf16);
+
+        std::vector<cuda::UploadSlice> slices;
+        slices.reserve(parts.size());
+        std::size_t part_off = 0;
+        for (const auto& [tp, rp] : parts) {
+            (void)rp;
+            slices.push_back(cuda::UploadSlice{
+                tp->mapped,
+                tp->file_offset,
+                tp->bytes,
+                raw_base + part_off,
+                tp->mapped ? nullptr : tp->data,
+            });
+            part_off += tp->bytes;
+        }
+        uploader_.upload(slices, stream_);
+
+        weights::Dense src{raw_base, nullptr, nullptr, nullptr, total_rows, cols, 0, fmt};
+        if (fmt == weights::DenseFormat::q8_0) {
+            const std::size_t n_blk = elems / 32;
+            std::byte* qs = raw_base + raw_a;
+            kernels::dense::split_q8_0(raw_base, n_blk, qs, qs + elems, stream_);
+            src = weights::Dense{qs, qs + elems, nullptr, nullptr, total_rows, cols, 0,
+                                 weights::DenseFormat::q8_0};
+        }
+        kernels::dense::dequant_rows(src, bf16_ptr, stream_);
+
+        void* q_dev = heap_.alloc(elems, 256);
+        void* sc_dev = heap_.alloc(static_cast<std::size_t>(total_rows) * sizeof(float), 256);
+        kernels::dense::quantize_fp8_rows(bf16_ptr, total_rows, cols, q_dev,
+                                          static_cast<float*>(sc_dev), stream_);
+        if (temp_raw || temp_bf16) cuda::sync_setup(stream_);
+        ++fp8_repack_count_;
+        fp8_repack_bytes_ += elems + static_cast<std::size_t>(total_rows) * sizeof(float);
+        return weights::Dense{q_dev, sc_dev, nullptr, nullptr, total_rows, cols, 0,
+                              weights::DenseFormat::fp8};
+    }
+
     weights::Dense dense_stacked(std::initializer_list<StackedPart> spec, int cols,
-                                 bool allow_raw_fallback = true) {
+                                 bool allow_raw_fallback = true, bool allow_fp8_repack = true) {
         if (spec.size() == 0) return {};
         std::vector<std::pair<const checkpoint::TensorInfo*, int>> parts;
         parts.reserve(spec.size());
@@ -1414,6 +1508,13 @@ class Loader {
         }
         const auto fmt = model::storage_to_dense(storage);
         if (!fmt.has_value()) return {};
+        if (dense_fp8_repack_ && allow_fp8_repack && total_rows >= 32 && cols >= 16 &&
+            (cols % 16) == 0) {
+            if (const auto repacked =
+                    upload_fp8_repack(parts, total_rows, cols, *fmt, total_bytes)) {
+                return *repacked;
+            }
+        }
         if (kernels::dense::s8tc_matrix_bytes(*fmt, total_rows, cols) > 0) {
             if (const auto packed = upload_s8tc(parts, total_rows, cols, *fmt, total_bytes)) {
                 return *packed;
@@ -2278,6 +2379,7 @@ class Loader {
     Stream stream_ = nullptr;
     weights::DenseFormat target_dense_ = weights::DenseFormat::bf16;
     weights::Exl3DenseMode exl3_dense_mode_ = weights::Exl3DenseMode::native;
+    bool dense_fp8_repack_ = false;
     bool is_gguf_ = false;
     std::string hf_prefix_;
     static constexpr std::size_t k_q8_batch_bytes = std::size_t{32} << 20;
@@ -2326,6 +2428,7 @@ class Loader {
     std::vector<cuda::HostReadSlice> pending_host_reads_;
     model::HostStage host_stage_;
     cuda::DeviceBuffer quant_stage_;
+    cuda::DeviceBuffer fp8_raw_stage_;
     cuda::DeviceBuffer q8_stage_;
     std::size_t q8_stage_used_ = 0;
     std::vector<Q8SplitJob> pending_q8_;
@@ -2363,25 +2466,30 @@ class Loader {
     int exl3_stripped_moe_layers_ = 0;
     std::size_t exl3_gpu_bytes_ = 0;
     std::size_t exl3_transcoded_bytes_ = 0;
+    int fp8_repack_count_ = 0;
+    std::size_t fp8_repack_bytes_ = 0;
 };
 
 HcWeights load_hc(Loader& ld, std::string_view gguf_prefix, std::string_view hf_prefix,
                   int hc_count, int hidden, int hc_lowrank, bool with_inject,
-                  std::optional<weights::DenseFormat> force_fmt = std::nullopt) {
+                  std::optional<weights::DenseFormat> force_fmt = std::nullopt,
+                  bool allow_fp8_repack = true) {
     HcWeights hc{};
     const int hc_dim = hc_count * hidden;
     if (ld.is_gguf()) {
         const std::string p(gguf_prefix);
         hc.norm = ld.norm_f32(p + "_norm.weight", static_cast<std::size_t>(hc_dim), false);
-        hc.up = ld.dense(p + "_up.weight", hc_dim, hc_lowrank, force_fmt);
+        hc.up = ld.dense(p + "_up.weight", hc_dim, hc_lowrank, force_fmt, true, true,
+                         allow_fp8_repack);
         if (with_inject && ld.bundle().contains(p + "_down_inject.weight")) {
-            hc.down_inject =
-                ld.dense(p + "_down_inject.weight", hc_lowrank + hc_count, hc_dim, force_fmt);
+            hc.down_inject = ld.dense(p + "_down_inject.weight", hc_lowrank + hc_count, hc_dim,
+                                      force_fmt, true, true, allow_fp8_repack);
         } else {
-            hc.down = ld.dense(p + "_down.weight", hc_lowrank, hc_dim, force_fmt);
+            hc.down = ld.dense(p + "_down.weight", hc_lowrank, hc_dim, force_fmt, true, true,
+                               allow_fp8_repack);
             if (with_inject) {
                 hc.inject = ld.dense(p + "_inject.weight", hc_count, hc_dim,
-                                     weights::DenseFormat::bf16);
+                                     weights::DenseFormat::bf16, true, true, false);
             }
         }
     } else {
@@ -2405,13 +2513,15 @@ HcWeights load_hc(Loader& ld, std::string_view gguf_prefix, std::string_view hf_
                  {p + "block_inject_weight.weight", hc_count}},
                 hc_dim, force_fmt);
         } else {
-            hc.down = ld.dense(p + "input_mix_weight_down.weight", hc_lowrank, hc_dim, force_fmt);
+            hc.down = ld.dense(p + "input_mix_weight_down.weight", hc_lowrank, hc_dim, force_fmt,
+                               true, true, allow_fp8_repack);
             if (with_inject) {
                 hc.inject = ld.dense(p + "block_inject_weight.weight", hc_count, hc_dim,
-                                     weights::DenseFormat::bf16);
+                                     weights::DenseFormat::bf16, true, true, false);
             }
         }
-        hc.up = ld.dense(p + "input_mix_weight_up.weight", hc_dim, hc_lowrank, force_fmt);
+        hc.up = ld.dense(p + "input_mix_weight_up.weight", hc_dim, hc_lowrank, force_fmt, true,
+                         true, allow_fp8_repack);
     }
     return hc;
 }
@@ -2618,7 +2728,9 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
     if (dense_fmt == weights::DenseFormat::fp8 && !cfg.facts.has_fp8) {
         dense_fmt = weights::DenseFormat::int8;
     }
-    Loader ld(bundle, uploader, w->heap, stream, dense_fmt, cfg.profile.precision.exl3_dense);
+    const bool dense_fp8_repack = cfg.policy.dense_fp8_repack && cfg.facts.has_fp8;
+    Loader ld(bundle, uploader, w->heap, stream, dense_fmt, cfg.profile.precision.exl3_dense,
+              dense_fp8_repack);
 
     const int hidden = model.hidden;
     const int vocab = model.vocab_size;
@@ -2791,7 +2903,8 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
             w->embed_on_host = true;
         }
     } else {
-        w->embed = ld.dense(embed_name, vocab, hidden, weights::DenseFormat::bf16, true, false);
+        w->embed = ld.dense(embed_name, vocab, hidden, weights::DenseFormat::bf16, true, false,
+                            false);
         w->embed_on_host = false;
     }
 
@@ -2803,11 +2916,12 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
         is_exl3_ckpt ? std::optional<weights::DenseFormat>(weights::DenseFormat::bf16)
                      : std::nullopt;
     w->hc_head = load_hc(ld, "output_hc", ld.hf_prefix() + "hyper_connection_mixer.", hc_count,
-                         hidden, hc_lowrank, false, hc_head_fmt);
+                         hidden, hc_lowrank, false, hc_head_fmt, false);
     const bool allow_head_s8tc =
         ld.is_gguf() && bundle.contains(head_name) &&
         bundle.require(head_name).storage == weights::Storage::q6_k;
-    w->lm_head = ld.dense(head_name, vocab, hidden, cfg.policy.head, false, allow_head_s8tc);
+    w->lm_head =
+        ld.dense(head_name, vocab, hidden, cfg.policy.head, false, allow_head_s8tc, false);
 
     w->layers.resize(static_cast<std::size_t>(model.num_layers));
     w->resolved_policy.wproj.resize(static_cast<std::size_t>(model.num_layers), dense_fmt);
@@ -2819,6 +2933,7 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
     w->resolved_policy.head = w->lm_head.format;
     w->resolved_policy.embed = w->embed.format;
     w->resolved_policy.is_embed_host = cfg.policy.is_embed_host;
+    w->resolved_policy.dense_fp8_repack = dense_fp8_repack;
 
     int spilled_layers = 0;
     for (int il = 0; il < model.num_layers; ++il) {
@@ -3139,6 +3254,14 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
                       static_cast<int>(head_s.size()), head_s.data());
         log::info(msg);
     }
+    if (ld.fp8_repack_count() > 0) {
+        char msg[192];
+        std::snprintf(msg, sizeof(msg),
+                      "qwen4: repacked %d GGUF dense tensor(s) to FP8 (%.3f GiB)",
+                      ld.fp8_repack_count(),
+                      static_cast<double>(ld.fp8_repack_bytes()) / k_gib_bytes);
+        log::info(msg);
+    }
     if (ld.mixed_gate_up_layers() > 0) {
         char msg[192];
         std::snprintf(msg, sizeof(msg),
@@ -3295,6 +3418,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     h = math::fnv1a64(path_s, h);
     h = hash_extra_files(h, cfg.extra_weights, loaded.pack_ids);
     h = lora::hash_files(h, cfg.loras);
+    h = math::hash_combine(h, static_cast<uint64_t>(w->resolved_policy.dense_fp8_repack ? 1 : 0));
     if (loaded.has_exl3) {
         h = math::hash_combine(h, static_cast<uint64_t>(cfg.profile.precision.exl3_dense));
         h = math::hash_combine(h, static_cast<uint64_t>(w->hc_head.down.format));
@@ -3321,7 +3445,9 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
     if (dense_fmt == weights::DenseFormat::fp8 && !cfg.facts.has_fp8) {
         dense_fmt = weights::DenseFormat::int8;
     }
-    Loader ld(bundle, uploader, w->heap, stream, dense_fmt, cfg.profile.precision.exl3_dense);
+    const bool dense_fp8_repack = cfg.policy.dense_fp8_repack && cfg.facts.has_fp8;
+    Loader ld(bundle, uploader, w->heap, stream, dense_fmt, cfg.profile.precision.exl3_dense,
+              dense_fp8_repack);
 
     const int hidden = model.hidden;
     const int hc_count = model.hc_count > 0 ? model.hc_count : k_hc_count;
@@ -3346,7 +3472,8 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
         w->hnorm = ld.norm_f32(gp + "nextn.hnorm.weight", static_cast<std::size_t>(hc_dim), false);
         w->eh_proj = ld.dense(gp + "nextn.eh_proj.weight", hidden, 2 * hidden, std::nullopt, true,
                               false);
-        w->hc_head = load_hc(ld, gp + "nextn.hc_head", "", hc_count, hidden, hc_lowrank, false);
+        w->hc_head = load_hc(ld, gp + "nextn.hc_head", "", hc_count, hidden, hc_lowrank, false,
+                             std::nullopt, false);
 
         lw.hc_attn = load_hc(ld, gp + "hc_attn", "", hc_count, hidden, hc_lowrank, true);
         lw.hc_mlp = load_hc(ld, gp + "hc_ffn", "", hc_count, hidden, hc_lowrank, true);

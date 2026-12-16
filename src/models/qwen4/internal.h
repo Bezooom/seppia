@@ -751,8 +751,8 @@ class Qwen4Runtime final : public ModelRuntime {
     nn::Tensor<__nv_bfloat16> run_linear_bf16_prepared(
         nn::Ctx& c, const weights::Dense& w, nn::Tensor<const __nv_bfloat16> x, bool q8_ready,
         const QuantAct* prefill_act = nullptr, int q8_slot = 0) const;
-    const float* next_layer_norm_w(int layer_idx, int end_layer,
-                                   bool fuse_head_norm) const noexcept;
+    const float* next_layer_norm_w(int layer_idx, int end_layer, bool fuse_head_norm,
+                                   int tokens = 0) const noexcept;
     bool next_layer_wants_hc_q8(int layer_idx, int end_layer, bool fuse_head_norm,
                                 int tokens) const noexcept;
 
@@ -811,14 +811,16 @@ class Qwen4Runtime final : public ModelRuntime {
         nn::Ctx& c, const LayerWeights& lw, int gdn_idx, nn::Tensor<const __nv_bfloat16> x,
         bool x_q8_ready, bool is_prefill, const DeferredStash* deferred, int slot_id = 0,
         std::span<const PrefillSlotSlice> prefill_slices = {},
-        const BatchStepSlots* batch_slots = nullptr) const;
+        const BatchStepSlots* batch_slots = nullptr,
+        const kernels_q4::HcWriteSpec* hc_write = nullptr) const;
     nn::Tensor<__nv_bfloat16> run_qsa_layer(
         nn::Ctx& c, const LayerWeights& lw, int full_idx, nn::Tensor<const __nv_bfloat16> x,
         bool x_q8_ready, int pos0, const int64_t* pos_dev, const int32_t* mrope_thw,
         bool is_prefill, bool sparse_qsa, const DeferredStash* deferred = nullptr, int slot_id = 0,
         const int32_t* block_table = nullptr,
         std::span<const PrefillSlotSlice> prefill_slices = {},
-        const BatchStepSlots* batch_slots = nullptr) const;
+        const BatchStepSlots* batch_slots = nullptr,
+        const kernels_q4::HcWriteSpec* hc_write = nullptr) const;
     void run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                              bool x_q8_ready, nn::Tensor<__nv_bfloat16> hc_state,
                              const float* inject_w, const float* next_norm_w,
