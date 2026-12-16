@@ -1,5 +1,6 @@
 #pragma once
 
+#include "engine/grammar_async.h"
 #include "engine/kv_pool.h"
 #include "engine/plan.h"
 #include "models/common/model.h"
@@ -194,6 +195,7 @@ class Loop {
 
     void discard_pending_batch_draft() noexcept;
     void invalidate_pending_batch_draft_slot(int32_t slot_id) noexcept;
+    GrammarAsyncWorker& ensure_grammar_worker();
     void release_idle_slot0() noexcept;
     bool try_admit_idle_slot0(const std::shared_ptr<Request>& req,
                               std::vector<int32_t>& full_tokens);
@@ -268,6 +270,8 @@ class Loop {
     models::BatchSpec batch_spec_{};
     KvPool kv_pool_;
     PendingBatchDraft pending_batch_draft_{};
+    std::unique_ptr<GrammarAsyncWorker> grammar_worker_;
+    std::vector<uint32_t> packed_grammar_bitmasks_;
 
     mutable std::mutex mu_;
     std::condition_variable cv_;

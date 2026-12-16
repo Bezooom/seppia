@@ -20,32 +20,6 @@
 namespace seppia::engine {
 namespace {
 
-struct LoopGrammarState {
-    std::unique_ptr<GrammarAsyncWorker> worker;
-    std::vector<uint32_t> packed_bitmasks;
-
-    GrammarAsyncWorker& ensure_worker(int max_slots) {
-        const int bounded_slots = std::clamp(max_slots, 1, k_grammar_async_max_slots);
-        if (worker == nullptr || worker->max_slots() < bounded_slots) {
-            worker = std::make_unique<GrammarAsyncWorker>(bounded_slots);
-        }
-        return *worker;
-    }
-
-    void cancel_slot(int32_t slot_id) noexcept {
-        if (worker != nullptr) worker->cancel_slot(slot_id);
-    }
-
-    void cancel_all() noexcept {
-        if (worker != nullptr) worker->cancel_all();
-    }
-};
-
-LoopGrammarState& thread_grammar_state() noexcept {
-    thread_local LoopGrammarState state{};
-    return state;
-}
-
 bool is_stop_id(int32_t token_id, std::span<const int32_t> stop_ids) noexcept {
     for (int32_t stop_id : stop_ids) {
         if (token_id == stop_id) return true;
@@ -87,13 +61,21 @@ void Loop::BatchDraftProposals::assign_slot(int decode_index, const int32_t* src
     }
 }
 
+GrammarAsyncWorker& Loop::ensure_grammar_worker() {
+    const int bounded_slots = std::clamp(batch_spec_.max_slots, 1, k_grammar_async_max_slots);
+    if (grammar_worker_ == nullptr || grammar_worker_->max_slots() < bounded_slots) {
+        grammar_worker_ = std::make_unique<GrammarAsyncWorker>(bounded_slots);
+    }
+    return *grammar_worker_;
+}
+
 void Loop::discard_pending_batch_draft() noexcept {
     pending_batch_draft_ = {};
-    thread_grammar_state().cancel_all();
+    if (grammar_worker_ != nullptr) grammar_worker_->cancel_all();
 }
 
 void Loop::invalidate_pending_batch_draft_slot(int32_t slot_id) noexcept {
-    thread_grammar_state().cancel_slot(slot_id);
+    if (grammar_worker_ != nullptr) grammar_worker_->cancel_slot(slot_id);
     if (!pending_batch_draft_.handle.pending || slot_id < 0) return;
     for (int idx = 0; idx < pending_batch_draft_.slot_count; ++idx) {
         if (pending_batch_draft_.slot_ids[static_cast<std::size_t>(idx)] == slot_id) {
@@ -103,7 +85,7 @@ void Loop::invalidate_pending_batch_draft_slot(int32_t slot_id) noexcept {
 }
 
 void Loop::release_idle_slot0() noexcept {
-    thread_grammar_state().cancel_slot(0);
+    if (grammar_worker_ != nullptr) grammar_worker_->cancel_slot(0);
     if (!idle_slot0_.active) return;
     idle_slot0_ = {};
     try {
@@ -149,7 +131,7 @@ bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
     const int page_tokens = kv_pool_.config().page_tokens;
     const bool drafter_synced = idle_slot0_.drafter_synced;
     idle_slot0_ = {};
-    thread_grammar_state().cancel_slot(0);
+    if (grammar_worker_ != nullptr) grammar_worker_->cancel_slot(0);
 
     kv_pool_.rebind_slot_request(0, req->id);
     sync_slot_pages(0);
@@ -406,13 +388,13 @@ bool Loop::commit_tokens(ActiveReq& active_req, std::span<const int32_t> tokens,
         const int bitmask_stride_words = kernels::head::bitmask_stride_words(runtime_.vocab_size());
         if (active_req.req->sampling.constraint != nullptr &&
             active_req.req->sampling.constraint->is_active() && bitmask_words > 0) {
-            thread_grammar_state()
-                .ensure_worker(batch_spec_.max_slots)
-                .prefetch(active_req.slot_id, active_req.req->id, active_req.seq_tokens,
-                          active_req.req->sampling.constraint, bitmask_words, bitmask_stride_words);
+            ensure_grammar_worker().prefetch(active_req.slot_id, active_req.req->id,
+                                             active_req.seq_tokens,
+                                             active_req.req->sampling.constraint, bitmask_words,
+                                             bitmask_stride_words);
         }
-    } else {
-        thread_grammar_state().cancel_slot(active_req.slot_id);
+    } else if (grammar_worker_ != nullptr) {
+        grammar_worker_->cancel_slot(active_req.slot_id);
     }
     return keep_going;
 }
@@ -772,11 +754,10 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
             ActiveReq& active_req = *active_[active_index];
             if (active_req.req->sampling.constraint != nullptr &&
                 active_req.req->sampling.constraint->is_active()) {
-                thread_grammar_state()
-                    .ensure_worker(batch_spec_.max_slots)
-                    .prefetch(active_req.slot_id, active_req.req->id, active_req.seq_tokens,
-                              active_req.req->sampling.constraint, bitmask_words,
-                              bitmask_stride_words);
+                ensure_grammar_worker().prefetch(active_req.slot_id, active_req.req->id,
+                                                 active_req.seq_tokens,
+                                                 active_req.req->sampling.constraint, bitmask_words,
+                                                 bitmask_stride_words);
             }
         }
     }
@@ -1036,7 +1017,6 @@ void Loop::step_batched_decode() {
     const int matched_pending = reap_pending_batch_draft(
         decode_indices, neural_eligible, max_allowed_drafts, allow_spec, proposals);
 
-    LoopGrammarState& grammar_state = thread_grammar_state();
     std::array<GrammarBitmaskView, models::k_max_active_slots> acquired_bitmasks{};
     std::vector<std::tuple<std::size_t, int32_t, std::exception_ptr>> acquire_errors;
     for (int decode_index = 0; decode_index < active_decode_count; ++decode_index) {
@@ -1047,16 +1027,15 @@ void Loop::step_batched_decode() {
         if (constraint == nullptr) continue;
         if (constraint->is_active() && bitmask_words > 0) {
             try {
-                acquired_bitmasks[didx] =
-                    grammar_state.ensure_worker(batch_spec_.max_slots)
-                        .acquire(active_req.slot_id, active_req.req->id, active_req.seq_tokens,
-                                 constraint, bitmask_words, bitmask_stride_words);
+                acquired_bitmasks[didx] = ensure_grammar_worker().acquire(
+                    active_req.slot_id, active_req.req->id, active_req.seq_tokens, constraint,
+                    bitmask_words, bitmask_stride_words);
             } catch (...) {
                 acquire_errors.emplace_back(active_index, active_req.slot_id,
                                             std::current_exception());
             }
-        } else {
-            grammar_state.cancel_slot(active_req.slot_id);
+        } else if (grammar_worker_ != nullptr) {
+            grammar_worker_->cancel_slot(active_req.slot_id);
         }
     }
     if (!acquire_errors.empty()) {
@@ -1214,15 +1193,15 @@ void Loop::step_batched_decode() {
                     const std::size_t required_words =
                         static_cast<std::size_t>(active_decode_count) *
                         static_cast<std::size_t>(bitmask_stride_words);
-                    if (grammar_state.packed_bitmasks.size() < required_words) {
-                        grammar_state.packed_bitmasks.resize(required_words, 0xFFFFFFFFu);
+                    if (packed_grammar_bitmasks_.size() < required_words) {
+                        packed_grammar_bitmasks_.resize(required_words, 0xFFFFFFFFu);
                     }
-                    std::fill_n(grammar_state.packed_bitmasks.data(), required_words, 0xFFFFFFFFu);
-                    bitmasks_host_ptr = grammar_state.packed_bitmasks.data();
+                    std::fill_n(packed_grammar_bitmasks_.data(), required_words, 0xFFFFFFFFu);
+                    bitmasks_host_ptr = packed_grammar_bitmasks_.data();
                     any_bitmask = true;
                 }
                 std::copy_n(mask_view.words, bitmask_words,
-                            grammar_state.packed_bitmasks.data() +
+                            packed_grammar_bitmasks_.data() +
                                 didx * static_cast<std::size_t>(bitmask_stride_words));
             }
         } else {

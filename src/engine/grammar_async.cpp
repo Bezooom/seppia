@@ -14,8 +14,7 @@ int resolve_worker_threads(int requested_threads) noexcept {
         return std::min(requested_threads, k_grammar_async_max_workers);
     }
     const unsigned hw_threads = std::thread::hardware_concurrency();
-    if (hw_threads <= 2u) return 1;
-    return std::min(static_cast<int>(hw_threads / 4u), k_grammar_async_max_workers);
+    return std::clamp(static_cast<int>(hw_threads / 4u), 1, k_grammar_async_max_workers);
 }
 
 void ensure_bank_capacity(std::vector<uint32_t>& words, int stride_words) {
@@ -214,11 +213,27 @@ void GrammarAsyncWorker::cancel_all() noexcept {
 }
 
 void GrammarAsyncWorker::shutdown() noexcept {
-    cancel_all();
+    std::vector<std::shared_ptr<TokenConstraint>> dropped_constraints;
     {
-        std::lock_guard lock(mu_);
+        std::unique_lock lock(mu_);
         if (is_stopping_) return;
         is_stopping_ = true;
+        queue_.clear();
+        for (SlotEntry& slot : slots_) {
+            ++slot.generation;
+            if (slot.state == SlotJobState::queued) {
+                if (slot.job_constraint != nullptr) {
+                    dropped_constraints.push_back(std::move(slot.job_constraint));
+                }
+                slot.state = SlotJobState::idle;
+            } else if (slot.state == SlotJobState::ready) {
+                slot.state = SlotJobState::idle;
+            }
+            for (SlotBank& bank : slot.banks) {
+                bank.is_valid = false;
+                bank.error = nullptr;
+            }
+        }
     }
     work_cv_.notify_all();
     for (std::thread& worker : workers_) {

@@ -69,6 +69,7 @@ void Loop::stop() noexcept {
     cv_.notify_all();
     if (worker_.joinable()) worker_.join();
     stop_bg_park();
+    grammar_worker_.reset();
 }
 
 std::chrono::steady_clock::time_point Loop::now() const {
