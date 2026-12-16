@@ -255,6 +255,18 @@ class Inkling2Runtime final : public ModelRuntime {
     std::vector<DeviceSpan> park_write_spans(int tokens) override;
     const float* checkpoint_logits_dev() const noexcept override;
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
+    KvMemoryStats kv_memory_stats() const noexcept override {
+        KvMemoryStats out{};
+        if (!state_) return out;
+        for (int i = 0; i < k_full_visits; ++i) {
+            const auto idx = static_cast<std::size_t>(i);
+            out.committed_bytes += state_->k_heaps[idx].mapped_bytes() +
+                                   state_->v_heaps[idx].mapped_bytes();
+            out.reserved_bytes += state_->k_heaps[idx].reserved_bytes() +
+                                  state_->v_heaps[idx].reserved_bytes();
+        }
+        return out;
+    }
 
   private:
     void init_segments();

@@ -1,21 +1,16 @@
 #pragma once
 
+#include "serve/admin.h"
 #include "serve/chat.h"
 #include "serve/metrics.h"
 #include "serve/router.h"
+#include "serve/stats_history.h"
 
 #include <cstdint>
 #include <memory>
 #include <string>
 
 namespace seppia::serve {
-
-enum class ServerPhase : uint8_t {
-    loading,
-    ready,
-    draining,
-    stopped,
-};
 
 class Server {
   public:
@@ -37,6 +32,8 @@ class Server {
     ServerPhase phase() const noexcept;
     ServerStats stats() const noexcept;
     Metrics& metrics() noexcept;
+    StatsHistory& stats_history() noexcept;
+    RateLimiter& rate_limiter() noexcept;
     const std::string& model_id() const noexcept;
     int max_model_len() const noexcept;
 

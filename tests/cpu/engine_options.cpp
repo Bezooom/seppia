@@ -1,4 +1,5 @@
 #include "cli/args.h"
+#include "serve/auth.h"
 #include "cli/doctor.h"
 #include "cli/opencode.h"
 #include "cli/warm.h"
@@ -394,8 +395,8 @@ void test_arg_parser() {
             {"/tmp/a.gguf", 1.0f}, {"D:\\l\\b.gguf", 0.5f}, {"C:\\l\\c.gguf", 1.0f}, {"/tmp/peft_dir", -0.25f}};
         SEPPIA_TEST_EQ(lo.loras.size(), std::size_t{4});
         for (std::size_t i = 0; i < 4; ++i) {
-            SEPPIA_TEST_CHECK(lo.loras[i].first == std::filesystem::path(want[i].first));
-            SEPPIA_TEST_NEAR(lo.loras[i].second, want[i].second, 1e-6f);
+            SEPPIA_TEST_CHECK(lo.loras[i].path == std::filesystem::path(want[i].first));
+            SEPPIA_TEST_NEAR(lo.loras[i].strength, want[i].second, 1e-6f);
         }
         SEPPIA_TEST_THROWS((void)parse({"seppia", "model", "--lora", "/tmp/a.gguf:nan"}), std::invalid_argument);
     }
@@ -1106,6 +1107,33 @@ void test_ple_io_and_cache_cli_and_env() {
     SEPPIA_TEST_THROWS((void)parse_engine_args({"seppia", "model", "--ple-cache", "invalid"}), std::invalid_argument);
 }
 
+void test_extra_weights_and_verify_pack_cli() {
+    test::TempDir tmp("seppia_extra_opts");
+    const auto e1 = tmp.child("extra1.gguf");
+    const auto e2 = tmp.child("extra2.safetensors");
+    test::write_text_file(e1, "stub1");
+    test::write_text_file(e2, "stub2");
+
+    const Options def = parse_engine_args({"seppia", "model"});
+    SEPPIA_TEST_CHECK(def.extra_weights.empty());
+    SEPPIA_TEST_CHECK(!def.verify_pack);
+
+    const std::string s1 = os::path_utf8(e1);
+    const std::string s2 = os::path_utf8(e2);
+    const Options parsed = parse_engine_args(
+        {"seppia", "model", "--extra-weights", s1.c_str(), "--extra-weights", s2.c_str(),
+         "--verify-pack"});
+    SEPPIA_TEST_EQ(parsed.extra_weights.size(), std::size_t{2});
+    SEPPIA_TEST_EQ(parsed.extra_weights[0], e1);
+    SEPPIA_TEST_EQ(parsed.extra_weights[1], e2);
+    SEPPIA_TEST_CHECK(parsed.verify_pack);
+
+    const std::string missing = os::path_utf8(tmp.child("does_not_exist.gguf"));
+    SEPPIA_TEST_THROWS(
+        (void)parse_engine_args({"seppia", "model", "--extra-weights", missing.c_str()}),
+        std::invalid_argument);
+}
+
 void test_serve_cli_flags_and_listen_parse() {
     const auto [h1, p1] = cli::parse_listen_addr("127.0.0.1:8003");
     SEPPIA_TEST_EQ(h1, std::string("127.0.0.1"));
@@ -1132,6 +1160,47 @@ void test_serve_cli_flags_and_listen_parse() {
     SEPPIA_TEST_EQ(sf.drain_timeout_s, 10.0);
     SEPPIA_TEST_EQ(sf.max_connections, 1024);
     SEPPIA_TEST_CHECK(sf.zdr);
+
+    {
+        cli::ServeFlags sf2;
+        cli::ArgParser ap2("seppia serve", "test r9 flags");
+        cli::add_flags(ap2, sf2);
+        parse_argv_with(ap2, {"seppia", "model-a", "--admin-api-key", "adm-secret",
+                              "--stats-history", "512", "--log-format", "json", "--lang", "ja",
+                              "--rpm-limit", "120", "--tpm-limit", "50000",
+                              "--unsafe-admin-no-auth"});
+        cli::check_flags(ap2, sf2, 4096);
+        SEPPIA_TEST_EQ(sf2.admin_api_key, std::string("adm-secret"));
+        SEPPIA_TEST_EQ(sf2.stats_history, 512);
+        SEPPIA_TEST_EQ(sf2.log_format, std::string("json"));
+        SEPPIA_TEST_EQ(sf2.lang, std::string("ja"));
+        SEPPIA_TEST_EQ(sf2.rpm_limit, 120);
+        SEPPIA_TEST_EQ(sf2.tpm_limit, 50000);
+        SEPPIA_TEST_CHECK(sf2.unsafe_admin_no_auth);
+    }
+    {
+        cli::ServeFlags bad;
+        cli::ArgParser apb("seppia serve", "bad lang");
+        cli::add_flags(apb, bad);
+        parse_argv_with(apb, {"seppia", "model-a", "--lang", "xx-INVALID"});
+        SEPPIA_TEST_THROWS(cli::check_flags(apb, bad, 4096), std::invalid_argument);
+    }
+    {
+        cli::ServeFlags bad;
+        cli::ArgParser apb("seppia serve", "bad history");
+        cli::add_flags(apb, bad);
+        parse_argv_with(apb, {"seppia", "model-a", "--stats-history", "9999"});
+        SEPPIA_TEST_THROWS(cli::check_flags(apb, bad, 4096), std::invalid_argument);
+    }
+    SEPPIA_TEST_CHECK(serve::is_loopback_host("127.0.0.1"));
+    SEPPIA_TEST_CHECK(serve::is_loopback_host("127.255.255.254"));
+    SEPPIA_TEST_CHECK(serve::is_loopback_host("localhost"));
+    SEPPIA_TEST_CHECK(serve::is_loopback_host("::1"));
+    SEPPIA_TEST_CHECK(serve::is_loopback_host("[::1]"));
+    SEPPIA_TEST_CHECK(!serve::is_loopback_host("127.999.0.1"));
+    SEPPIA_TEST_CHECK(!serve::is_loopback_host("127..1"));
+    SEPPIA_TEST_CHECK(!serve::is_loopback_host("127.0.0.1.2"));
+    SEPPIA_TEST_CHECK(!serve::is_loopback_host("0.0.0.0"));
 }
 
 }  // namespace
@@ -1151,6 +1220,7 @@ int main() {
         test_cli_flag_fixes_and_subcommands();
         test_control_vector_cli_and_env();
         test_ple_io_and_cache_cli_and_env();
+        test_extra_weights_and_verify_pack_cli();
         test_serve_cli_flags_and_listen_parse();
     });
 }

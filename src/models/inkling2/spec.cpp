@@ -909,20 +909,12 @@ SpecStats Inkling2Runtime::run_spec_decode(
 
     ++stats.generated_tokens;
     const bool go_initial = !on_tokens || on_tokens(std::span<const int32_t>(&anchor, 1));
-    if (!go_initial || cancel.is_requested()) {
-        stats.finish = FinishReason::cancelled;
-        return stats;
-    }
-    if (is_stop_token(anchor, stop_ids)) {
-        stats.finish = FinishReason::stop;
-        return stats;
-    }
-    if (stats.generated_tokens >= max_new_tokens) {
-        stats.finish = FinishReason::length;
-        return stats;
-    }
-    if (start_pos >= cfg_.max_ctx_tokens) {
-        stats.finish = FinishReason::ctx_limit;
+    const bool hit_stop0 = is_stop_token(anchor, stop_ids);
+    const bool hit_len0 = stats.generated_tokens >= max_new_tokens;
+    const bool hit_ctx0 = start_pos >= cfg_.max_ctx_tokens;
+    const bool hit_cancel0 = !go_initial || cancel.is_requested();
+    if (hit_stop0 || hit_len0 || hit_ctx0 || hit_cancel0) {
+        stats.finish = finish_reason_of(hit_cancel0, hit_stop0, hit_len0, hit_ctx0);
         return stats;
     }
 
@@ -1208,7 +1200,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
             if (on_tokens && !emit_span.empty() && !on_tokens(emit_span)) {
                 hit_cancel = true;
             }
-            stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len);
+            stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len, hit_ctx);
             break;
         }
 

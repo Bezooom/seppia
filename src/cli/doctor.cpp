@@ -193,21 +193,31 @@ DoctorModelReport probe_model_path(const fs::path& path) {
     const fs::path abs_path = fs::absolute(resolved, ec);
     m.resolved_path = ec ? resolved : abs_path;
     const bool is_dir = fs::is_directory(resolved, ec);
-    const bool is_gguf_file = checkpoint::is_gguf_file(resolved);
-    if (!is_dir && !is_gguf_file) {
-        m.error = "expected model directory or .gguf file";
+    const bool is_ckpt_file = checkpoint::is_checkpoint_file(resolved);
+    if (!is_dir && !is_ckpt_file) {
+        m.error = "expected model directory or checkpoint file (.gguf, .safetensors, .seppia, .basalt)";
         return m;
     }
-    m.is_gguf = is_gguf_file;
+    bool is_primary_gguf = false;
+    try {
+        is_primary_gguf = static_cast<bool>(checkpoint::open_primary_gguf(resolved));
+    } catch (const std::exception& e) {
+        m.error = e.what();
+        return m;
+    }
+    m.is_gguf = is_primary_gguf;
     if (!m.is_gguf) {
-        m.has_config = fs::is_regular_file(resolved / "config.json", ec);
-        const bool has_tok_json = fs::is_regular_file(resolved / "tokenizer.json", ec);
-        const bool has_tiktoken = fs::is_regular_file(resolved / "tiktoken.model", ec);
+        const fs::path meta_dir = is_dir ? resolved : resolved.parent_path();
+        m.has_config = checkpoint::read_optional_meta_text(resolved, "config.json").has_value();
+        const bool has_tok_json =
+            checkpoint::read_optional_meta_text(resolved, "tokenizer.json").has_value();
+        const bool has_tiktoken =
+            checkpoint::read_optional_meta_text(resolved, "tiktoken.model").has_value();
         m.has_tokenizer = has_tok_json || has_tiktoken;
         m.tokenizer = has_tok_json ? "tokenizer.json" : (has_tiktoken ? "tiktoken.model" : "missing");
-        m.chat_template = detect_chat_template(resolved);
-        const bool mtp_sidecar = fs::is_regular_file(resolved / "mtp.safetensors", ec);
-        const bool mtp_inline = !mtp_sidecar && has_shard_mtp(resolved);
+        m.chat_template = detect_chat_template(meta_dir);
+        const bool mtp_sidecar = fs::is_regular_file(meta_dir / "mtp.safetensors", ec);
+        const bool mtp_inline = !mtp_sidecar && has_shard_mtp(meta_dir);
         m.has_mtp = mtp_sidecar || mtp_inline;
         m.mtp = mtp_sidecar ? "mtp.safetensors" : (mtp_inline ? "native" : "none");
         if (!m.has_config) {

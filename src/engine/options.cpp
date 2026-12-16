@@ -525,12 +525,22 @@ void validate_options(const Options& options) {
         options.edit.control_layer_start > options.edit.control_layer_end) {
         throw std::invalid_argument("edit.control_layer_start must be <= edit.control_layer_end");
     }
-    for (const auto& [path, scale] : options.loras) {
-        if (path.empty()) {
+    for (const LoraAdapterSpec& lora : options.loras) {
+        if (lora.path.empty()) {
             throw std::invalid_argument("loras path must be non-empty");
         }
-        if (!std::isfinite(scale)) {
+        if (!std::isfinite(lora.strength)) {
             throw std::invalid_argument("loras scale must be finite");
+        }
+    }
+    for (const std::filesystem::path& extra : options.extra_weights) {
+        if (extra.empty()) {
+            throw std::invalid_argument("extra_weights path must be non-empty");
+        }
+        std::error_code ec;
+        if (!std::filesystem::exists(extra, ec)) {
+            throw std::invalid_argument("extra_weights path does not exist: " +
+                                        os::path_utf8(extra));
         }
     }
 }

@@ -86,42 +86,6 @@ bool has_driver() noexcept {
     return present;
 }
 
-DeviceGuard::DeviceGuard(int device) {
-    if (device < 0) return;
-    CUDA_CHECK(cudaGetDevice(&prev_));
-    if (prev_ != device) {
-        CUDA_CHECK(cudaSetDevice(device));
-        switched_ = true;
-    }
-}
-
-DeviceGuard::~DeviceGuard() noexcept {
-    if (switched_ && cudaSetDevice(prev_) != cudaSuccess) {
-        (void)cudaGetLastError();
-    }
-}
-
-NothrowDeviceGuard::NothrowDeviceGuard(int device) noexcept {
-    if (device < 0) return;
-    if (cudaGetDevice(&prev_) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return;
-    }
-    if (prev_ != device) {
-        if (cudaSetDevice(device) == cudaSuccess) {
-            switched_ = true;
-        } else {
-            (void)cudaGetLastError();
-        }
-    }
-}
-
-NothrowDeviceGuard::~NothrowDeviceGuard() noexcept {
-    if (switched_ && cudaSetDevice(prev_) != cudaSuccess) {
-        (void)cudaGetLastError();
-    }
-}
-
 DeviceBuffer::DeviceBuffer(std::size_t bytes) : bytes_(bytes) {
     if (bytes == 0) return;
     if (!has_driver()) throw std::runtime_error("cuda::DeviceBuffer: NVIDIA CUDA driver not found");

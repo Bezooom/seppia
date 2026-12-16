@@ -292,6 +292,32 @@ std::size_t pagefile_growth_bytes(std::span<const Pagefile> files) noexcept;
 bool within_pin_limit(std::size_t bytes) noexcept;
 bool has_ram_headroom(std::size_t bytes, std::size_t headroom_bytes) noexcept;
 
+inline constexpr std::size_t k_max_checkpoint_shards = 4096;
+
+struct FdLimitInfo {
+    uint64_t soft_limit = 0;
+    uint64_t open_fds = 0;
+    uint64_t max_map_count = 0;
+    uint64_t current_map_count = 0;
+
+    uint64_t fd_headroom() const noexcept {
+        return (soft_limit > open_fds) ? (soft_limit - open_fds) : 0;
+    }
+    uint64_t map_headroom() const noexcept {
+        return (max_map_count > current_map_count) ? (max_map_count - current_map_count) : 0;
+    }
+};
+
+enum class HeadroomStatus : uint8_t { ok = 0, low_warning = 1, insufficient = 2 };
+
+struct HeadroomCheck {
+    HeadroomStatus status = HeadroomStatus::ok;
+    std::string message;
+};
+
+FdLimitInfo fd_limit_info() noexcept;
+HeadroomCheck check_fd_vma_headroom(std::size_t shard_count, const FdLimitInfo& info) noexcept;
+
 struct CpuTicks {
     uint64_t total = 0;
     uint64_t idle = 0;
@@ -324,6 +350,7 @@ void unset_env(const char* name);
 uint64_t process_id() noexcept;
 std::string hex_u64(uint64_t value);
 std::string local_time_hms_ms();
+std::string utc_time_iso8601_ms();
 std::filesystem::path unique_temp_path(const std::filesystem::path& target);
 
 inline std::string path_utf8(const std::filesystem::path& p) {

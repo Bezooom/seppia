@@ -447,6 +447,19 @@ void test_events_arrive_out_of_order() {
     SEPPIA_TEST_EQ(t.state().cancelled, std::size_t{1});
 }
 
+void test_localized_hud_labels() {
+    cli::HudState st = make_state();
+    st.lang = "ja";
+    const std::string ja_out = cli::format_hud(st, false, 4, 0);
+    SEPPIA_TEST_CHECK(ja_out.find("VRAM") != std::string::npos || ja_out.find("vram") != std::string::npos);
+    SEPPIA_TEST_CHECK(ja_out.find("tok/s") != std::string::npos);
+    SEPPIA_TEST_CHECK(!is_pure_ascii(ja_out));
+
+    st.lang = "fr";
+    const std::string fr_out = cli::format_hud(st, false, 4, 0);
+    SEPPIA_TEST_CHECK(fr_out.find("inactif") != std::string::npos || fr_out.find("attente") != std::string::npos);
+}
+
 }
 
 int main() {
@@ -466,5 +479,6 @@ int main() {
         test_prefill_progress_is_exact();
         test_prefill_falls_back_without_progress();
         test_events_arrive_out_of_order();
+        test_localized_hud_labels();
     });
 }

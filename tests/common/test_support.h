@@ -169,28 +169,28 @@ inline std::size_t perf_note_count(const char* key) {
     auto& st = perf::state();
     std::lock_guard lock(st.notes_mu);
     const auto it = st.notes.find(key);
-    return it == st.notes.end() ? std::size_t{0} : it->second.first;
+    return it == st.notes.end() ? std::size_t{0} : it->second.count;
 }
 
 inline std::string perf_note_reason(const char* key) {
     auto& st = perf::state();
     std::lock_guard lock(st.notes_mu);
     const auto it = st.notes.find(key);
-    return it == st.notes.end() ? std::string{} : it->second.second;
+    return it == st.notes.end() ? std::string{} : it->second.reason;
 }
 
 inline std::size_t perf_engine_note_count(const char* key) {
     auto& st = perf::state();
     std::lock_guard lock(st.notes_mu);
-    const auto it = st.engine_notes.find(key);
-    return it == st.engine_notes.end() ? std::size_t{0} : it->second.first;
+    const auto it = st.notes.find(key);
+    return (it == st.notes.end() || !it->second.persist) ? std::size_t{0} : it->second.count;
 }
 
 inline std::string perf_engine_note_reason(const char* key) {
     auto& st = perf::state();
     std::lock_guard lock(st.notes_mu);
-    const auto it = st.engine_notes.find(key);
-    return it == st.engine_notes.end() ? std::string{} : it->second.second;
+    const auto it = st.notes.find(key);
+    return (it == st.notes.end() || !it->second.persist) ? std::string{} : it->second.reason;
 }
 
 template <class Fn>

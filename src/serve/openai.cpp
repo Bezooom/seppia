@@ -1,5 +1,4 @@
 #include "serve/openai.h"
-#include "serve/telemetry.h"
 
 #include "core/log.h"
 #include "seppia/draft.h"
@@ -196,15 +195,6 @@ Json usage_json(int prompt_tokens, int completion_tokens, int cached_tokens,
         {"total_tokens", prompt_tokens + completion_tokens},
         {"prompt_tokens_details", Json{{"cached_tokens", clamped_cached}}},
         {"completion_tokens_details", Json{{"reasoning_tokens", clamped_reasoning}}},
-    };
-}
-
-Json tier_usage_json(const std::optional<tier::Usage>& u) {
-    if (!u.has_value()) return nullptr;
-    return Json{
-        {"slots_used", u->slots_used},
-        {"used_bytes", u->used_bytes},
-        {"budget_bytes", u->budget_bytes},
     };
 }
 
@@ -869,82 +859,6 @@ Json completion_json(std::string_view id, int64_t created, std::string_view mode
              {"usage", usage_json(prompt_tokens, completion_tokens, cached_tokens, result.reasoning_tokens)}};
     if (timings.has_value()) out["timings"] = timings_json(*timings);
     return out;
-}
-
-template <class T>
-Json opt_json(const std::optional<T>& v) {
-    return v.has_value() ? Json(*v) : Json();
-}
-
-Json stats_json(const LiveStats& s, const SchedulerStats& q) {
-    const GenerateStats& lr = s.last_request;
-    const telemetry::Snapshot tel = telemetry::sample();
-    const int prefilled = std::max(0, lr.prompt_tokens - lr.reused_tokens);
-    const double prefill_tok_s = lr.prefill_s > 0.0 ? static_cast<double>(prefilled) / lr.prefill_s : 0.0;
-    const double decode_tok_s =
-        (lr.decode_s > 0.0 && lr.generated_tokens > 1)
-            ? static_cast<double>(lr.generated_tokens - 1) / lr.decode_s
-            : 0.0;
-    const double spec_tpr =
-        lr.spec_rounds > 0
-            ? static_cast<double>(lr.spec_accepted_tokens + lr.spec_rounds) / static_cast<double>(lr.spec_rounds)
-            : 0.0;
-
-    return Json{
-        {"model", s.model_id},
-        {"gpu",
-         {{"name", s.gpu_name},
-          {"cc", s.gpu_cc},
-          {"sms", s.gpu_sms},
-          {"vram_used_bytes", s.vram_used_bytes},
-          {"vram_total_bytes", s.vram_total_bytes},
-          {"util_pct", opt_json(tel.gpu.util_pct)},
-          {"power_w", opt_json(tel.gpu.power_w)},
-          {"power_limit_w", opt_json(tel.gpu.power_limit_w)},
-          {"temp_c", opt_json(tel.gpu.temp_c)}}},
-        {"system",
-         {{"cpu_name", tel.system.cpu_name},
-          {"cpu_pct", opt_json(tel.system.cpu_pct)},
-          {"ram_used_bytes", tel.system.ram_used_bytes},
-          {"ram_total_bytes", tel.system.ram_total_bytes},
-          {"swap_used_bytes", tel.system.swap_used_bytes},
-          {"swap_total_bytes", tel.system.swap_total_bytes}}},
-        {"ready_s", s.ready_s},
-        {"precision", s.precision_name},
-        {"dense", s.dense_summary},
-        {"kv",
-         {{"format", std::string(kv::name_of(s.kv_format))},
-          {"bytes", s.kv_bytes},
-          {"used_tokens", s.used_ctx_tokens},
-          {"max_tokens", s.max_ctx_tokens}}},
-        {"prefill_chunk_tokens", s.prefill_chunk_tokens},
-        {"drafter",
-         {{"kind", std::string(draft::name_of(s.drafter))},
-          {"min_confidence", s.drafter_min_confidence}}},
-        {"edit", std::string(edit::name_of(s.edit_kind))},
-        {"has_vision", s.has_vision},
-        {"parking",
-         {{"host", tier_usage_json(s.parking.host)},
-          {"disk", tier_usage_json(s.parking.disk)}}},
-        {"queue",
-         {{"running", q.running},
-          {"waiting", q.waiting},
-          {"max_queue", q.max_queue}}},
-        {"last_request",
-         {{"prompt_tokens", lr.prompt_tokens},
-          {"reused_tokens", lr.reused_tokens},
-          {"generated_tokens", lr.generated_tokens},
-          {"prefill_s", lr.prefill_s},
-          {"decode_s", lr.decode_s},
-          {"ttft_s", lr.ttft_s},
-          {"prefill_tok_s", prefill_tok_s},
-          {"decode_tok_s", decode_tok_s},
-          {"spec_rounds", lr.spec_rounds},
-          {"spec_accepted_tokens", lr.spec_accepted_tokens},
-          {"spec_tokens_per_round", spec_tpr},
-          {"reuse", std::string(name_of(lr.reuse))},
-          {"finish", std::string(name_of(lr.finish))}}},
-    };
 }
 
 std::string dump(const Json& value) {

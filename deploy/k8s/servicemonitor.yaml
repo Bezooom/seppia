@@ -1,0 +1,20 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: seppia
+  labels:
+    app.kubernetes.io/name: seppia
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: seppia
+  endpoints:
+    - port: admin
+      path: /metrics
+      interval: 15s
+      scrapeTimeout: 10s
+      authorization:
+        type: Bearer
+        credentials:
+          name: seppia-secrets
+          key: admin-api-key

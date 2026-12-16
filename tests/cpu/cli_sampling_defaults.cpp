@@ -1,11 +1,14 @@
 #include "cli/sampling_defaults.h"
+#include "core/safetensors.h"
 #include "gguf_writer.h"
+#include "pack_v3_writer.h"
 #include "test_support.h"
 
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -185,6 +188,42 @@ void test_describe_and_label() {
     SEPPIA_TEST_EQ(cli::sampling::label(Origin::builtin), std::string_view("built-in"));
 }
 
+void test_multipart_pack_and_standalone_safetensors_defaults() {
+    test::TempDir tmp("seppia_sampling_r5");
+    const auto s1 = tmp.child("split-00001-of-00002.gguf");
+    const auto s2 = tmp.child("split-00002-of-00002.gguf");
+    write_gguf(s1, {f32("general.sampling.temp", 0.65f), i32("general.sampling.top_k", 32)});
+    write_gguf(s2, {});
+    const auto d_shard2 = cli::sampling::load(s2);
+    SEPPIA_TEST_EQ(d_shard2.origin, Origin::gguf);
+    SEPPIA_TEST_NEAR(d_shard2.values.temperature, 0.65f, 1e-6);
+    SEPPIA_TEST_EQ(*d_shard2.values.top_k, 32);
+
+    test::GgufWriter gw;
+    gw.header(0, 3);
+    gw.kv_str("general.architecture", "qwen3");
+    gw.kv_f32("general.sampling.temp", 0.85f);
+    gw.kv_f32("general.sampling.top_p", 0.9f);
+    gw.pad_to(32);
+    const auto pack_path = tmp.child("packed.seppia");
+    test::write_pack_v3_fixture(pack_path, {{"gguf", gw.buf, 0}});
+    const auto d_pack = cli::sampling::load(pack_path);
+    SEPPIA_TEST_EQ(d_pack.origin, Origin::gguf);
+    SEPPIA_TEST_NEAR(d_pack.values.temperature, 0.85f, 1e-6);
+    SEPPIA_TEST_NEAR(d_pack.values.top_p, 0.9f, 1e-6);
+
+    const auto st_dir = tmp.child("st_dir");
+    std::filesystem::create_directories(st_dir);
+    const std::vector<float> v = {1.0f};
+    const safetensors::WriteTensor wt{"w", weights::Storage::f32, {1}, std::as_bytes(std::span<const float>(v))};
+    safetensors::write_file(st_dir / "custom.safetensors", std::span<const safetensors::WriteTensor>(&wt, 1));
+    test::write_text_file(st_dir / "generation_config.json", R"({"temperature": 0.42, "top_k": 15})");
+    const auto d_st = cli::sampling::load(st_dir / "custom.safetensors");
+    SEPPIA_TEST_EQ(d_st.origin, Origin::generation_config);
+    SEPPIA_TEST_NEAR(d_st.values.temperature, 0.42f, 1e-6);
+    SEPPIA_TEST_EQ(*d_st.values.top_k, 15);
+}
+
 }  // namespace
 
 int main() {
@@ -199,5 +238,6 @@ int main() {
         test_truncated_gguf_keeps_builtins();
         test_generation_config_top_k_zero_is_off();
         test_describe_and_label();
+        test_multipart_pack_and_standalone_safetensors_defaults();
     });
 }

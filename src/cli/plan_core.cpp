@@ -29,11 +29,16 @@ int run_plan_options(const Options& options, bool as_json, const PlanHardwarePro
         const ResolvedOptions resolved = resolve_options(options, hw.devices[0].facts);
         const models::DetectedModel detected = models::detect_model(options.model_path);
         const bool has_drafter = resolved.profile.drafter != draft::Kind::none;
+        std::vector<std::pair<std::filesystem::path, float>> probe_loras;
+        probe_loras.reserve(options.loras.size());
+        for (const LoraAdapterSpec& lora : options.loras) {
+            probe_loras.emplace_back(lora.path, lora.strength);
+        }
         const models::FootprintProbeInput probe_in{
             .model_path = options.model_path,
             .vision_path = options.vision_path,
             .ple_path = options.ple_path,
-            .loras = options.loras,
+            .loras = std::move(probe_loras),
             .config = detected.config,
             .profile = resolved.profile,
             .has_drafter = has_drafter,

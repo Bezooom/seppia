@@ -1,8 +1,12 @@
 #include "cli/args.h"
 #include "engine/options.h"
 #include "models/common/registry.h"
+#include "serve/admin.h"
+#include "serve/i18n.h"
 #include "serve/openai.h"
 #include "serve/protocol.h"
+#include "serve/stats_history.h"
+#include "serve/trace.h"
 #include "seppia/gpu.h"
 #include "seppia/memory_plan.h"
 #include "text/chat.h"
@@ -206,6 +210,19 @@ void exercise_hot_stack_paths() {
         const gpu::MemoryPlan plan = gpu::plan_memory(devs, host, fp, req);
         SEPPIA_TEST_CHECK(plan.is_feasible);
         SEPPIA_TEST_EQ(plan.expert_layers.size(), static_cast<std::size_t>(cfg.num_layers));
+    }
+    {
+        const serve::TraceContext tc = serve::parse_or_create_traceparent("");
+        SEPPIA_TEST_EQ(serve::format_traceparent(tc).size(), std::size_t{55});
+        SEPPIA_TEST_EQ(serve::resolve_locale("", "", "ja-JP,ja;q=0.9", "en"), std::string_view("ja"));
+        serve::RateLimiter rl(100, 10000);
+        SEPPIA_TEST_CHECK(rl.try_admit(64).allowed);
+        serve::StatsHistory sh(64);
+        serve::HistorySample hs{};
+        hs.ts_ms = 1000;
+        hs.decode_tok_s = 40.0;
+        sh.record_sample(std::move(hs));
+        SEPPIA_TEST_EQ(sh.history_json().at("samples").size(), std::size_t{1});
     }
 }
 

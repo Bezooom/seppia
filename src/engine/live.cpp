@@ -56,7 +56,10 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
     cfg.ple_path = resolved.options.ple_path;
     cfg.ple_io = resolved.options.ple_io;
     cfg.ple_cache_bytes = resolved.options.ple_cache_bytes;
-    cfg.loras = resolved.options.loras;
+    cfg.loras.reserve(resolved.options.loras.size());
+    for (const LoraAdapterSpec& lora : resolved.options.loras) {
+        cfg.loras.emplace_back(lora.path, lora.strength);
+    }
     cfg.vision_mode = memory_plan.vision_mode;
     cfg.model = ModelConfig{};
     cfg.facts = facts;
@@ -84,6 +87,8 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
                            "cuda: VMM unavailable on device; disabled --kv-grow");
     }
     cfg.enable_spec = enable_spec;
+    cfg.extra_weights = resolved.options.extra_weights;
+    cfg.verify_pack = resolved.options.verify_pack;
     return cfg;
 }
 
@@ -114,11 +119,16 @@ gpu::MemoryPlan plan_engine_memory(const Options& options, bool enable_spec,
     const models::DetectedModel detected = models::detect_model(options.model_path);
     const bool wants_drafter = enable_spec && resolved.profile.drafter != draft::Kind::none;
 
+    std::vector<std::pair<std::filesystem::path, float>> probe_loras;
+    probe_loras.reserve(options.loras.size());
+    for (const LoraAdapterSpec& lora : options.loras) {
+        probe_loras.emplace_back(lora.path, lora.strength);
+    }
     const models::FootprintProbeInput probe_in{
         .model_path = options.model_path,
         .vision_path = options.vision_path,
         .ple_path = options.ple_path,
-        .loras = options.loras,
+        .loras = std::move(probe_loras),
         .config = detected.config,
         .profile = resolved.profile,
         .has_drafter = wants_drafter,
@@ -365,10 +375,26 @@ class LiveEngine final : public Engine {
         st.used_ctx_tokens = 0;
         st.prefill_chunk_tokens = resolved.profile.prefill_chunk_tokens;
         st.drafter = drafter_ ? drafter_->kind() : draft::Kind::none;
-        if (drafter_) st.drafter_label = std::string(drafter_->display_name());
+        if (drafter_) {
+            st.drafter_label = std::string(drafter_->display_name());
+            st.drafter_workspace_bytes = drafter_->workspace_bytes();
+        }
         st.drafter_min_confidence = resolved.options.drafter.min_confidence;
+        const models::KvMemoryStats kv_mem = runtime_->kv_memory_stats();
+        st.kv_vmm_committed_bytes = kv_mem.committed_bytes;
+        st.kv_vmm_reserved_bytes = kv_mem.reserved_bytes;
         st.edit_kind = runtime_->edit_plan().kind;
         st.has_vision = runtime_->has_vision();
+        st.batch_size_max = 1;
+        st.active_loras.reserve(resolved.options.loras.size());
+        for (const LoraAdapterSpec& lora : resolved.options.loras) {
+            st.active_loras.push_back(LoraAdapterInfo{
+                .id = lora.id.empty() ? os::path_utf8(lora.path.stem()) : lora.id,
+                .path_utf8 = os::path_utf8(lora.path),
+                .strength = lora.strength,
+                .mode = lora.mode,
+            });
+        }
         st.parking = store_ ? store_->stats() : tier::Stats{};
 
         std::lock_guard lock(stats_mu_);
@@ -442,12 +468,18 @@ class LiveEngine final : public Engine {
         return true;
     }
 
-    void clear_caches() override {
+    void clear_caches(tier::TierMask mask = tier::TierMask::all) override {
         CUDA_CHECK(cudaSetDevice(device_index_));
         if (runtime_) cuda::drain_teardown(runtime_->stream());
-        if (session_) session_->clear_caches();
-        if (runtime_) runtime_->clear_caches();
-        if (drafter_) drafter_->clear_caches();
+        if (tier::has_tier(mask, tier::TierMask::l1_vram)) {
+            if (session_) session_->forget_state();
+            if (runtime_) runtime_->clear_caches();
+            if (drafter_) drafter_->clear_caches();
+        }
+        if (store_ && (tier::has_tier(mask, tier::TierMask::l2_ram) ||
+                       tier::has_tier(mask, tier::TierMask::l3_disk))) {
+            store_->clear(mask);
+        }
         refresh_vram_cache();
     }
 
@@ -458,6 +490,7 @@ class LiveEngine final : public Engine {
             out = cached_stats_;
         }
         if (store_) out.parking = store_->stats();
+        out.perf_gates = snapshot_perf_gates();
         return out;
     }
 
@@ -468,7 +501,9 @@ class LiveEngine final : public Engine {
                            const std::function<void(int reused_tokens, int cache_created_tokens)>&
                                on_prefill,
                            const std::function<void(std::span<const TokenLogprob>)>&
-                               on_token_logprobs) override {
+                               on_token_logprobs,
+                           const std::function<void(int done, int total)>&
+                               on_prefill_progress) override {
         if (prompt.ids.empty()) {
             throw std::invalid_argument("LiveEngine::generate: prompt is empty");
         }
@@ -518,6 +553,10 @@ class LiveEngine final : public Engine {
 
         try {
             const Session::PrefillOutcome pre = session_->prepare_and_prefill(prompt, cancel);
+            if (on_prefill_progress && !pre.cancelled) {
+                const int prefilled = std::max(0, prompt_tokens - pre.reused_tokens);
+                on_prefill_progress(prefilled, prefilled);
+            }
             stats.reuse = pre.reuse;
             stats.reused_tokens = pre.reused_tokens;
             stats.cache_created_tokens = pre.cache_created_tokens;
@@ -580,9 +619,13 @@ class LiveEngine final : public Engine {
             stats.generated_tokens = dec.generated_tokens;
             stats.spec_rounds = dec.rounds;
             stats.spec_accepted_tokens = dec.accepted_tokens;
-            stats.finish = (hit_ctx_cap && dec.finish == FinishReason::length)
-                               ? FinishReason::ctx_limit
-                               : dec.finish;
+            FinishReason fin = dec.finish;
+            if (fin == FinishReason::cancelled && cancel.is_stop_sequence()) {
+                fin = FinishReason::stop;
+            } else if (hit_ctx_cap && fin == FinishReason::length) {
+                fin = FinishReason::ctx_limit;
+            }
+            stats.finish = fin;
 
             const std::size_t materialized = generated.empty() ? 0 : generated.size() - 1;
             const bool drafter_synced =
@@ -633,6 +676,18 @@ class LiveEngine final : public Engine {
     }
 
   private:
+    PerfGates snapshot_perf_gates() const {
+        PerfGates g{};
+        g.decode_graph = engine_perf_.decode_graph.format();
+        g.spec_graph = engine_perf_.spec_graph.format();
+        g.l2_hints = engine_perf_.l2_hints.format();
+        g.prefill_gemm_pin = engine_perf_.prefill_gemm_pin.format();
+        g.sliding_l2_split = engine_perf_.sliding_l2_split.format();
+        g.moe_mma = engine_perf_.moe_mma.format();
+        g.fallback_notes = engine_perf_.snapshot_fallbacks();
+        return g;
+    }
+
     void refresh_vram_cache() noexcept {
         std::size_t free_bytes = 0;
         std::size_t total_bytes = 0;
@@ -640,9 +695,15 @@ class LiveEngine final : public Engine {
             (void)cudaGetLastError();
             return;
         }
+        const models::KvMemoryStats kv_mem =
+            runtime_ ? runtime_->kv_memory_stats() : models::KvMemoryStats{};
+        const std::size_t draft_ws = drafter_ ? drafter_->workspace_bytes() : 0;
         std::lock_guard lock(stats_mu_);
         cached_stats_.vram_used_bytes = total_bytes - free_bytes;
         cached_stats_.vram_total_bytes = total_bytes;
+        cached_stats_.kv_vmm_committed_bytes = kv_mem.committed_bytes;
+        cached_stats_.kv_vmm_reserved_bytes = kv_mem.reserved_bytes;
+        cached_stats_.drafter_workspace_bytes = draft_ws;
         if (session_) cached_stats_.used_ctx_tokens = session_->used_ctx_tokens();
         if (store_) cached_stats_.parking = store_->stats();
     }

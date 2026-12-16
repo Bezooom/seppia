@@ -308,11 +308,12 @@ void Session::forget_state() noexcept {
     }
 }
 
-void Session::clear_caches() noexcept {
-    forget_state();
-    if (store_ != nullptr) {
+void Session::clear_caches(tier::TierMask mask) noexcept {
+    if (tier::has_tier(mask, tier::TierMask::l1_vram)) forget_state();
+    if (store_ != nullptr && (tier::has_tier(mask, tier::TierMask::l2_ram) ||
+                              tier::has_tier(mask, tier::TierMask::l3_disk))) {
         try {
-            store_->clear();
+            store_->clear(mask);
         } catch (...) {
         }
     }

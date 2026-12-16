@@ -286,7 +286,7 @@ SpecStats Inkling2Runtime::run_plain_decode_constrained(
         const bool hit_cancel = !keep_going || cancel.is_requested();
         const bool hit_ctx = (pos >= cfg_.max_ctx_tokens);
         if (hit_cancel || hit_stop || hit_len || hit_ctx) {
-            stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len);
+            stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len, hit_ctx);
             state_->length = pos;
             break;
         }
@@ -400,7 +400,7 @@ SpecStats Inkling2Runtime::run_plain_decode(
                                  inflight_pos, s);
                 inflight_step = false;
             }
-            stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len);
+            stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len, hit_ctx);
             state_->length = pos;
             break;
         }

@@ -52,7 +52,7 @@ const checkpoint::TensorInfo& require_tensor(const checkpoint::Bundle& bundle, T
 
 std::vector<float> read_rel_proj_f32(const checkpoint::Bundle& bundle, int layer) {
     const checkpoint::TensorInfo& t = require_tensor(bundle, TensorRole::attn_rel_proj, layer);
-    const bool is_gguf = bundle.container() == weights::Container::gguf;
+    const bool is_gguf = t.source_container == weights::Container::gguf;
     if (is_gguf) {
         SEPPIA_CHECK(t.shape.size() == 2 && t.shape[0] == k_d_rel && t.shape[1] == k_rel_extent,
                      "inkling2 gguf: unexpected shape " + describe_dims(t.shape) + " for " +
@@ -84,7 +84,7 @@ std::vector<float> read_sconv_static_f32(const checkpoint::Bundle& bundle, Tenso
                      is_full_layer(layer),
                  "inkling2 load: read_sconv_static_f32 expects full-layer k/v static role");
     const checkpoint::TensorInfo& t = require_tensor(bundle, role, layer);
-    const bool is_gguf = bundle.container() == weights::Container::gguf;
+    const bool is_gguf = t.source_container == weights::Container::gguf;
     if (is_gguf) {
         SEPPIA_CHECK(is_gguf_conv_shape(t.shape, k_kv_dim),
                      "inkling2 gguf: unexpected shape " + describe_dims(t.shape) +
@@ -113,7 +113,7 @@ std::vector<float> read_sconv_weight_f32(const checkpoint::Bundle& bundle, Tenso
                                          int layer, int expected_channels) {
     SEPPIA_CHECK(expected_channels > 0, "inkling2 load: expected_channels must be positive");
     const checkpoint::TensorInfo& t = require_tensor(bundle, role, layer);
-    if (bundle.container() == weights::Container::gguf) {
+    if (t.source_container == weights::Container::gguf) {
         SEPPIA_CHECK(is_gguf_conv_shape(t.shape, expected_channels),
                      "inkling2 gguf: unexpected conv shape " + describe_dims(t.shape) + " for " +
                          t.name);

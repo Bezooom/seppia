@@ -95,7 +95,8 @@ class ControlledEngine final : public Engine {
         std::span<const int32_t> stop_ids,
         const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
         const std::function<void(int, int)>& on_prefill,
-        const std::function<void(std::span<const TokenLogprob>)>&) override {
+        const std::function<void(std::span<const TokenLogprob>)>&,
+        const std::function<void(int, int)>&) override {
         if (on_prefill) on_prefill(0, 0);
         return fn_(prompt, max_new_tokens, sampling, stop_ids, on_tokens, cancel);
     }

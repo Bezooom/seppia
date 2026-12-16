@@ -69,8 +69,7 @@ void parse_json_config(const nlohmann::json& root, DetectedModel& out) {
     out.config = cfg;
 }
 
-void parse_gguf_config(const std::filesystem::path& gguf_path, DetectedModel& out) {
-    const gguf::File file(gguf_path);
+void parse_gguf_config(const gguf::File& file, DetectedModel& out) {
     const std::string arch(file.kv_string("general.architecture").value_or(""));
     out.arch_name = arch;
     const Family* fam = probe_family(arch);
@@ -179,18 +178,13 @@ DetectedModel detect_model(const std::filesystem::path& model_path) {
     }
 
     const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
-    if (checkpoint::is_gguf_file(resolved)) {
-        parse_gguf_config(resolved, out);
+    if (auto pg = checkpoint::open_primary_gguf(resolved)) {
+        parse_gguf_config(*pg, out);
         return out;
     }
 
-    const std::filesystem::path dir =
-        std::filesystem::is_directory(resolved) ? resolved : resolved.parent_path();
-    const std::filesystem::path cfg_path = dir / "config.json";
-    if (std::filesystem::is_regular_file(cfg_path)) {
-        std::ifstream f(cfg_path);
-        if (!f) throw std::runtime_error("models::detect_model: cannot open " + os::path_utf8(cfg_path));
-        nlohmann::json j = nlohmann::json::parse(f);
+    if (const auto cfg_text = checkpoint::read_optional_meta_text(resolved, "config.json")) {
+        nlohmann::json j = nlohmann::json::parse(*cfg_text);
         parse_json_config(j, out);
         return out;
     }

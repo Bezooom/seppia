@@ -83,17 +83,6 @@ bool one_of(std::string_view value, std::initializer_list<std::string_view> name
     return std::find(names.begin(), names.end(), lower) != names.end();
 }
 
-bool is_signed_int_token(std::string_view value) noexcept {
-    const std::string_view trimmed = parse::trim_ascii(value);
-    if (trimmed.empty()) return false;
-    std::size_t idx = (trimmed[0] == '-' || trimmed[0] == '+') ? 1 : 0;
-    if (idx >= trimmed.size()) return false;
-    for (; idx < trimmed.size(); ++idx) {
-        if (!std::isdigit(static_cast<unsigned char>(trimmed[idx]))) return false;
-    }
-    return true;
-}
-
 void check_range(double v, double lo, double hi, const char* msg) {
     if (!(v >= lo && v <= hi)) throw std::invalid_argument(msg);
 }
@@ -551,6 +540,12 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
                        "GGUF or Safetensors/PEFT LoRA adapter folded into dense weights at load "
                        "(repeatable, default scale 1.0)",
                        &f.lora);
+    ap.advanced_option("--extra-weights", "PATH",
+                       "additional weight overlay file/directory (GGUF, Safetensors, or Pack v3; repeatable)",
+                       &f.extra_weights);
+    ap.advanced_flag("--verify-pack",
+                     "verify SHA-256 checksums of all mounted Pack v3 archives before loading",
+                     &f.verify_pack);
     ap.advanced_option("--layer-policy", "SPEC", "per-layer dense weight policy override", &f.layer_policy);
     ap.advanced_option("--quant-override-dir", "DIR", "directory with GPTQ INT4 safetensors overrides",
                        &f.quant_override_dir);
@@ -654,6 +649,11 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
     if (ap.given("--ple-path")) opt.ple_path = f.ple_path;
     if (ap.given("--ple-io")) opt.ple_io = parse_ple_io("--ple-io", f.ple_io);
     if (ap.given("--ple-cache")) opt.ple_cache_bytes = parse_ple_cache("--ple-cache", f.ple_cache);
+    for (const std::string& raw : f.extra_weights) {
+        if (raw.empty()) parse::fail("--extra-weights", raw, "path must be non-empty");
+        opt.extra_weights.push_back(os::path_from_utf8(raw));
+    }
+    if (f.verify_pack) opt.verify_pack = true;
     for (const std::string& raw : f.lora) {
         std::string path = raw;
         float scale = 1.0f;
@@ -669,7 +669,10 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
             }
         }
         if (path.empty()) parse::fail("--lora", raw, "expected PATH[:SCALE]");
-        opt.loras.emplace_back(path, scale);
+        const std::filesystem::path lp = os::path_from_utf8(path);
+        std::string id = os::path_utf8(lp.stem());
+        if (id.empty()) id = path;
+        opt.loras.push_back(LoraAdapterSpec{std::move(id), path, scale, LoraMode::folded});
     }
     if (ap.given("--layer-policy")) {
         auto saved_dir = opt.weight_overrides.quant_override_dir;
@@ -743,169 +746,6 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
 
     validate_options(opt);
     return opt;
-}
-
-void add_flags(ArgParser& ap, ServeFlags& f) {
-    add_engine_flags(ap, f.engine);
-    ap.section("serve options");
-    ap.option("--host", "ADDR", "address to bind (default: 127.0.0.1)", &f.host);
-    ap.option("--port", "PORT", "port to listen on (default: 8003)", &f.port);
-    ap.option("--listen", "HOST:PORT", "combined host:port or [ipv6]:port listen address", &f.listen);
-    ap.option("--admin-host", "ADDR", "address for isolated admin/HUD/metrics listener (default: 127.0.0.1)",
-              &f.admin_host);
-    ap.option("--admin-port", "PORT", "isolated port for admin/HUD/metrics routes (default: 0 = shared)",
-              &f.admin_port);
-    ap.option("--api-key", "KEY", "require this key on protected API/admin routes (default: no auth)",
-              &f.api_key);
-    ap.option("--api-key-file", "PATH", "read the key from a file, keeping it out of the process list",
-              &f.api_key_file);
-    ap.option("--model", "ID=PATH[:cards=0]", "repeatable multi-model catalog entry", &f.models);
-    ap.option("--models-config", "JSON", "JSON catalog file describing multiple models", &f.models_config);
-    ap.option("--max-loaded-models", "N", "maximum simultaneously loaded models (default: 1)",
-              &f.max_loaded_models);
-    ap.option("--model-cache", "SIZE", "Linux VMM RAM parking budget for evicted models (default: 0)",
-              &f.model_cache);
-    ap.option("--queue-timeout-s", "S", "max wait seconds for queued model swap (default: 60)",
-              &f.queue_timeout_s);
-    ap.option("--drain-timeout-s", "S", "graceful shutdown drain timeout in seconds (default: 30)",
-              &f.drain_timeout_s);
-    ap.advanced_option("--max-connections", "N", "maximum concurrent TCP connections (default: 1024)",
-                       &f.max_connections);
-    ap.advanced_option("--max-queue", "N", "waiting requests allowed behind active job (default: 64)",
-                       &f.max_queue);
-    ap.flag("--zdr", "zero data retention: disable request logging and KV disk cache", &f.zdr);
-    ap.advanced_option("--max-model-len", "N", "override API context limit", &f.max_model_len);
-    ap.option("--model-id", "NAME", "model name reported by API", &f.model_id);
-    ap.option("--log-level", "LEVEL", "TRACE, DEBUG, INFO, WARN, ERROR, OFF (default: INFO)", &f.log_level);
-    ap.advanced_flag("--no-banner", "suppress startup banner", &f.no_banner);
-    ap.flag("--hud", "live console panel instead of per-request log lines", &f.hud);
-    ap.option("--cors-origin", "ORIGIN", "CORS Access-Control-Allow-Origin (default: *, 'off' to disable)",
-              &f.cors_origin);
-    ap.option("--temperature", "F", "default sampling temperature [0, 2]", &f.temperature);
-    ap.option("--top-p", "F", "default nucleus sampling top_p (0, 1]", &f.top_p);
-    ap.option("--top-k", "N", "default top_k (0 = off)", &f.top_k);
-    ap.option("--min-p", "F", "default min_p [0, 1] (0 = off)", &f.min_p);
-    ap.option("--presence-penalty", "F", "default presence_penalty [-2, 2]", &f.presence_penalty);
-    ap.option("--frequency-penalty", "F", "default frequency_penalty [-2, 2]", &f.frequency_penalty);
-    ap.option("--repeat-penalty", "F", "default repeat_penalty (> 0, 1 = off)", &f.repeat_penalty);
-    ap.option("--repeat-last-n", "N", "default repeat_last_n (-1 = prompt+gen, 0 = all gen, >0 = window)",
-              &f.repeat_last_n);
-    ap.toggle("--structured-outputs", "on|off",
-              "enforce response_format JSON schemas via XGrammar (default: on)",
-              &f.structured_outputs_opt, "on", [](std::string_view v) { return one_of(v, {"on", "off"}); });
-    ap.alias("--no-structured-outputs", "--structured-outputs", "off");
-    ap.option("--thinking-answer-reserve", "N",
-              "tokens reserved for final answer when thinking is enabled (default: 0 = off)",
-              &f.thinking_answer_reserve_tokens);
-    ap.toggle("--thinking-loop-guard", "off|on|N",
-              "force-close thinking on repeated N-gram [8, 128] (default: on = 32, off/0 disables)",
-              &f.thinking_loop_guard_opt, "on",
-              [](std::string_view v) { return one_of(v, {"off", "on"}) || is_signed_int_token(v); });
-    ap.option("--thinking-close-note", "TEXT",
-              "text inserted before </think> on thinking budget close (\"\" for raw </think>)",
-              &f.thinking_close_note);
-    ap.option("--thinking-loop-note", "TEXT",
-              "text inserted before </think> on thinking loop close (\"\" for raw </think>)",
-              &f.thinking_loop_note);
-    ap.advanced_option("--image-max-tokens", "N", "max tokens (40x40 tiles) per single image (default: 4096)",
-                       &f.image_max_tokens);
-    ap.advanced_option("--max-images", "N", "max images per request; extras omitted with a note (default: 16)",
-                       &f.max_images);
-    ap.advanced_option("--max-image-tokens", "N",
-                       "max total image tokens across all images in a request (default: 32768)",
-                       &f.max_image_tokens);
-}
-
-void check_flags(const ArgParser& ap, const ServeFlags& f, int max_single_image_tokens) {
-    if (f.image_max_tokens < 1 || f.image_max_tokens > max_single_image_tokens || f.max_images < 0 ||
-        f.max_image_tokens < 0) {
-        throw std::invalid_argument("invalid image limits");
-    }
-    if (f.max_model_len < 0) throw std::invalid_argument("--max-model-len must be >= 0");
-    if (f.cors_origin.find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) {
-        throw std::invalid_argument("--cors-origin must not contain CR, LF, or NUL");
-    }
-    if (ap.given("--temperature")) check_range(f.temperature, 0.0, 2.0, "--temperature must be in [0, 2]");
-    if (ap.given("--top-p") && !(f.top_p > 0.0 && f.top_p <= 1.0)) {
-        throw std::invalid_argument("--top-p must be in (0, 1]");
-    }
-    if (ap.given("--top-k") && f.top_k < 0) throw std::invalid_argument("--top-k must be >= 0 (0 = off)");
-    if (ap.given("--min-p")) check_range(f.min_p, 0.0, 1.0, "--min-p must be in [0, 1]");
-    if (ap.given("--presence-penalty")) {
-        check_range(f.presence_penalty, -2.0, 2.0, "--presence-penalty must be in [-2, 2]");
-    }
-    if (ap.given("--frequency-penalty")) {
-        check_range(f.frequency_penalty, -2.0, 2.0, "--frequency-penalty must be in [-2, 2]");
-    }
-    if (ap.given("--repeat-penalty") && !(f.repeat_penalty > 0.0 && std::isfinite(f.repeat_penalty))) {
-        throw std::invalid_argument("--repeat-penalty must be > 0");
-    }
-    if (ap.given("--repeat-last-n") && f.repeat_last_n < -1) {
-        throw std::invalid_argument("--repeat-last-n must be >= -1");
-    }
-    if (f.max_queue < 0 || f.port < 0 || f.port > 65535) {
-        throw std::invalid_argument("invalid --port or --max-queue");
-    }
-    if (f.admin_port < 0 || f.admin_port > 65535) {
-        throw std::invalid_argument("--admin-port must be in [0, 65535]");
-    }
-    if (!f.listen.empty()) (void)parse_listen_addr(f.listen);
-    if (f.max_connections < 1) throw std::invalid_argument("--max-connections must be >= 1");
-    if (f.max_loaded_models < 1) throw std::invalid_argument("--max-loaded-models must be >= 1");
-    if (!(f.queue_timeout_s > 0.0) || !std::isfinite(f.queue_timeout_s)) {
-        throw std::invalid_argument("--queue-timeout-s must be > 0");
-    }
-    if (f.drain_timeout_s < 0.0 || !std::isfinite(f.drain_timeout_s)) {
-        throw std::invalid_argument("--drain-timeout-s must be >= 0");
-    }
-    if (!f.model_cache.empty()) (void)parse::bytes("--model-cache", f.model_cache);
-    if (!one_of(parse::trim_ascii(f.structured_outputs_opt), {"on", "off"})) {
-        throw std::invalid_argument("--structured-outputs must be 'on' or 'off'");
-    }
-    if (f.thinking_answer_reserve_tokens < 0) {
-        throw std::invalid_argument("--thinking-answer-reserve must be >= 0");
-    }
-    (void)parse_thinking_loop_guard(f.thinking_loop_guard_opt);
-}
-
-std::pair<std::string, int> parse_listen_addr(std::string_view addr) {
-    const std::string_view trimmed = parse::trim_ascii(addr);
-    if (trimmed.empty()) throw std::invalid_argument("--listen requires <host:port>");
-    std::string host;
-    std::string_view port_sv;
-    if (trimmed.front() == '[') {
-        const std::size_t close = trimmed.find(']');
-        if (close == std::string_view::npos || close + 2 > trimmed.size() ||
-            trimmed[close + 1] != ':') {
-            throw std::invalid_argument("--listen IPv6 address must be [host]:port");
-        }
-        host = std::string(trimmed.substr(1, close - 1));
-        port_sv = trimmed.substr(close + 2);
-    } else {
-        const std::size_t colon = trimmed.rfind(':');
-        if (colon == std::string_view::npos) {
-            throw std::invalid_argument("--listen requires <host:port>");
-        }
-        host = std::string(trimmed.substr(0, colon));
-        port_sv = trimmed.substr(colon + 1);
-    }
-    if (host.empty()) host = "0.0.0.0";
-    const int port = parse::number<int>("--listen", trimmed, port_sv);
-    if (port < 0 || port > 65535) throw std::invalid_argument("--listen port must be in 0..65535");
-    return {std::move(host), port};
-}
-
-int parse_thinking_loop_guard(std::string_view value) {
-    const std::string_view trimmed = parse::trim_ascii(value);
-    const std::string lower = parse::ascii_lower(trimmed);
-    if (lower == "off") return 0;
-    if (lower == "on") return text::k_default_thinking_loop_ngram_tokens;
-    const int n = parse::number<int>("--thinking-loop-guard", value, trimmed);
-    if (n == 0) return 0;
-    if (n < text::k_min_thinking_loop_ngram_tokens || n > text::k_max_thinking_loop_ngram_tokens) {
-        throw std::invalid_argument("--thinking-loop-guard must be 'off', 'on', 0, or in [8, 128]");
-    }
-    return n;
 }
 
 void add_flags(ArgParser& ap, BenchFlags& f) {

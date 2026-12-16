@@ -134,6 +134,8 @@ struct EngineFlags {
     std::string ple_path;
     std::string ple_io;
     std::string ple_cache;
+    std::vector<std::string> extra_weights;
+    bool verify_pack = false;
     std::vector<std::string> lora;
     std::string layer_policy;
     std::string quant_override_dir;
@@ -174,9 +176,17 @@ struct ServeFlags {
     std::string thinking_loop_note{text::k_default_thinking_loop_note};
     std::string api_key;
     std::string api_key_file;
+    std::string admin_api_key;
+    std::string admin_api_key_file;
+    std::string lora_dir;
+    std::string log_format = "text";
+    std::string lang = "en";
     std::string cors_origin = "*";
     int port = 8003;
     int admin_port = 0;
+    int stats_history = 240;
+    int rpm_limit = 0;
+    int tpm_limit = 0;
     int max_queue = 64;
     int max_connections = 1024;
     int max_loaded_models = 1;
@@ -198,6 +208,7 @@ struct ServeFlags {
     bool no_banner = false;
     bool hud = false;
     bool zdr = false;
+    bool unsafe_admin_no_auth = false;
 };
 
 struct BenchFlags {

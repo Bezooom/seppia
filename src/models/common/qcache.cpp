@@ -1,6 +1,7 @@
 #include "core/os.h"
 #include "models/common/qcache.h"
 
+#include "core/checkpoint.h"
 #include "core/log.h"
 #include "core/math.h"
 #include "core/parse.h"
@@ -93,36 +94,36 @@ void configure(Config cfg) {
     g_cfg = std::move(cfg);
 }
 
-uint64_t fingerprint(const std::filesystem::path& model_path) {
+uint64_t fingerprint(const std::filesystem::path& model_path,
+                     std::span<const std::filesystem::path> extra_weights) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    const fs::path canonical = fs::weakly_canonical(model_path, ec);
-    const fs::path& base = ec ? model_path : canonical;
+    fs::path normalized = model_path;
+    if (fs::exists(model_path, ec)) {
+        normalized = checkpoint::resolve_model_path(model_path);
+    }
+    const fs::path canonical = fs::weakly_canonical(normalized, ec);
+    const fs::path& base = ec ? normalized : canonical;
     uint64_t h = math::fnv1a64(os::path_utf8(base.filename()));
 
-    if (fs::is_regular_file(base, ec)) {
-        h = math::hash_combine(h, 1u);
-        return hash_file_meta(h, base);
+    const checkpoint::FingerprintSources src = checkpoint::collect_fingerprint_sources(normalized);
+    h = math::hash_combine(h, static_cast<uint64_t>(src.files.size()));
+    for (const fs::path& f : src.files) {
+        h = hash_file_meta(h, f);
     }
-
-    if (fs::is_directory(base, ec)) {
-        std::vector<fs::path> shards;
-        std::vector<fs::path> fallback;
-        for (const auto& entry : fs::directory_iterator(base, ec)) {
-            if (!entry.is_regular_file(ec)) continue;
-            const std::string ext = parse::ascii_lower(os::path_utf8(entry.path().extension()));
-            if (ext == ".safetensors") {
-                shards.push_back(entry.path());
-            } else if (!os::path_utf8(entry.path().filename()).starts_with('.')) {
-                fallback.push_back(entry.path());
-            }
+    for (const auto& pid : src.pack_ids) {
+        h = math::fnv1a64(pid.data(), pid.size(), h);
+    }
+    for (const fs::path& extra : extra_weights) {
+        if (extra.empty()) continue;
+        const checkpoint::FingerprintSources esrc = checkpoint::collect_fingerprint_sources(extra);
+        h = math::hash_combine(h, static_cast<uint64_t>(esrc.files.size()));
+        for (const fs::path& ef : esrc.files) {
+            h = hash_file_meta(h, ef);
         }
-        auto& files = shards.empty() ? fallback : shards;
-        std::sort(files.begin(), files.end(), [](const fs::path& a, const fs::path& b) {
-            return os::path_utf8(a.filename()) < os::path_utf8(b.filename());
-        });
-        h = math::hash_combine(h, static_cast<uint64_t>(files.size()));
-        for (const fs::path& f : files) h = hash_file_meta(h, f);
+        for (const auto& pid : esrc.pack_ids) {
+            h = math::fnv1a64(pid.data(), pid.size(), h);
+        }
     }
     return h;
 }

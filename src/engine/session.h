@@ -42,7 +42,7 @@ class Session {
     PrefillOutcome prepare_and_prefill(const Prompt& prompt, CancelToken cancel);
     void note_decoded(std::span<const int32_t> materialized_tokens, bool drafter_synced);
     void forget_state() noexcept;
-    void clear_caches() noexcept;
+    void clear_caches(tier::TierMask mask = tier::TierMask::all) noexcept;
     bool park_checkpoint(bool warmed_prefix = false, uint64_t protected_id = 0);
 
     int used_ctx_tokens() const noexcept { return static_cast<int>(tokens_in_state_.size()); }

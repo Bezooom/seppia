@@ -19,18 +19,53 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace seppia {
 
+enum class CancelReason : uint8_t {
+    none = 0,
+    stop_sequence,
+    client_disconnect,
+    admin_cancel,
+    timeout,
+    shutdown,
+};
+
+inline constexpr auto k_cancel_reason_names =
+    std::to_array<std::pair<std::string_view, CancelReason>>({
+        {"none", CancelReason::none},
+        {"stop_sequence", CancelReason::stop_sequence},
+        {"client_disconnect", CancelReason::client_disconnect},
+        {"admin", CancelReason::admin_cancel},
+        {"timeout", CancelReason::timeout},
+        {"shutdown", CancelReason::shutdown},
+    });
+
+constexpr std::string_view name_of(CancelReason r) noexcept {
+    return lookup_name(k_cancel_reason_names, r);
+}
+
 struct CancelToken {
-    const std::atomic<bool>* flag = nullptr;
+    const std::atomic<uint8_t>* reason = nullptr;
 
     bool is_requested() const noexcept {
-        return flag != nullptr && flag->load(std::memory_order_relaxed);
+        return reason != nullptr && reason->load(std::memory_order_acquire) != 0;
+    }
+
+    CancelReason cancel_reason() const noexcept {
+        if (reason == nullptr) return CancelReason::none;
+        return static_cast<CancelReason>(reason->load(std::memory_order_acquire));
+    }
+
+    bool is_stop_sequence() const noexcept {
+        return cancel_reason() == CancelReason::stop_sequence;
     }
 };
+
+static_assert(!std::is_polymorphic_v<CancelToken>);
 
 class TokenConstraint {
   public:
@@ -158,6 +193,48 @@ struct WarmStats {
     tier::Stats parking{};
 };
 
+enum class LoraMode : uint8_t {
+    folded,
+    dynamic,
+};
+
+inline constexpr auto k_lora_mode_names = std::to_array<std::pair<std::string_view, LoraMode>>({
+    {"folded", LoraMode::folded},
+    {"dynamic", LoraMode::dynamic},
+});
+
+constexpr std::string_view name_of(LoraMode m) noexcept {
+    return lookup_name(k_lora_mode_names, m);
+}
+
+struct LoraAdapterSpec {
+    std::string id;
+    std::filesystem::path path;
+    float strength = 1.0f;
+    LoraMode mode = LoraMode::folded;
+};
+
+struct LoraAdapterInfo {
+    std::string id;
+    std::string path_utf8;
+    float strength = 1.0f;
+    LoraMode mode = LoraMode::folded;
+};
+
+struct PerfGates {
+    std::string decode_graph;
+    std::string spec_graph;
+    std::string l2_hints;
+    std::string prefill_gemm_pin;
+    std::string sliding_l2_split;
+    std::string moe_mma;
+    std::vector<std::pair<std::string, uint64_t>> fallback_notes;
+};
+
+static_assert(!std::is_polymorphic_v<LoraAdapterSpec>);
+static_assert(!std::is_polymorphic_v<LoraAdapterInfo>);
+static_assert(!std::is_polymorphic_v<PerfGates>);
+
 struct LiveStats {
     std::string model_id;
     std::string gpu_name;
@@ -170,14 +247,22 @@ struct LiveStats {
     std::string dense_summary;
     kv::Format kv_format = kv::Format::int8;
     std::size_t kv_bytes = 0;
+    std::size_t kv_vmm_committed_bytes = 0;
+    std::size_t kv_vmm_reserved_bytes = 0;
     int max_ctx_tokens = 0;
     int used_ctx_tokens = 0;
     int prefill_chunk_tokens = 0;
     draft::Kind drafter = draft::Kind::none;
     std::string drafter_label;
     float drafter_min_confidence = 0.0f;
+    std::size_t drafter_workspace_bytes = 0;
     edit::Kind edit_kind = edit::Kind::none;
     bool has_vision = false;
+    int batch_size_current = 0;
+    int batch_size_max = 1;
+    uint64_t preemptions = 0;
+    PerfGates perf_gates{};
+    std::vector<LoraAdapterInfo> active_loras;
     tier::Stats parking{};
     GenerateStats last_request{};
 };
@@ -207,7 +292,7 @@ struct Options {
     std::optional<std::filesystem::path> ple_path;
     PleIoPreference ple_io = PleIoPreference::auto_pick;
     std::optional<std::size_t> ple_cache_bytes;
-    std::vector<std::pair<std::filesystem::path, float>> loras;
+    std::vector<LoraAdapterSpec> loras;
     int device_index = 0;
     bool use_cuda_graphs = true;
     bool use_pruned_unembed = true;
@@ -226,6 +311,8 @@ struct Options {
     draft::Settings drafter{};
     tier::Settings tier{};
     edit::Settings edit{};
+    std::vector<std::filesystem::path> extra_weights;
+    bool verify_pack = false;
 };
 
 class Engine {
@@ -246,7 +333,9 @@ class Engine {
     virtual bool sleep_to_ram(std::size_t /*ram_floor_bytes*/) { return false; }
     virtual bool wake_from_ram() { return false; }
     virtual bool is_parked() const noexcept { return false; }
-    virtual void clear_caches() {}
+    virtual void clear_caches(tier::TierMask /*mask*/ = tier::TierMask::all) {}
+    virtual int max_batch() const noexcept { return 1; }
+    virtual bool set_max_batch_limit(int max_batch) noexcept { return max_batch == 1; }
     virtual LiveStats live_stats() const = 0;
 
     virtual GenerateStats generate(
@@ -255,7 +344,8 @@ class Engine {
         const std::function<bool(std::span<const int32_t>)>& on_tokens,
         CancelToken cancel = {},
         const std::function<void(int reused_tokens, int cache_created_tokens)>& on_prefill = {},
-        const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs = {}) = 0;
+        const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs = {},
+        const std::function<void(int done, int total)>& on_prefill_progress = {}) = 0;
 
     virtual WarmStats warm_prefix(std::span<const int32_t> prefix) {
         const GenerateStats g = generate(Prompt{prefix, {}}, 0, Sampling{}, {}, {});

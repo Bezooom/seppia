@@ -16,32 +16,6 @@ inline constexpr std::size_t k_default_pin_headroom_bytes = std::size_t{512} << 
 
 bool has_driver() noexcept;
 
-class DeviceGuard {
-  public:
-    explicit DeviceGuard(int device);
-    ~DeviceGuard() noexcept;
-
-    DeviceGuard(const DeviceGuard&) = delete;
-    DeviceGuard& operator=(const DeviceGuard&) = delete;
-
-  private:
-    int prev_ = -1;
-    bool switched_ = false;
-};
-
-class NothrowDeviceGuard {
-  public:
-    explicit NothrowDeviceGuard(int device) noexcept;
-    ~NothrowDeviceGuard() noexcept;
-
-    NothrowDeviceGuard(const NothrowDeviceGuard&) = delete;
-    NothrowDeviceGuard& operator=(const NothrowDeviceGuard&) = delete;
-
-  private:
-    int prev_ = -1;
-    bool switched_ = false;
-};
-
 class DeviceBuffer {
   public:
     DeviceBuffer() noexcept = default;

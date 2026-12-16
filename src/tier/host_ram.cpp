@@ -215,12 +215,14 @@ class HostRam final : public Store {
         (void)slab_.free(id);
     }
 
-    void clear() override {
+    void clear(TierMask mask = TierMask::all) override {
         std::lock_guard lock(mu_);
-        for (auto& [id, ev] : events_) cuda::drain_teardown(ev);
-        events_.clear();
-        (void)slab_.clear();
-        if (spill_tier_) spill_tier_->clear();
+        if (has_tier(mask, TierMask::l2_ram)) {
+            for (auto& [id, ev] : events_) cuda::drain_teardown(ev);
+            events_.clear();
+            (void)slab_.clear();
+        }
+        if (spill_tier_ && has_tier(mask, TierMask::l3_disk)) spill_tier_->clear(mask);
     }
 
     Stats stats() const override {

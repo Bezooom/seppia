@@ -6,9 +6,7 @@
 <meta name="color-scheme" content="dark light">
 <title>seppia</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' shape-rendering='crispEdges'%3E%3Crect width='16' height='16' fill='%230d0b09'/%3E%3Cpath fill='%23f4efe7' d='M8 0h1v16H8zM10 0h1v16h-1zM12 0h4v16h-4z'/%3E%3Cpath stroke='%23f4efe7' stroke-dasharray='1 1' d='M4.5 0v16M6.5 0v16M1.5 1v15M3.5 1v15M5.5 1v15M7.5 1v15M9.5 1v15M11.5 1v15'/%3E%3C/svg%3E">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Martian+Mono:wdth,wght@87.5,400;87.5,500;87.5,600;100,400;100,500&family=Host+Grotesk:wght@400;500;600&display=swap">
+<!--SEPPIA_I18N-->
 <style>
 :root{
   --font-sans:"Host Grotesk",ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
@@ -374,13 +372,13 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
 
       <div class="row" style="gap:6px;flex:none">
         <button id="connect-btn" type="button" aria-haspopup="dialog" class="btn">
-          <span data-ico="code"></span><span class="sm-in">Connect</span>
+          <span data-ico="code"></span><span class="sm-in" data-i18n="chat.connect">Connect</span>
         </button>
         <button id="logs-btn" type="button" aria-expanded="false" aria-controls="logs-drawer" class="btn">
-          <span class="sm-in">Logs</span>
+          <span class="sm-in" data-i18n="chat.logs">Logs</span>
         </button>
         <button id="params-btn" type="button" aria-expanded="false" aria-controls="params-drawer" class="btn">
-          <span data-ico="sliders"></span><span class="sm-in">Params</span><span id="params-dot" class="dot-accent hidden"></span>
+          <span data-ico="sliders"></span><span class="sm-in" data-i18n="chat.params">Params</span><span id="params-dot" class="dot-accent hidden"></span>
         </button>
         <button id="theme-btn" type="button" aria-label="Toggle theme" title="Toggle dark/light theme" class="btn btn-icon">
           <span id="icon-sun" data-ico="sun:16"></span><span id="icon-moon" class="hidden" data-ico="moon:16"></span>
@@ -414,6 +412,19 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
             <div><label for="param-seed" class="mono muted" style="display:block;font-size:11.5px">seed</label><input id="param-seed" type="number" step="1" placeholder="random" class="mono-num field"></div>
           </div>
           <div><label for="param-system" class="mono muted" style="display:block;font-size:11.5px">system prompt</label><textarea id="param-system" rows="3" placeholder="Optional system instructions..." class="field"></textarea></div>
+          <div>
+            <label for="param-lang" class="mono muted" style="display:block;font-size:11.5px" data-i18n="common.language">Language</label>
+            <select id="param-lang" class="mono field">
+              <option value="en">English (en)</option>
+              <option value="zh-CN">简体中文 (zh-CN)</option>
+              <option value="zh-TW">繁體中文 (zh-TW)</option>
+              <option value="ja">日本語 (ja)</option>
+              <option value="ko">한국어 (ko)</option>
+              <option value="fr">Français (fr)</option>
+              <option value="de">Deutsch (de)</option>
+              <option value="es">Español (es)</option>
+            </select>
+          </div>
           <div id="api-key-row" class="hidden">
             <label for="param-api-key" class="mono muted" style="display:block;font-size:11.5px">api key</label>
             <input id="param-api-key" type="password" autocomplete="off" spellcheck="false" placeholder="required by this server" class="field">
@@ -752,6 +763,11 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     if ($('logs-drawer').classList.contains('hidden')) return;
     try {
       const r = await apiFetch('/v1/logs', { cache: 'no-store' });
+      if (r.status === 404) {
+        setLogs(false);
+        $('logs-btn').classList.add('hidden');
+        return;
+      }
       if (!r.ok) { txt('logs-meta', 'HTTP ' + r.status); return; }
       const data = await r.json();
       const rows = Array.isArray(data?.logs) ? data.logs : [];
@@ -1318,6 +1334,28 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     }
   });
 
+  const T = (k, fb) => {
+    let cur = window.__SEPPIA_I18N__?.pack;
+    for (const part of String(k).split('.')) {
+      if (cur && typeof cur === 'object' && part in cur) cur = cur[part];
+      else { cur = null; break; }
+    }
+    return typeof cur === 'string' ? cur : (fb ?? k);
+  };
+  for (const el of document.querySelectorAll('[data-i18n]')) {
+    el.textContent = T(el.dataset.i18n, el.textContent);
+  }
+  const langSel = $('param-lang');
+  if (langSel) {
+    if (window.__SEPPIA_I18N__?.locale) langSel.value = window.__SEPPIA_I18N__.locale;
+    langSel.addEventListener('change', () => {
+      const next = langSel.value;
+      document.cookie = 'seppia_lang=' + encodeURIComponent(next) + '; path=/; SameSite=Lax';
+      const u = new URL(location.href);
+      u.searchParams.set('lang', next);
+      location.href = u.toString();
+    });
+  }
   load(); syncTheme(); syncSettings(); syncApiKey(); renderSessions(); renderChat(); pollStats();
   setInterval(() => { if (!document.hidden) pollStats(); }, 1000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) pollStats(); });

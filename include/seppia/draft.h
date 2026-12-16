@@ -152,6 +152,7 @@ class Drafter {
     virtual bool sleep_to_ram(std::size_t /*ram_floor_bytes*/) { return false; }
     virtual bool wake_from_ram() { return false; }
     virtual void clear_caches() {}
+    virtual std::size_t workspace_bytes() const noexcept { return 0; }
 };
 
 constexpr std::string_view name_of(Kind kind) noexcept { return lookup_name(k_kind_names, kind); }

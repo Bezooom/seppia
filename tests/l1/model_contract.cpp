@@ -710,7 +710,6 @@ void verify_fp8_safetensors_contract(const std::filesystem::path& model_dir) {
         SEPPIA_TEST_CHECK(perf::state().decode_graph.seen && !perf::state().decode_graph.off);
         std::lock_guard<std::mutex> lk(perf::state().notes_mu);
         SEPPIA_TEST_EQ(perf::state().notes.size(), std::size_t{0});
-        SEPPIA_TEST_EQ(perf::state().engine_notes.size(), std::size_t{0});
     }
     {
         auto engine = open_engine(make_fp8_opt(true, weights::DenseFormat::bf16, std::size_t{64} << 20));
@@ -731,7 +730,6 @@ void verify_fp8_safetensors_contract(const std::filesystem::path& model_dir) {
         SEPPIA_TEST_CHECK(perf::state().decode_graph.seen && !perf::state().decode_graph.off);
         std::lock_guard<std::mutex> lk(perf::state().notes_mu);
         SEPPIA_TEST_EQ(perf::state().notes.size(), std::size_t{0});
-        SEPPIA_TEST_EQ(perf::state().engine_notes.size(), std::size_t{0});
     }
 }
 

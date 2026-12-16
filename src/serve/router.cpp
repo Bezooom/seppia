@@ -145,7 +145,8 @@ struct ModelRouter::PendingSwapGuard {
 ModelRouter::ModelRouter(std::vector<ModelSpec> specs, RouterOptions options, ModelFactory factory)
     : opts_(std::move(options)),
       factory_(std::move(factory)),
-      supports_vmm_park_(os::supports_vmm_ram_parking()) {
+      supports_vmm_park_(os::supports_vmm_ram_parking()),
+      max_queue_(std::max(0, opts_.max_queue_per_model)) {
     validate_router_options(specs, opts_, supports_vmm_park_);
     const int64_t now = static_cast<int64_t>(std::time(nullptr));
     catalog_.reserve(specs.size());
@@ -173,7 +174,7 @@ void ModelRouter::adopt_loaded(const std::string& id, std::unique_ptr<Engine> en
     auto handle = std::make_shared<ModelHandle>(
         slot->id, slot->spec.device_indices, slot->spec.max_model_len, slot->created,
         slot->spec.sampling_defaults, std::move(engine), std::move(fmt),
-        opts_.max_queue_per_model);
+        max_queue_.load(std::memory_order_acquire));
     for (int dev : slot->spec.device_indices) card_owner_[dev] = slot->id;
     slot->handle = std::move(handle);
     slot->state = ModelState::ready;
@@ -438,7 +439,7 @@ AcquireResult ModelRouter::acquire(std::string_view id, CancelToken cancel) {
                 if (parked_handle->engine->wake_from_ram()) {
                     parked_handle->scheduler = std::make_unique<Scheduler>(
                         *parked_handle->engine, parked_handle->fmt.stop_ids(),
-                        opts_.max_queue_per_model);
+                        max_queue_.load(std::memory_order_acquire));
                     committed = std::move(parked_handle);
                     parked_total_bytes_.fetch_sub(prev_parked_bytes, std::memory_order_acq_rel);
                 } else {
@@ -457,7 +458,7 @@ AcquireResult ModelRouter::acquire(std::string_view id, CancelToken cancel) {
                 committed = std::make_shared<ModelHandle>(
                     target->id, target->spec.device_indices, target->spec.max_model_len,
                     target->created, target->spec.sampling_defaults, std::move(loaded.engine),
-                    std::move(loaded.fmt), opts_.max_queue_per_model);
+                    std::move(loaded.fmt), max_queue_.load(std::memory_order_acquire));
             }
         } catch (const std::exception& e) {
             load_err = e.what();
@@ -627,7 +628,7 @@ RouterResult ModelRouter::sleep(std::string_view id) {
     if (handle->scheduler) handle->scheduler->close();
     if (!handle->engine->sleep_to_ram(opts_.ram_floor_bytes)) {
         handle->scheduler = std::make_unique<Scheduler>(
-            *handle->engine, handle->fmt.stop_ids(), opts_.max_queue_per_model);
+            *handle->engine, handle->fmt.stop_ids(), max_queue_.load(std::memory_order_acquire));
         std::lock_guard lk(router_mu_);
         target->state = ModelState::ready;
         router_cv_.notify_all();
@@ -651,7 +652,7 @@ RouterResult ModelRouter::sleep(std::string_view id) {
 
 RouterResult ModelRouter::wake(std::string_view id) { return load(id); }
 
-RouterResult ModelRouter::clear_caches(std::string_view id) {
+RouterResult ModelRouter::clear_caches(std::string_view id, tier::TierMask mask) {
     std::vector<std::shared_ptr<ModelSlot>> targets;
     {
         std::lock_guard lk(router_mu_);
@@ -664,18 +665,213 @@ RouterResult ModelRouter::clear_caches(std::string_view id) {
         }
     }
     for (const auto& s : targets) {
-        ModelLease lease;
+        std::shared_ptr<ModelHandle> handle;
         {
             std::lock_guard lk(router_mu_);
-            if (s->state == ModelState::ready && s->handle) {
-                std::lock_guard slk(s->mu);
-                ++s->busy;
-                lease = ModelLease(s, s->handle);
-            }
+            if (s->state != ModelState::ready || !s->handle) continue;
+            s->state = ModelState::draining;
+            handle = s->handle;
         }
-        if (lease && lease->engine) lease->engine->clear_caches();
+        wait_slot_drained(s);
+        try {
+            if (handle && handle->engine) handle->engine->clear_caches(mask);
+        } catch (...) {
+            std::lock_guard lk(router_mu_);
+            if (s->state == ModelState::draining && !closed_) s->state = ModelState::ready;
+            router_cv_.notify_all();
+            throw;
+        }
+        {
+            std::lock_guard lk(router_mu_);
+            if (s->state == ModelState::draining && !closed_) s->state = ModelState::ready;
+        }
+        router_cv_.notify_all();
     }
     return {RouterError::none, {}};
+}
+
+std::vector<LoraAdapterSpec> ModelRouter::configured_loras(std::string_view id) const {
+    std::lock_guard lk(router_mu_);
+    const auto s = find_slot_locked(id);
+    if (!s) return {};
+    return s->spec.engine_options.loras;
+}
+
+RouterResult ModelRouter::reload_with_loras(std::string_view id,
+                                            std::vector<LoraAdapterSpec> loras) {
+    std::shared_ptr<ModelSlot> slot;
+    std::shared_ptr<ModelHandle> old_handle;
+    ModelSpec prev_spec{};
+    ModelSpec next_spec{};
+    bool was_ready = false;
+    {
+        std::lock_guard lk(router_mu_);
+        slot = find_slot_locked(id);
+        if (!slot) return {RouterError::unknown_model, "unknown model '" + std::string(id) + "'"};
+        if (slot->state == ModelState::loading || slot->state == ModelState::draining) {
+            return {RouterError::busy, "model is currently transitioning"};
+        }
+        if (slot->state != ModelState::ready) {
+            slot->spec.engine_options.loras = std::move(loras);
+            return {RouterError::none, {}};
+        }
+        if (!factory_) {
+            return {RouterError::unsupported, "model factory not configured for LoRA reload"};
+        }
+        was_ready = true;
+        prev_spec = slot->spec;
+        next_spec = slot->spec;
+        next_spec.engine_options.loras = loras;
+        slot->state = ModelState::draining;
+    }
+    if (!was_ready) return {RouterError::none, {}};
+
+    wait_slot_drained(slot);
+    {
+        std::lock_guard lk(router_mu_);
+        old_handle = std::move(slot->handle);
+        slot->state = ModelState::loading;
+    }
+    if (old_handle && old_handle->scheduler) old_handle->scheduler->close();
+    old_handle.reset();
+
+    auto open_for = [&](const ModelSpec& sp) -> std::shared_ptr<ModelHandle> {
+        LoadedModel loaded = factory_(sp);
+        if (!loaded.engine) throw std::runtime_error("model factory returned null engine");
+        return std::make_shared<ModelHandle>(
+            slot->id, sp.device_indices, sp.max_model_len, slot->created, sp.sampling_defaults,
+            std::move(loaded.engine), std::move(loaded.fmt),
+            max_queue_.load(std::memory_order_acquire));
+    };
+
+    std::string err;
+    std::shared_ptr<ModelHandle> committed;
+    try {
+        committed = open_for(next_spec);
+    } catch (const std::exception& e) {
+        err = e.what();
+    } catch (...) {
+        err = "unknown error reloading model with LoRA";
+    }
+
+    if (committed) {
+        std::lock_guard lk(router_mu_);
+        slot->spec.engine_options.loras = std::move(loras);
+        slot->handle = std::move(committed);
+        slot->state = ModelState::ready;
+        slot->last_error.clear();
+        router_cv_.notify_all();
+        return {RouterError::none, {}};
+    }
+
+    std::shared_ptr<ModelHandle> restored;
+    try {
+        restored = open_for(prev_spec);
+    } catch (...) {
+        restored.reset();
+    }
+    {
+        std::lock_guard lk(router_mu_);
+        if (restored) {
+            slot->handle = std::move(restored);
+            slot->state = ModelState::ready;
+        } else {
+            for (int dev : slot->spec.device_indices) {
+                if (const auto it = card_owner_.find(dev);
+                    it != card_owner_.end() && it->second == slot->id) {
+                    card_owner_.erase(it);
+                }
+            }
+            slot->handle.reset();
+            slot->state = ModelState::unloaded;
+            slot->last_error = err;
+        }
+        router_cv_.notify_all();
+    }
+    return {RouterError::load_failed, err};
+}
+
+bool ModelRouter::cancel_request(std::string_view id, CancelReason reason) {
+    if (id.empty()) return false;
+    std::vector<std::shared_ptr<ModelHandle>> handles;
+    {
+        std::lock_guard lk(router_mu_);
+        for (const auto& s : catalog_) {
+            if (s->handle) handles.push_back(s->handle);
+        }
+    }
+    for (const auto& h : handles) {
+        if (h && h->scheduler && h->scheduler->cancel_by_id(id, reason)) return true;
+    }
+    return false;
+}
+
+std::vector<JobSnapshot> ModelRouter::in_flight_requests() const {
+    std::vector<std::shared_ptr<ModelHandle>> handles;
+    {
+        std::lock_guard lk(router_mu_);
+        for (const auto& s : catalog_) {
+            if (s->handle) handles.push_back(s->handle);
+        }
+    }
+    std::vector<JobSnapshot> out;
+    for (const auto& h : handles) {
+        if (!h || !h->scheduler) continue;
+        std::vector<JobSnapshot> sub = h->scheduler->in_flight();
+        for (JobSnapshot& js : sub) {
+            if (js.model_id.empty()) js.model_id = h->model_id;
+            out.push_back(std::move(js));
+        }
+    }
+    return out;
+}
+
+void ModelRouter::set_max_queue(int max_queue) noexcept {
+    const int clamped = std::max(0, max_queue);
+    max_queue_.store(clamped, std::memory_order_release);
+    std::vector<std::shared_ptr<ModelHandle>> handles;
+    {
+        std::lock_guard lk(router_mu_);
+        for (const auto& s : catalog_) {
+            if (s->handle) handles.push_back(s->handle);
+        }
+    }
+    for (const auto& h : handles) {
+        if (h && h->scheduler) h->scheduler->set_max_queue(clamped);
+    }
+}
+
+int ModelRouter::active_max_batch() const noexcept {
+    std::lock_guard lk(router_mu_);
+    int limit = 1;
+    bool any_ready = false;
+    for (const auto& s : catalog_) {
+        if (s->state == ModelState::ready && s->handle && s->handle->engine) {
+            const int cap = std::max(1, s->handle->engine->max_batch());
+            limit = any_ready ? std::min(limit, cap) : cap;
+            any_ready = true;
+        }
+    }
+    return limit;
+}
+
+bool ModelRouter::set_max_batch_limit(int max_batch) noexcept {
+    if (max_batch < 1) return false;
+    std::vector<std::shared_ptr<ModelHandle>> handles;
+    {
+        std::lock_guard lk(router_mu_);
+        for (const auto& s : catalog_) {
+            if (s->state == ModelState::ready && s->handle && s->handle->engine) {
+                if (max_batch > std::max(1, s->handle->engine->max_batch())) return false;
+                handles.push_back(s->handle);
+            }
+        }
+        if (handles.empty() && max_batch != 1) return false;
+    }
+    for (const auto& h : handles) {
+        if (!h->engine->set_max_batch_limit(max_batch)) return false;
+    }
+    return true;
 }
 
 int ModelRouter::ready_count() const noexcept {

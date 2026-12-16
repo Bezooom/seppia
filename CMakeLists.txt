@@ -181,6 +181,7 @@ seppia_static_library(seppia_core_host
   src/core/checkpoint.cpp
   src/core/gguf.cpp
   src/core/layout.cpp
+  src/core/load_plan.cpp
   src/core/log.cpp
   src/core/os/direct_io.cpp
   src/core/os/fs.cpp
@@ -189,6 +190,7 @@ seppia_static_library(seppia_core_host
   src/core/os/net.cpp
   src/core/os/proc.cpp
   src/core/os/term.cpp
+  src/core/pack_v3.cpp
   src/core/perf.cpp
   src/core/safetensors.cpp
 )
@@ -295,21 +297,33 @@ seppia_link(seppia_engine_host PUBLIC
 )
 
 seppia_static_library(seppia_serve
+  src/serve/admin.cpp
   src/serve/anthropic.cpp
   src/serve/async_server.cpp
   src/serve/chat.cpp
   src/serve/completions.cpp
   src/serve/http.cpp
+  src/serve/i18n.cpp
   src/serve/metrics.cpp
   src/serve/openai.cpp
   src/serve/protocol.cpp
   src/serve/responses.cpp
   src/serve/router.cpp
+  src/serve/stats_history.cpp
   src/serve/telemetry.cpp
+  src/serve/trace.cpp
 )
 seppia_link(seppia_serve PUBLIC seppia_engine_host seppia_text seppia_image nlohmann_json::nlohmann_json)
 
+set(SEPPIA_I18N_LOCALES en zh-CN zh-TW ja ko fr de es)
 set(WEB_UI_H "${CMAKE_BINARY_DIR}/generated/serve/web_ui.h")
+set(ADMIN_UI_H "${CMAKE_BINARY_DIR}/generated/serve/admin_ui.h")
+set(WEB_I18N_H "${CMAKE_BINARY_DIR}/generated/serve/web_i18n.h")
+set(_seppia_i18n_inputs)
+foreach(_loc IN LISTS SEPPIA_I18N_LOCALES)
+  list(APPEND _seppia_i18n_inputs "${CMAKE_SOURCE_DIR}/web/i18n/${_loc}.json")
+endforeach()
+string(JOIN ";" _seppia_i18n_locales_arg ${SEPPIA_I18N_LOCALES})
 get_target_property(_seppia_serve_type seppia_serve TYPE)
 if(EXISTS "${CMAKE_SOURCE_DIR}/web/index.html" AND NOT _seppia_serve_type STREQUAL "INTERFACE_LIBRARY")
   add_custom_command(
@@ -317,6 +331,7 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/web/index.html" AND NOT _seppia_serve_type STREQU
     COMMAND ${CMAKE_COMMAND}
       -DINPUT=${CMAKE_SOURCE_DIR}/web/index.html
       -DOUTPUT=${WEB_UI_H}
+      -DSYMBOL=k_web_ui_html
       -P ${CMAKE_SOURCE_DIR}/cmake/GenerateWebUI.cmake
     DEPENDS
       "${CMAKE_SOURCE_DIR}/web/index.html"
@@ -324,7 +339,33 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/web/index.html" AND NOT _seppia_serve_type STREQU
     COMMENT "Generating serve/web_ui.h from web/index.html"
     VERBATIM
   )
-  target_sources(seppia_serve PRIVATE "${WEB_UI_H}")
+  add_custom_command(
+    OUTPUT "${ADMIN_UI_H}"
+    COMMAND ${CMAKE_COMMAND}
+      -DINPUT=${CMAKE_SOURCE_DIR}/web/admin.html
+      -DOUTPUT=${ADMIN_UI_H}
+      -DSYMBOL=k_admin_ui_html
+      -P ${CMAKE_SOURCE_DIR}/cmake/GenerateWebUI.cmake
+    DEPENDS
+      "${CMAKE_SOURCE_DIR}/web/admin.html"
+      "${CMAKE_SOURCE_DIR}/cmake/GenerateWebUI.cmake"
+    COMMENT "Generating serve/admin_ui.h from web/admin.html"
+    VERBATIM
+  )
+  add_custom_command(
+    OUTPUT "${WEB_I18N_H}"
+    COMMAND ${CMAKE_COMMAND}
+      "-DI18N_LOCALES=${_seppia_i18n_locales_arg}"
+      -DI18N_DIR=${CMAKE_SOURCE_DIR}/web/i18n
+      -DOUTPUT=${WEB_I18N_H}
+      -P ${CMAKE_SOURCE_DIR}/cmake/GenerateWebUI.cmake
+    DEPENDS
+      ${_seppia_i18n_inputs}
+      "${CMAKE_SOURCE_DIR}/cmake/GenerateWebUI.cmake"
+    COMMENT "Generating serve/web_i18n.h from web/i18n/*.json"
+    VERBATIM
+  )
+  target_sources(seppia_serve PRIVATE "${WEB_UI_H}" "${ADMIN_UI_H}" "${WEB_I18N_H}")
   target_include_directories(seppia_serve PRIVATE "${CMAKE_BINARY_DIR}/generated")
 endif()
 
@@ -604,31 +645,50 @@ if(SEPPIA_ENABLE_CUDA)
   )
 
   if(SEPPIA_BUILD_CLI)
-    file(GLOB _seppia_cli_sources CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/src/cli/*.cpp")
-    if(_seppia_cli_sources)
-      add_executable(seppia ${_seppia_cli_sources})
-      target_include_directories(seppia PRIVATE
-        ${PROJECT_SOURCE_DIR}/include
-        ${PROJECT_SOURCE_DIR}/src
+    add_executable(seppia
+      src/cli/args.cpp
+      src/cli/banner.cpp
+      src/cli/bench.cpp
+      src/cli/bench_suite.cpp
+      src/cli/doctor.cpp
+      src/cli/history.cpp
+      src/cli/hud.cpp
+      src/cli/main.cpp
+      src/cli/opencode.cpp
+      src/cli/plan.cpp
+      src/cli/plan_core.cpp
+      src/cli/ppl.cpp
+      src/cli/ppl_eval.cpp
+      src/cli/sampling_defaults.cpp
+      src/cli/serve.cpp
+      src/cli/serve_args.cpp
+      src/cli/sfumato_ui.cpp
+      src/cli/suffix_build.cpp
+      src/cli/validate.cpp
+      src/cli/warm.cpp
+      src/cli/warmup.cpp
+    )
+    target_include_directories(seppia PRIVATE
+      ${PROJECT_SOURCE_DIR}/include
+      ${PROJECT_SOURCE_DIR}/src
+    )
+    target_link_libraries(seppia PRIVATE
+      seppia_serve
+      seppia_text
+      seppia_image
+      seppia_engine_cuda
+    )
+    if(WIN32)
+      target_sources(seppia PRIVATE src/cli/seppia.manifest)
+      target_link_libraries(seppia PRIVATE ws2_32)
+    elseif(UNIX AND NOT APPLE)
+      set_target_properties(seppia PROPERTIES
+        BUILD_RPATH "$ORIGIN"
+        INSTALL_RPATH "$ORIGIN/../lib;$ORIGIN"
       )
-      target_link_libraries(seppia PRIVATE
-        seppia_serve
-        seppia_text
-        seppia_image
-        seppia_engine_cuda
-      )
-      if(WIN32)
-        target_sources(seppia PRIVATE src/cli/seppia.manifest)
-        target_link_libraries(seppia PRIVATE ws2_32)
-      elseif(UNIX AND NOT APPLE)
-        set_target_properties(seppia PROPERTIES
-          BUILD_RPATH "$ORIGIN"
-          INSTALL_RPATH "$ORIGIN/../lib;$ORIGIN"
-        )
-      endif()
-      seppia_apply_warnings(seppia)
-      install(TARGETS seppia RUNTIME DESTINATION bin)
     endif()
+    seppia_apply_warnings(seppia)
+    install(TARGETS seppia RUNTIME DESTINATION bin)
   endif()
 endif()
 
@@ -672,6 +732,10 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu core_parse_math tests/cpu/core_parse_math.cpp seppia_core_host)
   seppia_add_test(cpu core_safetensors tests/cpu/core_safetensors.cpp seppia_core_host)
   seppia_add_test(cpu core_gguf tests/cpu/core_gguf.cpp seppia_core_host)
+  seppia_add_test(cpu core_pack_v3 tests/cpu/core_pack_v3.cpp seppia_core_host)
+  seppia_add_test(cpu core_checkpoint_multipart tests/cpu/core_checkpoint_multipart.cpp
+                  seppia_models_common_host seppia_text seppia_core_host)
+  seppia_add_test(cpu core_load_plan_cpu tests/cpu/core_load_plan.cpp seppia_core_host)
   seppia_add_test(cpu core_layout_pack tests/cpu/core_layout_pack.cpp seppia_core_host)
   seppia_add_test(cpu core_os_memory tests/cpu/core_os_memory.cpp seppia_core_host)
   seppia_add_test(cpu core_os_net tests/cpu/core_os_net.cpp seppia_core_host)
@@ -707,22 +771,30 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu text_stream tests/cpu/text_stream.cpp seppia_text seppia_model_inkling2_host seppia_model_qwen4_host)
   seppia_add_test(cpu text_grammar tests/cpu/text_grammar.cpp seppia_text seppia_model_inkling2_host seppia_model_qwen4_host)
   seppia_add_test(cpu image_decode tests/cpu/image_decode.cpp seppia_image)
-  seppia_add_test(cpu engine_options tests/cpu/engine_options.cpp seppia_engine_host seppia_model_qwen4_host seppia_models_common_host seppia_text nlohmann_json::nlohmann_json)
+  seppia_add_test(cpu engine_options tests/cpu/engine_options.cpp seppia_engine_host seppia_serve seppia_model_qwen4_host seppia_models_common_host seppia_text nlohmann_json::nlohmann_json)
   target_sources(test_engine_options PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/args.cpp"
+                 "${PROJECT_SOURCE_DIR}/src/cli/serve_args.cpp"
                  "${PROJECT_SOURCE_DIR}/src/cli/warm.cpp" "${PROJECT_SOURCE_DIR}/src/cli/opencode.cpp")
   seppia_add_test(cpu cli_sampling_defaults tests/cpu/cli_sampling_defaults.cpp seppia_core_host nlohmann_json::nlohmann_json)
   target_sources(test_cli_sampling_defaults PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/sampling_defaults.cpp")
   seppia_add_test(cpu engine_scheduler tests/cpu/engine_scheduler.cpp seppia_engine_host)
   seppia_add_test(cpu engine_session tests/cpu/engine_session.cpp seppia_engine_host)
+  seppia_add_test(cpu core_log_json tests/cpu/core_log_json.cpp seppia_core_host nlohmann_json::nlohmann_json)
   seppia_add_test(cpu serve_stats_http tests/cpu/serve_stats_http.cpp seppia_serve httplib::httplib nlohmann_json::nlohmann_json)
   seppia_add_test(cpu serve_openai_spec tests/cpu/serve_openai_spec.cpp seppia_serve seppia_models_common_host httplib::httplib nlohmann_json::nlohmann_json)
   seppia_add_test(cpu serve_http_torture tests/cpu/serve_http_torture.cpp seppia_serve httplib::httplib nlohmann_json::nlohmann_json)
   seppia_add_test(cpu serve_router tests/cpu/serve_router.cpp seppia_serve seppia_model_qwen4_host seppia_model_inkling2_host)
   seppia_add_test(cpu serve_async_sse tests/cpu/serve_async_sse.cpp seppia_serve seppia_model_qwen4_host seppia_model_inkling2_host httplib::httplib nlohmann_json::nlohmann_json)
   seppia_add_test(cpu serve_metrics tests/cpu/serve_metrics.cpp seppia_serve seppia_model_qwen4_host seppia_model_inkling2_host httplib::httplib nlohmann_json::nlohmann_json)
+  seppia_add_test(cpu serve_admin tests/cpu/serve_admin.cpp seppia_serve seppia_model_qwen4_host seppia_model_inkling2_host httplib::httplib nlohmann_json::nlohmann_json)
+  seppia_add_test(cpu serve_stats_history tests/cpu/serve_stats_history.cpp seppia_serve seppia_models_common_host httplib::httplib nlohmann_json::nlohmann_json)
+  seppia_add_test(cpu serve_trace tests/cpu/serve_trace.cpp seppia_serve nlohmann_json::nlohmann_json)
+  seppia_add_test(cpu serve_i18n tests/cpu/serve_i18n.cpp seppia_serve nlohmann_json::nlohmann_json)
+  target_include_directories(test_serve_i18n PRIVATE "${CMAKE_BINARY_DIR}/generated")
   seppia_add_test(cpu concurrency tests/cpu/concurrency.cpp seppia_serve seppia_tier_host seppia_models_common_host seppia_model_inkling2_host seppia_model_qwen4_host httplib::httplib nlohmann_json::nlohmann_json)
   seppia_add_test(cpu stack_headroom tests/cpu/stack_headroom.cpp seppia_serve seppia_engine_host seppia_model_inkling2_host seppia_model_qwen4_host seppia_models_common_host seppia_text nlohmann_json::nlohmann_json)
-  target_sources(test_stack_headroom PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/args.cpp")
+  target_sources(test_stack_headroom PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/args.cpp"
+                 "${PROJECT_SOURCE_DIR}/src/cli/serve_args.cpp")
   seppia_add_test(cpu fuzz_corpus_replay tests/fuzz/fuzz_corpus_replay.cpp seppia_serve seppia_text seppia_core_host httplib::httplib nlohmann_json::nlohmann_json)
   target_compile_definitions(test_fuzz_corpus_replay PRIVATE SEPPIA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
   target_include_directories(test_fuzz_corpus_replay PRIVATE "${PROJECT_SOURCE_DIR}/tests/cpu")
@@ -739,7 +811,9 @@ if(SEPPIA_BUILD_TESTS)
 
   set_tests_properties(
     core_os_net
+    core_log_json
     concurrency
+    core_load_plan_cpu
     core_os_memory
     expert_tier_policy
     serve_stats_http
@@ -748,6 +822,9 @@ if(SEPPIA_BUILD_TESTS)
     serve_router
     serve_async_sse
     serve_metrics
+    serve_admin
+    serve_stats_history
+    serve_trace
     models_qwen4
     engine_options
     PROPERTIES LABELS "cpu;mt"
@@ -761,6 +838,7 @@ if(SEPPIA_BUILD_TESTS)
     endif()
 
     seppia_add_test(cpu core_cuda_memory tests/cpu/core_cuda_memory.cpp seppia_core_cuda)
+    seppia_add_test(l0 core_load_plan_gpu tests/l0/core_load_plan.cpp seppia_core_cuda seppia_gpu_cuda)
     seppia_add_test(cpu tier_auto_pin_note tests/cpu/tier_auto_pin_note.cpp seppia_tier_cuda)
     seppia_add_test(cpu nn_ctx tests/cpu/nn_ctx.cpp seppia_nn)
     seppia_add_test(l0 tier_disk_pinned tests/l0/tier_disk_pinned.cpp seppia_tier_cuda)
@@ -804,6 +882,7 @@ if(SEPPIA_BUILD_TESTS)
 
     set_tests_properties(
       residency_and_graph_parity
+      core_load_plan_gpu
       nn_primitives
       models_lora_fold
       models_logprob_capture_gpu
@@ -825,5 +904,6 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l1 model_drafter tests/l1/model_drafter.cpp seppia_engine_cuda)
     seppia_add_test(l1 model_vision tests/l1/model_vision.cpp seppia_engine_cuda seppia_image)
     seppia_add_test(l1 model_router_hotswap tests/l1/model_router_hotswap.cpp seppia_serve seppia_engine_cuda)
+    seppia_add_test(l1 serve_admin_gpu tests/l1/serve_admin_gpu.cpp seppia_serve seppia_engine_cuda httplib::httplib nlohmann_json::nlohmann_json)
   endif()
 endif()
