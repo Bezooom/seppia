@@ -2713,10 +2713,12 @@ uint64_t hash_extra_files(uint64_t h, std::span<const std::filesystem::path> ext
 CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConfig& model,
                                        Stream stream) {
     std::vector<std::filesystem::path> extra = cfg.extra_weights;
-    if (cfg.ple_path.has_value() && !cfg.ple_path->empty()) {
+    const bool has_ple_override = cfg.ple_path.has_value() && !cfg.ple_path->empty();
+    if (has_ple_override) {
         extra.push_back(*cfg.ple_path);
     }
-    checkpoint::Bundle bundle(cfg.model_path, extra);
+    checkpoint::Bundle bundle(cfg.model_path, extra,
+                              checkpoint::BundleOptions{.allow_override = has_ple_override});
     if (cfg.verify_pack && !bundle.verify_all_packs()) {
         throw std::runtime_error("qwen4 load: Pack v3 SHA-256 verification failed");
     }

@@ -775,7 +775,17 @@ void test_doctor_report_and_format() {
 void test_perf_state_and_graph_stats() {
     perf::State ps{};
     SEPPIA_TEST_EQ(ps.decode_graph.format(), std::string("N/A"));
+    SEPPIA_TEST_EQ(ps.spec_graph.format(), std::string("N/A"));
+    SEPPIA_TEST_EQ(ps.mega_graph.format(), std::string("N/A"));
+    SEPPIA_TEST_EQ(ps.wide_suffix.format(), std::string("N/A"));
+    SEPPIA_TEST_EQ(ps.batch_tree.format(), std::string("N/A"));
     SEPPIA_TEST_EQ(ps.l2_hints.format(), std::string("N/A"));
+
+    {
+        const std::string na_line = ps.format_summary(perf::Summary{});
+        SEPPIA_TEST_CHECK(na_line.find("mega_graph=N/A wide_suffix=N/A batch_tree=N/A") !=
+                          std::string::npos);
+    }
 
     ps.l2_hints.hit(true);
     ps.prefill_gemm_pin.hit(true);
@@ -783,8 +793,14 @@ void test_perf_state_and_graph_stats() {
     ps.moe_mma.hit(false, "bf16 dequant MMA", false);
     ps.decode_graph.hit(true);
     ps.spec_graph.hit(false, "disabled by config", false);
+    for (int i = 0; i < 3; ++i) ps.record_mega_graph(true);
+    ps.record_wide_suffix(false, "short_context", false);
+    ps.record_batch_tree(false, "capture_failed", true);
     SEPPIA_TEST_EQ(ps.decode_graph.format(), std::string("ON"));
     SEPPIA_TEST_EQ(ps.spec_graph.format(), std::string("OFF(disabled by config)"));
+    SEPPIA_TEST_EQ(ps.mega_graph.format(), std::string("ON(replays=3)"));
+    SEPPIA_TEST_EQ(ps.wide_suffix.format(), std::string("OFF(short_context)"));
+    SEPPIA_TEST_EQ(ps.batch_tree.format(), std::string("OFF(capture_failed)"));
 
     ps.decode_graph.record_capture();
     for (int i = 0; i < 12; ++i) ps.decode_graph.record_replay();
@@ -792,19 +808,48 @@ void test_perf_state_and_graph_stats() {
     ps.decode_graph.record_off("capture_error", true);
     SEPPIA_TEST_EQ(ps.decode_graph.format(), std::string("ON(replays=12,partial=capture_error)"));
     ps.note("logprobs_no_spec", "bypassing spec");
-    SEPPIA_TEST_CHECK(ps.format_warnings().find("decode_graph=OFF(capture_error)") != std::string::npos &&
-                      ps.format_warnings().find("logprobs_no_spec(x1: bypassing spec)") != std::string::npos);
+    const std::string warns = ps.format_warnings();
+    SEPPIA_TEST_CHECK(warns.find("decode_graph=OFF(capture_error)") != std::string::npos &&
+                      warns.find("batch_tree=OFF(capture_failed)") != std::string::npos &&
+                      warns.find("wide_suffix=OFF") == std::string::npos &&
+                      warns.find("logprobs_no_spec(x1: bypassing spec)") != std::string::npos);
+
+    const std::string active_line = ps.format_summary(perf::Summary{});
+    SEPPIA_TEST_CHECK(
+        active_line.find("mega_graph=ON(replays=3) wide_suffix=OFF(short_context) "
+                         "batch_tree=OFF(capture_failed)") != std::string::npos);
 
     ps.reset_request();
     SEPPIA_TEST_EQ(ps.decode_graph.replays.load(), 0);
     SEPPIA_TEST_EQ(ps.decode_graph.captures.load(), 0);
+    SEPPIA_TEST_EQ(ps.mega_graph.replays.load(), 0);
     SEPPIA_TEST_EQ(ps.decode_graph.format(), std::string("ON"));
     SEPPIA_TEST_EQ(ps.spec_graph.format(), std::string("OFF(disabled by config)"));
+    SEPPIA_TEST_EQ(ps.mega_graph.format(), std::string("ON"));
+    SEPPIA_TEST_EQ(ps.wide_suffix.format(), std::string("OFF(short_context)"));
+    SEPPIA_TEST_EQ(ps.batch_tree.format(), std::string("ON"));
     SEPPIA_TEST_EQ(ps.l2_hints.format(), std::string("ON"));
     SEPPIA_TEST_EQ(ps.prefill_gemm_pin.format(), std::string("ON"));
     SEPPIA_TEST_EQ(ps.sliding_l2_split.format(), std::string("OFF(whole chunk)"));
     SEPPIA_TEST_EQ(ps.moe_mma.format(), std::string("OFF(bf16 dequant MMA)"));
     SEPPIA_TEST_CHECK(ps.format_warnings().empty());
+
+    {
+        perf::state().reset();
+        perf::EnginePerf ep;
+        perf::RequestScope sc(&ep);
+        perf::state().record_mega_graph(true);
+        perf::state().record_mega_graph(true);
+        perf::state().record_wide_suffix(false, "disabled", false);
+        const std::string scoped_line = perf::format_summary(sc, perf::Summary{});
+        SEPPIA_TEST_CHECK(
+            scoped_line.find("mega_graph=ON(replays=2) wide_suffix=OFF(disabled) batch_tree=N/A") !=
+            std::string::npos);
+        perf::state().record_batch_tree(false, "tree_fallback", true);
+        SEPPIA_TEST_CHECK(perf::format_warnings(sc).find("batch_tree=OFF(tree_fallback)") !=
+                          std::string::npos);
+        perf::state().reset();
+    }
 
     const std::string long_reason(640, 'x');
     ps.sliding_l2_split.reset();
@@ -963,24 +1008,24 @@ void test_cli_flag_fixes_and_subcommands() {
         std::string expect_loop_note;
     };
     for (const ServeGuardCase& tc : {
-             ServeGuardCase{{"seppia", "model"}, 0, 32, def_note, def_loop_note},
-             {{"seppia", "--thinking-loop-guard", "model"}, 0, 32, def_note, def_loop_note},
+             ServeGuardCase{{"seppia", "model"}, 512, 32, def_note, def_loop_note},
+             {{"seppia", "--thinking-loop-guard", "model"}, 512, 32, def_note, def_loop_note},
              {{"seppia", "model", "--thinking-answer-reserve", "512", "--thinking-loop-guard", "on"},
               512, 32, def_note, def_loop_note},
              {{"seppia", "model", "--thinking-answer-reserve", "0", "--thinking-loop-guard", "off"},
               0, 0, def_note, def_loop_note},
-             {{"seppia", "model", "--thinking-loop-guard", "0"}, 0, 0, def_note, def_loop_note},
-             {{"seppia", "model", "--thinking-loop-guard", "8"}, 0, 8, def_note, def_loop_note},
-             {{"seppia", "model", "--thinking-loop-guard=64"}, 0, 64, def_note, def_loop_note},
-             {{"seppia", "model", "--thinking-loop-guard", "128"}, 0, 128, def_note, def_loop_note},
+             {{"seppia", "model", "--thinking-loop-guard", "0"}, 512, 0, def_note, def_loop_note},
+             {{"seppia", "model", "--thinking-loop-guard", "8"}, 512, 8, def_note, def_loop_note},
+             {{"seppia", "model", "--thinking-loop-guard=64"}, 512, 64, def_note, def_loop_note},
+             {{"seppia", "model", "--thinking-loop-guard", "128"}, 512, 128, def_note, def_loop_note},
              {{"seppia", "model", "--thinking-close-note", "Stop now."},
-              0, 32, "Stop now.", def_loop_note},
-             {{"seppia", "model", "--thinking-close-note="}, 0, 32, "", def_loop_note},
-             {{"seppia", "model", "--thinking-close-note", ""}, 0, 32, "", def_loop_note},
+              512, 32, "Stop now.", def_loop_note},
+             {{"seppia", "model", "--thinking-close-note="}, 512, 32, "", def_loop_note},
+             {{"seppia", "model", "--thinking-close-note", ""}, 512, 32, "", def_loop_note},
              {{"seppia", "model", "--thinking-loop-note", "Loop stop."},
-              0, 32, def_note, "Loop stop."},
-             {{"seppia", "model", "--thinking-loop-note="}, 0, 32, def_note, ""},
-             {{"seppia", "model", "--thinking-loop-note", ""}, 0, 32, def_note, ""},
+              512, 32, def_note, "Loop stop."},
+             {{"seppia", "model", "--thinking-loop-note="}, 512, 32, def_note, ""},
+             {{"seppia", "model", "--thinking-loop-note", ""}, 512, 32, def_note, ""},
          }) {
         const cli::ServeFlags f = parse_serve(tc.args);
         SEPPIA_TEST_EQ(f.engine.model, std::string("model"));

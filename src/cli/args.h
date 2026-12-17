@@ -200,7 +200,7 @@ struct ServeFlags {
     double queue_timeout_s = 60.0;
     double drain_timeout_s = 30.0;
     int max_model_len = 0;
-    int thinking_answer_reserve_tokens = 0;
+    int thinking_answer_reserve_tokens = 512;
     int image_max_tokens = 4096;
     int max_images = 16;
     int max_image_tokens = 32768;

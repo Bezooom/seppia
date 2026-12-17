@@ -117,6 +117,9 @@ class RequestScope;
 struct EnginePerf {
     GraphStats decode_graph;
     GraphStats spec_graph;
+    GraphStats mega_graph;
+    GraphStats wide_suffix;
+    GraphStats batch_tree;
     Gate l2_hints;
     Gate prefill_gemm_pin;
     Gate sliding_l2_split;
@@ -132,9 +135,19 @@ struct EnginePerf {
     std::vector<std::pair<std::string, uint64_t>> snapshot_fallbacks() const;
 };
 
+struct ScopedGraph {
+    int captures = 0;
+    int replays = 0;
+    bool seen = false;
+    bool off = false;
+    bool warn_off = false;
+    std::string off_reason;
+};
+
 static_assert(!std::is_polymorphic_v<Gate>);
 static_assert(!std::is_polymorphic_v<GraphStats>);
 static_assert(!std::is_polymorphic_v<EnginePerf>);
+static_assert(!std::is_polymorphic_v<ScopedGraph>);
 
 class RequestScope {
   public:
@@ -172,6 +185,9 @@ class RequestScope {
     bool spec_off = false;
     bool spec_warn_off = false;
     std::string spec_off_reason;
+    ScopedGraph mega_graph;
+    ScopedGraph wide_suffix;
+    ScopedGraph batch_tree;
 
   private:
     RequestScope* prev_ = nullptr;
@@ -200,6 +216,9 @@ struct Summary {
 struct State {
     GraphStats decode_graph;
     GraphStats spec_graph;
+    GraphStats mega_graph;
+    GraphStats wide_suffix;
+    GraphStats batch_tree;
     Gate l2_hints;
     Gate prefill_gemm_pin;
     Gate sliding_l2_split;
@@ -209,6 +228,21 @@ struct State {
 
     void reset();
     void reset_request();
+    void record_mega_graph(bool active, std::string_view off_reason = {}, bool is_warn = false);
+    void record_mega_graph(bool active, const char* off_reason, bool is_warn = false) {
+        record_mega_graph(active, off_reason ? std::string_view(off_reason) : std::string_view{},
+                          is_warn);
+    }
+    void record_wide_suffix(bool active, std::string_view off_reason = {}, bool is_warn = false);
+    void record_wide_suffix(bool active, const char* off_reason, bool is_warn = false) {
+        record_wide_suffix(active, off_reason ? std::string_view(off_reason) : std::string_view{},
+                           is_warn);
+    }
+    void record_batch_tree(bool active, std::string_view off_reason = {}, bool is_warn = false);
+    void record_batch_tree(bool active, const char* off_reason, bool is_warn = false) {
+        record_batch_tree(active, off_reason ? std::string_view(off_reason) : std::string_view{},
+                          is_warn);
+    }
     void note(const char* tag, const char* reason);
     void note_engine(const char* tag, const char* reason);
     std::size_t engine_note_count(std::string_view tag) const;

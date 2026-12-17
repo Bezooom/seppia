@@ -947,6 +947,7 @@ void test_thinking_answer_reserve_and_loop_guard() {
              BudgetCase{0, std::nullopt, 512, 0}, {1, std::nullopt, 512, 0}, {2, std::nullopt, 512, 1},
              {32, std::nullopt, 512, 16}, {64, std::nullopt, 512, 32}, {128, std::nullopt, 512, 64},
              {256, std::nullopt, 512, 171}, {1024, std::nullopt, 256, 768}, {1024, std::nullopt, 512, 683},
+             {2048, std::nullopt, 512, 1536}, {2048, std::nullopt, 0, 0},
              {4096, std::nullopt, 512, 3584}, {4096, std::nullopt, 2000, 2731}, {4096, std::nullopt, 0, 0},
              {256, 100, 512, 100}, {256, 256, 512, 0}, {256, 500, 512, 0}, {256, 0, 512, 0}, {256, -4, 512, 0},
          }) {
@@ -1004,6 +1005,7 @@ void test_thinking_answer_reserve_and_loop_guard() {
 
         struct ReqCase { const char* path; Json body; int expected_budget; };
         for (const ReqCase& tc : {
+                 ReqCase{"/v1/chat/completions", chat_req("qwen4-guard", "hi", {{"max_tokens", 2048}}), 1536},
                  ReqCase{"/v1/chat/completions", chat_req("qwen4-guard", "hi", {{"max_tokens", 256}}), 171},
                  ReqCase{"/v1/chat/completions",
                          chat_req("qwen4-guard", "hi", {{"max_completion_tokens", 256}, {"thinking_budget_tokens", 5}}), 5},
@@ -1053,6 +1055,17 @@ void test_thinking_answer_reserve_and_loop_guard() {
         SEPPIA_TEST_CHECK(c != nullptr);
         for (int i = 0; i < 4; ++i) SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(i)]));
         SEPPIA_TEST_CHECK(c->is_active() && c->try_accept(*tok.token_id("</think>")) && !c->is_active());
+    }
+
+    {
+        serve::ServerOptions opt_out;
+        opt_out.max_model_len = 32768;
+        opt_out.thinking_answer_reserve_tokens = 0;
+        opt_out.thinking_loop_ngram_tokens = 0;
+        TestServer ts(make_reply_cfg("qwen4-optout", fmt, "ok</think>answer<|im_end|>", 32768), fmt, opt_out);
+        (void)post_json(ts.cli, "/v1/chat/completions",
+                        chat_req("qwen4-optout", "hi", {{"max_tokens", 2048}}));
+        SEPPIA_TEST_CHECK(ts.engine.calls().back().sampling.constraint == nullptr);
     }
 
     for (bool stream : {false, true}) {

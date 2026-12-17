@@ -148,7 +148,7 @@ void add_flags(ArgParser& ap, ServeFlags& f) {
               &f.structured_outputs_opt, "on", [](std::string_view v) { return one_of(v, {"on", "off"}); });
     ap.alias("--no-structured-outputs", "--structured-outputs", "off");
     ap.option("--thinking-answer-reserve", "N",
-              "tokens reserved for final answer when thinking is enabled (default: 0 = off)",
+              "tokens reserved for final answer when thinking is enabled (default: 512, 0 = off)",
               &f.thinking_answer_reserve_tokens);
     ap.toggle("--thinking-loop-guard", "off|on|N",
               "force-close thinking on repeated N-gram [8, 128] (default: on = 32, off/0 disables)",

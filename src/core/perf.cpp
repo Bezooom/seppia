@@ -46,6 +46,87 @@ std::string format_scoped_graph(bool seen, int replays, bool is_off,
     return "ON";
 }
 
+std::string format_scoped_graph(const ScopedGraph& sg, const GraphStats* fallback) {
+    return format_scoped_graph(sg.seen, sg.replays, sg.off, sg.off_reason, fallback);
+}
+
+struct ScopedGraphRefs {
+    int* captures = nullptr;
+    int* replays = nullptr;
+    bool* seen = nullptr;
+    bool* off = nullptr;
+    bool* warn_off = nullptr;
+    std::string* off_reason = nullptr;
+    GraphStats* engine_slot = nullptr;
+
+    explicit operator bool() const noexcept { return seen != nullptr; }
+};
+
+ScopedGraphRefs resolve_scoped_graph(const GraphStats* self, RequestScope& sc) noexcept {
+    const State& st = state();
+    auto bind_scoped = [](ScopedGraph& sg, GraphStats* ep_slot) noexcept {
+        return ScopedGraphRefs{&sg.captures, &sg.replays, &sg.seen, &sg.off,
+                               &sg.warn_off, &sg.off_reason, ep_slot};
+    };
+    if (self == &st.decode_graph) {
+        return ScopedGraphRefs{&sc.decode_captures, &sc.decode_replays, &sc.decode_seen,
+                               &sc.decode_off, &sc.decode_warn_off, &sc.decode_off_reason,
+                               sc.engine_perf ? &sc.engine_perf->decode_graph : nullptr};
+    }
+    if (self == &st.spec_graph) {
+        return ScopedGraphRefs{&sc.spec_captures, &sc.spec_replays, &sc.spec_seen,
+                               &sc.spec_off, &sc.spec_warn_off, &sc.spec_off_reason,
+                               sc.engine_perf ? &sc.engine_perf->spec_graph : nullptr};
+    }
+    if (self == &st.mega_graph) {
+        return bind_scoped(sc.mega_graph, sc.engine_perf ? &sc.engine_perf->mega_graph : nullptr);
+    }
+    if (self == &st.wide_suffix) {
+        return bind_scoped(sc.wide_suffix, sc.engine_perf ? &sc.engine_perf->wide_suffix : nullptr);
+    }
+    if (self == &st.batch_tree) {
+        return bind_scoped(sc.batch_tree, sc.engine_perf ? &sc.engine_perf->batch_tree : nullptr);
+    }
+    return {};
+}
+
+void record_fast_path(GraphStats& slot, bool active, std::string_view off_reason, bool is_warn) {
+    if (active) {
+        slot.record_replay();
+    } else {
+        slot.record_off(off_reason, is_warn);
+    }
+}
+
+std::string format_summary_line(const Summary& s, std::string_view decode_str,
+                                std::string_view spec_str, std::string_view mega_str,
+                                std::string_view wide_suffix_str, std::string_view batch_tree_str,
+                                const Gate& l2, const Gate& prefill_pin,
+                                const Gate& sliding_l2, const Gate& moe) {
+    const double accept = s.spec_rounds > 0
+                              ? static_cast<double>(s.spec_accepted_tokens) /
+                                    static_cast<double>(s.spec_rounds)
+                              : 0.0;
+    const double total_s = s.prefill_s + s.decode_s;
+    const int safe_prompt = std::max(0, s.prompt_tokens);
+    const int safe_reused = std::clamp(s.reused_tokens, 0, safe_prompt);
+    std::string line = std::format(
+        "[seppia:perf] decode_graph={} spec_graph={} mega_graph={} wide_suffix={} batch_tree={} "
+        "l2_hints={} prefill_gemm_pin={} sliding_l2_split={} moe_mma={} kv_format={} reuse={} "
+        "reused={} prefilled={} generated={} accept={:.2f}/rnd prefill={:.3f}s decode={:.3f}s "
+        "ttft={:.3f}s total={:.3f}s",
+        decode_str, spec_str, mega_str, wide_suffix_str, batch_tree_str, l2.format(),
+        prefill_pin.format(), sliding_l2.format(), moe.format(), s.kv_format, s.reuse_mode,
+        safe_reused, safe_prompt - safe_reused, s.generated_tokens, accept, s.prefill_s,
+        s.decode_s, s.ttft_s, total_s);
+    if (s.vram_total_bytes > 0) {
+        line += std::format(" vram={:.2f}/{:.2f}GiB",
+                            static_cast<double>(s.vram_used_bytes) / k_gib_bytes,
+                            static_cast<double>(s.vram_total_bytes) / k_gib_bytes);
+    }
+    return line;
+}
+
 void emit_formatted(const Summary& s, const std::string& summary_line, const std::string& warns) {
     Sink cb;
     bool echo = true;
@@ -158,22 +239,12 @@ std::string Gate::format() const {
 
 void GraphStats::record_capture() noexcept {
     if (RequestScope* sc = t_current_scope; sc != nullptr) {
-        State& st = state();
-        if (this == &st.decode_graph) {
-            ++sc->decode_captures;
-            sc->decode_seen = true;
-            if (sc->engine_perf) {
-                sc->engine_perf->decode_graph.captures.fetch_add(1, std::memory_order_relaxed);
-                sc->engine_perf->decode_graph.seen.store(true, std::memory_order_release);
-            }
-            return;
-        }
-        if (this == &st.spec_graph) {
-            ++sc->spec_captures;
-            sc->spec_seen = true;
-            if (sc->engine_perf) {
-                sc->engine_perf->spec_graph.captures.fetch_add(1, std::memory_order_relaxed);
-                sc->engine_perf->spec_graph.seen.store(true, std::memory_order_release);
+        if (const ScopedGraphRefs ref = resolve_scoped_graph(this, *sc)) {
+            ++(*ref.captures);
+            *ref.seen = true;
+            if (ref.engine_slot != nullptr) {
+                ref.engine_slot->captures.fetch_add(1, std::memory_order_relaxed);
+                ref.engine_slot->seen.store(true, std::memory_order_release);
             }
             return;
         }
@@ -184,22 +255,12 @@ void GraphStats::record_capture() noexcept {
 
 void GraphStats::record_replay() noexcept {
     if (RequestScope* sc = t_current_scope; sc != nullptr) {
-        State& st = state();
-        if (this == &st.decode_graph) {
-            ++sc->decode_replays;
-            sc->decode_seen = true;
-            if (sc->engine_perf) {
-                sc->engine_perf->decode_graph.replays.fetch_add(1, std::memory_order_relaxed);
-                sc->engine_perf->decode_graph.seen.store(true, std::memory_order_release);
-            }
-            return;
-        }
-        if (this == &st.spec_graph) {
-            ++sc->spec_replays;
-            sc->spec_seen = true;
-            if (sc->engine_perf) {
-                sc->engine_perf->spec_graph.replays.fetch_add(1, std::memory_order_relaxed);
-                sc->engine_perf->spec_graph.seen.store(true, std::memory_order_release);
+        if (const ScopedGraphRefs ref = resolve_scoped_graph(this, *sc)) {
+            ++(*ref.replays);
+            *ref.seen = true;
+            if (ref.engine_slot != nullptr) {
+                ref.engine_slot->replays.fetch_add(1, std::memory_order_relaxed);
+                ref.engine_slot->seen.store(true, std::memory_order_release);
             }
             return;
         }
@@ -210,30 +271,16 @@ void GraphStats::record_replay() noexcept {
 
 void GraphStats::record_off(std::string_view off_reason, bool is_warn) {
     if (RequestScope* sc = t_current_scope; sc != nullptr) {
-        State& st = state();
-        if (this == &st.decode_graph) {
-            sc->decode_seen = true;
-            if (!sc->decode_off || (is_warn && !sc->decode_warn_off)) {
-                sc->decode_off = true;
-                if (is_warn) sc->decode_warn_off = true;
-                sc->decode_off_reason =
+        if (const ScopedGraphRefs ref = resolve_scoped_graph(this, *sc)) {
+            *ref.seen = true;
+            if (!(*ref.off) || (is_warn && !(*ref.warn_off))) {
+                *ref.off = true;
+                if (is_warn) *ref.warn_off = true;
+                *ref.off_reason =
                     off_reason.empty() ? std::string("unknown") : std::string(off_reason);
             }
-            if (sc->engine_perf) {
-                sc->engine_perf->decode_graph.hit_direct(false, off_reason, is_warn);
-            }
-            return;
-        }
-        if (this == &st.spec_graph) {
-            sc->spec_seen = true;
-            if (!sc->spec_off || (is_warn && !sc->spec_warn_off)) {
-                sc->spec_off = true;
-                if (is_warn) sc->spec_warn_off = true;
-                sc->spec_off_reason =
-                    off_reason.empty() ? std::string("unknown") : std::string(off_reason);
-            }
-            if (sc->engine_perf) {
-                sc->engine_perf->spec_graph.hit_direct(false, off_reason, is_warn);
+            if (ref.engine_slot != nullptr) {
+                ref.engine_slot->hit_direct(false, off_reason, is_warn);
             }
             return;
         }
@@ -318,6 +365,9 @@ State& state() {
 void State::reset() {
     decode_graph.reset();
     spec_graph.reset();
+    mega_graph.reset();
+    wide_suffix.reset();
+    batch_tree.reset();
     l2_hints.reset();
     prefill_gemm_pin.reset();
     sliding_l2_split.reset();
@@ -329,8 +379,23 @@ void State::reset() {
 void State::reset_request() {
     decode_graph.reset_request();
     spec_graph.reset_request();
+    mega_graph.reset_request();
+    wide_suffix.reset_request();
+    batch_tree.reset_request();
     std::lock_guard<std::mutex> lk(notes_mu);
     std::erase_if(notes, [](const auto& kv) { return !kv.second.persist; });
+}
+
+void State::record_mega_graph(bool active, std::string_view off_reason, bool is_warn) {
+    record_fast_path(mega_graph, active, off_reason, is_warn);
+}
+
+void State::record_wide_suffix(bool active, std::string_view off_reason, bool is_warn) {
+    record_fast_path(wide_suffix, active, off_reason, is_warn);
+}
+
+void State::record_batch_tree(bool active, std::string_view off_reason, bool is_warn) {
+    record_fast_path(batch_tree, active, off_reason, is_warn);
 }
 
 void State::note(const char* tag, const char* reason) {
@@ -402,27 +467,9 @@ void set_console_echo(bool enabled) {
 }
 
 std::string State::format_summary(const Summary& s) const {
-    const double accept = s.spec_rounds > 0
-                              ? static_cast<double>(s.spec_accepted_tokens) /
-                                    static_cast<double>(s.spec_rounds)
-                              : 0.0;
-    const double total_s = s.prefill_s + s.decode_s;
-    const int safe_prompt = std::max(0, s.prompt_tokens);
-    const int safe_reused = std::clamp(s.reused_tokens, 0, safe_prompt);
-    std::string line = std::format(
-        "[seppia:perf] decode_graph={} spec_graph={} l2_hints={} prefill_gemm_pin={} "
-        "sliding_l2_split={} moe_mma={} kv_format={} reuse={} reused={} prefilled={} "
-        "generated={} accept={:.2f}/rnd prefill={:.3f}s decode={:.3f}s ttft={:.3f}s total={:.3f}s",
-        decode_graph.format(), spec_graph.format(), l2_hints.format(), prefill_gemm_pin.format(),
-        sliding_l2_split.format(), moe_mma.format(), s.kv_format, s.reuse_mode, safe_reused,
-        safe_prompt - safe_reused, s.generated_tokens, accept, s.prefill_s, s.decode_s,
-        s.ttft_s, total_s);
-    if (s.vram_total_bytes > 0) {
-        line += std::format(" vram={:.2f}/{:.2f}GiB",
-                            static_cast<double>(s.vram_used_bytes) / k_gib_bytes,
-                            static_cast<double>(s.vram_total_bytes) / k_gib_bytes);
-    }
-    return line;
+    return format_summary_line(s, decode_graph.format(), spec_graph.format(), mega_graph.format(),
+                               wide_suffix.format(), batch_tree.format(), l2_hints,
+                               prefill_gemm_pin, sliding_l2_split, moe_mma);
 }
 
 std::string State::format_warnings() const {
@@ -434,6 +481,9 @@ std::string State::format_warnings() const {
     const std::pair<const char*, const Gate*> gates[] = {
         {"decode_graph", &decode_graph},
         {"spec_graph", &spec_graph},
+        {"mega_graph", &mega_graph},
+        {"wide_suffix", &wide_suffix},
+        {"batch_tree", &batch_tree},
         {"l2_hints", &l2_hints},
         {"prefill_gemm_pin", &prefill_gemm_pin},
         {"sliding_l2_split", &sliding_l2_split},
@@ -470,37 +520,23 @@ void State::emit(const Summary& s) const {
 std::string format_summary(const RequestScope& scope, const Summary& s) {
     const EnginePerf* ep = scope.engine_perf;
     const State& g = state();
-    const double accept = s.spec_rounds > 0
-                              ? static_cast<double>(s.spec_accepted_tokens) /
-                                    static_cast<double>(s.spec_rounds)
-                              : 0.0;
-    const double total_s = s.prefill_s + s.decode_s;
     const std::string dec_str = format_scoped_graph(
         scope.decode_seen, scope.decode_replays, scope.decode_off, scope.decode_off_reason,
         ep ? &ep->decode_graph : &g.decode_graph);
     const std::string spec_str = format_scoped_graph(
         scope.spec_seen, scope.spec_replays, scope.spec_off, scope.spec_off_reason,
         ep ? &ep->spec_graph : &g.spec_graph);
-    const Gate& l2 = ep ? ep->l2_hints : g.l2_hints;
-    const Gate& pfp = ep ? ep->prefill_gemm_pin : g.prefill_gemm_pin;
-    const Gate& sl2 = ep ? ep->sliding_l2_split : g.sliding_l2_split;
-    const Gate& moe = ep ? ep->moe_mma : g.moe_mma;
-
-    const int safe_prompt = std::max(0, s.prompt_tokens);
-    const int safe_reused = std::clamp(s.reused_tokens, 0, safe_prompt);
-    std::string line = std::format(
-        "[seppia:perf] decode_graph={} spec_graph={} l2_hints={} prefill_gemm_pin={} "
-        "sliding_l2_split={} moe_mma={} kv_format={} reuse={} reused={} prefilled={} "
-        "generated={} accept={:.2f}/rnd prefill={:.3f}s decode={:.3f}s ttft={:.3f}s total={:.3f}s",
-        dec_str, spec_str, l2.format(), pfp.format(), sl2.format(), moe.format(), s.kv_format,
-        s.reuse_mode, safe_reused, safe_prompt - safe_reused, s.generated_tokens,
-        accept, s.prefill_s, s.decode_s, s.ttft_s, total_s);
-    if (s.vram_total_bytes > 0) {
-        line += std::format(" vram={:.2f}/{:.2f}GiB",
-                            static_cast<double>(s.vram_used_bytes) / k_gib_bytes,
-                            static_cast<double>(s.vram_total_bytes) / k_gib_bytes);
-    }
-    return line;
+    const std::string mega_str =
+        format_scoped_graph(scope.mega_graph, ep ? &ep->mega_graph : &g.mega_graph);
+    const std::string wide_str =
+        format_scoped_graph(scope.wide_suffix, ep ? &ep->wide_suffix : &g.wide_suffix);
+    const std::string batch_str =
+        format_scoped_graph(scope.batch_tree, ep ? &ep->batch_tree : &g.batch_tree);
+    return format_summary_line(s, dec_str, spec_str, mega_str, wide_str, batch_str,
+                               ep ? ep->l2_hints : g.l2_hints,
+                               ep ? ep->prefill_gemm_pin : g.prefill_gemm_pin,
+                               ep ? ep->sliding_l2_split : g.sliding_l2_split,
+                               ep ? ep->moe_mma : g.moe_mma);
 }
 
 std::string format_warnings(const RequestScope& scope) {
@@ -518,6 +554,17 @@ std::string format_warnings(const RequestScope& scope) {
         add_warn(std::format("spec_graph=OFF({})",
                              scope.spec_off_reason.empty() ? std::string("unknown")
                                                            : scope.spec_off_reason));
+    }
+    const std::pair<const char*, const ScopedGraph*> scoped_graphs[] = {
+        {"mega_graph", &scope.mega_graph},
+        {"wide_suffix", &scope.wide_suffix},
+        {"batch_tree", &scope.batch_tree},
+    };
+    for (const auto& [name, sg] : scoped_graphs) {
+        if (sg->warn_off) {
+            add_warn(std::format("{}=OFF({})", name,
+                                 sg->off_reason.empty() ? std::string("unknown") : sg->off_reason));
+        }
     }
     if (scope.engine_perf != nullptr) {
         const std::pair<const char*, const Gate*> gates[] = {
