@@ -82,6 +82,80 @@ struct SigmoidGateAdd {
     }
 };
 
+template <bool DstIsF32>
+struct HcWrite {
+    static constexpr bool k_is_slots = false;
+    static constexpr bool k_is_conv = false;
+    void* hc_state = nullptr;
+    const float* hc_inject = nullptr;
+    const void* y_shared = nullptr;
+    const void* shared_gate = nullptr;
+    int hc_count = 4;
+    bool y_shared_is_f32 = false;
+    bool shared_gate_is_f32 = false;
+
+    __device__ __forceinline__ void operator()(int n, int ch, int hidden, float acc) const {
+        float val = acc;
+        if (y_shared != nullptr) {
+            const std::size_t off = static_cast<std::size_t>(n) * hidden + ch;
+            const float sh_v =
+                y_shared_is_f32
+                    ? pdl_load_gpu_relaxed_f32(static_cast<const float*>(y_shared) + off)
+                    : bf16_bits_to_f32(
+                          pdl_load_gpu_relaxed_u16(static_cast<const uint16_t*>(y_shared) + off));
+            if (shared_gate != nullptr) {
+                const float logit =
+                    shared_gate_is_f32
+                        ? pdl_load_gpu_relaxed_f32(static_cast<const float*>(shared_gate) + n)
+                        : bf16_bits_to_f32(pdl_load_gpu_relaxed_u16(
+                              static_cast<const uint16_t*>(shared_gate) + n));
+                const float sh_g = 1.0f / (1.0f + expf(-logit));
+                val = DstIsF32 ? fmaf(sh_g, sh_v, val) : round_bf16(fmaf(sh_g, sh_v, val));
+            } else {
+                val = DstIsF32 ? (val + sh_v) : round_bf16(val + sh_v);
+            }
+        }
+        const float* injp = hc_inject + static_cast<std::size_t>(n) * hc_count;
+        const std::size_t tok_base =
+            static_cast<std::size_t>(n) * static_cast<std::size_t>(hc_count) * hidden + ch;
+        if constexpr (DstIsF32) {
+            auto* dst = static_cast<float*>(hc_state);
+            if (hc_count == 4) {
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    const float inj = pdl_load_gpu_relaxed_f32(injp + s);
+                    const std::size_t off = tok_base + static_cast<std::size_t>(s) * hidden;
+                    dst[off] = fmaf(inj, val, pdl_load_gpu_relaxed_f32(dst + off));
+                }
+            } else {
+                for (int s = 0; s < hc_count; ++s) {
+                    const float inj = pdl_load_gpu_relaxed_f32(injp + s);
+                    const std::size_t off = tok_base + static_cast<std::size_t>(s) * hidden;
+                    dst[off] = fmaf(inj, val, pdl_load_gpu_relaxed_f32(dst + off));
+                }
+            }
+        } else {
+            auto* dst = static_cast<uint16_t*>(hc_state);
+            if (hc_count == 4) {
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    const float inj = pdl_load_gpu_relaxed_f32(injp + s);
+                    const std::size_t off = tok_base + static_cast<std::size_t>(s) * hidden;
+                    const float prev = bf16_bits_to_f32(pdl_load_gpu_relaxed_u16(dst + off));
+                    dst[off] = f32_to_bf16_bits(fmaf(inj, val, prev));
+                }
+            } else {
+                for (int s = 0; s < hc_count; ++s) {
+                    const float inj = pdl_load_gpu_relaxed_f32(injp + s);
+                    const std::size_t off = tok_base + static_cast<std::size_t>(s) * hidden;
+                    const float prev = bf16_bits_to_f32(pdl_load_gpu_relaxed_u16(dst + off));
+                    dst[off] = f32_to_bf16_bits(fmaf(inj, val, prev));
+                }
+            }
+        }
+    }
+};
+
 template <bool Tree>
 struct Conv4Residual {
     static constexpr bool k_is_slots = false;
@@ -137,7 +211,7 @@ __device__ __forceinline__ Nvfp4Chunk load_nvfp4_chunk(const uint8_t* codes, con
 __device__ __forceinline__ void mma_nvfp4_bf16_word(uint32_t w0, uint32_t w1, __nv_bfloat162 sc0,
                                                     __nv_bfloat162 sc1, const uint4& xw,
                                                     float (&d)[4]) {
-#if SEPPIA_HAS_BLACKWELL_FP8_BF16_CVT
+#if SEPPIA_HAS_BLACKWELL_CVT
     uint32_t a[4];
     uint32_t b[4];
     nvfp4::bf16x2_from_e2m1x4(w0, a);
@@ -423,6 +497,11 @@ void down_nvfp4_bf16tc_sigmoid_gate_120a(const uint16_t* act_bf16, int m, const 
                                          bool per_token_gate, const Workspace& ws,
                                          const LaunchPolicy& policy, const Shape& shape,
                                          cudaStream_t stream);
+
+void down_nvfp4_bf16tc_hc_write_120a(const uint16_t* act_bf16, int m, const int32_t* idx,
+                                     const float* wts, const Expert& expert, const HcWrite& hc,
+                                     const Workspace& ws, const LaunchPolicy& policy,
+                                     const Shape& shape, cudaStream_t stream);
 #endif
 
 namespace SEPPIA_NVFP4_BF16TC_NS {
@@ -454,6 +533,7 @@ moe_up_nvfp4_bf16tc_decode_kernel(const uint16_t* __restrict__ x, const int32_t*
     const int lo = lane < nslots ? pdl_load_gpu_relaxed_i32(idx + lane) : -1;
     const int hi = lane + 32 < nslots ? pdl_load_gpu_relaxed_i32(idx + lane + 32) : -1;
     const int e = pdl_load_gpu_relaxed_i32(idx + slot);
+    if (e < 0) return;
     const uint64_t mask = slot_mask(e, lo, hi);
     if (__ffsll(static_cast<long long>(mask)) - 1 != slot) return;
     if (threadIdx.x == 0) {
@@ -615,6 +695,7 @@ moe_down_nvfp4_bf16tc_combine_kernel(const uint16_t* __restrict__ act,
     __shared__ int uexp[k_topk_cap * kMaxM];
     __shared__ unsigned long long umask[k_topk_cap * kMaxM];
     __shared__ float swts[k_topk_cap * kMaxM];
+    __shared__ uint64_t s_valid_mask;
     __shared__ int nuniq;
 
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -633,7 +714,10 @@ moe_down_nvfp4_bf16tc_combine_kernel(const uint16_t* __restrict__ act,
         if (kMaxM > 4 && lane + 32 < nslots) {
             swts[lane + 32] = pdl_load_gpu_relaxed_f32(wts + lane + 32);
         }
-        uint64_t remaining = (nslots == 64) ? ~0ULL : ((1ULL << nslots) - 1ULL);
+        const uint64_t valid_mask =
+            static_cast<uint64_t>(__ballot_sync(0xFFFFFFFFu, lo >= 0)) |
+            (static_cast<uint64_t>(__ballot_sync(0xFFFFFFFFu, hi >= 0)) << 32);
+        uint64_t remaining = valid_mask;
         int u = 0;
         for (; remaining != 0ULL; ++u) {
             const int s = __ffsll(static_cast<long long>(remaining)) - 1;
@@ -645,7 +729,10 @@ moe_down_nvfp4_bf16tc_combine_kernel(const uint16_t* __restrict__ act,
                 umask[u] = mask;
             }
         }
-        if (lane == 0) nuniq = u;
+        if (lane == 0) {
+            nuniq = u;
+            s_valid_mask = valid_mask;
+        }
     }
     __syncthreads();
 
@@ -738,6 +825,7 @@ moe_down_nvfp4_bf16tc_combine_kernel(const uint16_t* __restrict__ act,
     }
     __syncthreads();
 
+    const uint64_t valid_mask = s_valid_mask;
     if constexpr (Epilogue::k_is_slots) {
         const int total = nslots * k_tile;
         for (int idx_o = static_cast<int>(threadIdx.x); idx_o < total;
@@ -748,7 +836,10 @@ moe_down_nvfp4_bf16tc_combine_kernel(const uint16_t* __restrict__ act,
             const int k = sl - n * top_k;
             const int ch = tile * k_tile + r;
             if (ch < hidden) {
-                epilogue.store_slot(sl, ch, hidden, __fmul_rn(swts[sl], ybuf[n][k][r]));
+                const float val =
+                    (((valid_mask >> sl) & 1ULL) != 0ULL) ? __fmul_rn(swts[sl], ybuf[n][k][r])
+                                                          : 0.0f;
+                epilogue.store_slot(sl, ch, hidden, val);
             }
         }
     } else if constexpr (Epilogue::k_is_conv) {
@@ -758,7 +849,10 @@ moe_down_nvfp4_bf16tc_combine_kernel(const uint16_t* __restrict__ act,
             const int n = static_cast<int>(threadIdx.x) >> 4;
             float acc = 0.0f;
             for (int k = 0; k < top_k; ++k) {
-                acc = __fadd_rn(acc, __fmul_rn(swts[n * top_k + k], ybuf[n][k][r]));
+                const int sl = n * top_k + k;
+                if (((valid_mask >> sl) & 1ULL) != 0ULL) {
+                    acc = __fadd_rn(acc, __fmul_rn(swts[sl], ybuf[n][k][r]));
+                }
             }
             sbuf[n][r] = round_bf16(acc);
         }
@@ -772,7 +866,10 @@ moe_down_nvfp4_bf16tc_combine_kernel(const uint16_t* __restrict__ act,
             if (ch < hidden) {
                 float acc = 0.0f;
                 for (int k = 0; k < top_k; ++k) {
-                    acc = __fadd_rn(acc, __fmul_rn(swts[n * top_k + k], ybuf[n][k][r]));
+                    const int sl = n * top_k + k;
+                    if (((valid_mask >> sl) & 1ULL) != 0ULL) {
+                        acc = __fadd_rn(acc, __fmul_rn(swts[sl], ybuf[n][k][r]));
+                    }
                 }
                 epilogue(n, ch, hidden, acc);
             }
@@ -1063,7 +1160,8 @@ moe_down_nvfp4_bf16tc_slots_persistent_kernel(const uint16_t* __restrict__ act,
 
 template <class Epilogue>
 __global__ void __launch_bounds__(128)
-nvfp4_down_reduce_epilogue_kernel(const float* __restrict__ slots_f32, int m, int hidden, int top_k,
+nvfp4_down_reduce_epilogue_kernel(const float* __restrict__ slots_f32,
+                                  const int32_t* __restrict__ idx, int m, int hidden, int top_k,
                                   Epilogue epilogue) {
     const int tid = static_cast<int>(threadIdx.x);
     const int tile = static_cast<int>(blockIdx.x);
@@ -1072,6 +1170,7 @@ nvfp4_down_reduce_epilogue_kernel(const float* __restrict__ slots_f32, int m, in
     const int ch = tile * 16 + r;
 
     pdl_wait();
+    pdl_launch_dependents();
     if constexpr (Epilogue::k_is_conv) {
         __shared__ float sbuf[k_max_m][16];
         if (mi < m && ch < hidden) {
@@ -1079,6 +1178,7 @@ nvfp4_down_reduce_epilogue_kernel(const float* __restrict__ slots_f32, int m, in
             const int slot_base = mi * top_k;
 #pragma unroll 1
             for (int k = 0; k < top_k; ++k) {
+                if (idx != nullptr && pdl_load_gpu_relaxed_i32(idx + slot_base + k) < 0) continue;
                 acc = __fadd_rn(
                     acc, pdl_load_gpu_relaxed_f32(
                              slots_f32 + static_cast<std::size_t>(slot_base + k) * hidden + ch));
@@ -1093,6 +1193,7 @@ nvfp4_down_reduce_epilogue_kernel(const float* __restrict__ slots_f32, int m, in
             const int slot_base = mi * top_k;
 #pragma unroll 1
             for (int k = 0; k < top_k; ++k) {
+                if (idx != nullptr && pdl_load_gpu_relaxed_i32(idx + slot_base + k) < 0) continue;
                 acc = __fadd_rn(
                     acc, pdl_load_gpu_relaxed_f32(
                              slots_f32 + static_cast<std::size_t>(slot_base + k) * hidden + ch));
@@ -1100,7 +1201,6 @@ nvfp4_down_reduce_epilogue_kernel(const float* __restrict__ slots_f32, int m, in
             epilogue(mi, ch, hidden, acc);
         }
     }
-    pdl_trigger();
 }
 
 inline void launch_up_nvfp4_bf16tc_impl(const uint16_t* x, int m, const int32_t* idx,
@@ -1223,7 +1323,7 @@ inline void launch_down_nvfp4_bf16tc_epilogue(const uint16_t* act, int m, const 
         Epilogue::k_is_conv ? 1 : ((m + k_max_decode_m - 1) / k_max_decode_m));
     CUDA_CHECK(pdl_launch(nvfp4_down_reduce_epilogue_kernel<Epilogue>,
                           dim3(static_cast<unsigned>(n_tiles), gy), dim3(128), 0, stream,
-                          policy.pdl, slots_f32, m, shape.hidden, shape.top_k, epilogue));
+                          policy.pdl, slots_f32, idx, m, shape.hidden, shape.top_k, epilogue));
 }
 
 inline void launch_down_nvfp4_bf16tc_slots_impl(const uint16_t* act, int m, const int32_t* idx,
@@ -1263,6 +1363,24 @@ inline void launch_down_nvfp4_bf16tc_default_impl(
     }
     launch_down_nvfp4_bf16tc_epilogue(act, m, idx, wts, expert, ws, policy, shape, stream,
                                       nvfp4_epilogue::StoreF32{out_f32, y_shared});
+}
+
+inline void launch_down_nvfp4_bf16tc_hc_write_impl(const uint16_t* act, int m, const int32_t* idx,
+                                                   const float* wts, const Expert& expert,
+                                                   const HcWrite& hc, const Workspace& ws,
+                                                   const LaunchPolicy& policy, const Shape& shape,
+                                                   cudaStream_t stream) {
+    if (hc.state_is_f32) {
+        launch_down_nvfp4_bf16tc_epilogue(
+            act, m, idx, wts, expert, ws, policy, shape, stream,
+            nvfp4_epilogue::HcWrite<true>{hc.hc_state, hc.hc_inject, hc.y_shared, hc.shared_gate,
+                                          hc.hc_count, hc.y_shared_is_f32, hc.shared_gate_is_f32});
+    } else {
+        launch_down_nvfp4_bf16tc_epilogue(
+            act, m, idx, wts, expert, ws, policy, shape, stream,
+            nvfp4_epilogue::HcWrite<false>{hc.hc_state, hc.hc_inject, hc.y_shared, hc.shared_gate,
+                                           hc.hc_count, hc.y_shared_is_f32, hc.shared_gate_is_f32});
+    }
 }
 
 }  // namespace SEPPIA_NVFP4_BF16TC_NS

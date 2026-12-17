@@ -282,7 +282,18 @@ __device__ __forceinline__ void build_s8tc_wl_warp0_fused(
     }
 }
 
-template <ExpertFormat k_fmt, bool k_split, bool k_softcap, bool k_emit_q8, int k_fuse_wl,
+__global__ void __launch_bounds__(256)
+s8tc_build_worklist_wide_kernel(const int32_t* __restrict__ idx, int nslots, int top_k,
+                                S8tcWorklist* __restrict__ wl) {
+    __shared__ int s_e[k_s8tc_max_slots];
+    __shared__ int s_rep_cnt[k_s8tc_max_slots];
+    __shared__ int s_start[k_s8tc_max_slots];
+    pdl_wait();
+    build_s8tc_worklist_cta256(idx, nslots, top_k, s_e, s_rep_cnt, s_start, wl);
+    pdl_trigger();
+}
+
+template <ExpertFormat k_fmt, bool k_split, bool k_softcap, bool k_emit_q8, bool k_fuse_wl,
           l2::Evict E>
 __global__ void __launch_bounds__(256, 3)
 moe_up_s8tc_persistent_kernel(S8tcWorklist* __restrict__ wl, const int32_t* __restrict__ idx,
@@ -308,13 +319,9 @@ moe_up_s8tc_persistent_kernel(S8tcWorklist* __restrict__ wl, const int32_t* __re
     int cnt = 0;
     int e = 0;
     int start = 0;
-    int wide_my_e = -1;
-    int wide_my_rank = -1;
-    bool wide_fast = false;
     __shared__ uint64_t s_fused_mask;
-    __shared__ int s_wide_slots[k_fuse_wl == 2 ? k_s8tc_max_slots : 1];
 
-    if constexpr (k_fuse_wl == 0) {
+    if constexpr (!k_fuse_wl) {
         (void)idx;
         (void)nslots;
         (void)top_k;
@@ -329,7 +336,7 @@ moe_up_s8tc_persistent_kernel(S8tcWorklist* __restrict__ wl, const int32_t* __re
         }
         e = pdl_load_gpu_relaxed_i32(&wl->uexp[u]);
         start = pdl_load_gpu_relaxed_i32(&wl->exp_start[u]);
-    } else if constexpr (k_fuse_wl == 1) {
+    } else {
         __shared__ int s_uexp[k_s8tc_m1_max_slots];
         __shared__ uint64_t s_umask[k_s8tc_m1_max_slots];
         __shared__ int s_exp_start[k_s8tc_m1_max_slots];
@@ -353,160 +360,6 @@ moe_up_s8tc_persistent_kernel(S8tcWorklist* __restrict__ wl, const int32_t* __re
             return;
         }
         __syncthreads();
-    } else {
-        __shared__ int s_e[k_s8tc_max_slots];
-        __shared__ int s_rep_cnt[k_s8tc_max_slots];
-        __shared__ int s_start[k_s8tc_max_slots];
-        __shared__ int s_warp_nz[8];
-        __shared__ int s_warp_c[8];
-        __shared__ int s_u_meta[4];
-        const bool write_wl = (blk == 0 && u == 0);
-        const int my_e = (tid < nslots) ? pdl_load_gpu_relaxed_i32(idx + tid) : -1;
-        wide_my_e = my_e;
-        s_e[tid] = my_e;
-        s_rep_cnt[tid] = 0;
-        if (tid < 4) s_u_meta[tid] = 0;
-        const bool all_lt_256 = (__syncthreads_and(my_e < 256) != 0);
-        wide_fast = all_lt_256;
-
-        if (all_lt_256) {
-            if (tid < nslots && my_e >= 0) wide_my_rank = atomicAdd(&s_rep_cnt[my_e], 1);
-            __syncthreads();
-
-            const int c = s_rep_cnt[tid];
-            const int nz = (c > 0) ? 1 : 0;
-            int sc_nz = nz;
-            int sc_c = c;
-#pragma unroll
-            for (int off = 1; off < 32; off <<= 1) {
-                const int pn = __shfl_up_sync(0xFFFFFFFFu, sc_nz, off);
-                const int pc = __shfl_up_sync(0xFFFFFFFFu, sc_c, off);
-                if (lane >= off) {
-                    sc_nz += pn;
-                    sc_c += pc;
-                }
-            }
-            if (lane == 31) {
-                s_warp_nz[wid] = sc_nz;
-                s_warp_c[wid] = sc_c;
-            }
-            __syncthreads();
-            if (wid == 0 && lane < 8) {
-                int wn = s_warp_nz[lane];
-                int wc = s_warp_c[lane];
-#pragma unroll
-                for (int off = 1; off < 8; off <<= 1) {
-                    const int pn = __shfl_up_sync(0xFFu, wn, off);
-                    const int pc = __shfl_up_sync(0xFFu, wc, off);
-                    if (lane >= off) {
-                        wn += pn;
-                        wc += pc;
-                    }
-                }
-                s_warp_nz[lane] = wn;
-                s_warp_c[lane] = wc;
-            }
-            __syncthreads();
-
-            const int base_u = (wid > 0 ? s_warp_nz[wid - 1] : 0) + sc_nz - nz;
-            const int base_pos = (wid > 0 ? s_warp_c[wid - 1] : 0) + sc_c - c;
-            s_start[tid] = base_pos;
-            if (c > 0 && base_u == u) {
-                s_u_meta[1] = tid;
-                s_u_meta[2] = base_pos;
-                s_u_meta[3] = c;
-            }
-            if (tid == 255) s_u_meta[0] = s_warp_nz[7];
-            if (write_wl) {
-                if (c > 0) {
-                    wl->uexp[base_u] = tid;
-                    wl->exp_start[base_u] = base_pos;
-                    wl->exp_cnt[base_u] = c;
-                }
-                if (tid == 255) wl->n_active = s_warp_nz[7];
-            }
-            __syncthreads();
-            if (write_wl && wide_my_rank >= 0) {
-                const int p = s_start[my_e] + wide_my_rank;
-                wl->sorted_tok[p] = tid / top_k;
-                wl->sorted_slot[p] = tid;
-            }
-        } else {
-            int is_rep = 0;
-            int my_cnt = 0;
-            if (tid < nslots && my_e >= 0) {
-                bool first = true;
-                for (int j = 0; j < tid; ++j) {
-                    if (s_e[j] == my_e) {
-                        first = false;
-                        break;
-                    }
-                }
-                if (first) {
-                    is_rep = 1;
-                    my_cnt = 1;
-                    for (int j = tid + 1; j < nslots; ++j) {
-                        if (s_e[j] == my_e) ++my_cnt;
-                    }
-                }
-            }
-            s_rep_cnt[tid] = is_rep ? my_cnt : 0;
-            __syncthreads();
-
-            if (tid == 0) {
-                int au = 0;
-                int pos = 0;
-                for (int i = 0; i < nslots; ++i) {
-                    const int c = s_rep_cnt[i];
-                    if (c > 0) {
-                        if (write_wl) {
-                            wl->uexp[au] = s_e[i];
-                            wl->exp_start[au] = pos;
-                            wl->exp_cnt[au] = c;
-                        }
-                        if (au == u) {
-                            s_u_meta[1] = s_e[i];
-                            s_u_meta[2] = pos;
-                            s_u_meta[3] = c;
-                        }
-                        s_start[i] = pos;
-                        pos += c;
-                        ++au;
-                    } else {
-                        s_start[i] = -1;
-                    }
-                }
-                s_u_meta[0] = au;
-                if (write_wl) wl->n_active = au;
-            }
-            __syncthreads();
-
-            if (write_wl && is_rep) {
-                int p = s_start[tid];
-                for (int j = tid; j < nslots; ++j) {
-                    if (s_e[j] == my_e) {
-                        wl->sorted_tok[p] = j / top_k;
-                        wl->sorted_slot[p] = j;
-                        ++p;
-                    }
-                }
-            }
-            if (tid == 0 && u < s_u_meta[0]) {
-                int k = 0;
-                const int target_e = s_u_meta[1];
-                for (int j = 0; j < nslots; ++j) {
-                    if (s_e[j] == target_e) s_wide_slots[k++] = j;
-                }
-            }
-            __syncthreads();
-        }
-        if (u >= s_u_meta[0] || s_u_meta[3] <= 0) {
-            pdl_trigger();
-            return;
-        }
-        e = s_u_meta[1];
-        start = s_u_meta[2];
-        cnt = s_u_meta[3];
     }
 
     const int gid = lane >> 2;
@@ -535,7 +388,7 @@ moe_up_s8tc_persistent_kernel(S8tcWorklist* __restrict__ wl, const int32_t* __re
 #pragma unroll 1
     for (int chunk = 0; chunk < cnt; chunk += 8) {
         const int m_chunk = min(8, cnt - chunk);
-        if constexpr (k_fuse_wl == 0) {
+        if constexpr (!k_fuse_wl) {
             if (tid < m_chunk) {
                 const int pos = start + chunk + tid;
                 s_tok[tid] = pdl_load_gpu_relaxed_i32(&wl->sorted_tok[pos]);
@@ -543,7 +396,7 @@ moe_up_s8tc_persistent_kernel(S8tcWorklist* __restrict__ wl, const int32_t* __re
                     s_slot[tid] = pdl_load_gpu_relaxed_i32(&wl->sorted_slot[pos]);
                 }
             }
-        } else if constexpr (k_fuse_wl == 1) {
+        } else {
             if (tid < 64) {
                 const uint64_t mask = s_fused_mask;
                 if (((mask >> tid) & 1ull) != 0ull) {
@@ -553,17 +406,6 @@ moe_up_s8tc_persistent_kernel(S8tcWorklist* __restrict__ wl, const int32_t* __re
                         if (!k_emit_q8 || delta_gu != nullptr) s_slot[rank - chunk] = tid;
                     }
                 }
-            }
-        } else {
-            if (wide_fast) {
-                if (wide_my_e == e && wide_my_rank >= chunk && wide_my_rank < chunk + 8) {
-                    s_tok[wide_my_rank - chunk] = tid / top_k;
-                    if (!k_emit_q8 || delta_gu != nullptr) s_slot[wide_my_rank - chunk] = tid;
-                }
-            } else if (tid < m_chunk) {
-                const int sl = s_wide_slots[chunk + tid];
-                s_tok[tid] = sl / top_k;
-                if (!k_emit_q8 || delta_gu != nullptr) s_slot[tid] = sl;
             }
         }
         __syncthreads();
@@ -578,15 +420,13 @@ moe_up_s8tc_persistent_kernel(S8tcWorklist* __restrict__ wl, const int32_t* __re
             auto load_b = [&](int xb, uint32_t& b0, uint32_t& b1) {
                 if (off_g >= 0) {
                     const int idx_q = off_g + xb * 8;
-                    b0 = pdl_load_gpu_relaxed_u32(x_qs + idx_q);
-                    b1 = pdl_load_gpu_relaxed_u32(x_qs + idx_q + 4);
+                    b0 = x_qs[idx_q];
+                    b1 = x_qs[idx_q + 4];
                 }
             };
             auto load_ds = [&](int xb, float2& xd0, float2& xd1) {
-                xd0 = (off_0 >= 0) ? pdl_load_gpu_relaxed_f32x2(x_ds + off_0 + xb)
-                                   : make_float2(0.0f, 0.0f);
-                xd1 = (off_1 >= 0) ? pdl_load_gpu_relaxed_f32x2(x_ds + off_1 + xb)
-                                   : make_float2(0.0f, 0.0f);
+                xd0 = (off_0 >= 0) ? x_ds[off_0 + xb] : make_float2(0.0f, 0.0f);
+                xd1 = (off_1 >= 0) ? x_ds[off_1 + xb] : make_float2(0.0f, 0.0f);
             };
 
 #pragma unroll 1
@@ -690,7 +530,7 @@ void launch_prep_up(const uint16_t* x_bf16, const int32_t* idx, int m, int hidde
     }
 }
 
-template <ExpertFormat k_fmt, bool k_emit_q8, int k_fuse_wl>
+template <ExpertFormat k_fmt, bool k_emit_q8, bool k_fuse_wl>
 void launch_up_s8tc_persistent_fmt(const S8tcScratch& s, const int32_t* idx, const uint32_t* x_qs,
                                    const float2* x_ds, int m, const uint8_t* w, bool split,
                                    bool softcap, bool evict_first, bool enable_pdl, int sms,
@@ -747,9 +587,9 @@ void launch_up_s8tc_fmt(const uint16_t* x_bf16, int m, const int32_t* idx, const
     SEPPIA_CHECK(ws != nullptr, "moe::up(s8tc): m > 1 requires workspace scratch");
     const S8tcScratch s = bind_s8tc_scratch(*ws, m, shape);
     launch_prep_up(x_bf16, idx, m, shape.hidden, shape.top_k, s, enable_pdl, stream);
-    launch_up_s8tc_persistent_fmt<k_fmt, false, 0>(s, nullptr, s.x_qs, s.x_ds, m, w, split, softcap,
-                                                   evict_first, enable_pdl, sms, shape, out_bf16,
-                                                   delta_gu, stream);
+    launch_up_s8tc_persistent_fmt<k_fmt, false, false>(s, nullptr, s.x_qs, s.x_ds, m, w, split,
+                                                       softcap, evict_first, enable_pdl, sms, shape,
+                                                       out_bf16, delta_gu, stream);
 }
 
 }  // namespace
@@ -765,21 +605,26 @@ void up_s8tc_fused_emit_q8(const S8tcScratch& s, const uint16_t* x_bf16, const i
     if (!has_x_q8) {
         launch_prep_up(x_bf16, idx, m, shape.hidden, shape.top_k, s, policy.pdl, stream);
         dispatch_moe_s8tc_fmt(expert.w13_format, [&](auto fmt_tag) {
-            launch_up_s8tc_persistent_fmt<std::decay_t<decltype(fmt_tag)>::value, true, 0>(
+            launch_up_s8tc_persistent_fmt<std::decay_t<decltype(fmt_tag)>::value, true, false>(
                 s, nullptr, x_qs, x_ds, m, w13, split, shape.softcap_act, policy.l2_evict_first,
                 policy.pdl, policy.sms, shape, nullptr, delta_gu, stream);
         });
         return;
     }
-    const bool wide = (m * shape.top_k > k_s8tc_m1_max_slots);
+    const int nslots = m * shape.top_k;
+    const bool wide = (nslots > k_s8tc_m1_max_slots);
+    if (wide) {
+        CUDA_CHECK(pdl_launch(s8tc_build_worklist_wide_kernel, dim3(1), dim3(256), 0, stream,
+                              policy.pdl, idx, nslots, shape.top_k, s.wl));
+    }
     dispatch_moe_s8tc_fmt(expert.w13_format, [&](auto fmt_tag) {
         constexpr ExpertFormat k_f = std::decay_t<decltype(fmt_tag)>::value;
         if (wide) {
-            launch_up_s8tc_persistent_fmt<k_f, true, 2>(
-                s, idx, x_qs, x_ds, m, w13, split, shape.softcap_act, policy.l2_evict_first,
+            launch_up_s8tc_persistent_fmt<k_f, true, false>(
+                s, nullptr, x_qs, x_ds, m, w13, split, shape.softcap_act, policy.l2_evict_first,
                 policy.pdl, policy.sms, shape, nullptr, delta_gu, stream);
         } else {
-            launch_up_s8tc_persistent_fmt<k_f, true, 1>(
+            launch_up_s8tc_persistent_fmt<k_f, true, true>(
                 s, idx, x_qs, x_ds, m, w13, split, shape.softcap_act, policy.l2_evict_first,
                 policy.pdl, policy.sms, shape, nullptr, delta_gu, stream);
         }

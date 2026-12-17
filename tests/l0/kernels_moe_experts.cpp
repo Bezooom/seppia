@@ -2286,6 +2286,84 @@ bool test_moe_s8tc_suite(const GpuContext& ctx, Rng& rng) {
     }
 
     {
+        constexpr int k_m = 20;
+        constexpr int k_active = 16;
+        const auto x = randn_bf16(rng, sz(k_m, k_q4.hidden), 1.0);
+        std::vector<int32_t> idx_h(sz(k_m, k_q4.top_k), -1);
+        for (int mi = 0; mi < k_active; ++mi) {
+            for (int k = 0; k < k_q4.top_k; ++k) {
+                idx_h[sz(mi, k_q4.top_k) + sz(k)] = (mi * 3 + k) % k_e_alloc;
+            }
+        }
+        const auto wts_h = rand_uniform_vec(rng, sz(k_m, k_q4.top_k), 0.05, 0.25);
+        DeviceArray<uint16_t> dx(to_bf16(x));
+        DeviceArray<int32_t> didx(idx_h);
+        DeviceArray<float> dwts(wts_h), dout(sz(k_m, k_q4.hidden));
+        const weights::Expert ex =
+            make_s8_ex(q4_w13_iq, &q4_w13_iq_p, q4_w2_q4k, &q4_w2_q4k_p, G::split);
+        MoeWs ws(pol, k_m, 0, k_q4);
+        ws.counters.zero(stream);
+        auto ws_v = ws.view();
+
+        std::vector<float> h_first;
+        bool det_ok = true;
+        for (int rep = 0; rep < 5; ++rep) {
+            dout.poison_nan(stream);
+            if (rep == 4) {
+                capture_and_run_once(stream, [&] {
+                    moe::up_down_s8tc(dx.get(), k_m, didx.get(), dwts.get(), ex, nullptr, nullptr,
+                                      dout.get(), nullptr, nullptr, ws_v, pol, stream, k_q4,
+                                      nullptr);
+                });
+            } else {
+                moe::up_down_s8tc(dx.get(), k_m, didx.get(), dwts.get(), ex, nullptr, nullptr,
+                                  dout.get(), nullptr, nullptr, ws_v, pol, stream, k_q4, nullptr);
+                ctx.sync();
+            }
+            const auto cur = dout.download();
+            if (rep == 0) {
+                h_first = cur;
+            } else {
+                det_ok &= (cur == h_first);
+            }
+        }
+
+        std::vector<int32_t> idx_act(idx_h.begin(), idx_h.begin() + static_cast<std::ptrdiff_t>(sz(k_active, k_q4.top_k)));
+        std::vector<float> x_act(x.begin(), x.begin() + static_cast<std::ptrdiff_t>(sz(k_active, k_q4.hidden)));
+        std::vector<float> wts_act(wts_h.begin(), wts_h.begin() + static_cast<std::ptrdiff_t>(sz(k_active, k_q4.top_k)));
+        const auto ref_act = moe_up_ref(x_act, idx_act, q4_w13_iq, true, k_active, k_q4, true);
+        const auto ref_out = moe_down_ref(ref_act, idx_act, wts_act, q4_w2_q4k, k_active, k_q4);
+        std::vector<float> got_act(h_first.begin(),
+                                   h_first.begin() + static_cast<std::ptrdiff_t>(sz(k_active, k_q4.hidden)));
+        const double l2_act = rel_l2(got_act, ref_out);
+        bool pad_zero = true;
+        for (std::size_t i = sz(k_active, k_q4.hidden); i < h_first.size(); ++i) {
+            if (h_first[i] != 0.0f) pad_zero = false;
+        }
+
+        const float* sp = moe::up_down_s8tc_slots(dx.get(), k_m, didx.get(), dwts.get(), ex, ws_v,
+                                                  pol, stream, k_q4, nullptr, nullptr, nullptr);
+        ctx.sync();
+        const auto h_slots = download_vec<float>(sp, sz(k_m, k_q4.top_k, k_q4.hidden));
+        std::vector<float> sum_slots(sz(k_active, k_q4.hidden), 0.0f);
+        for (int mi = 0; mi < k_active; ++mi) {
+            for (int c = 0; c < k_q4.hidden; ++c) {
+                float acc = 0.0f;
+                for (int k = 0; k < k_q4.top_k; ++k) {
+                    acc += h_slots[sz(mi * k_q4.top_k + k, k_q4.hidden) + sz(c)];
+                }
+                sum_slots[sz(mi, k_q4.hidden) + sz(c)] = round_bf16_f32(acc);
+            }
+        }
+        const double sl2 = rel_l2(sum_slots, to_f64_vec(got_act));
+        const bool pass = det_ok && pad_zero && std::isfinite(l2_act) && l2_act < 0.03 &&
+                          std::isfinite(sl2) && sl2 < 1e-5;
+        std::printf("%s s8tc colliding+padded R=20 det=%d pad0=%d rel_l2=%.5f slots_l2=%.6f\n",
+                    pass ? "PASS" : "FAIL", int(det_ok), int(pad_zero), l2_act, sl2);
+        ok &= pass;
+    }
+
+    {
         const moe::Shape ink_sh{k_h, k_i, k_e_total, k_topk, true};
         const ExpertMatrix w13 = make_expert_matrix(rng, 2 * k_i, k_h, F::q4_k, 0.03),
                            w2 = make_expert_matrix(rng, k_h, k_i, F::q8_0, 0.03);
@@ -3136,6 +3214,166 @@ bool test_nvfp4_bf16tc_epilogues_lora_and_limits(const GpuContext& ctx, Rng& rng
         std::printf(
             "%s nvfp4_bf16tc_epilogues R=%d: store_sh=%.5f res=%.5f sig_tok=%.5f sig_elem=%.5f\n",
             ep_ok ? "PASS" : "FAIL", r, err_sh, err_res, err_gt, err_ge);
+
+        {
+            constexpr int k_hc = 4;
+            const auto hc_init_f = rand_uniform_vec(rng, sz(r, k_hc, base_sh.hidden), -1.0, 1.0);
+            const auto hc_inj = rand_uniform_vec(rng, sz(r, k_hc), 0.1, 1.2);
+            const auto y_sh_bf_f = randn_bf16(rng, sz(r, base_sh.hidden), 0.7);
+            const auto sg_bf_f = randn_bf16(rng, sz(r), 1.5);
+            std::vector<float> hc_init_bf_f(hc_init_f.size());
+            for (std::size_t i = 0; i < hc_init_f.size(); ++i) {
+                hc_init_bf_f[i] = round_bf16_f32(hc_init_f[i]);
+            }
+
+            DeviceArray<uint16_t> dhc_bf(to_bf16(hc_init_bf_f));
+            DeviceArray<float> dhc_inj(hc_inj);
+            DeviceArray<uint16_t> dy_sh_bf(to_bf16(y_sh_bf_f));
+            DeviceArray<uint16_t> dsg_bf(to_bf16(sg_bf_f));
+            moe::HcWrite hc_bf{};
+            hc_bf.hc_state = dhc_bf.get();
+            hc_bf.hc_inject = dhc_inj.get();
+            hc_bf.y_shared = dy_sh_bf.get();
+            hc_bf.shared_gate = dsg_bf.get();
+            hc_bf.hc_count = k_hc;
+            hc_bf.state_is_f32 = false;
+            hc_bf.y_shared_is_f32 = false;
+            hc_bf.shared_gate_is_f32 = false;
+            moe::down_nvfp4_bf16tc_hc_write(dact_in.get(), r, didx.get(), dwts.get(), ex, hc_bf, ws,
+                                            pol, stream, base_sh);
+
+            DeviceArray<float> dhc_f32(hc_init_f);
+            moe::HcWrite hc_f32{};
+            hc_f32.hc_state = dhc_f32.get();
+            hc_f32.hc_inject = dhc_inj.get();
+            hc_f32.y_shared = dy_sh.get();
+            hc_f32.shared_gate = nullptr;
+            hc_f32.hc_count = k_hc;
+            hc_f32.state_is_f32 = true;
+            hc_f32.y_shared_is_f32 = true;
+            hc_f32.shared_gate_is_f32 = false;
+            moe::down_nvfp4_bf16tc_hc_write(dact_in.get(), r, didx.get(), dwts.get(), ex, hc_f32,
+                                            ws, pol, stream, base_sh);
+            ctx.sync();
+
+            const auto got_hc_bf = bf16_download(dhc_bf);
+            const auto got_hc_f32 = dhc_f32.download();
+            std::vector<double> ref_hc_bf(sz(r, k_hc, base_sh.hidden), 0.0);
+            std::vector<double> ref_hc_f32(sz(r, k_hc, base_sh.hidden), 0.0);
+            for (int mi = 0; mi < r; ++mi) {
+                const double sg = 1.0 / (1.0 + std::exp(-static_cast<double>(sg_bf_f[sz(mi)])));
+                for (int s = 0; s < k_hc; ++s) {
+                    const double inj = hc_inj[sz(mi, k_hc) + sz(s)];
+                    for (int c = 0; c < base_sh.hidden; ++c) {
+                        const std::size_t tc = sz(mi, base_sh.hidden) + sz(c);
+                        const std::size_t out_i = sz(mi * k_hc + s, base_sh.hidden) + sz(c);
+                        const float val_bf =
+                            round_bf16_f32(static_cast<float>(ref_down_raw[tc] + sg * y_sh_bf_f[tc]));
+                        ref_hc_bf[out_i] = round_bf16_f32(
+                            static_cast<float>(hc_init_bf_f[out_i] + inj * val_bf));
+                        const double val_f32 = ref_down_raw[tc] + static_cast<double>(y_sh[tc]);
+                        ref_hc_f32[out_i] = hc_init_f[out_i] + inj * val_f32;
+                    }
+                }
+            }
+            const double err_hc_bf = rel_l2(got_hc_bf, ref_hc_bf);
+            const double err_hc_f32 = rel_l2(got_hc_f32, ref_hc_f32);
+            const bool hc_ok = std::isfinite(err_hc_bf) && err_hc_bf <= 0.005 &&
+                               std::isfinite(err_hc_f32) && err_hc_f32 <= 0.005;
+            ok &= hc_ok;
+            std::printf("%s nvfp4_bf16tc_hc_write R=%d: bf16=%.5f f32=%.5f\n",
+                        hc_ok ? "PASS" : "FAIL", r, err_hc_bf, err_hc_f32);
+        }
+    }
+
+    {
+        constexpr int k_r = 20;
+        constexpr int k_act = 16;
+        constexpr int k_hc = 4;
+        const weights::Expert ex = make_expert_desc(w13, w2, weights::GateUpLayout::split);
+        std::vector<int32_t> idx = make_routing(rng, k_r, base_sh.top_k, k_e_alloc);
+        for (int mi = k_act; mi < k_r; ++mi) {
+            for (int k = 0; k < base_sh.top_k; ++k) idx[sz(mi, base_sh.top_k) + sz(k)] = -1;
+        }
+        const auto wts = rand_uniform_vec(rng, sz(k_r, base_sh.top_k), 0.2, 1.2);
+        const auto x = randn_bf16(rng, sz(k_r, base_sh.hidden), 0.6);
+        const auto act_in = randn_bf16(rng, sz(k_r, base_sh.top_k, base_sh.inter), 0.6);
+        const auto hc_init = rand_uniform_vec(rng, sz(k_r, k_hc, base_sh.hidden), -0.5, 0.5);
+        const auto hc_inj = rand_uniform_vec(rng, sz(k_r, k_hc), 0.2, 1.0);
+        const auto y_sh = rand_uniform_vec(rng, sz(k_r, base_sh.hidden), -0.5, 0.5);
+
+        DeviceArray<uint16_t> dx(to_bf16(x));
+        DeviceArray<uint16_t> dact_out(sz(k_r, base_sh.top_k, base_sh.inter));
+        DeviceArray<uint16_t> dact_in(to_bf16(act_in));
+        DeviceArray<int32_t> didx(idx);
+        DeviceArray<float> dwts(wts);
+        DeviceArray<float> dout(sz(k_r, base_sh.hidden));
+        DeviceArray<float> dslots(sz(k_r, base_sh.top_k, base_sh.hidden));
+        DeviceArray<float> dhc(hc_init);
+        DeviceArray<float> dhc_inj(hc_inj);
+        DeviceArray<float> dy_sh(y_sh);
+        DeviceArray<uint8_t> dws(moe::nvfp4_bf16tc_scratch_bytes(k_r, base_sh));
+        moe::Workspace ws{dws.get(), dws.bytes(), nullptr, 0};
+
+        dact_out.poison_nan(stream);
+        dout.poison_nan(stream);
+        dslots.zero(stream);
+        moe::up_nvfp4_bf16tc(dx.get(), k_r, didx.get(), ex, dact_out.get(), &ws, pol, stream,
+                             base_sh);
+        moe::down_nvfp4_bf16tc(dact_in.get(), k_r, didx.get(), dwts.get(), ex, nullptr, nullptr,
+                               dout.get(), nullptr, nullptr, ws, pol, stream, base_sh);
+        moe::down_nvfp4_bf16tc_slots(dact_in.get(), k_r, didx.get(), dwts.get(), ex, dslots.get(),
+                                     ws, pol, stream, base_sh);
+        moe::HcWrite hc{};
+        hc.hc_state = dhc.get();
+        hc.hc_inject = dhc_inj.get();
+        hc.y_shared = dy_sh.get();
+        hc.hc_count = k_hc;
+        hc.state_is_f32 = true;
+        hc.y_shared_is_f32 = true;
+        moe::down_nvfp4_bf16tc_hc_write(dact_in.get(), k_r, didx.get(), dwts.get(), ex, hc, ws, pol,
+                                        stream, base_sh);
+        ctx.sync();
+
+        const auto got_up = bf16_download(dact_out);
+        const auto got_dn = dout.download();
+        const auto got_sl = dslots.download();
+        const auto got_hc = dhc.download();
+        std::vector<int32_t> idx_act(idx.begin(), idx.begin() + static_cast<std::ptrdiff_t>(sz(k_act, base_sh.top_k)));
+        std::vector<float> x_act(x.begin(), x.begin() + static_cast<std::ptrdiff_t>(sz(k_act, base_sh.hidden)));
+        std::vector<float> act_act(act_in.begin(), act_in.begin() + static_cast<std::ptrdiff_t>(sz(k_act, base_sh.top_k, base_sh.inter)));
+        std::vector<float> wts_act(wts.begin(), wts.begin() + static_cast<std::ptrdiff_t>(sz(k_act, base_sh.top_k)));
+        const auto ref_up = moe_up_ref(x_act, idx_act, w13, true, k_act, base_sh, false, true);
+        const auto ref_dn = moe_down_ref(act_act, idx_act, wts_act, w2, k_act, base_sh, true);
+
+        std::vector<float> got_up_act(got_up.begin(),
+                                      got_up.begin() + static_cast<std::ptrdiff_t>(sz(k_act, base_sh.top_k, base_sh.inter)));
+        std::vector<float> got_dn_act(got_dn.begin(),
+                                      got_dn.begin() + static_cast<std::ptrdiff_t>(sz(k_act, base_sh.hidden)));
+        const double up_err = rel_l2(got_up_act, ref_up);
+        const double dn_err = rel_l2(got_dn_act, ref_dn);
+        bool pad_ok = true;
+        for (std::size_t i = sz(k_act, base_sh.hidden); i < got_dn.size(); ++i) {
+            if (got_dn[i] != 0.0f) pad_ok = false;
+        }
+        for (std::size_t i = sz(k_act, base_sh.top_k, base_sh.hidden); i < got_sl.size(); ++i) {
+            if (got_sl[i] != 0.0f) pad_ok = false;
+        }
+        for (int mi = k_act; mi < k_r; ++mi) {
+            for (int s = 0; s < k_hc; ++s) {
+                for (int c = 0; c < base_sh.hidden; ++c) {
+                    const std::size_t tc = sz(mi, base_sh.hidden) + sz(c);
+                    const std::size_t oi = sz(mi * k_hc + s, base_sh.hidden) + sz(c);
+                    const double want = hc_init[oi] + static_cast<double>(hc_inj[sz(mi, k_hc) + sz(s)]) * y_sh[tc];
+                    if (std::fabs(static_cast<double>(got_hc[oi]) - want) > 1e-4) pad_ok = false;
+                }
+            }
+        }
+        const bool pass = pad_ok && std::isfinite(up_err) && up_err <= 0.005 &&
+                          std::isfinite(dn_err) && dn_err <= 0.005;
+        ok &= pass;
+        std::printf("%s nvfp4_bf16tc_padded_neg1 R=20: up=%.5f dn=%.5f pad_ok=%d\n",
+                    pass ? "PASS" : "FAIL", up_err, dn_err, int(pad_ok));
     }
     return ok;
 }

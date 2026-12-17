@@ -208,6 +208,27 @@ void down_nvfp4_bf16tc_sigmoid_gate(const uint16_t* act_bf16, int m, const int32
         nvfp4_epilogue::SigmoidGateAdd{dst_f32, y_shared, gate, per_token_gate});
 }
 
+void down_nvfp4_bf16tc_hc_write(const uint16_t* act_bf16, int m, const int32_t* idx,
+                                const float* wts, const Expert& expert, const HcWrite& hc,
+                                const Workspace& ws, const LaunchPolicy& policy,
+                                cudaStream_t stream, const Shape& shape) {
+    validate_nvfp4_down(act_bf16, m, idx, wts, expert, hc.hc_state, shape,
+                        "moe::down_nvfp4_bf16tc_hc_write: invalid argument");
+    SEPPIA_CHECK(hc.hc_inject != nullptr && hc.hc_count > 0,
+                 "moe::down_nvfp4_bf16tc_hc_write: invalid hc_inject or hc_count");
+    SEPPIA_CHECK(hc.shared_gate == nullptr || hc.y_shared != nullptr,
+                 "moe::down_nvfp4_bf16tc_hc_write: shared_gate requires y_shared");
+#ifdef SEPPIA_HAS_SM120A
+    if (policy.block_scaled_mma) {
+        detail::down_nvfp4_bf16tc_hc_write_120a(act_bf16, m, idx, wts, expert, hc, ws, policy,
+                                                shape, stream);
+        return;
+    }
+#endif
+    launch_down_nvfp4_bf16tc_hc_write_impl(act_bf16, m, idx, wts, expert, hc, ws, policy, shape,
+                                           stream);
+}
+
 const float* up_down_nvfp4_slots(const uint16_t* x_bf16, int m, const int32_t* idx,
                                  const float* wts, const Expert& expert, const Workspace& ws,
                                  const LaunchPolicy& policy, cudaStream_t stream,

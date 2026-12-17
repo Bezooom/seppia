@@ -36,12 +36,12 @@ s8tc_prep_down_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __re
     __shared__ uint64_t s_umask[k_s8tc_m1_max_slots];
     __shared__ int s_sorted_slot[k_s8tc_m1_max_slots];
     __shared__ int s_nuniq;
+    __shared__ int s_nvalid;
 
     const int tid = static_cast<int>(threadIdx.x);
     const int bid = static_cast<int>(blockIdx.x);
     const int nslots = m * top_k;
     const int n_blks = inter >> 5;
-    const int total_blks = nslots * n_blks;
     const int blk = (bid * 256 + tid) >> 2;
     const int t = tid & 3;
     const uint32_t gmask = 0xFu << ((tid & 31) & ~3);
@@ -49,10 +49,11 @@ s8tc_prep_down_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __re
     pdl_wait();
     if ((tid >> 5) == 0) {
         build_s8tc_worklist_warp0(idx, nslots, top_k, s_uexp, s_umask, &s_nuniq,
-                                  bid == 0 ? wl : nullptr, s_sorted_slot);
+                                  bid == 0 ? wl : nullptr, s_sorted_slot, &s_nvalid);
     }
     __syncthreads();
 
+    const int total_blks = s_nvalid * n_blks;
     if (blk < total_blks) {
         const int pos = blk / n_blks;
         const int b = blk - pos * n_blks;
@@ -126,15 +127,13 @@ moe_down_s8tc_persistent_kernel(const S8tcWorklist* __restrict__ wl,
             auto load_b = [&](int blk, uint32_t& b0, uint32_t& b1) {
                 if (off_g >= 0) {
                     const int idx_q = off_g + blk * 8;
-                    b0 = pdl_load_gpu_relaxed_u32(inter_qs + idx_q);
-                    b1 = pdl_load_gpu_relaxed_u32(inter_qs + idx_q + 4);
+                    b0 = inter_qs[idx_q];
+                    b1 = inter_qs[idx_q + 4];
                 }
             };
             auto load_ds = [&](int blk, float2& xd0, float2& xd1) {
-                xd0 = (off_0 >= 0) ? pdl_load_gpu_relaxed_f32x2(inter_ds + off_0 + blk)
-                                   : make_float2(0.0f, 0.0f);
-                xd1 = (off_1 >= 0) ? pdl_load_gpu_relaxed_f32x2(inter_ds + off_1 + blk)
-                                   : make_float2(0.0f, 0.0f);
+                xd0 = (off_0 >= 0) ? inter_ds[off_0 + blk] : make_float2(0.0f, 0.0f);
+                xd1 = (off_1 >= 0) ? inter_ds[off_1 + blk] : make_float2(0.0f, 0.0f);
             };
 
             float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -167,10 +166,10 @@ moe_down_s8tc_persistent_kernel(const S8tcWorklist* __restrict__ wl,
 
 template <bool Tree>
 __global__ void __launch_bounds__(128)
-s8tc_down_reduce_kernel(const float* __restrict__ part_f32, int m, int hidden, int top_k,
-                        const float* __restrict__ conv_w, float* __restrict__ conv_state,
-                        float* __restrict__ out, float* __restrict__ conv_hist,
-                        const uint8_t* __restrict__ tree_mask) {
+s8tc_down_reduce_kernel(const float* __restrict__ part_f32, const int32_t* __restrict__ idx, int m,
+                        int hidden, int top_k, const float* __restrict__ conv_w,
+                        float* __restrict__ conv_state, float* __restrict__ out,
+                        float* __restrict__ conv_hist, const uint8_t* __restrict__ tree_mask) {
     __shared__ float sbuf[k_max_m][16];
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -185,6 +184,7 @@ s8tc_down_reduce_kernel(const float* __restrict__ part_f32, int m, int hidden, i
         const int slot_base = mi * top_k;
 #pragma unroll 1
         for (int k = 0; k < top_k; ++k) {
+            if (idx != nullptr && pdl_load_gpu_relaxed_i32(idx + slot_base + k) < 0) continue;
             acc = __fadd_rn(
                 acc, pdl_load_gpu_relaxed_f32(part_f32 +
                                               static_cast<std::size_t>(slot_base + k) * hidden +
@@ -259,6 +259,8 @@ moe_down_s8tc_m1_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __
     float out_r1 = 0.0f;
 #pragma unroll 1
     for (int u = u_start; u < top_k; u += u_step) {
+        const int exp_id = uexp[u];
+        if (exp_id < 0) continue;
         const uint16_t* a_row = act_bf16 + static_cast<std::size_t>(u) * inter;
         for (int b = gid; b < n_blks; b += 8) {
             quantize_block32_q8(a_row + b * 32, gth, gmask,
@@ -276,7 +278,7 @@ moe_down_s8tc_m1_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __
         auto load_ds = [&](int blk, float2& xd0, float2&) { xd0 = w_ds[blk]; };
 
         const uint8_t* w_e =
-            w + (static_cast<std::size_t>(uexp[u]) * exp_strips + tile) * strip_bytes;
+            w + (static_cast<std::size_t>(exp_id) * exp_strips + tile) * strip_bytes;
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         s8tc_mma_strip<k_fmt, true, E>(w_e, 0, 1, n_sb, lane, gid, load_b, load_ds, acc);
         if (gth == 0) {
@@ -312,17 +314,17 @@ void launch_down_s8tc_slots_fmt(const S8tcScratch& s, int m, const float* wts, c
     });
 }
 
-void launch_down_reduce(const float* part_f32, int m, const float* conv_w, float* conv_state,
-                        float* out_f32, float* conv_hist_f32, const uint8_t* active_tree_mask,
-                        const LaunchPolicy& policy, bool use_tree, const Shape& shape,
-                        cudaStream_t stream) {
+void launch_down_reduce(const float* part_f32, const int32_t* idx, int m, const float* conv_w,
+                        float* conv_state, float* out_f32, float* conv_hist_f32,
+                        const uint8_t* active_tree_mask, const LaunchPolicy& policy, bool use_tree,
+                        const Shape& shape, cudaStream_t stream) {
     const int n_tiles = down_tiles(shape.hidden);
     const unsigned gy = static_cast<unsigned>(conv_w == nullptr ? ((m + k_max_m - 1) / k_max_m) : 1);
     dispatch_bool(use_tree, [&](auto tree_c) {
         constexpr bool k_tr = std::decay_t<decltype(tree_c)>::value;
         CUDA_CHECK(pdl_launch(s8tc_down_reduce_kernel<k_tr>,
                               dim3(static_cast<unsigned>(n_tiles), gy), dim3(128), 0, stream,
-                              policy.pdl, part_f32, m, shape.hidden, shape.top_k, conv_w,
+                              policy.pdl, part_f32, idx, m, shape.hidden, shape.top_k, conv_w,
                               conv_state, out_f32, conv_hist_f32, active_tree_mask));
     });
 }
@@ -367,8 +369,8 @@ void launch_down_s8tc_fmt(const uint16_t* act_bf16, int m, const int32_t* idx, c
                           act_bf16, idx, m, shape.inter, shape.top_k, s.inter_qs, s.inter_ds,
                           s.wl));
     launch_down_s8tc_slots_fmt<k_fmt>(s, m, wts, w, policy, shape, stream);
-    launch_down_reduce(s.part_f32, m, conv_w, conv_state, out_f32, conv_hist_f32, active_tree_mask,
-                       policy, use_tree, shape, stream);
+    launch_down_reduce(s.part_f32, idx, m, conv_w, conv_state, out_f32, conv_hist_f32,
+                       active_tree_mask, policy, use_tree, shape, stream);
 }
 
 }  // namespace
@@ -427,7 +429,7 @@ void up_down_s8tc(const uint16_t* x_bf16, int m, const int32_t* idx, const float
     const float* part_f32 = up_down_s8tc_slots(x_bf16, m, idx, wts, expert, ws, policy, stream,
                                                shape, delta_gu, x_q8_qs, x_q8_ds);
     const bool use_tree = tree_mask != nullptr && m > 1;
-    launch_down_reduce(part_f32, m, conv_w, conv_state, out_f32, conv_hist_f32,
+    launch_down_reduce(part_f32, idx, m, conv_w, conv_state, out_f32, conv_hist_f32,
                        use_tree ? tree_mask : nullptr, policy, use_tree, shape, stream);
 }
 
