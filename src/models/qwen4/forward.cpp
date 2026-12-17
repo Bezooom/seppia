@@ -2424,6 +2424,9 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             const float* moe_slots_f32 = nullptr;
             const kernels::moe::LaunchPolicy mpol =
                 nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths);
+            const bool fused_nvfp4_hc_write =
+                fused_nvfp4_combine && next_norm_w == nullptr && cvec_dir == nullptr &&
+                hc_count == k_hc_count && shared_out.cols == hidden && shared_gate.cols == 1;
             if (use_exl3_v2) {
                 moe_slots_f32 = kernels::moe::exl3_up_down_slots(
                     x_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, exl3_ws.data,
@@ -2465,9 +2468,11 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 auto* act_u16 = reinterpret_cast<uint16_t*>(up_act.data);
                 kernels::moe::up_nvfp4_bf16tc(x_u16, tokens, exec_idx, lw.moe.experts, act_u16,
                                               &mws, mpol, c.stream, shape);
-                kernels::moe::down_nvfp4_bf16tc(act_u16, tokens, exec_idx, top_wts.data,
-                                                lw.moe.experts, nullptr, nullptr, moe_acc.data,
-                                                nullptr, nullptr, mws, mpol, c.stream, shape);
+                if (!fused_nvfp4_hc_write) {
+                    kernels::moe::down_nvfp4_bf16tc(act_u16, tokens, exec_idx, top_wts.data,
+                                                    lw.moe.experts, nullptr, nullptr, moe_acc.data,
+                                                    nullptr, nullptr, mws, mpol, c.stream, shape);
+                }
             } else if (fused_nvfp4) {
                 kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
                                             state_->moe_counters, state_->moe_counter_bytes};
@@ -2493,6 +2498,20 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 state_->join_event.record(state_->aux_stream.get());
                 c.stream = main_stream;
                 state_->join_event.wait(main_stream);
+            }
+            if (fused_nvfp4_hc_write) {
+                kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
+                                            state_->moe_counters, state_->moe_counter_bytes};
+                kernels::moe::HcWrite hcw{};
+                hcw.hc_state = hc_state.data;
+                hcw.hc_inject = inject_w;
+                hcw.y_shared = shared_out.data;
+                hcw.shared_gate = shared_gate.data;
+                hcw.hc_count = hc_count;
+                kernels::moe::down_nvfp4_bf16tc_hc_write(
+                    reinterpret_cast<const uint16_t*>(up_act.data), tokens, exec_idx, top_wts.data,
+                    lw.moe.experts, hcw, mws, mpol, c.stream, shape);
+                return;
             }
             const bool emit_q8 = want_next_hc_q8 && next_norm_w != nullptr &&
                                  hc_norm_out.data != nullptr;
