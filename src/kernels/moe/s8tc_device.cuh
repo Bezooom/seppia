@@ -102,7 +102,7 @@ __device__ __forceinline__ void quantize_block32_q8(const uint16_t* __restrict__
 
 __device__ __forceinline__ void build_s8tc_worklist_warp0(
     const int32_t* __restrict__ idx, int nslots, int top_k, int* s_uexp, uint64_t* s_umask,
-    int* s_nuniq, S8tcWorklist* wl_global, int* s_sorted_slot) {
+    int* s_nuniq, S8tcWorklist* wl_global, int* s_sorted_slot, int* s_nvalid = nullptr) {
     const int lane = static_cast<int>(threadIdx.x) & 31;
     compact_unique_any_experts_warp0(idx, nullptr, nslots, s_uexp, s_umask, nullptr, s_nuniq);
     __syncwarp();
@@ -122,6 +122,7 @@ __device__ __forceinline__ void build_s8tc_worklist_warp0(
         }
     }
     const int total_lo = __shfl_sync(0xFFFFFFFFu, scan_lo, 31);
+    const int total_hi = (uc > 32) ? __shfl_sync(0xFFFFFFFFu, scan_hi, 31) : 0;
     const int start_lo = scan_lo - cnt_lo;
     const int start_hi = total_lo + scan_hi - cnt_hi;
 
@@ -147,7 +148,10 @@ __device__ __forceinline__ void build_s8tc_worklist_warp0(
     };
     scatter_u(lane, start_lo, cnt_lo);
     if (uc > 32) scatter_u(lane + 32, start_hi, cnt_hi);
-    if (lane == 0 && wl_global != nullptr) wl_global->n_active = uc;
+    if (lane == 0) {
+        if (wl_global != nullptr) wl_global->n_active = uc;
+        if (s_nvalid != nullptr) *s_nvalid = total_lo + total_hi;
+    }
 }
 
 __device__ __forceinline__ void build_s8tc_worklist_cta256(
@@ -156,7 +160,7 @@ __device__ __forceinline__ void build_s8tc_worklist_cta256(
     const int tid = static_cast<int>(threadIdx.x);
     const int wid = tid >> 5;
     const int lane = tid & 31;
-    const int my_e = (tid < nslots) ? pdl_load_dep_i32(idx + tid) : -1;
+    const int my_e = (tid < nslots) ? pdl_load_gpu_relaxed_i32(idx + tid) : -1;
     s_e[tid] = my_e;
     s_rep_cnt[tid] = 0;
     const bool all_lt_256 = (__syncthreads_and(my_e < 256) != 0);

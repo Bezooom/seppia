@@ -57,4 +57,12 @@ void down_nvfp4_bf16tc_sigmoid_gate_120a(const uint16_t* act_bf16, int m, const 
         nvfp4_epilogue::SigmoidGateAdd{dst_f32, y_shared, gate, per_token_gate});
 }
 
+void down_nvfp4_bf16tc_hc_write_120a(const uint16_t* act_bf16, int m, const int32_t* idx,
+                                     const float* wts, const Expert& expert, const HcWrite& hc,
+                                     const Workspace& ws, const LaunchPolicy& policy,
+                                     const Shape& shape, cudaStream_t stream) {
+    launch_down_nvfp4_bf16tc_hc_write_impl(act_bf16, m, idx, wts, expert, hc, ws, policy, shape,
+                                           stream);
+}
+
 }  // namespace seppia::kernels::moe::detail

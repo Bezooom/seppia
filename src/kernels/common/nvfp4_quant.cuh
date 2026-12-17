@@ -39,7 +39,7 @@ __device__ __forceinline__ void bf16x2_from_e2m1x2_pair_sw(uint32_t two_bytes, u
 }
 
 __device__ __forceinline__ void bf16x2_from_e2m1x4(uint32_t w, uint32_t (&b)[4]) {
-#if SEPPIA_HAS_BLACKWELL_FP8_BF16_CVT
+#if SEPPIA_HAS_BLACKWELL_E2M1_BF16_CVT
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
         "mov.b32 {b0, b1, b2, b3}, %4;\n"
@@ -50,6 +50,23 @@ __device__ __forceinline__ void bf16x2_from_e2m1x4(uint32_t w, uint32_t (&b)[4])
         "}"
         : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3])
         : "r"(w));
+#elif SEPPIA_HAS_BLACKWELL_CVT
+    asm("{\n"
+        ".reg .b8 b0, b1, b2, b3;\n"
+        "mov.b32 {b0, b1, b2, b3}, %4;\n"
+        "cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+        "cvt.rn.f16x2.e2m1x2 %1, b1;\n"
+        "cvt.rn.f16x2.e2m1x2 %2, b2;\n"
+        "cvt.rn.f16x2.e2m1x2 %3, b3;\n"
+        "}"
+        : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3])
+        : "r"(w));
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const __nv_bfloat162 v =
+            __float22bfloat162_rn(__half22float2(*reinterpret_cast<const __half2*>(&b[i])));
+        b[i] = *reinterpret_cast<const uint32_t*>(&v);
+    }
 #else
     bf16x2_from_e2m1x2_pair_sw(w, b[0], b[1]);
     bf16x2_from_e2m1x2_pair_sw(w >> 16, b[2], b[3]);

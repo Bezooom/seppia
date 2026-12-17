@@ -64,6 +64,22 @@ void down_nvfp4_bf16tc_sigmoid_gate(const uint16_t* act_bf16, int m, const int32
                                     const Workspace& ws, const LaunchPolicy& policy,
                                     cudaStream_t stream, const Shape& shape = {});
 
+struct HcWrite {
+    void* hc_state = nullptr;
+    const float* hc_inject = nullptr;
+    const void* y_shared = nullptr;
+    const void* shared_gate = nullptr;
+    int hc_count = 4;
+    bool state_is_f32 = false;
+    bool y_shared_is_f32 = false;
+    bool shared_gate_is_f32 = false;
+};
+
+void down_nvfp4_bf16tc_hc_write(const uint16_t* act_bf16, int m, const int32_t* idx,
+                                const float* wts, const Expert& expert, const HcWrite& hc,
+                                const Workspace& ws, const LaunchPolicy& policy,
+                                cudaStream_t stream, const Shape& shape = {});
+
 const float* up_down_nvfp4_slots(const uint16_t* x_bf16, int m, const int32_t* idx,
                                  const float* wts, const Expert& expert, const Workspace& ws,
                                  const LaunchPolicy& policy, cudaStream_t stream,

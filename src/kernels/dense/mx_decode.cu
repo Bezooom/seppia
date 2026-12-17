@@ -150,10 +150,10 @@ __device__ __forceinline__ void load_x_block32(const uint32_t* x_u32, int m, int
         const std::size_t stride_u32 = static_cast<std::size_t>(cols) >> 1;
         const uint32_t* xr = x_u32 + static_cast<std::size_t>(gid) * stride_u32 +
                              static_cast<std::size_t>(blk) * 16u;
-        b_lo[0] = pdl_load_gpu_relaxed_u32(xr + gth);
-        b_lo[1] = pdl_load_gpu_relaxed_u32(xr + 4 + gth);
-        b_hi[0] = has_hi ? pdl_load_gpu_relaxed_u32(xr + 8 + gth) : 0u;
-        b_hi[1] = has_hi ? pdl_load_gpu_relaxed_u32(xr + 12 + gth) : 0u;
+        b_lo[0] = xr[gth];
+        b_lo[1] = xr[4 + gth];
+        b_hi[0] = has_hi ? xr[8 + gth] : 0u;
+        b_hi[1] = has_hi ? xr[12 + gth] : 0u;
     } else {
         b_lo[0] = b_lo[1] = b_hi[0] = b_hi[1] = 0u;
     }
