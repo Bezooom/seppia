@@ -35,23 +35,6 @@ constexpr std::size_t k_prefill_vram_headroom_bytes = std::size_t{512} << 20;
 constexpr int k_min_vram_clamped_chunk = 2048;
 constexpr double k_mib_bytes = 1048576.0;
 
-struct KvLayoutBytes {
-    std::size_t k = 0;
-    std::size_t v = 0;
-    std::size_t aux = 0;
-    std::size_t pool = 0;
-};
-
-KvLayoutBytes kv_layout_bytes(kv::Format fmt, int tokens, const ModelConfig& model) noexcept {
-    const int ratio =
-        model.indexer_compress_ratio > 0 ? model.indexer_compress_ratio : k_idx_compress;
-    const int idx_hd = model.indexer_head_dim > 0 ? model.indexer_head_dim : k_idx_head_dim;
-    return {kv::k_bytes(fmt, tokens, model), kv::v_bytes(fmt, tokens, model),
-            kv::aux_bytes(fmt, tokens, model),
-            static_cast<std::size_t>(math::ceil_div(tokens, ratio)) *
-                static_cast<std::size_t>(idx_hd)};
-}
-
 std::size_t heap_grow_delta(const cuda::Heap& heap, std::size_t target_bytes) noexcept {
     if (target_bytes == 0) return 0;
     const std::size_t gran = heap.granularity_bytes();
@@ -210,7 +193,7 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
             "(only head:<fmt> is supported)");
     }
 
-    state_->kv_fmt = resolve_kv_format(cfg_.profile.precision.kv);
+    state_->kv_fmt = require_kv_format(cfg_.profile.precision.kv);
     state_->aux_stream = cuda::OwnedStream::create(false);
     state_->fork_event = cuda::Event::create();
     state_->join_event = cuda::Event::create();
@@ -360,7 +343,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
 
     const kv::Format fmt = state_->kv_fmt;
     const bool sealed = kv::is_sealed(fmt);
-    const KvLayoutBytes max_b = kv_layout_bytes(fmt, ctx_tokens, model_);
+    const KvLayerBytes max_b = single_layer_kv_bytes(fmt, ctx_tokens, model_);
     const std::size_t sb = sealed ? kv::seal_sink_visit_bytes(model_) : 0;
     const std::size_t wb = sealed ? kv::seal_win_visit_bytes(model_) : 0;
     const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
@@ -387,9 +370,11 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
     }
 
     const int slots = std::max(1, state_->max_slots + state_->checkpoint_slots);
-    state_->kv_k_page_stride = static_cast<int64_t>(kv_layout_bytes(fmt, 16, model_).k);
-    state_->kv_v_page_stride = static_cast<int64_t>(kv_layout_bytes(fmt, 16, model_).v);
-    state_->kv_aux_page_stride = static_cast<int64_t>(kv_layout_bytes(fmt, 16, model_).aux);
+    const KvLayerBytes page_b =
+        single_layer_kv_bytes(fmt, kernels::attn::k_kv_page_tokens, model_);
+    state_->kv_k_page_stride = static_cast<int64_t>(page_b.k);
+    state_->kv_v_page_stride = static_cast<int64_t>(page_b.v);
+    state_->kv_aux_page_stride = static_cast<int64_t>(page_b.aux);
     state_->sink_slot_stride = static_cast<int64_t>(math::align_up(sb, k_align_bytes));
     state_->win_slot_stride = static_cast<int64_t>(math::align_up(wb, k_align_bytes));
     state_->qsa_tail_slot_stride = static_cast<int64_t>(
@@ -958,7 +943,7 @@ void Qwen4Runtime::set_kv_mapped_tokens(int target_tokens) {
 }
 
 void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
-    const KvLayoutBytes b = kv_layout_bytes(state_->kv_fmt, target_tokens, model_);
+    const KvLayerBytes b = single_layer_kv_bytes(state_->kv_fmt, target_tokens, model_);
     const bool is_initial = state_->mapped_ctx == 0;
     const int prev_ctx = state_->mapped_ctx;
     const int prev_slots = weights_->moe_cache_live_slots;
@@ -987,8 +972,9 @@ void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
                           state_->kv_reservoir.cached_bytes();
         }
     }
-    const KvLayoutBytes step =
-        is_initial ? KvLayoutBytes{} : kv_layout_bytes(state_->kv_fmt, k_kv_grow_step_tokens, model_);
+    const KvLayerBytes step =
+        is_initial ? KvLayerBytes{}
+                   : single_layer_kv_bytes(state_->kv_fmt, k_kv_grow_step_tokens, model_);
     for (int f = 0; f < state_->num_full; ++f) {
         const auto fi = static_cast<std::size_t>(f);
         grow_and_zero(state_->kv_k_heaps[fi], state_->kv_k[f], b.k, step.k, stream_.get(),
@@ -1015,7 +1001,7 @@ void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
 }
 
 void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
-    const KvLayoutBytes b = kv_layout_bytes(state_->kv_fmt, target_tokens, model_);
+    const KvLayerBytes b = single_layer_kv_bytes(state_->kv_fmt, target_tokens, model_);
     const int prev_ctx = state_->mapped_ctx;
     cuda::sync_setup(stream_.get());
     clear_all_graphs();

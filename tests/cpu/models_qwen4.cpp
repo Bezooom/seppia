@@ -215,15 +215,37 @@ void test_memory_math_and_profiles() {
 
     const std::size_t kv_bf16 = q4::kv_cache_bytes(kv::Format::bf16, 4096, cfg);
     const std::size_t kv_fp8 = q4::kv_cache_bytes(kv::Format::fp8, 4096, cfg);
+    const std::size_t kv_int8 = q4::kv_cache_bytes(kv::Format::int8, 4096, cfg);
     const std::size_t kv_seal2 = q4::kv_cache_bytes(kv::Format::seal2, 4096, cfg);
     SEPPIA_TEST_EQ(kv_bf16, std::size_t{10} * 4096 * 2 * 256 * 2 * 2);
     SEPPIA_TEST_EQ(kv_fp8, kv_bf16 / 2);
+    SEPPIA_TEST_EQ(kv_int8, std::size_t{10} * 4096 * 2 * (256 + 256 + 32));
     SEPPIA_TEST_CHECK(kv_seal2 < kv_fp8);
-    SEPPIA_TEST_CHECK(q4::resolve_kv_format(kv::Format::int8) == kv::Format::fp8);
-    SEPPIA_TEST_CHECK(q4::resolve_kv_format(kv::Format::seal2) == kv::Format::seal2);
+
+    for (kv::Format fmt : {kv::Format::bf16, kv::Format::fp8, kv::Format::int8, kv::Format::seal4,
+                           kv::Format::seal42, kv::Format::seal3, kv::Format::seal2}) {
+        SEPPIA_TEST_CHECK(q4::is_supported_kv_format(fmt));
+        SEPPIA_TEST_CHECK(q4::resolve_kv_format(fmt) == fmt);
+        SEPPIA_TEST_CHECK(q4::require_kv_format(fmt) == fmt);
+        SEPPIA_TEST_CHECK(q4::kv_cache_bytes(fmt, 4096, cfg) > 0);
+    }
+    for (kv::Format fmt : {kv::Format::k8v4, kv::Format::int4, kv::Format::fp4, kv::Format::tq4,
+                           kv::Format::tq3}) {
+        SEPPIA_TEST_CHECK(!q4::is_supported_kv_format(fmt));
+        SEPPIA_TEST_CHECK(!q4::resolve_kv_format(fmt).has_value());
+        SEPPIA_TEST_THROWS((void)q4::require_kv_format(fmt), std::invalid_argument);
+        SEPPIA_TEST_EQ(q4::kv_cache_bytes(fmt, 4096, cfg), std::size_t{0});
+    }
 
     const std::size_t qsa_b = q4::qsa_index_bytes(65536, cfg);
     SEPPIA_TEST_EQ(qsa_b, std::size_t{10} * (4 * 128 * sizeof(float) + 16384 * 128));
+    SEPPIA_TEST_EQ(q4::qsa_pool_bytes_per_token(cfg), std::size_t{320});
+    const q4::KvLayerBytes i8_page = q4::single_layer_kv_bytes(kv::Format::int8, 16, cfg);
+    SEPPIA_TEST_EQ(i8_page.k, std::size_t{16} * 2 * 256);
+    SEPPIA_TEST_EQ(i8_page.v, std::size_t{16} * 2 * 256);
+    SEPPIA_TEST_EQ(i8_page.aux, std::size_t{16} * 2 * 32);
+    SEPPIA_TEST_EQ(i8_page.pool, std::size_t{4} * 128);
+    SEPPIA_TEST_EQ(std::size_t{10} * i8_page.sum(), std::size_t{16} * (10880 + 320));
 
     gpu::Facts f3090{};
     f3090.cc_major = 8;

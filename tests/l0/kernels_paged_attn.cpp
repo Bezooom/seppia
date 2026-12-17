@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <vector>
 
 namespace {
@@ -106,6 +107,19 @@ std::vector<double> gqa_attention_oracle(const std::vector<float>& q_row,
     return out;
 }
 
+struct GqaPageStrides {
+    std::size_t k_bytes = 0;
+    std::size_t v_bytes = 0;
+    std::size_t aux_bytes = 16;
+};
+
+GqaPageStrides gqa_page_strides(kv::Format fmt, int kv_heads, int head_dim) {
+    const std::size_t k_b = attn::gqa_k_bytes(fmt, attn::k_kv_page_tokens, kv_heads, head_dim);
+    const std::size_t v_b = attn::gqa_v_bytes(fmt, attn::k_kv_page_tokens, kv_heads, head_dim);
+    const std::size_t aux_b = attn::gqa_aux_bytes(fmt, attn::k_kv_page_tokens, kv_heads, head_dim);
+    return {k_b, v_b, std::max<std::size_t>(aux_b, 16u)};
+}
+
 bool test_gqa_paged_decode_and_prefill(GpuContext& ctx, Rng& rng, kv::Format fmt) {
     constexpr int k_q_heads = 16;
     constexpr int k_kv_heads = 2;
@@ -120,24 +134,8 @@ bool test_gqa_paged_decode_and_prefill(GpuContext& ctx, Rng& rng, kv::Format fmt
     const float scale = 1.0f / std::sqrt(static_cast<float>(k_d));
 
     const bool is_seal = kv::is_sealed(fmt);
-    const std::size_t k_page_bytes =
-        fmt == kv::Format::bf16
-            ? static_cast<std::size_t>(attn::k_kv_page_tokens) * k_kv_heads * k_d * 2u
-            : (fmt == kv::Format::fp8
-                   ? static_cast<std::size_t>(attn::k_kv_page_tokens) * k_kv_heads * k_d
-                   : static_cast<std::size_t>(k_kv_heads) *
-                         static_cast<std::size_t>(attn::gqa_seal_k_block_bytes(fmt, k_d)));
-    const std::size_t v_page_bytes =
-        fmt == kv::Format::bf16
-            ? static_cast<std::size_t>(attn::k_kv_page_tokens) * k_kv_heads * k_d * 2u
-            : (fmt == kv::Format::fp8
-                   ? static_cast<std::size_t>(attn::k_kv_page_tokens) * k_kv_heads * k_d
-                   : static_cast<std::size_t>(k_kv_heads) *
-                         static_cast<std::size_t>(attn::gqa_seal_v_block_bytes(fmt, k_d)));
-    const std::size_t aux_page_bytes =
-        is_seal ? static_cast<std::size_t>(k_kv_heads) *
-                      static_cast<std::size_t>(attn::gqa_seal_aux_block_bytes(k_d))
-                : 16u;
+    const auto [k_page_bytes, v_page_bytes, aux_page_bytes] =
+        gqa_page_strides(fmt, k_kv_heads, k_d);
 
     DeviceArray<uint8_t> d_k_cache(k_total_pages * k_page_bytes);
     DeviceArray<uint8_t> d_v_cache(k_total_pages * v_page_bytes);
@@ -242,8 +240,10 @@ bool test_gqa_paged_decode_and_prefill(GpuContext& ctx, Rng& rng, kv::Format fmt
     pks.max_pages_per_slot = k_max_pages_per_slot;
     pks.k_cache = d_k_cache.get();
     pks.v_cache = d_v_cache.get();
+    pks.aux_cache = d_aux_cache.get();
     pks.k_page_stride_bytes = static_cast<int64_t>(k_page_bytes);
     pks.v_page_stride_bytes = static_cast<int64_t>(v_page_bytes);
+    pks.aux_page_stride_bytes = static_cast<int64_t>(aux_page_bytes);
     pks.k_sink_base = d_k_sink.get();
     pks.v_sink_base = d_v_sink.get();
     pks.sink_slot_stride_bytes = static_cast<int64_t>(sink_slot_bytes);
@@ -312,13 +312,15 @@ bool test_gqa_paged_decode_and_prefill(GpuContext& ctx, Rng& rng, kv::Format fmt
         }
     }
 
-    const double rel_tol = fmt == kv::Format::bf16 ? 0.02 : (fmt == kv::Format::fp8 ? 0.05 : 0.15);
-    const double abs_tol = fmt == kv::Format::bf16 ? 0.01 : (fmt == kv::Format::fp8 ? 0.03 : 0.08);
+    const double rel_tol =
+        (fmt == kv::Format::bf16 || fmt == kv::Format::int8) ? 0.02 : (fmt == kv::Format::fp8 ? 0.05 : 0.15);
+    const double abs_tol =
+        (fmt == kv::Format::bf16 || fmt == kv::Format::int8) ? 0.01 : (fmt == kv::Format::fp8 ? 0.03 : 0.08);
     char label[64];
     std::snprintf(label, sizeof(label), "gqa_decode_paged[%s]", kv::name_of(fmt).data());
     bool ok = OracleCheck{label, rel_tol, abs_tol, 0.0}(got, ref);
 
-    if (fmt == kv::Format::bf16) {
+    if (fmt == kv::Format::bf16 || fmt == kv::Format::int8) {
         const int pre_toks = k_lens[0];
         std::vector<float> pq =
             randn_bf16(rng, static_cast<std::size_t>(pre_toks * k_q_heads * k_d), 0.35);
@@ -332,6 +334,7 @@ bool test_gqa_paged_decode_and_prefill(GpuContext& ctx, Rng& rng, kv::Format fmt
         gp.format = fmt;
         gp.k_cache = d_k_cache.get();
         gp.v_cache = d_v_cache.get();
+        gp.aux_cache = d_aux_cache.get();
         gp.tokens = pre_toks;
         gp.pos0 = 0;
         gp.kv_len = pre_toks;
@@ -344,6 +347,7 @@ bool test_gqa_paged_decode_and_prefill(GpuContext& ctx, Rng& rng, kv::Format fmt
         gp.max_pages = k_max_pages_per_slot;
         gp.k_page_stride_bytes = static_cast<int64_t>(k_page_bytes);
         gp.v_page_stride_bytes = static_cast<int64_t>(v_page_bytes);
+        gp.aux_page_stride_bytes = static_cast<int64_t>(aux_page_bytes);
         attn::gqa_prefill(gp, ctx.stream.get());
         ctx.sync();
         const auto got_pre = bf16_download(d_pout);
@@ -355,7 +359,9 @@ bool test_gqa_paged_decode_and_prefill(GpuContext& ctx, Rng& rng, kv::Format fmt
                                                 k_kv_heads, k_d, t + 1, scale);
             std::copy(r.begin(), r.end(), ref_pre.begin() + static_cast<std::ptrdiff_t>(t * k_q_heads * k_d));
         }
-        ok &= OracleCheck{"gqa_prefill_paged[bf16]", 0.02, 0.01, 0.0}(got_pre, ref_pre);
+        char plabel[64];
+        std::snprintf(plabel, sizeof(plabel), "gqa_prefill_paged[%s]", kv::name_of(fmt).data());
+        ok &= OracleCheck{plabel, 0.02, 0.01, 0.0}(got_pre, ref_pre);
     }
 
     if (is_seal) {
@@ -583,24 +589,8 @@ bool test_gqa_solo_paged_parity(GpuContext& ctx, Rng& rng, kv::Format fmt) {
     const float scale = 1.0f / std::sqrt(static_cast<float>(k_d));
     const bool is_seal = kv::is_sealed(fmt);
 
-    const std::size_t k_page_bytes =
-        fmt == kv::Format::bf16
-            ? static_cast<std::size_t>(attn::k_kv_page_tokens) * k_kv_heads * k_d * 2u
-            : (fmt == kv::Format::fp8
-                   ? static_cast<std::size_t>(attn::k_kv_page_tokens) * k_kv_heads * k_d
-                   : static_cast<std::size_t>(k_kv_heads) *
-                         static_cast<std::size_t>(attn::gqa_seal_k_block_bytes(fmt, k_d)));
-    const std::size_t v_page_bytes =
-        fmt == kv::Format::bf16
-            ? static_cast<std::size_t>(attn::k_kv_page_tokens) * k_kv_heads * k_d * 2u
-            : (fmt == kv::Format::fp8
-                   ? static_cast<std::size_t>(attn::k_kv_page_tokens) * k_kv_heads * k_d
-                   : static_cast<std::size_t>(k_kv_heads) *
-                         static_cast<std::size_t>(attn::gqa_seal_v_block_bytes(fmt, k_d)));
-    const std::size_t aux_page_bytes =
-        is_seal ? static_cast<std::size_t>(k_kv_heads) *
-                      static_cast<std::size_t>(attn::gqa_seal_aux_block_bytes(k_d))
-                : 16u;
+    const auto [k_page_bytes, v_page_bytes, aux_page_bytes] =
+        gqa_page_strides(fmt, k_kv_heads, k_d);
     const std::size_t sink_bytes = attn::gqa_seal_sink_bytes(k_kv_heads, k_d);
     const std::size_t win_bytes = attn::gqa_seal_win_bytes(k_kv_heads, k_d);
 
@@ -1049,25 +1039,8 @@ bool test_gqa_solo_vs_batch_paged_parity(GpuContext& ctx, Rng& rng, kv::Format f
     const int need_pages = math::ceil_div(total_toks, attn::k_kv_page_tokens);
     const attn::GqaShape shape{k_q_heads, k_kv_heads, k_d};
     const float scale = 1.0f / std::sqrt(static_cast<float>(k_d));
-    const bool is_seal = kv::is_sealed(fmt);
-    const std::size_t k_page_bytes =
-        fmt == kv::Format::bf16
-            ? static_cast<std::size_t>(attn::k_kv_page_tokens) * k_kv_heads * k_d * 2u
-            : (fmt == kv::Format::fp8
-                   ? static_cast<std::size_t>(attn::k_kv_page_tokens) * k_kv_heads * k_d
-                   : static_cast<std::size_t>(k_kv_heads) *
-                         static_cast<std::size_t>(attn::gqa_seal_k_block_bytes(fmt, k_d)));
-    const std::size_t v_page_bytes =
-        fmt == kv::Format::bf16
-            ? static_cast<std::size_t>(attn::k_kv_page_tokens) * k_kv_heads * k_d * 2u
-            : (fmt == kv::Format::fp8
-                   ? static_cast<std::size_t>(attn::k_kv_page_tokens) * k_kv_heads * k_d
-                   : static_cast<std::size_t>(k_kv_heads) *
-                         static_cast<std::size_t>(attn::gqa_seal_v_block_bytes(fmt, k_d)));
-    const std::size_t aux_page_bytes =
-        is_seal ? static_cast<std::size_t>(k_kv_heads) *
-                      static_cast<std::size_t>(attn::gqa_seal_aux_block_bytes(k_d))
-                : 16u;
+    const auto [k_page_bytes, v_page_bytes, aux_page_bytes] =
+        gqa_page_strides(fmt, k_kv_heads, k_d);
     const std::size_t sink_bytes = attn::gqa_seal_sink_bytes(k_kv_heads, k_d);
     const std::size_t win_bytes = attn::gqa_seal_win_bytes(k_kv_heads, k_d);
 
@@ -1200,8 +1173,10 @@ bool test_gqa_solo_vs_batch_paged_parity(GpuContext& ctx, Rng& rng, kv::Format f
     pks.max_pages_per_slot = k_max_pages;
     pks.k_cache = d_kc_pg.get();
     pks.v_cache = d_vc_pg.get();
+    pks.aux_cache = d_ac_pg.get();
     pks.k_page_stride_bytes = static_cast<int64_t>(k_page_bytes);
     pks.v_page_stride_bytes = static_cast<int64_t>(v_page_bytes);
+    pks.aux_page_stride_bytes = static_cast<int64_t>(aux_page_bytes);
     pks.k_sink_base = d_ks_pg.get();
     pks.v_sink_base = d_vs_pg.get();
     pks.sink_slot_stride_bytes = static_cast<int64_t>(sink_bytes);
@@ -1276,6 +1251,7 @@ void bench_gqa_decode_paged_cold_l2(GpuContext& ctx, Rng& rng) {
         {kv::Format::bf16, 1024, false},
         {kv::Format::bf16, 2048, false},
         {kv::Format::fp8, 2048, false},
+        {kv::Format::int8, 2048, false},
         {kv::Format::seal2, 256, false},
         {kv::Format::seal2, 1024, false},
         {kv::Format::seal2, 2048, false},
@@ -1288,24 +1264,7 @@ void bench_gqa_decode_paged_cold_l2(GpuContext& ctx, Rng& rng) {
     for (const auto& c : cases) {
         const bool is_seal = kv::is_sealed(c.fmt);
         const int max_pages = math::ceil_div(c.ctx_len + k_slot_rows, attn::k_kv_page_tokens);
-        const std::size_t k_pb =
-            c.fmt == kv::Format::bf16
-                ? static_cast<std::size_t>(attn::k_kv_page_tokens) * k_kv_heads * k_d * 2u
-                : (c.fmt == kv::Format::fp8
-                       ? static_cast<std::size_t>(attn::k_kv_page_tokens) * k_kv_heads * k_d
-                       : static_cast<std::size_t>(k_kv_heads) *
-                             static_cast<std::size_t>(attn::gqa_seal_k_block_bytes(c.fmt, k_d)));
-        const std::size_t v_pb =
-            c.fmt == kv::Format::bf16
-                ? static_cast<std::size_t>(attn::k_kv_page_tokens) * k_kv_heads * k_d * 2u
-                : (c.fmt == kv::Format::fp8
-                       ? static_cast<std::size_t>(attn::k_kv_page_tokens) * k_kv_heads * k_d
-                       : static_cast<std::size_t>(k_kv_heads) *
-                             static_cast<std::size_t>(attn::gqa_seal_v_block_bytes(c.fmt, k_d)));
-        const std::size_t a_pb =
-            is_seal ? static_cast<std::size_t>(k_kv_heads) *
-                          static_cast<std::size_t>(attn::gqa_seal_aux_block_bytes(k_d))
-                    : 16u;
+        const auto [k_pb, v_pb, a_pb] = gqa_page_strides(c.fmt, k_kv_heads, k_d);
         const std::size_t sink_b = attn::gqa_seal_sink_bytes(k_kv_heads, k_d);
         const std::size_t win_b = attn::gqa_seal_win_bytes(k_kv_heads, k_d);
 
@@ -1444,12 +1403,10 @@ bool test_gqa_paged_tree_mask_and_compact(GpuContext& ctx, Rng& rng, kv::Format 
     attn::GqaShape shape{k_q_heads, k_kv_heads, k_d};
     const float scale = 1.0f / std::sqrt(static_cast<float>(k_d));
     const bool sealed = kv::is_sealed(fmt);
-    const int64_t ks = sealed ? static_cast<int64_t>(k_kv_heads) * attn::gqa_seal_k_block_bytes(fmt, k_d)
-                              : (fmt == kv::Format::bf16 ? int64_t{16} * k_kv_heads * k_d * 2
-                                                         : int64_t{16} * k_kv_heads * k_d);
-    const int64_t vs = sealed ? static_cast<int64_t>(k_kv_heads) * attn::gqa_seal_v_block_bytes(fmt, k_d)
-                              : ks;
-    const int64_t as = static_cast<int64_t>(k_kv_heads) * attn::gqa_seal_aux_block_bytes(k_d);
+    const auto strides = gqa_page_strides(fmt, k_kv_heads, k_d);
+    const int64_t ks = static_cast<int64_t>(strides.k_bytes);
+    const int64_t vs = static_cast<int64_t>(strides.v_bytes);
+    const int64_t as = static_cast<int64_t>(strides.aux_bytes);
     const int64_t sink_stride = static_cast<int64_t>(attn::gqa_seal_sink_bytes(k_kv_heads, k_d));
     const int64_t win_stride = static_cast<int64_t>(attn::gqa_seal_win_bytes(k_kv_heads, k_d));
 
@@ -1524,7 +1481,8 @@ bool test_gqa_paged_tree_mask_and_compact(GpuContext& ctx, Rng& rng, kv::Format 
         {.format = fmt, .k = d_k_in.get(), .v = d_v_in.get(), .slots_dev = d_slots.get(),
          .bucket_slots = k_slots, .max_rows = k_total_rows, .block_tables = d_bt.get(),
          .max_pages_per_slot = k_max_pages_per_slot, .k_cache = d_k.get(), .v_cache = d_v.get(),
-         .k_page_stride_bytes = ks, .v_page_stride_bytes = vs, .k_sink_base = d_ksink.get(),
+         .aux_cache = d_aux.get(), .k_page_stride_bytes = ks, .v_page_stride_bytes = vs,
+         .aux_page_stride_bytes = as, .k_sink_base = d_ksink.get(),
          .v_sink_base = d_vsink.get(), .sink_slot_stride_bytes = sink_stride,
          .k_win_base = d_kwin.get(), .v_win_base = d_vwin.get(), .win_slot_stride_bytes = win_stride,
          .seal_kv_stash = sealed ? d_stash.get() : nullptr, .shape = shape},
@@ -1582,6 +1540,9 @@ bool test_gqa_paged_tree_mask_and_compact(GpuContext& ctx, Rng& rng, kv::Format 
     }
     DeviceArray<kernels::SlotTreeCommit> d_commits(h_commits);
     DeviceArray<int32_t> d_acc(h_acc);
+    std::vector<uint8_t> pre_aux;
+    if (fmt == kv::Format::int8) pre_aux = d_aux.download();
+
     if (sealed) {
         attn::GqaSealCommitSlots sc{
             .layers = 1, .slots_dev = d_slots.get(), .slot_accepted_dev = d_acc.get(),
@@ -1599,10 +1560,39 @@ bool test_gqa_paged_tree_mask_and_compact(GpuContext& ctx, Rng& rng, kv::Format 
             .format = fmt, .layers = 1, .slots_dev = d_slots.get(),
             .slot_commits_dev = d_commits.get(), .bucket_slots = k_slots,
             .block_tables = d_bt.get(), .max_pages_per_slot = k_max_pages_per_slot,
-            .k_page_stride_bytes = ks, .v_page_stride_bytes = vs, .shape = shape};
+            .k_page_stride_bytes = ks, .v_page_stride_bytes = vs, .aux_page_stride_bytes = as,
+            .shape = shape};
         cmp.k_cache[0] = d_k.get();
         cmp.v_cache[0] = d_v.get();
+        cmp.aux_cache[0] = d_aux.get();
         attn::gqa_compact_kv_slots(cmp, ctx.stream.get());
+    }
+    bool aux_compact_ok = true;
+    if (fmt == kv::Format::int8) {
+        ctx.sync();
+        const auto post_aux = d_aux.download();
+        const std::size_t aux_tok_b =
+            static_cast<std::size_t>(k_kv_heads) * static_cast<std::size_t>(attn::gqa_i8_aux_token_bytes(k_d));
+        for (int s = 0; s < k_slots; ++s) {
+            const int base_pos = k_lens[static_cast<std::size_t>(s)];
+            for (int j = 0; j < 3; ++j) {
+                const int dst_pos = base_pos + j;
+                const int src_pos = base_pos + h_commits[static_cast<std::size_t>(s)].path[j];
+                const int dst_pg = bt[static_cast<std::size_t>(s * k_max_pages_per_slot + (dst_pos / 16))];
+                const int src_pg = bt[static_cast<std::size_t>(s * k_max_pages_per_slot + (src_pos / 16))];
+                const std::size_t dst_off =
+                    static_cast<std::size_t>(dst_pg) * static_cast<std::size_t>(as) +
+                    static_cast<std::size_t>(dst_pos & 15) * aux_tok_b;
+                const std::size_t src_off =
+                    static_cast<std::size_t>(src_pg) * static_cast<std::size_t>(as) +
+                    static_cast<std::size_t>(src_pos & 15) * aux_tok_b;
+                if (!std::equal(post_aux.begin() + static_cast<std::ptrdiff_t>(dst_off),
+                                post_aux.begin() + static_cast<std::ptrdiff_t>(dst_off + aux_tok_b),
+                                pre_aux.begin() + static_cast<std::ptrdiff_t>(src_off))) {
+                    aux_compact_ok = false;
+                }
+            }
+        }
     }
 
     std::vector<SlotInput> h_next_slots(k_slots);
@@ -1621,7 +1611,8 @@ bool test_gqa_paged_tree_mask_and_compact(GpuContext& ctx, Rng& rng, kv::Format 
         {.format = fmt, .k = d_kn.get(), .v = d_vn.get(), .slots_dev = d_next_slots.get(),
          .bucket_slots = k_slots, .max_rows = k_slots, .block_tables = d_bt.get(),
          .max_pages_per_slot = k_max_pages_per_slot, .k_cache = d_k.get(), .v_cache = d_v.get(),
-         .k_page_stride_bytes = ks, .v_page_stride_bytes = vs, .k_sink_base = d_ksink.get(),
+         .aux_cache = d_aux.get(), .k_page_stride_bytes = ks, .v_page_stride_bytes = vs,
+         .aux_page_stride_bytes = as, .k_sink_base = d_ksink.get(),
          .v_sink_base = d_vsink.get(), .sink_slot_stride_bytes = sink_stride,
          .k_win_base = d_kwin.get(), .v_win_base = d_vwin.get(), .win_slot_stride_bytes = win_stride,
          .seal_kv_stash = nullptr, .shape = shape},
@@ -1668,10 +1659,75 @@ bool test_gqa_paged_tree_mask_and_compact(GpuContext& ctx, Rng& rng, kv::Format 
         }
     }
 
-    const double tol = (fmt == kv::Format::bf16) ? 1.5e-2 : (fmt == kv::Format::fp8 ? 3.5e-2 : 6.0e-2);
-    const bool ok = (max_err < tol && compact_err < tol);
-    std::printf("%s gqa_paged_tree_mask_and_compact[%s] (tree_err=%.2e compact_err=%.2e)\n",
-                ok ? "PASS" : "FAIL", kv::name_of(fmt).data(), max_err, compact_err);
+    const double tol = (fmt == kv::Format::bf16 || fmt == kv::Format::int8)
+                           ? 1.5e-2
+                           : (fmt == kv::Format::fp8 ? 3.5e-2 : 6.0e-2);
+    const bool ok = (max_err < tol && compact_err < tol && aux_compact_ok);
+    std::printf("%s gqa_paged_tree_mask_and_compact[%s] (tree_err=%.2e compact_err=%.2e aux_ok=%d)\n",
+                ok ? "PASS" : "FAIL", kv::name_of(fmt).data(), max_err, compact_err,
+                aux_compact_ok ? 1 : 0);
+    return ok;
+}
+
+bool test_gqa_paged_fail_closed_unsupported(GpuContext& ctx) {
+    constexpr attn::GqaShape shape{16, 2, 256};
+    DeviceArray<uint16_t> d_buf(256 * 16);
+    DeviceArray<uint8_t> d_cache(4096);
+    DeviceArray<int32_t> d_bt(std::vector<int32_t>{0});
+    DeviceArray<SlotInput> d_slot(std::vector<SlotInput>{{.slot_id = 0, .seq_tokens = 1}});
+    DeviceArray<kernels::SlotTreeCommit> d_c(std::vector<kernels::SlotTreeCommit>{{.count = 1}});
+    DeviceArray<uint8_t> d_ws(attn::gqa_decode_paged_scratch_bytes(1, shape));
+
+    bool ok = true;
+    const std::array<kv::Format, 5> unsupported = {
+        kv::Format::k8v4, kv::Format::int4, kv::Format::fp4, kv::Format::tq4, kv::Format::tq3};
+    for (kv::Format bad : unsupported) {
+        auto expect_throw = [&](auto&& fn) {
+            bool threw = false;
+            try {
+                fn();
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            ok &= threw;
+        };
+        expect_throw([&] {
+            attn::gqa_pack_kv_paged({.format = bad, .k = d_buf.get(), .v = d_buf.get(),
+                                     .tokens = 1, .block_table = d_bt.get(), .max_pages = 1,
+                                     .k_cache = d_cache.get(), .v_cache = d_cache.get(),
+                                     .aux_cache = d_cache.get(), .shape = shape},
+                                    ctx.stream.get());
+        });
+        expect_throw([&] {
+            attn::gqa_pack_kv_slots({.format = bad, .k = d_buf.get(), .v = d_buf.get(),
+                                     .slots_dev = d_slot.get(), .bucket_slots = 1, .max_rows = 1,
+                                     .block_tables = d_bt.get(), .max_pages_per_slot = 1,
+                                     .k_cache = d_cache.get(), .v_cache = d_cache.get(),
+                                     .aux_cache = d_cache.get(), .shape = shape},
+                                    ctx.stream.get());
+        });
+        expect_throw([&] {
+            attn::gqa_decode_paged({.q = d_buf.get(), .format = bad, .k_cache = d_cache.get(),
+                                    .v_cache = d_cache.get(), .aux_cache = d_cache.get(),
+                                    .block_tables = d_bt.get(), .max_pages_per_slot = 1,
+                                    .slots_dev = d_slot.get(), .bucket_slots = 1, .max_rows = 1,
+                                    .scratch = d_ws.get(), .scratch_bytes = d_ws.bytes(),
+                                    .out = d_buf.get(), .shape = shape},
+                                   ctx.stream.get());
+        });
+        expect_throw([&] {
+            attn::GqaCompactKvSlots cmp{.format = bad, .layers = 1, .slots_dev = d_slot.get(),
+                                        .slot_commits_dev = d_c.get(), .bucket_slots = 1,
+                                        .block_tables = d_bt.get(), .max_pages_per_slot = 1,
+                                        .shape = shape};
+            cmp.k_cache[0] = d_cache.get();
+            cmp.v_cache[0] = d_cache.get();
+            cmp.aux_cache[0] = d_cache.get();
+            attn::gqa_compact_kv_slots(cmp, ctx.stream.get());
+        });
+    }
+    std::printf("%s gqa_paged_fail_closed_unsupported (5 formats x 4 APIs)\n",
+                ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -2084,27 +2140,28 @@ int main(int argc, char** argv) {
         }
         bool ok = true;
         ok &= test_patch_block_tables(ctx);
-        ok &= test_gqa_paged_decode_and_prefill(ctx, rng, kv::Format::bf16);
-        ok &= test_gqa_paged_decode_and_prefill(ctx, rng, kv::Format::fp8);
-        ok &= test_gqa_paged_decode_and_prefill(ctx, rng, kv::Format::seal4);
+        const std::array<kv::Format, 7> qwen4_formats = {
+            kv::Format::bf16, kv::Format::fp8, kv::Format::int8, kv::Format::seal4,
+            kv::Format::seal42, kv::Format::seal3, kv::Format::seal2};
+        for (kv::Format fmt : qwen4_formats) {
+            ok &= test_gqa_paged_decode_and_prefill(ctx, rng, fmt);
+        }
         for (kv::Format fmt :
              {kv::Format::seal2, kv::Format::seal42, kv::Format::seal3, kv::Format::seal4}) {
             ok &= test_gqa_paged_seal_regime_sweep(ctx, rng, fmt);
             ok &= test_inkling2_paged_seal_regime_sweep(ctx, rng, fmt);
         }
-        ok &= test_gqa_solo_paged_parity(ctx, rng, kv::Format::bf16);
-        ok &= test_gqa_solo_paged_parity(ctx, rng, kv::Format::fp8);
-        ok &= test_gqa_solo_paged_parity(ctx, rng, kv::Format::seal4);
-        ok &= test_gqa_solo_vs_batch_paged_parity(ctx, rng, kv::Format::bf16);
-        ok &= test_gqa_solo_vs_batch_paged_parity(ctx, rng, kv::Format::fp8);
-        ok &= test_gqa_solo_vs_batch_paged_parity(ctx, rng, kv::Format::seal2);
-        ok &= test_gqa_solo_vs_batch_paged_parity(ctx, rng, kv::Format::seal4);
+        for (kv::Format fmt : qwen4_formats) {
+            ok &= test_gqa_solo_paged_parity(ctx, rng, fmt);
+            ok &= test_gqa_solo_vs_batch_paged_parity(ctx, rng, fmt);
+        }
         ok &= test_qsa_index_select_paged_tc_parity(ctx, rng);
         ok &= test_gdn_slots_parity_and_deferred_commit(ctx, rng);
         ok &= test_inkling2_decode_paged_smem_alignment(ctx, rng);
-        ok &= test_gqa_paged_tree_mask_and_compact(ctx, rng, kv::Format::bf16);
-        ok &= test_gqa_paged_tree_mask_and_compact(ctx, rng, kv::Format::fp8);
-        ok &= test_gqa_paged_tree_mask_and_compact(ctx, rng, kv::Format::seal4);
+        for (kv::Format fmt : qwen4_formats) {
+            ok &= test_gqa_paged_tree_mask_and_compact(ctx, rng, fmt);
+        }
+        ok &= test_gqa_paged_fail_closed_unsupported(ctx);
         SEPPIA_TEST_CHECK(ok);
     });
 }

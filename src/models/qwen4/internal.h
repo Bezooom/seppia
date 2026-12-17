@@ -501,7 +501,7 @@ inline kernels::gdn::HeadMap first_gdn_head_map(const Weights& w) noexcept {
 }
 
 struct State {
-    kv::Format kv_fmt = kv::Format::fp8;
+    kv::Format kv_fmt = kv::Format::int8;
     int max_ctx = 0;
     int mapped_ctx = 0;
     int init_mapped_ctx = 0;
@@ -740,6 +740,9 @@ class Qwen4Runtime final : public ModelRuntime {
     int vocab_size() const noexcept override { return model_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return state_->max_ctx; }
     kv::Format kv_format() const noexcept override { return state_->kv_fmt; }
+    std::size_t kv_bytes_for(int ctx_tokens) const noexcept override {
+        return kv_cache_bytes(state_->kv_fmt, ctx_tokens, model_);
+    }
     bool has_vision() const noexcept override { return vision_ != nullptr; }
     image::GridSpec vision_grid() const noexcept override {
         return image::GridSpec{.tile_px = vk::k_tile_px};

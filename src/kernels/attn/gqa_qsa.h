@@ -14,6 +14,10 @@ namespace seppia::kernels::attn {
 inline constexpr int k_gqa_max_m = 8;
 inline constexpr int k_gqa_max_seal_step_m = 128;
 inline constexpr int k_gqa_head_dim = 256;
+inline constexpr int k_gqa_i8_group = 32;
+inline constexpr int k_gqa_i8_groups = k_gqa_head_dim / k_gqa_i8_group;
+inline constexpr std::size_t k_gqa_i8_aux_token_bytes =
+    static_cast<std::size_t>(2 * k_gqa_i8_groups) * sizeof(uint16_t);
 inline constexpr int k_gqa_seal_halves = 2;
 inline constexpr int k_gqa_max_splits = 128;
 inline constexpr int k_qsa_head_dim = 128;
@@ -75,6 +79,118 @@ constexpr std::size_t gqa_seal_sink_bytes(int kv_heads, int head_dim = k_gqa_hea
 constexpr std::size_t gqa_seal_win_bytes(int kv_heads, int head_dim = k_gqa_head_dim) noexcept {
     return static_cast<std::size_t>(kv_heads) * kv::k_seal_ring_tokens *
            static_cast<std::size_t>(head_dim) * sizeof(uint16_t);
+}
+
+constexpr std::size_t gqa_i8_aux_token_bytes(int head_dim = k_gqa_head_dim) noexcept {
+    if (head_dim <= 0 || (head_dim % k_gqa_i8_group) != 0) return 0;
+    return static_cast<std::size_t>(2 * (head_dim / k_gqa_i8_group)) * sizeof(uint16_t);
+}
+
+constexpr bool gqa_supports_kv_format(kv::Format fmt) noexcept {
+    switch (fmt) {
+        case kv::Format::bf16:
+        case kv::Format::fp8:
+        case kv::Format::int8:
+        case kv::Format::seal4:
+        case kv::Format::seal42:
+        case kv::Format::seal3:
+        case kv::Format::seal2:
+            return true;
+        case kv::Format::k8v4:
+        case kv::Format::int4:
+        case kv::Format::fp4:
+        case kv::Format::tq4:
+        case kv::Format::tq3:
+            return false;
+    }
+    return false;
+}
+
+constexpr std::size_t gqa_k_bytes(kv::Format fmt, int tokens, int kv_heads,
+                                  int head_dim = k_gqa_head_dim) noexcept {
+    if (tokens <= 0 || kv_heads <= 0 || head_dim <= 0) return 0;
+    switch (fmt) {
+        case kv::Format::bf16:
+            return static_cast<std::size_t>(tokens) * static_cast<std::size_t>(kv_heads) *
+                   static_cast<std::size_t>(head_dim) * sizeof(uint16_t);
+        case kv::Format::fp8:
+        case kv::Format::int8:
+            return static_cast<std::size_t>(tokens) * static_cast<std::size_t>(kv_heads) *
+                   static_cast<std::size_t>(head_dim);
+        case kv::Format::seal4:
+        case kv::Format::seal42:
+        case kv::Format::seal3:
+        case kv::Format::seal2:
+            return kv::blocks(fmt, tokens) * static_cast<std::size_t>(kv_heads) *
+                   gqa_seal_k_block_bytes(fmt, head_dim);
+        case kv::Format::k8v4:
+        case kv::Format::int4:
+        case kv::Format::fp4:
+        case kv::Format::tq4:
+        case kv::Format::tq3:
+            return 0;
+    }
+    return 0;
+}
+
+constexpr std::size_t gqa_v_bytes(kv::Format fmt, int tokens, int kv_heads,
+                                  int head_dim = k_gqa_head_dim) noexcept {
+    if (tokens <= 0 || kv_heads <= 0 || head_dim <= 0) return 0;
+    switch (fmt) {
+        case kv::Format::bf16:
+            return static_cast<std::size_t>(tokens) * static_cast<std::size_t>(kv_heads) *
+                   static_cast<std::size_t>(head_dim) * sizeof(uint16_t);
+        case kv::Format::fp8:
+        case kv::Format::int8:
+            return static_cast<std::size_t>(tokens) * static_cast<std::size_t>(kv_heads) *
+                   static_cast<std::size_t>(head_dim);
+        case kv::Format::seal4:
+        case kv::Format::seal42:
+        case kv::Format::seal3:
+        case kv::Format::seal2:
+            return kv::blocks(fmt, tokens) * static_cast<std::size_t>(kv_heads) *
+                   gqa_seal_v_block_bytes(fmt, head_dim);
+        case kv::Format::k8v4:
+        case kv::Format::int4:
+        case kv::Format::fp4:
+        case kv::Format::tq4:
+        case kv::Format::tq3:
+            return 0;
+    }
+    return 0;
+}
+
+constexpr std::size_t gqa_aux_bytes(kv::Format fmt, int tokens, int kv_heads,
+                                    int head_dim = k_gqa_head_dim) noexcept {
+    if (tokens <= 0 || kv_heads <= 0 || head_dim <= 0) return 0;
+    switch (fmt) {
+        case kv::Format::bf16:
+        case kv::Format::fp8:
+            return 0;
+        case kv::Format::int8:
+            return static_cast<std::size_t>(tokens) * static_cast<std::size_t>(kv_heads) *
+                   gqa_i8_aux_token_bytes(head_dim);
+        case kv::Format::seal4:
+        case kv::Format::seal42:
+        case kv::Format::seal3:
+        case kv::Format::seal2:
+            return kv::blocks(fmt, tokens) * static_cast<std::size_t>(kv_heads) *
+                   gqa_seal_aux_block_bytes(head_dim);
+        case kv::Format::k8v4:
+        case kv::Format::int4:
+        case kv::Format::fp4:
+        case kv::Format::tq4:
+        case kv::Format::tq3:
+            return 0;
+    }
+    return 0;
+}
+
+constexpr std::size_t gqa_visit_bytes(kv::Format fmt, int tokens, int kv_heads,
+                                      int head_dim = k_gqa_head_dim) noexcept {
+    return gqa_k_bytes(fmt, tokens, kv_heads, head_dim) +
+           gqa_v_bytes(fmt, tokens, kv_heads, head_dim) +
+           gqa_aux_bytes(fmt, tokens, kv_heads, head_dim);
 }
 
 struct GqaPackKv {
@@ -236,6 +352,7 @@ struct GqaCompactKv {
     int layers = 0;
     void* k_cache[kv::k_max_full_visits]{};
     void* v_cache[kv::k_max_full_visits]{};
+    void* aux_cache[kv::k_max_full_visits]{};
     void* k_sink[kv::k_max_full_visits]{};
     void* v_sink[kv::k_max_full_visits]{};
     void* k_win[kv::k_max_full_visits]{};
@@ -350,8 +467,10 @@ struct GqaPackKvSlots {
     int max_pages_per_slot = 0;
     void* k_cache = nullptr;
     void* v_cache = nullptr;
+    void* aux_cache = nullptr;
     int64_t k_page_stride_bytes = 0;
     int64_t v_page_stride_bytes = 0;
+    int64_t aux_page_stride_bytes = 0;
     void* k_sink_base = nullptr;
     void* v_sink_base = nullptr;
     int64_t sink_slot_stride_bytes = 0;
@@ -396,8 +515,10 @@ struct GqaCompactKvSlots {
     int max_pages_per_slot = 0;
     void* k_cache[kv::k_max_full_visits]{};
     void* v_cache[kv::k_max_full_visits]{};
+    void* aux_cache[kv::k_max_full_visits]{};
     int64_t k_page_stride_bytes = 0;
     int64_t v_page_stride_bytes = 0;
+    int64_t aux_page_stride_bytes = 0;
     GqaShape shape{};
 };
 static_assert(std::is_trivially_copyable_v<GqaCompactKvSlots>);

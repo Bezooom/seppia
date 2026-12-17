@@ -183,6 +183,10 @@ bool is_kv_supported(const KvFormatFootprint& kvf) noexcept {
 std::optional<kv::Format> resolve_kv_format(const ModelFootprint& fp, const PlanRequest& req,
                                             std::string& err_out) {
     const auto idx_of = [](kv::Format f) noexcept { return static_cast<std::size_t>(f); };
+    if (!req.is_kv_format_explicit && fp.prefer_default_kv_format &&
+        is_kv_supported(fp.kv_by_format[idx_of(fp.default_kv_format)])) {
+        return fp.default_kv_format;
+    }
     if (is_kv_supported(fp.kv_by_format[idx_of(req.kv_format)])) return req.kv_format;
     if (req.is_kv_format_explicit) {
         std::string supported;

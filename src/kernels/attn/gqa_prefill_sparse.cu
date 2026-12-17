@@ -362,6 +362,77 @@ gqa_prefill_sparse_grouped_tc_kernel(
             if (active) compute_pv(s_v, pb0, pb1);
             if (has_next) store_fp8_pair(s_k, rk0, rk1);
         }
+    } else if constexpr (Tag::k_kind == GqaKvKind::int8) {
+        auto* const s_v = s_buf_base + 16 * k_gqa_d;
+        const auto* const a_ptr = static_cast<const uint16_t*>(aux_cache);
+        auto fetch_i8_pair = [&](const void* cache, int kv_off, int tile, uint4& raw0, uint4& raw1,
+                                 uint16_t& sc0, uint16_t& sc1) {
+            const auto* const ptr = static_cast<const uint8_t*>(cache);
+            const int r0 = tid >> 4;
+            const int c = tid & 15;
+            uint32_t qm0 = 0u;
+            uint32_t qm1 = 0u;
+            const int tok0 = resolve_row(tile, r0, qm0);
+            const int tok1 = resolve_row(tile, r0 + 8, qm1);
+            raw0 = make_uint4(0u, 0u, 0u, 0u);
+            raw1 = make_uint4(0u, 0u, 0u, 0u);
+            sc0 = 0u;
+            sc1 = 0u;
+            if (tok0 >= 0) {
+                const int p0_tok = gqa_map_tok(block_table, max_pages, tok0);
+                const std::size_t tok_h =
+                    static_cast<std::size_t>(p0_tok) * cache_kv_heads + cache_g;
+                raw0 = __ldg(reinterpret_cast<const uint4*>(ptr + tok_h * k_gqa_d + c * 16));
+                sc0 = __ldg(a_ptr + tok_h * (2 * k_gqa_i8_groups) + kv_off + (c >> 1));
+            }
+            if (tok1 >= 0) {
+                const int p1_tok = gqa_map_tok(block_table, max_pages, tok1);
+                const std::size_t tok_h =
+                    static_cast<std::size_t>(p1_tok) * cache_kv_heads + cache_g;
+                raw1 = __ldg(reinterpret_cast<const uint4*>(ptr + tok_h * k_gqa_d + c * 16));
+                sc1 = __ldg(a_ptr + tok_h * (2 * k_gqa_i8_groups) + kv_off + (c >> 1));
+            }
+        };
+        auto store_i8_pair = [&](uint16_t* dst, const uint4& r0, const uint4& r1, uint16_t sc0,
+                                 uint16_t sc1) {
+            store_swizzled_i8x16_as_bf16(dst, tid >> 4, tid & 15, r0, sc0);
+            store_swizzled_i8x16_as_bf16(dst, (tid >> 4) + 8, tid & 15, r1, sc1);
+        };
+
+        if (total_tiles > 0) {
+            uint4 rk0, rk1;
+            uint16_t sk0, sk1;
+            fetch_i8_pair(k_cache, 0, 0, rk0, rk1, sk0, sk1);
+            store_i8_pair(s_k, rk0, rk1, sk0, sk1);
+        }
+
+#pragma unroll 1
+        for (int tile = 0; tile < total_tiles; ++tile) {
+            __syncthreads();
+
+            uint4 rv0, rv1;
+            uint16_t sv0, sv1;
+            fetch_i8_pair(v_cache, k_gqa_i8_groups, tile, rv0, rv1, sv0, sv1);
+
+            const uint32_t my_row_mask = tile_row_mask(tile);
+            const bool active = (warp < n_q) && (my_row_mask != 0u);
+
+            uint32_t pb0 = 0u;
+            uint32_t pb1 = 0u;
+            if (active) compute_qk_softmax(s_k, my_row_mask, pb0, pb1);
+
+            store_i8_pair(s_v, rv0, rv1, sv0, sv1);
+            __syncthreads();
+
+            uint4 rk0{};
+            uint4 rk1{};
+            uint16_t sk0 = 0u;
+            uint16_t sk1 = 0u;
+            const bool has_next = (tile + 1 < total_tiles);
+            if (has_next) fetch_i8_pair(k_cache, 0, tile + 1, rk0, rk1, sk0, sk1);
+            if (active) compute_pv(s_v, pb0, pb1);
+            if (has_next) store_i8_pair(s_k, rk0, rk1, sk0, sk1);
+        }
     } else {
         auto* const s_v = s_buf_base + 16 * k_gqa_d;
         if (total_tiles > 0) {
@@ -1161,6 +1232,74 @@ gqa_prefill_sparse_grouped_u8_tc_kernel(
                 }
             }
             if (has_next) store_fp8_tile64(s_k, rk);
+        }
+    } else if constexpr (Tag::k_kind == GqaKvKind::int8) {
+        const auto* const a_ptr = static_cast<const uint16_t*>(aux_cache);
+        auto fetch_i8_tile64 = [&](const void* cache, int kv_off, int tile, uint4 (&raw)[4],
+                                   uint16_t (&sc)[4]) {
+            const auto* const ptr = static_cast<const uint8_t*>(cache);
+            const int r0 = tid >> 4;
+            const int c = tid & 15;
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                uint32_t qm_dummy = 0u;
+                const int tok = resolve_row(tile, r0 + p * 16, qm_dummy);
+                if (tok >= 0) {
+                    const int ptok = gqa_map_tok(block_table, max_pages, tok);
+                    const std::size_t tok_h =
+                        static_cast<std::size_t>(ptok) * cache_kv_heads + cache_g;
+                    raw[p] = __ldg(reinterpret_cast<const uint4*>(ptr + tok_h * k_gqa_d + c * 16));
+                    sc[p] = __ldg(a_ptr + tok_h * (2 * k_gqa_i8_groups) + kv_off + (c >> 1));
+                } else {
+                    raw[p] = make_uint4(0u, 0u, 0u, 0u);
+                    sc[p] = 0u;
+                }
+            }
+        };
+        auto store_i8_tile64 = [&](uint16_t* dst, const uint4 (&raw)[4], const uint16_t (&sc)[4]) {
+            const int r0 = tid >> 4;
+            const int c = tid & 15;
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                store_swizzled_i8x16_as_bf16(dst, r0 + p * 16, c, raw[p], sc[p]);
+            }
+        };
+
+        if (total_tiles > 0) {
+            uint4 rk[4];
+            uint16_t sk[4];
+            fetch_i8_tile64(k_cache, 0, 0, rk, sk);
+            store_i8_tile64(s_k, rk, sk);
+        }
+
+#pragma unroll 1
+        for (int tile = 0; tile < total_tiles; ++tile) {
+            __syncthreads();
+
+            uint4 rv[4];
+            uint16_t sv[4];
+            fetch_i8_tile64(v_cache, k_gqa_i8_groups, tile, rv, sv);
+
+            uint32_t rmask[4];
+            uint32_t pb0[4] = {};
+            uint32_t pb1[4] = {};
+            const bool active = build_row_masks(tile, rmask);
+            if (active) compute_qk_softmax_tile64(s_k, rmask, pb0, pb1);
+
+            store_i8_tile64(s_v, rv, sv);
+            __syncthreads();
+
+            uint4 rk[4];
+            uint16_t sk[4];
+            const bool has_next = (tile + 1 < total_tiles);
+            if (has_next) fetch_i8_tile64(k_cache, 0, tile + 1, rk, sk);
+            if (active) {
+#pragma unroll
+                for (int sub = 0; sub < 4; ++sub) {
+                    if (rmask[sub] != 0u) compute_pv_sub(s_v + sub * 16 * k_gqa_d, pb0[sub], pb1[sub]);
+                }
+            }
+            if (has_next) store_i8_tile64(s_k, rk, sk);
         }
     } else {
         auto stage_seal_tile64 = [&](uint16_t* dst, bool is_v, int tile) {

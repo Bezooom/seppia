@@ -65,6 +65,7 @@ void split_qkv_bf16(const __nv_bfloat16* src, __nv_bfloat16* dst_q, __nv_bfloat1
 struct QsaDirectKvStore {
     void* k_cache = nullptr;
     void* v_cache = nullptr;
+    void* aux_cache = nullptr;
     kv::Format kv_fmt = kv::Format::bf16;
     int64_t kv_pos0 = 0;
     const int64_t* kv_pos_dev = nullptr;
@@ -72,6 +73,7 @@ struct QsaDirectKvStore {
     int max_pages_per_slot = 0;
     int64_t k_page_stride_bytes = 0;
     int64_t v_page_stride_bytes = 0;
+    int64_t aux_page_stride_bytes = 0;
 };
 static_assert(std::is_trivially_copyable_v<QsaDirectKvStore>);
 static_assert(!std::is_polymorphic_v<QsaDirectKvStore>);

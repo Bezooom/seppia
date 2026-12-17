@@ -658,11 +658,66 @@ void test_probe_footprint_and_cli_plan() {
     SEPPIA_TEST_EQ(fp_q4.moe_layers[0].layer, 0);
     SEPPIA_TEST_EQ(fp_q4.moe_layers[1].layer, 2);
     SEPPIA_TEST_CHECK(fp_q4.embed_bytes > 0 && fp_q4.lm_head_bytes > 0);
-    SEPPIA_TEST_EQ(fp_q4.kv_by_format[static_cast<std::size_t>(kv::Format::k8v4)].bytes_per_page,
-                   std::size_t{0});
-    SEPPIA_TEST_CHECK(fp_q4.kv_fallback[static_cast<std::size_t>(kv::Format::k8v4)] == kv::Format::fp8);
-    SEPPIA_TEST_CHECK(fp_q4.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)].bytes_per_page > 0);
+    SEPPIA_TEST_CHECK(fp_q4.default_kv_format == kv::Format::int8);
+    SEPPIA_TEST_CHECK(fp_q4.prefer_default_kv_format);
+    for (kv::Format fmt : {kv::Format::bf16, kv::Format::fp8, kv::Format::int8, kv::Format::seal4,
+                           kv::Format::seal42, kv::Format::seal3, kv::Format::seal2}) {
+        const auto& kv_fp = fp_q4.kv_by_format[static_cast<std::size_t>(fmt)];
+        SEPPIA_TEST_EQ(kv_fp.page_tokens, 16);
+        SEPPIA_TEST_CHECK(kv_fp.bytes_per_page > 0);
+    }
+    const std::size_t fp8_b = fp_q4.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)].bytes_per_page;
+    const std::size_t i8_b = fp_q4.kv_by_format[static_cast<std::size_t>(kv::Format::int8)].bytes_per_page;
+    SEPPIA_TEST_EQ(i8_b - fp8_b, static_cast<std::size_t>(det_q4.config.effective_full_visits()) * 16 *
+                                     det_q4.config.kv_heads * 32);
+    SEPPIA_TEST_EQ(fp8_b, static_cast<std::size_t>(det_q4.config.effective_full_visits()) *
+                              (16 * det_q4.config.kv_heads * det_q4.config.head_dim * 2 + 4 * 128));
+    for (kv::Format fmt : {kv::Format::k8v4, kv::Format::int4, kv::Format::fp4, kv::Format::tq4,
+                           kv::Format::tq3}) {
+        SEPPIA_TEST_EQ(fp_q4.kv_by_format[static_cast<std::size_t>(fmt)].bytes_per_page,
+                       std::size_t{0});
+        SEPPIA_TEST_CHECK(fp_q4.kv_fallback[static_cast<std::size_t>(fmt)] == kv::Format::int8);
+    }
     SEPPIA_TEST_CHECK(fp_q4.static_dense_bytes > 0);
+
+    {
+        const std::array<gpu::DeviceSnapshot, 1> dev3090{make_dev(0, 24, 22, false, false, false)};
+        const std::array<gpu::DeviceSnapshot, 1> dev4090{make_dev(0, 24, 22, false, false, true)};
+        const std::array<gpu::DeviceSnapshot, 1> dev5090{make_dev(0, 32, 30, false, false, true)};
+        const gpu::HostSnapshot host = make_host(64, 48);
+        for (const auto& devs : {dev3090, dev4090, dev5090}) {
+            for (kv::Format auto_req : {kv::Format::k8v4, kv::Format::fp8, kv::Format::int8}) {
+                gpu::PlanRequest r{};
+                r.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 4096};
+                r.kv_format = auto_req;
+                r.is_kv_format_explicit = false;
+                const auto p = gpu::plan_memory(devs, host, fp_q4, r);
+                SEPPIA_TEST_CHECK(p.is_feasible);
+                SEPPIA_TEST_CHECK(p.resolved_kv_format == kv::Format::int8);
+            }
+        }
+        for (kv::Format fmt : {kv::Format::bf16, kv::Format::fp8, kv::Format::int8,
+                               kv::Format::seal4, kv::Format::seal42, kv::Format::seal3,
+                               kv::Format::seal2}) {
+            gpu::PlanRequest r{};
+            r.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 4096};
+            r.kv_format = fmt;
+            r.is_kv_format_explicit = true;
+            const auto p = gpu::plan_memory(dev4090, host, fp_q4, r);
+            SEPPIA_TEST_CHECK(p.is_feasible);
+            SEPPIA_TEST_CHECK(p.resolved_kv_format == fmt);
+        }
+        for (kv::Format fmt : {kv::Format::k8v4, kv::Format::int4, kv::Format::fp4,
+                               kv::Format::tq4, kv::Format::tq3}) {
+            gpu::PlanRequest r{};
+            r.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 4096};
+            r.kv_format = fmt;
+            r.is_kv_format_explicit = true;
+            const auto p = gpu::plan_memory(dev4090, host, fp_q4, r);
+            SEPPIA_TEST_CHECK(!p.is_feasible);
+            SEPPIA_TEST_CHECK(p.reject_reason.find("unsupported") != std::string::npos);
+        }
+    }
 
     const auto ink_dir = tmp.child("inkling_meta");
     test::write_text_file(
@@ -914,8 +969,8 @@ void test_zero_silent_kv_downgrade_contract() {
     };
 
     check_family(models::ArchFamily::qwen4, ModelConfig::qwen4_35b_a3b(),
-                 {kv::Format::bf16, kv::Format::fp8, kv::Format::seal4, kv::Format::seal42,
-                  kv::Format::seal3, kv::Format::seal2});
+                 {kv::Format::bf16, kv::Format::fp8, kv::Format::int8, kv::Format::seal4,
+                  kv::Format::seal42, kv::Format::seal3, kv::Format::seal2});
 
     ModelConfig ds_cfg{};
     ds_cfg.hidden = 4096;

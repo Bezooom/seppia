@@ -253,8 +253,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
          state_->pruned_unembed.ready) &&
         !modifier.is_active() && sampler.params.temperature > 0.0f && sampler.params.top_k >= 1 &&
         sampler.params.top_k <= k_graph_top_k;
-    const bool tree_kv_ok = state_->kv_fmt == kv::Format::fp8 ||
-                            state_->kv_fmt == kv::Format::bf16 || kv::is_sealed(state_->kv_fmt);
+    const bool tree_kv_ok = is_supported_kv_format(state_->kv_fmt);
     const bool tree_ple_ok = !state_->has_ple || ple_uva;
     const bool supports_tree_verify = drafter.supports_tree_mode() && !weights_->embed_on_host &&
                                       tree_ple_ok && tree_kv_ok && !modifier.is_active() &&

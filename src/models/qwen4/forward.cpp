@@ -488,6 +488,7 @@ void emit_solo_deferred_commit(const State& st, const Weights& w, const ModelCon
             .shape = gqa_shape_of(model)};
         std::copy_n(st.kv_k, n_full, ckv.k_cache);
         std::copy_n(st.kv_v, n_full, ckv.v_cache);
+        std::copy_n(st.kv_aux, n_full, ckv.aux_cache);
         std::copy_n(st.kv_k_sink, n_full, ckv.k_sink);
         std::copy_n(st.kv_v_sink, n_full, ckv.v_sink);
         std::copy_n(st.kv_k_win, n_full, ckv.k_win);
@@ -543,9 +544,11 @@ void emit_batch_deferred_commit(const State& st, const Weights& w, const ModelCo
                 .slot_commits_dev = slot_commits_dev, .bucket_slots = capture_slots,
                 .block_tables = st.dev_block_tables, .max_pages_per_slot = st.max_pages_per_slot,
                 .k_page_stride_bytes = st.kv_k_page_stride,
-                .v_page_stride_bytes = st.kv_v_page_stride, .shape = shape};
+                .v_page_stride_bytes = st.kv_v_page_stride,
+                .aux_page_stride_bytes = st.kv_aux_page_stride, .shape = shape};
             std::copy_n(st.kv_k, n_full, compact_args.k_cache);
             std::copy_n(st.kv_v, n_full, compact_args.v_cache);
+            std::copy_n(st.kv_aux, n_full, compact_args.aux_cache);
             kernels::attn::gqa_compact_kv_slots(compact_args, stream);
         }
         return;
@@ -653,9 +656,11 @@ bool qsa_run_batch_decode(nn::Ctx& c, const State& st, const LayerWeights& lw,
     const int gate_rs = proj.qg_row_stride;
     const bool direct_kv = !kv::is_sealed(st.kv_fmt) && d.head_dim <= 256;
     const kernels_q4::QsaDirectKvStore kv_store{
-        .k_cache = st.kv_k[full_idx], .v_cache = st.kv_v[full_idx], .kv_fmt = st.kv_fmt,
+        .k_cache = st.kv_k[full_idx], .v_cache = st.kv_v[full_idx],
+        .aux_cache = st.kv_aux[full_idx], .kv_fmt = st.kv_fmt,
         .block_tables = st.dev_block_tables, .max_pages_per_slot = st.max_pages_per_slot,
-        .k_page_stride_bytes = st.kv_k_page_stride, .v_page_stride_bytes = st.kv_v_page_stride};
+        .k_page_stride_bytes = st.kv_k_page_stride, .v_page_stride_bytes = st.kv_v_page_stride,
+        .aux_page_stride_bytes = st.kv_aux_page_stride};
     kernels_q4::qsa_qkv_prep_slots_bf16(
         proj.qg, proj.qg_row_stride, proj.k_src, proj.k_src_stride, proj.v_src, proj.v_src_stride,
         lw.qsa.q_norm, lw.qsa.k_norm, q, k, v, bs.slots_dev, bs.bucket_slots, tokens, d.q_heads,
@@ -677,7 +682,9 @@ bool qsa_run_batch_decode(nn::Ctx& c, const State& st, const LayerWeights& lw,
              .bucket_slots = bs.bucket_slots, .max_rows = tokens,
              .block_tables = st.dev_block_tables, .max_pages_per_slot = st.max_pages_per_slot,
              .k_cache = st.kv_k[full_idx], .v_cache = st.kv_v[full_idx],
-             .k_page_stride_bytes = st.kv_k_page_stride, .v_page_stride_bytes = st.kv_v_page_stride,
+             .aux_cache = st.kv_aux[full_idx], .k_page_stride_bytes = st.kv_k_page_stride,
+             .v_page_stride_bytes = st.kv_v_page_stride,
+             .aux_page_stride_bytes = st.kv_aux_page_stride,
              .k_sink_base = st.kv_k_sink[full_idx], .v_sink_base = st.kv_v_sink[full_idx],
              .sink_slot_stride_bytes = st.sink_slot_stride, .k_win_base = st.kv_k_win[full_idx],
              .v_win_base = st.kv_v_win[full_idx], .win_slot_stride_bytes = st.win_slot_stride,
@@ -2023,9 +2030,9 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(
             if (direct_kv) {
                 const kernels_q4::QsaDirectKvStore kv_store{
                     .k_cache = state_->kv_k[full_idx], .v_cache = state_->kv_v[full_idx],
-                    .kv_fmt = state_->kv_fmt, .kv_pos0 = pos_dev ? int64_t{0} : pos0,
-                    .kv_pos_dev = pos_dev, .block_tables = block_table,
-                    .max_pages_per_slot = state_->max_pages_per_slot};
+                    .aux_cache = state_->kv_aux[full_idx], .kv_fmt = state_->kv_fmt,
+                    .kv_pos0 = pos_dev ? int64_t{0} : pos0, .kv_pos_dev = pos_dev,
+                    .block_tables = block_table, .max_pages_per_slot = state_->max_pages_per_slot};
                 kernels_q4::qsa_qkv_prep_bf16(
                     proj.qg, proj.qg_row_stride, proj.k_src, proj.k_src_stride, proj.v_src,
                     proj.v_src_stride, lw.qsa.q_norm, lw.qsa.k_norm, q.data, k.data, v.data,

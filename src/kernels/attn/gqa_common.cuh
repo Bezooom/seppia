@@ -19,6 +19,19 @@ inline constexpr int k_gqa_d = k_gqa_head_dim;
 inline constexpr int k_gqa_tc_dch = k_gqa_d / 8;
 inline constexpr int k_gqa_halves = k_gqa_seal_halves;
 
+inline int64_t resolve_k_stride(kv::Format fmt, int kv_heads, int head_dim, int64_t s) noexcept {
+    return s > 0 ? s : static_cast<int64_t>(gqa_k_bytes(fmt, k_kv_page_tokens, kv_heads, head_dim));
+}
+
+inline int64_t resolve_v_stride(kv::Format fmt, int kv_heads, int head_dim, int64_t s) noexcept {
+    return s > 0 ? s : static_cast<int64_t>(gqa_v_bytes(fmt, k_kv_page_tokens, kv_heads, head_dim));
+}
+
+inline int64_t resolve_aux_stride(kv::Format fmt, int kv_heads, int head_dim, int64_t s) noexcept {
+    return s > 0 ? s
+                 : static_cast<int64_t>(gqa_aux_bytes(fmt, k_kv_page_tokens, kv_heads, head_dim));
+}
+
 __device__ __forceinline__ int gqa_map_tok(const int32_t* __restrict__ bt, int max_pages,
                                            int tok) {
     if (bt == nullptr) return tok;
@@ -41,7 +54,7 @@ __device__ __forceinline__ int gqa_map_block(const int32_t* __restrict__ bt, int
     return (bi >= 0 && bi < max_pages) ? __ldg(bt + bi) : 0;
 }
 
-enum class GqaKvKind : int { bf16 = 0, fp8 = 1, seal = 2 };
+enum class GqaKvKind : int { bf16 = 0, fp8 = 1, int8 = 2, seal = 3 };
 
 template <GqaKvKind Kind, int BK = 0, int BV = 0>
 struct GqaFmtTag {
@@ -147,6 +160,114 @@ __device__ __forceinline__ void gqa_tc_stage_bf16_q_row_as_f16(uint16_t* dst, in
     gqa_tc_store_bf16x8_as_f16(dst, row, lane, raw);
 }
 
+__device__ __forceinline__ uint16_t gqa_i8_scale_bits(float amax) {
+    const float raw = (amax > 0.0f) ? fminf(amax * (1.0f / 127.0f), 65504.0f) : 0.0f;
+    return __half_as_ushort(__float2half_rn(raw));
+}
+
+__device__ __forceinline__ float gqa_i8_inv_scale(uint16_t scale_bits) {
+    const float s = __half2float(__ushort_as_half(scale_bits));
+    return (s > 0.0f) ? (1.0f / s) : 0.0f;
+}
+
+__device__ __forceinline__ int8_t gqa_i8_quant_elem(float x, float inv_scale) {
+    const int q = __float2int_rn(x * inv_scale);
+    return static_cast<int8_t>(q < -127 ? -127 : (q > 127 ? 127 : q));
+}
+
+__device__ __forceinline__ void gqa_i8_store_warp32(float x, int tid, int head_dim,
+                                                    int8_t* __restrict__ dst_i8,
+                                                    uint16_t* __restrict__ dst_scales) {
+    if (tid < head_dim) {
+        float a = fabsf(x);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            a = fmaxf(a, __shfl_xor_sync(0xFFFFFFFFu, a, off));
+        }
+        const uint16_t sc_bits = gqa_i8_scale_bits(a);
+        const float inv_sc = gqa_i8_inv_scale(sc_bits);
+        dst_i8[tid] = gqa_i8_quant_elem(x, inv_sc);
+        if ((tid & 31) == 0) dst_scales[tid >> 5] = sc_bits;
+    }
+}
+
+__device__ __forceinline__ uint32_t gqa_i8_pack4(const float (&x)[4], float inv_scale) {
+    const uint32_t b0 = static_cast<uint8_t>(gqa_i8_quant_elem(x[0], inv_scale));
+    const uint32_t b1 = static_cast<uint8_t>(gqa_i8_quant_elem(x[1], inv_scale));
+    const uint32_t b2 = static_cast<uint8_t>(gqa_i8_quant_elem(x[2], inv_scale));
+    const uint32_t b3 = static_cast<uint8_t>(gqa_i8_quant_elem(x[3], inv_scale));
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+__device__ __forceinline__ void gqa_i8_pack_warp_half(const float (&x)[4], int lane,
+                                                      int8_t* __restrict__ dst,
+                                                      uint16_t* __restrict__ dst_scales) {
+    float a = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
+    a = fmaxf(a, __shfl_xor_sync(0xFFFFFFFFu, a, 1));
+    a = fmaxf(a, __shfl_xor_sync(0xFFFFFFFFu, a, 2));
+    a = fmaxf(a, __shfl_xor_sync(0xFFFFFFFFu, a, 4));
+    const uint16_t sc_bits = gqa_i8_scale_bits(a);
+    const float inv_sc = gqa_i8_inv_scale(sc_bits);
+    *reinterpret_cast<uint32_t*>(dst + 4 * lane) = gqa_i8_pack4(x, inv_sc);
+    if ((lane & 7) == 0) dst_scales[lane >> 3] = sc_bits;
+}
+
+__device__ __forceinline__ void gqa_i8_pack_warp_token(const uint16_t* __restrict__ k_src,
+                                                       const uint16_t* __restrict__ v_src, int lane,
+                                                       int8_t* __restrict__ k_dst,
+                                                       int8_t* __restrict__ v_dst,
+                                                       uint16_t* __restrict__ aux_dst) {
+    float k0[4], k1[4], v0[4], v1[4];
+    load_bf16x4(k_src + 4 * lane, k0);
+    load_bf16x4(k_src + 128 + 4 * lane, k1);
+    load_bf16x4(v_src + 4 * lane, v0);
+    load_bf16x4(v_src + 128 + 4 * lane, v1);
+    gqa_i8_pack_warp_half(k0, lane, k_dst, aux_dst);
+    gqa_i8_pack_warp_half(k1, lane, k_dst + 128, aux_dst + 4);
+    gqa_i8_pack_warp_half(v0, lane, v_dst, aux_dst + k_gqa_i8_groups);
+    gqa_i8_pack_warp_half(v1, lane, v_dst + 128, aux_dst + k_gqa_i8_groups + 4);
+}
+
+__device__ __forceinline__ void gqa_i8_unpack4_f32(uint32_t w, float scale_f, float (&out)[4]) {
+    out[0] = static_cast<float>(static_cast<int8_t>(w & 0xFFu)) * scale_f;
+    out[1] = static_cast<float>(static_cast<int8_t>((w >> 8) & 0xFFu)) * scale_f;
+    out[2] = static_cast<float>(static_cast<int8_t>((w >> 16) & 0xFFu)) * scale_f;
+    out[3] = static_cast<float>(static_cast<int8_t>((w >> 24) & 0xFFu)) * scale_f;
+}
+
+__device__ __forceinline__ uint32_t gqa_i8_lo_f16x2_scaled(uint32_t u, __half2 sc2) {
+    constexpr uint32_t k_bias = 0x64806480u;
+    const uint32_t raw_h2 = __byte_perm(u, 0x64646464u, 0x4140u);
+    const __half2 v = __hsub2(*reinterpret_cast<const __half2*>(&raw_h2),
+                              *reinterpret_cast<const __half2*>(&k_bias));
+    const __half2 prod = __hmul2(v, sc2);
+    return *reinterpret_cast<const uint32_t*>(&prod);
+}
+
+__device__ __forceinline__ uint32_t gqa_i8_hi_f16x2_scaled(uint32_t u, __half2 sc2) {
+    constexpr uint32_t k_bias = 0x64806480u;
+    const uint32_t raw_h2 = __byte_perm(u, 0x64646464u, 0x4342u);
+    const __half2 v = __hsub2(*reinterpret_cast<const __half2*>(&raw_h2),
+                              *reinterpret_cast<const __half2*>(&k_bias));
+    const __half2 prod = __hmul2(v, sc2);
+    return *reinterpret_cast<const uint32_t*>(&prod);
+}
+
+__device__ __forceinline__ void gqa_tc_store_i8x16_f16(uint16_t* dst, int row, int c,
+                                                       const uint4& raw, uint16_t scale_bits) {
+    const __half2 sc2 = __half2half2(__ushort_as_half(scale_bits));
+    const uint32_t u0 = raw.x ^ 0x80808080u;
+    const uint32_t u1 = raw.y ^ 0x80808080u;
+    const uint32_t u2 = raw.z ^ 0x80808080u;
+    const uint32_t u3 = raw.w ^ 0x80808080u;
+    *reinterpret_cast<uint4*>(dst + swizzle_chunk<k_gqa_tc_dch>(row, 2 * c)) = make_uint4(
+        gqa_i8_lo_f16x2_scaled(u0, sc2), gqa_i8_hi_f16x2_scaled(u0, sc2),
+        gqa_i8_lo_f16x2_scaled(u1, sc2), gqa_i8_hi_f16x2_scaled(u1, sc2));
+    *reinterpret_cast<uint4*>(dst + swizzle_chunk<k_gqa_tc_dch>(row, 2 * c + 1)) = make_uint4(
+        gqa_i8_lo_f16x2_scaled(u2, sc2), gqa_i8_hi_f16x2_scaled(u2, sc2),
+        gqa_i8_lo_f16x2_scaled(u3, sc2), gqa_i8_hi_f16x2_scaled(u3, sc2));
+}
+
 __device__ __forceinline__ void gqa_tc_store_fp8x16_f16(uint16_t* dst, int row, int c,
                                                         const uint4& raw) {
     *reinterpret_cast<uint4*>(dst + swizzle_chunk<k_gqa_tc_dch>(row, 2 * c)) =
@@ -246,6 +367,24 @@ __device__ __forceinline__ void load_gqa_kv_token(const void* __restrict__ k_cac
         fp8x::unpack_e4m3x4(*reinterpret_cast<const uint32_t*>(kc + 128 + 4 * lane), k1);
         fp8x::unpack_e4m3x4(*reinterpret_cast<const uint32_t*>(vc + 4 * lane), v0);
         fp8x::unpack_e4m3x4(*reinterpret_cast<const uint32_t*>(vc + 128 + 4 * lane), v1);
+    } else if constexpr (Tag::k_kind == GqaKvKind::int8) {
+        const int ptok = gqa_map_tok(block_table, max_pages, tok);
+        const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
+        const std::size_t base = tok_h * k_gqa_d;
+        const auto* const kc = static_cast<const uint8_t*>(k_cache) + base;
+        const auto* const vc = static_cast<const uint8_t*>(v_cache) + base;
+        const auto* const ac =
+            static_cast<const uint16_t*>(aux_cache) + tok_h * (2 * k_gqa_i8_groups);
+        const int grp_lo = lane >> 3;
+        const int grp_hi = grp_lo + 4;
+        const float sk0 = __half2float(__ushort_as_half(__ldg(ac + grp_lo)));
+        const float sk1 = __half2float(__ushort_as_half(__ldg(ac + grp_hi)));
+        const float sv0 = __half2float(__ushort_as_half(__ldg(ac + k_gqa_i8_groups + grp_lo)));
+        const float sv1 = __half2float(__ushort_as_half(__ldg(ac + k_gqa_i8_groups + grp_hi)));
+        gqa_i8_unpack4_f32(*reinterpret_cast<const uint32_t*>(kc + 4 * lane), sk0, k0);
+        gqa_i8_unpack4_f32(*reinterpret_cast<const uint32_t*>(kc + 128 + 4 * lane), sk1, k1);
+        gqa_i8_unpack4_f32(*reinterpret_cast<const uint32_t*>(vc + 4 * lane), sv0, v0);
+        gqa_i8_unpack4_f32(*reinterpret_cast<const uint32_t*>(vc + 128 + 4 * lane), sv1, v1);
     } else {
         if (tok < k_seal_sink) {
             const std::size_t base =
@@ -370,12 +509,19 @@ inline void dispatch_gqa_format(kv::Format fmt, Fn&& fn) {
     switch (fmt) {
         case kv::Format::bf16:   fn(GqaFmtTag<GqaKvKind::bf16>{}); return;
         case kv::Format::fp8:    fn(GqaFmtTag<GqaKvKind::fp8>{}); return;
+        case kv::Format::int8:   fn(GqaFmtTag<GqaKvKind::int8>{}); return;
         case kv::Format::seal4:  fn(GqaFmtTag<GqaKvKind::seal, 4, 4>{}); return;
         case kv::Format::seal42: fn(GqaFmtTag<GqaKvKind::seal, 4, 2>{}); return;
         case kv::Format::seal3:  fn(GqaFmtTag<GqaKvKind::seal, 3, 3>{}); return;
         case kv::Format::seal2:  fn(GqaFmtTag<GqaKvKind::seal, 2, 2>{}); return;
-        default: SEPPIA_CHECK(false, "gqa: unsupported KV format");
+        case kv::Format::k8v4:
+        case kv::Format::int4:
+        case kv::Format::fp4:
+        case kv::Format::tq4:
+        case kv::Format::tq3:
+            SEPPIA_CHECK(false, "gqa: unsupported KV format");
     }
+    SEPPIA_CHECK(false, "gqa: unsupported KV format");
 }
 
 inline void validate_gqa_shape(const GqaShape& shape, const char* tag) {

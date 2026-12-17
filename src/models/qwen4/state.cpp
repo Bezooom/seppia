@@ -27,28 +27,6 @@ namespace {
 
 constexpr std::size_t k_align = model::k_align_bytes;
 
-struct PageBytes {
-    std::size_t k = 0;
-    std::size_t v = 0;
-    std::size_t aux = 0;
-    std::size_t pool = 0;
-
-    std::size_t sum() const noexcept { return k + v + aux + pool; }
-};
-
-PageBytes single_layer_page_bytes(kv::Format fmt, const ModelConfig& model) noexcept {
-    const int ratio =
-        model.indexer_compress_ratio > 0 ? model.indexer_compress_ratio : k_idx_compress;
-    const int idx_hd = model.indexer_head_dim > 0 ? model.indexer_head_dim : k_idx_head_dim;
-    const int blocks_per_page = kernels::attn::k_kv_page_tokens / ratio;
-    return {
-        kv::k_bytes(fmt, kernels::attn::k_kv_page_tokens, model),
-        kv::v_bytes(fmt, kernels::attn::k_kv_page_tokens, model),
-        kv::aux_bytes(fmt, kernels::attn::k_kv_page_tokens, model),
-        static_cast<std::size_t>(blocks_per_page) * static_cast<std::size_t>(idx_hd),
-    };
-}
-
 int resolve_phys_slot(const State& st, SlotRef ref) {
     if (ref.kind == SlotKind::active) {
         SEPPIA_CHECK(ref.id >= 0 && ref.id < st.max_slots, "qwen4: active slot out of range");
@@ -74,7 +52,8 @@ const void* byte_offset_const(const void* base, int slot, int64_t stride) noexce
 }  // namespace
 
 std::size_t Qwen4Runtime::kv_page_bytes_total() const noexcept {
-    const PageBytes pb = single_layer_page_bytes(state_->kv_fmt, model_);
+    const KvLayerBytes pb =
+        single_layer_kv_bytes(state_->kv_fmt, kernels::attn::k_kv_page_tokens, model_);
     return static_cast<std::size_t>(state_->num_full) * pb.sum();
 }
 
@@ -863,7 +842,8 @@ namespace {
 std::vector<cuda::DeviceSegment> build_qwen4_pack_segments(const State& st, const ModelConfig& model,
                                                            std::span<const int32_t> page_ids,
                                                            std::optional<SlotRef> state_slot) {
-    const PageBytes pb = single_layer_page_bytes(st.kv_fmt, model);
+    const KvLayerBytes pb =
+        single_layer_kv_bytes(st.kv_fmt, kernels::attn::k_kv_page_tokens, model);
     std::vector<cuda::DeviceSegment> segs;
     segs.reserve(page_ids.size() * static_cast<std::size_t>(st.num_full) * 4u + 64u);
     for (int32_t pid : page_ids) {

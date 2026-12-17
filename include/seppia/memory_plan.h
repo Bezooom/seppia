@@ -70,6 +70,7 @@ struct ModelFootprint {
     std::vector<LayerExpertFootprint> moe_layers;
     std::array<KvFormatFootprint, kv::k_format_count> kv_by_format{};
     kv::Format default_kv_format = kv::Format::fp8;
+    bool prefer_default_kv_format = false;
     std::array<kv::Format, kv::k_format_count> kv_fallback{};
     bool has_slot_checkpoints = false;
     std::size_t bytes_per_slot_state = 0;

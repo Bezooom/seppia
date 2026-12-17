@@ -14,25 +14,6 @@ using namespace detail;
 constexpr int k_paged_pack_nw = 4;
 constexpr int k_paged_pack_nt = k_paged_pack_nw * 32;
 
-inline int64_t resolve_k_stride(kv::Format fmt, int kv_heads, int head_dim, int64_t s) noexcept {
-    if (s > 0) return s;
-    if (fmt == kv::Format::bf16) return static_cast<int64_t>(k_kv_page_tokens) * kv_heads * head_dim * 2;
-    if (fmt == kv::Format::fp8) return static_cast<int64_t>(k_kv_page_tokens) * kv_heads * head_dim;
-    return static_cast<int64_t>(kv_heads) * static_cast<int64_t>(gqa_seal_k_block_bytes(fmt, head_dim));
-}
-
-inline int64_t resolve_v_stride(kv::Format fmt, int kv_heads, int head_dim, int64_t s) noexcept {
-    if (s > 0) return s;
-    if (fmt == kv::Format::bf16) return static_cast<int64_t>(k_kv_page_tokens) * kv_heads * head_dim * 2;
-    if (fmt == kv::Format::fp8) return static_cast<int64_t>(k_kv_page_tokens) * kv_heads * head_dim;
-    return static_cast<int64_t>(kv_heads) * static_cast<int64_t>(gqa_seal_v_block_bytes(fmt, head_dim));
-}
-
-inline int64_t resolve_aux_stride(int kv_heads, int head_dim, int64_t s) noexcept {
-    if (s > 0) return s;
-    return static_cast<int64_t>(kv_heads) * static_cast<int64_t>(gqa_seal_aux_block_bytes(head_dim));
-}
-
 __global__ void __launch_bounds__(64)
 patch_block_tables_kernel(int32_t* __restrict__ block_tables, int max_pages_per_slot,
                           const SlotInput* __restrict__ slots, int bucket_slots,
@@ -136,14 +117,15 @@ __device__ __forceinline__ void encode_seal_half_block(
     }
 }
 
-template <bool IsFp8>
+template <GqaKvKind Kind>
 __global__ void __launch_bounds__(256)
 pack_gqa_paged_unsealed_kernel(const uint16_t* __restrict__ k_src,
                                const uint16_t* __restrict__ v_src, int tokens, int kv_heads,
                                int64_t pos0, const int32_t* __restrict__ block_table,
                                int max_pages, char* __restrict__ k_cache,
-                               char* __restrict__ v_cache, int64_t k_page_stride,
-                               int64_t v_page_stride) {
+                               char* __restrict__ v_cache, char* __restrict__ aux_cache,
+                               int64_t k_page_stride, int64_t v_page_stride,
+                               int64_t aux_page_stride) {
     const int warp = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
     const int item = static_cast<int>(blockIdx.x) * 8 + warp;
@@ -159,8 +141,11 @@ pack_gqa_paged_unsealed_kernel(const uint16_t* __restrict__ k_src,
     const int sub = static_cast<int>(t & 15);
 
     const int64_t src_off = (static_cast<int64_t>(tok) * kv_heads + g) * k_gqa_d;
-    const int64_t sub_off = (static_cast<int64_t>(sub) * kv_heads + g) * k_gqa_d;
-    if constexpr (!IsFp8) {
+    const int64_t sub_tok_h = static_cast<int64_t>(sub) * kv_heads + g;
+    const int64_t sub_off = sub_tok_h * k_gqa_d;
+    if constexpr (Kind == GqaKvKind::bf16) {
+        (void)aux_cache;
+        (void)aux_page_stride;
         auto* const kd =
             reinterpret_cast<uint16_t*>(k_cache + static_cast<int64_t>(phys_page) * k_page_stride) +
             sub_off;
@@ -171,7 +156,9 @@ pack_gqa_paged_unsealed_kernel(const uint16_t* __restrict__ k_src,
             *reinterpret_cast<const uint4*>(k_src + src_off + 8 * lane);
         *reinterpret_cast<uint4*>(vd + 8 * lane) =
             *reinterpret_cast<const uint4*>(v_src + src_off + 8 * lane);
-    } else {
+    } else if constexpr (Kind == GqaKvKind::fp8) {
+        (void)aux_cache;
+        (void)aux_page_stride;
         auto* const kd =
             reinterpret_cast<uint8_t*>(k_cache + static_cast<int64_t>(phys_page) * k_page_stride) +
             sub_off;
@@ -191,6 +178,17 @@ pack_gqa_paged_unsealed_kernel(const uint16_t* __restrict__ k_src,
             fp8x::f32x4_to_e4m3x4(v0[0], v0[1], v0[2], v0[3]);
         *reinterpret_cast<uint32_t*>(vd + 128 + 4 * lane) =
             fp8x::f32x4_to_e4m3x4(v1[0], v1[1], v1[2], v1[3]);
+    } else {
+        auto* const kd =
+            reinterpret_cast<int8_t*>(k_cache + static_cast<int64_t>(phys_page) * k_page_stride) +
+            sub_off;
+        auto* const vd =
+            reinterpret_cast<int8_t*>(v_cache + static_cast<int64_t>(phys_page) * v_page_stride) +
+            sub_off;
+        auto* const ad = reinterpret_cast<uint16_t*>(
+                             aux_cache + static_cast<int64_t>(phys_page) * aux_page_stride) +
+                         sub_tok_h * (2 * k_gqa_i8_groups);
+        gqa_i8_pack_warp_token(k_src + src_off, v_src + src_off, lane, kd, vd, ad);
     }
 }
 
@@ -300,7 +298,7 @@ pack_gqa_paged_seal_blocks_kernel(const uint16_t* __restrict__ k_src,
     encode_seal_half_block<B>(smc, blk_dst, aux_dst, kv, warp, lane);
 }
 
-template <int Mode>
+template <GqaKvKind Kind>
 __global__ void __launch_bounds__(128)
 gqa_pack_kv_slots_kernel(GqaPackKvSlots args, uint32_t zero_opaque) {
     const int b = static_cast<int>(blockIdx.x);
@@ -321,7 +319,7 @@ gqa_pack_kv_slots_kernel(GqaPackKvSlots args, uint32_t zero_opaque) {
     const auto* const k_src = static_cast<const uint16_t*>(args.k);
     const auto* const v_src = static_cast<const uint16_t*>(args.v);
 
-    if constexpr (Mode == 2) {
+    if constexpr (Kind == GqaKvKind::seal) {
         const int total_items = n_tok * kv_heads * k_gqa_halves;
         auto* const stash = static_cast<uint16_t*>(args.seal_kv_stash);
         auto* const k_sink =
@@ -400,8 +398,9 @@ gqa_pack_kv_slots_kernel(GqaPackKvSlots args, uint32_t zero_opaque) {
             const int sub = static_cast<int>(t & 15);
             const int64_t row = static_cast<int64_t>(row0 + dt);
             const int64_t src_off = (row * kv_heads + g) * k_gqa_d;
-            const int64_t sub_off = (static_cast<int64_t>(sub) * kv_heads + g) * k_gqa_d;
-            if constexpr (Mode == 0) {
+            const int64_t sub_tok_h = static_cast<int64_t>(sub) * kv_heads + g;
+            const int64_t sub_off = sub_tok_h * k_gqa_d;
+            if constexpr (Kind == GqaKvKind::bf16) {
                 auto* const kd = reinterpret_cast<uint16_t*>(
                                      k_cache + static_cast<int64_t>(phys_page) *
                                                    args.k_page_stride_bytes) +
@@ -414,7 +413,7 @@ gqa_pack_kv_slots_kernel(GqaPackKvSlots args, uint32_t zero_opaque) {
                     *reinterpret_cast<const uint4*>(k_src + src_off + 8 * lane);
                 *reinterpret_cast<uint4*>(vd + 8 * lane) =
                     *reinterpret_cast<const uint4*>(v_src + src_off + 8 * lane);
-            } else {
+            } else if constexpr (Kind == GqaKvKind::fp8) {
                 auto* const kd = reinterpret_cast<uint8_t*>(
                                      k_cache + static_cast<int64_t>(phys_page) *
                                                    args.k_page_stride_bytes) +
@@ -436,6 +435,21 @@ gqa_pack_kv_slots_kernel(GqaPackKvSlots args, uint32_t zero_opaque) {
                     fp8x::f32x4_to_e4m3x4(v0[0], v0[1], v0[2], v0[3]);
                 *reinterpret_cast<uint32_t*>(vd + 128 + 4 * lane) =
                     fp8x::f32x4_to_e4m3x4(v1[0], v1[1], v1[2], v1[3]);
+            } else {
+                auto* const kd = reinterpret_cast<int8_t*>(
+                                     k_cache + static_cast<int64_t>(phys_page) *
+                                                   args.k_page_stride_bytes) +
+                                 sub_off;
+                auto* const vd = reinterpret_cast<int8_t*>(
+                                     v_cache + static_cast<int64_t>(phys_page) *
+                                                   args.v_page_stride_bytes) +
+                                 sub_off;
+                auto* const ad = reinterpret_cast<uint16_t*>(
+                                     static_cast<char*>(args.aux_cache) +
+                                     static_cast<int64_t>(phys_page) *
+                                         args.aux_page_stride_bytes) +
+                                 sub_tok_h * (2 * k_gqa_i8_groups);
+                gqa_i8_pack_warp_token(k_src + src_off, v_src + src_off, lane, kd, vd, ad);
             }
         }
     }
@@ -494,7 +508,7 @@ gqa_seal_commit_slots_kernel(GqaSealCommitSlots args, uint32_t zero_opaque) {
     pdl_launch_dependents();
 }
 
-template <typename ElemT>
+template <typename ElemT, bool CopyAux>
 __global__ void __launch_bounds__(256)
 gqa_compact_kv_slots_kernel(GqaCompactKvSlots args, uint32_t zero_opaque) {
     const int layer = static_cast<int>(blockIdx.x);
@@ -520,6 +534,7 @@ gqa_compact_kv_slots_kernel(GqaCompactKvSlots args, uint32_t zero_opaque) {
         args.block_tables + static_cast<int64_t>(s.slot_id) * args.max_pages_per_slot;
     auto* const k_cache = static_cast<char*>(args.k_cache[layer]);
     auto* const v_cache = static_cast<char*>(args.v_cache[layer]);
+    auto* const aux_cache = CopyAux ? static_cast<char*>(args.aux_cache[layer]) : nullptr;
     const int64_t pos0 = static_cast<int64_t>(s.seq_tokens);
 
     for (int i = 1; i < n; ++i) {
@@ -536,10 +551,10 @@ gqa_compact_kv_slots_kernel(GqaCompactKvSlots args, uint32_t zero_opaque) {
         const int src_pp = bt[src_lp];
         const int dst_pp = bt[dst_lp];
         if (src_pp < 0 || dst_pp < 0) continue;
-        const int64_t src_sub_off =
-            (static_cast<int64_t>(src_t & 15) * kv_heads + g) * k_gqa_d + d;
-        const int64_t dst_sub_off =
-            (static_cast<int64_t>(dst_t & 15) * kv_heads + g) * k_gqa_d + d;
+        const int64_t src_sub_tok_h = static_cast<int64_t>(src_t & 15) * kv_heads + g;
+        const int64_t dst_sub_tok_h = static_cast<int64_t>(dst_t & 15) * kv_heads + g;
+        const int64_t src_sub_off = src_sub_tok_h * k_gqa_d + d;
+        const int64_t dst_sub_off = dst_sub_tok_h * k_gqa_d + d;
         auto* const ks = reinterpret_cast<const ElemT*>(
             k_cache + static_cast<int64_t>(src_pp) * args.k_page_stride_bytes);
         auto* const kd = reinterpret_cast<ElemT*>(
@@ -550,6 +565,16 @@ gqa_compact_kv_slots_kernel(GqaCompactKvSlots args, uint32_t zero_opaque) {
             v_cache + static_cast<int64_t>(dst_pp) * args.v_page_stride_bytes);
         kd[dst_sub_off] = ks[src_sub_off];
         vd[dst_sub_off] = vs[src_sub_off];
+        if constexpr (CopyAux) {
+            if (d < 2 * k_gqa_i8_groups) {
+                auto* const as = reinterpret_cast<const uint16_t*>(
+                    aux_cache + static_cast<int64_t>(src_pp) * args.aux_page_stride_bytes);
+                auto* const ad = reinterpret_cast<uint16_t*>(
+                    aux_cache + static_cast<int64_t>(dst_pp) * args.aux_page_stride_bytes);
+                ad[dst_sub_tok_h * (2 * k_gqa_i8_groups) + d] =
+                    as[src_sub_tok_h * (2 * k_gqa_i8_groups) + d];
+            }
+        }
     }
     pdl_launch_dependents();
 }
@@ -658,20 +683,31 @@ void gqa_pack_kv_paged(const GqaPackKvPaged& args, Stream stream) {
     const int64_t vs =
         resolve_v_stride(args.format, args.shape.kv_heads, args.shape.head_dim, args.v_page_stride_bytes);
     const int64_t as =
-        resolve_aux_stride(args.shape.kv_heads, args.shape.head_dim, args.aux_page_stride_bytes);
+        resolve_aux_stride(args.format, args.shape.kv_heads, args.shape.head_dim,
+                           args.aux_page_stride_bytes);
 
-    if (args.format == kv::Format::bf16 || args.format == kv::Format::fp8) {
+    if (args.format == kv::Format::bf16 || args.format == kv::Format::fp8 ||
+        args.format == kv::Format::int8) {
         const int blocks = math::ceil_div(args.tokens * args.shape.kv_heads, 8);
         if (args.format == kv::Format::bf16) {
-            pack_gqa_paged_unsealed_kernel<false><<<blocks, 256, 0, cu_stream>>>(
+            pack_gqa_paged_unsealed_kernel<GqaKvKind::bf16><<<blocks, 256, 0, cu_stream>>>(
                 static_cast<const uint16_t*>(args.k), static_cast<const uint16_t*>(args.v),
                 args.tokens, args.shape.kv_heads, args.pos0, args.block_table, args.max_pages,
-                static_cast<char*>(args.k_cache), static_cast<char*>(args.v_cache), ks, vs);
+                static_cast<char*>(args.k_cache), static_cast<char*>(args.v_cache), nullptr, ks,
+                vs, 0);
+        } else if (args.format == kv::Format::fp8) {
+            pack_gqa_paged_unsealed_kernel<GqaKvKind::fp8><<<blocks, 256, 0, cu_stream>>>(
+                static_cast<const uint16_t*>(args.k), static_cast<const uint16_t*>(args.v),
+                args.tokens, args.shape.kv_heads, args.pos0, args.block_table, args.max_pages,
+                static_cast<char*>(args.k_cache), static_cast<char*>(args.v_cache), nullptr, ks,
+                vs, 0);
         } else {
-            pack_gqa_paged_unsealed_kernel<true><<<blocks, 256, 0, cu_stream>>>(
+            SEPPIA_CHECK(args.aux_cache != nullptr, "attn::gqa_pack_kv_paged: null int8 aux");
+            pack_gqa_paged_unsealed_kernel<GqaKvKind::int8><<<blocks, 256, 0, cu_stream>>>(
                 static_cast<const uint16_t*>(args.k), static_cast<const uint16_t*>(args.v),
                 args.tokens, args.shape.kv_heads, args.pos0, args.block_table, args.max_pages,
-                static_cast<char*>(args.k_cache), static_cast<char*>(args.v_cache), ks, vs);
+                static_cast<char*>(args.k_cache), static_cast<char*>(args.v_cache),
+                static_cast<char*>(args.aux_cache), ks, vs, as);
         }
         CUDA_CHECK(cudaGetLastError());
         return;
@@ -740,19 +776,38 @@ void gqa_pack_kv_slots(const GqaPackKvSlots& args, Stream stream) {
         resolve_k_stride(a.format, a.shape.kv_heads, a.shape.head_dim, a.k_page_stride_bytes);
     a.v_page_stride_bytes =
         resolve_v_stride(a.format, a.shape.kv_heads, a.shape.head_dim, a.v_page_stride_bytes);
+    a.aux_page_stride_bytes =
+        resolve_aux_stride(a.format, a.shape.kv_heads, a.shape.head_dim, a.aux_page_stride_bytes);
     auto cu_stream = static_cast<cudaStream_t>(stream);
     const dim3 grid(static_cast<unsigned>(a.bucket_slots));
     const bool use_pdl = pdl_device_enabled();
-    if (a.format == kv::Format::bf16) {
-        CUDA_CHECK(pdl_launch(gqa_pack_kv_slots_kernel<0>, grid, dim3(128), 0, cu_stream, use_pdl,
-                              a, 0u));
-    } else if (a.format == kv::Format::fp8) {
-        CUDA_CHECK(pdl_launch(gqa_pack_kv_slots_kernel<1>, grid, dim3(128), 0, cu_stream, use_pdl,
-                              a, 0u));
-    } else {
-        SEPPIA_CHECK(kv::is_sealed(a.format), "attn::gqa_pack_kv_slots: unsupported format");
-        CUDA_CHECK(pdl_launch(gqa_pack_kv_slots_kernel<2>, grid, dim3(128), 0, cu_stream, use_pdl,
-                              a, 0u));
+    switch (a.format) {
+        case kv::Format::bf16:
+            CUDA_CHECK(pdl_launch(gqa_pack_kv_slots_kernel<GqaKvKind::bf16>, grid, dim3(128), 0,
+                                  cu_stream, use_pdl, a, 0u));
+            break;
+        case kv::Format::fp8:
+            CUDA_CHECK(pdl_launch(gqa_pack_kv_slots_kernel<GqaKvKind::fp8>, grid, dim3(128), 0,
+                                  cu_stream, use_pdl, a, 0u));
+            break;
+        case kv::Format::int8:
+            SEPPIA_CHECK(a.aux_cache != nullptr, "attn::gqa_pack_kv_slots: null int8 aux");
+            CUDA_CHECK(pdl_launch(gqa_pack_kv_slots_kernel<GqaKvKind::int8>, grid, dim3(128), 0,
+                                  cu_stream, use_pdl, a, 0u));
+            break;
+        case kv::Format::seal4:
+        case kv::Format::seal42:
+        case kv::Format::seal3:
+        case kv::Format::seal2:
+            CUDA_CHECK(pdl_launch(gqa_pack_kv_slots_kernel<GqaKvKind::seal>, grid, dim3(128), 0,
+                                  cu_stream, use_pdl, a, 0u));
+            break;
+        case kv::Format::k8v4:
+        case kv::Format::int4:
+        case kv::Format::fp4:
+        case kv::Format::tq4:
+        case kv::Format::tq3:
+            SEPPIA_CHECK(false, "attn::gqa_pack_kv_slots: unsupported format");
     }
 }
 
@@ -787,17 +842,40 @@ void gqa_compact_kv_slots(const GqaCompactKvSlots& args, Stream stream) {
         resolve_k_stride(a.format, a.shape.kv_heads, a.shape.head_dim, a.k_page_stride_bytes);
     a.v_page_stride_bytes =
         resolve_v_stride(a.format, a.shape.kv_heads, a.shape.head_dim, a.v_page_stride_bytes);
+    a.aux_page_stride_bytes =
+        resolve_aux_stride(a.format, a.shape.kv_heads, a.shape.head_dim, a.aux_page_stride_bytes);
     auto cu_stream = static_cast<cudaStream_t>(stream);
     const dim3 grid(static_cast<unsigned>(a.layers), static_cast<unsigned>(a.shape.kv_heads),
                     static_cast<unsigned>(a.bucket_slots));
     const bool use_pdl = pdl_device_enabled();
-    if (a.format == kv::Format::bf16) {
-        CUDA_CHECK(pdl_launch(gqa_compact_kv_slots_kernel<uint16_t>, grid, dim3(256), 0, cu_stream,
-                              use_pdl, a, 0u));
-    } else {
-        SEPPIA_CHECK(a.format == kv::Format::fp8, "attn::gqa_compact_kv_slots: unsupported format");
-        CUDA_CHECK(pdl_launch(gqa_compact_kv_slots_kernel<uint8_t>, grid, dim3(256), 0, cu_stream,
-                              use_pdl, a, 0u));
+    switch (a.format) {
+        case kv::Format::bf16:
+            CUDA_CHECK(pdl_launch(gqa_compact_kv_slots_kernel<uint16_t, false>, grid, dim3(256), 0,
+                                  cu_stream, use_pdl, a, 0u));
+            break;
+        case kv::Format::fp8:
+            CUDA_CHECK(pdl_launch(gqa_compact_kv_slots_kernel<uint8_t, false>, grid, dim3(256), 0,
+                                  cu_stream, use_pdl, a, 0u));
+            break;
+        case kv::Format::int8:
+            for (int l = 0; l < a.layers; ++l) {
+                SEPPIA_CHECK(a.aux_cache[l] != nullptr,
+                             "attn::gqa_compact_kv_slots: null int8 aux");
+            }
+            CUDA_CHECK(pdl_launch(gqa_compact_kv_slots_kernel<uint8_t, true>, grid, dim3(256), 0,
+                                  cu_stream, use_pdl, a, 0u));
+            break;
+        case kv::Format::seal4:
+        case kv::Format::seal42:
+        case kv::Format::seal3:
+        case kv::Format::seal2:
+            break;
+        case kv::Format::k8v4:
+        case kv::Format::int4:
+        case kv::Format::fp4:
+        case kv::Format::tq4:
+        case kv::Format::tq3:
+            SEPPIA_CHECK(false, "attn::gqa_compact_kv_slots: unsupported format");
     }
 }
 
@@ -816,7 +894,7 @@ void gqa_seal_step_slots(const GqaSealStepSlots& args, Stream stream) {
     a.v_page_stride_bytes =
         resolve_v_stride(a.format, a.shape.kv_heads, a.shape.head_dim, a.v_page_stride_bytes);
     a.aux_page_stride_bytes =
-        resolve_aux_stride(a.shape.kv_heads, a.shape.head_dim, a.aux_page_stride_bytes);
+        resolve_aux_stride(a.format, a.shape.kv_heads, a.shape.head_dim, a.aux_page_stride_bytes);
 
     auto cu_stream = static_cast<cudaStream_t>(stream);
     const bool use_pdl = pdl_device_enabled();

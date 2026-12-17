@@ -2,6 +2,7 @@
 
 #include "models/common/footprint_helpers.h"
 #include "models/common/probe_helpers.h"
+#include "models/qwen4/arch.h"
 #include "models/qwen4/prompt.h"
 
 #include <cstdint>
@@ -95,11 +96,24 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     const ModelConfig cfg = in.config.hidden > 0 ? in.config : default_config();
     gpu::ModelFootprint fp = probe_standard_footprint(in.model_path, cfg, in.profile, in.loras,
                                                       in.vision_path, in.ple_path);
-    fill_gqa_kv_footprints(cfg, fp, kv::Format::fp8, true);
-    for (kv::Format unsupported : {kv::Format::int8, kv::Format::k8v4, kv::Format::int4,
-                                   kv::Format::fp4, kv::Format::tq4, kv::Format::tq3}) {
-        fp.kv_by_format[static_cast<std::size_t>(unsupported)] = gpu::KvFormatFootprint{};
-        fp.kv_fallback[static_cast<std::size_t>(unsupported)] = kv::Format::fp8;
+    fp.default_kv_format = kv::Format::int8;
+    fp.prefer_default_kv_format = true;
+    const std::size_t full_layers = static_cast<std::size_t>(num_full_layers(cfg));
+    for (std::size_t i = 0; i < kv::k_format_count; ++i) {
+        const auto fmt = static_cast<kv::Format>(i);
+        fp.kv_fallback[i] = kv::Format::int8;
+        if (!is_supported_kv_format(fmt)) {
+            fp.kv_by_format[i] = gpu::KvFormatFootprint{};
+            continue;
+        }
+        const int page_tokens = kernels::attn::k_kv_page_tokens;
+        const std::size_t page_bytes =
+            full_layers * single_layer_kv_bytes(fmt, page_tokens, cfg).sum();
+        fp.kv_by_format[i] = gpu::KvFormatFootprint{
+            .page_tokens = page_tokens,
+            .bytes_per_page = page_bytes,
+            .fixed_bytes = kv::fixed_bytes(fmt, cfg),
+        };
     }
     fp.has_slot_checkpoints = true;
     fp.bytes_per_checkpoint = std::size_t{64} << 20;

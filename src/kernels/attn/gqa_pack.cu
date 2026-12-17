@@ -13,7 +13,7 @@ constexpr int k_pack_nw = 4;
 constexpr int k_pack_nt = k_pack_nw * 32;
 constexpr int k_seal_batch_layers = 16;
 
-template <class ElemT>
+template <class ElemT, bool CopyAux>
 __global__ void __launch_bounds__(256)
 gqa_compact_kv_kernel(GqaCompactKv args, const TreeCommit* __restrict__ commit_dev) {
     const int n = commit_dev->count;
@@ -27,15 +27,24 @@ gqa_compact_kv_kernel(GqaCompactKv args, const TreeCommit* __restrict__ commit_d
     const int kv_heads = args.shape.kv_heads;
     auto* const kc = static_cast<ElemT*>(args.k_cache[layer]);
     auto* const vc = static_cast<ElemT*>(args.v_cache[layer]);
+    auto* const ac = CopyAux ? static_cast<uint16_t*>(args.aux_cache[layer]) : nullptr;
     for (int i = 1; i < n; ++i) {
         const int src_tok = static_cast<int>(commit_dev->path[i]);
         if (src_tok == i) continue;
         const int64_t p_src = gqa_map_tok64(args.block_table, args.max_pages, p0 + src_tok);
         const int64_t p_dst = gqa_map_tok64(args.block_table, args.max_pages, p0 + i);
-        const std::size_t src_off = (static_cast<std::size_t>(p_src) * kv_heads + g) * k_gqa_d + d;
-        const std::size_t dst_off = (static_cast<std::size_t>(p_dst) * kv_heads + g) * k_gqa_d + d;
+        const std::size_t src_tok_h = static_cast<std::size_t>(p_src) * kv_heads + g;
+        const std::size_t dst_tok_h = static_cast<std::size_t>(p_dst) * kv_heads + g;
+        const std::size_t src_off = src_tok_h * k_gqa_d + d;
+        const std::size_t dst_off = dst_tok_h * k_gqa_d + d;
         kc[dst_off] = kc[src_off];
         vc[dst_off] = vc[src_off];
+        if constexpr (CopyAux) {
+            if (d < 2 * k_gqa_i8_groups) {
+                ac[dst_tok_h * (2 * k_gqa_i8_groups) + d] =
+                    ac[src_tok_h * (2 * k_gqa_i8_groups) + d];
+            }
+        }
     }
 }
 
@@ -205,6 +214,30 @@ pack_gqa_fp8_kernel(const uint16_t* __restrict__ k_src, const uint16_t* __restri
         fp8x::f32x4_to_e4m3x4(v0[0], v0[1], v0[2], v0[3]);
     *reinterpret_cast<uint32_t*>(v_dst + dst_off + 128 + 4 * lane) =
         fp8x::f32x4_to_e4m3x4(v1[0], v1[1], v1[2], v1[3]);
+}
+
+template <int WarpsPerCta>
+__global__ void __launch_bounds__(WarpsPerCta * 32)
+pack_gqa_i8_kernel(const uint16_t* __restrict__ k_src, const uint16_t* __restrict__ v_src,
+                   int tokens, int kv_heads, int64_t pos0_val, const int64_t* __restrict__ pos_dev,
+                   const int32_t* __restrict__ block_table, int max_pages,
+                   int8_t* __restrict__ k_dst, int8_t* __restrict__ v_dst,
+                   uint16_t* __restrict__ aux_dst) {
+    const int warp = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int item = static_cast<int>(blockIdx.x) * WarpsPerCta + warp;
+    if (item >= tokens * kv_heads) return;
+
+    const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
+    const int tok = item / kv_heads;
+    const int g = item % kv_heads;
+    const int64_t ptok = gqa_map_tok64(block_table, max_pages, p0 + tok);
+    const std::size_t src_off = (static_cast<std::size_t>(tok) * kv_heads + g) * k_gqa_d;
+    const std::size_t dst_tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
+    const std::size_t dst_off = dst_tok_h * k_gqa_d;
+    const std::size_t aux_off = dst_tok_h * (2 * k_gqa_i8_groups);
+    gqa_i8_pack_warp_token(k_src + src_off, v_src + src_off, lane, k_dst + dst_off, v_dst + dst_off,
+                           aux_dst + aux_off);
 }
 
 template <int B>
@@ -653,6 +686,29 @@ void gqa_pack_kv(const GqaPackKv& args, Stream stream) {
         return;
     }
 
+    if (args.format == kv::Format::int8) {
+        SEPPIA_CHECK(args.k_cache != nullptr && args.v_cache != nullptr &&
+                         args.aux_cache != nullptr,
+                     "gqa_pack_kv: null int8 cache");
+        const int items = args.tokens * args.shape.kv_heads;
+        if (items <= 64) {
+            pack_gqa_i8_kernel<1><<<static_cast<unsigned>(items), 32, 0, s>>>(
+                static_cast<const uint16_t*>(args.k), static_cast<const uint16_t*>(args.v),
+                args.tokens, args.shape.kv_heads, args.pos0, args.pos_dev, args.block_table,
+                args.max_pages, static_cast<int8_t*>(args.k_cache),
+                static_cast<int8_t*>(args.v_cache), static_cast<uint16_t*>(args.aux_cache));
+        } else {
+            const unsigned grid = static_cast<unsigned>((items + 7) / 8);
+            pack_gqa_i8_kernel<8><<<grid, 256, 0, s>>>(
+                static_cast<const uint16_t*>(args.k), static_cast<const uint16_t*>(args.v),
+                args.tokens, args.shape.kv_heads, args.pos0, args.pos_dev, args.block_table,
+                args.max_pages, static_cast<int8_t*>(args.k_cache),
+                static_cast<int8_t*>(args.v_cache), static_cast<uint16_t*>(args.aux_cache));
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
     SEPPIA_CHECK(kv::is_sealed(args.format), "gqa_pack_kv: unsupported format");
     SEPPIA_CHECK(args.k_sink != nullptr && args.v_sink != nullptr && args.k_win != nullptr &&
                      args.v_win != nullptr,
@@ -680,16 +736,35 @@ void gqa_compact_kv(const GqaCompactKv& args, const TreeCommit* commit_dev, Stre
     SEPPIA_CHECK(args.layers <= kv::k_max_full_visits, "gqa_compact_kv: too many layers");
     const dim3 grid(static_cast<unsigned>(args.layers), static_cast<unsigned>(args.shape.kv_heads));
     auto s = static_cast<cudaStream_t>(stream);
-    if (kv::is_sealed(args.format)) {
-        for (int l = 0; l < args.layers; ++l) {
-            SEPPIA_CHECK(args.k_sink[l] && args.v_sink[l] && args.k_win[l] && args.v_win[l],
-                         "gqa_compact_kv: null seal sink/win");
-        }
-        gqa_compact_kv_seal_kernel<<<grid, 256, 0, s>>>(args, commit_dev);
-    } else if (args.format == kv::Format::fp8) {
-        gqa_compact_kv_kernel<uint8_t><<<grid, 256, 0, s>>>(args, commit_dev);
-    } else {
-        gqa_compact_kv_kernel<uint16_t><<<grid, 256, 0, s>>>(args, commit_dev);
+    switch (args.format) {
+        case kv::Format::seal4:
+        case kv::Format::seal42:
+        case kv::Format::seal3:
+        case kv::Format::seal2:
+            for (int l = 0; l < args.layers; ++l) {
+                SEPPIA_CHECK(args.k_sink[l] && args.v_sink[l] && args.k_win[l] && args.v_win[l],
+                             "gqa_compact_kv: null seal sink/win");
+            }
+            gqa_compact_kv_seal_kernel<<<grid, 256, 0, s>>>(args, commit_dev);
+            break;
+        case kv::Format::fp8:
+            gqa_compact_kv_kernel<uint8_t, false><<<grid, 256, 0, s>>>(args, commit_dev);
+            break;
+        case kv::Format::int8:
+            for (int l = 0; l < args.layers; ++l) {
+                SEPPIA_CHECK(args.aux_cache[l] != nullptr, "gqa_compact_kv: null int8 aux");
+            }
+            gqa_compact_kv_kernel<uint8_t, true><<<grid, 256, 0, s>>>(args, commit_dev);
+            break;
+        case kv::Format::bf16:
+            gqa_compact_kv_kernel<uint16_t, false><<<grid, 256, 0, s>>>(args, commit_dev);
+            break;
+        case kv::Format::k8v4:
+        case kv::Format::int4:
+        case kv::Format::fp4:
+        case kv::Format::tq4:
+        case kv::Format::tq3:
+            SEPPIA_CHECK(false, "gqa_compact_kv: unsupported format");
     }
     CUDA_CHECK(cudaGetLastError());
 }
