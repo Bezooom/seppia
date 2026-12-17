@@ -95,6 +95,8 @@ def step_lint() -> None:
         "scripts/test_style_scan.py",
         "scripts/test_check_spills.py",
         "scripts/test_check_cuda_sanitizers.py",
+        "scripts/test_check_nsys_budget.py",
+        "scripts/test_check_serve_identity.py",
         "scripts/test_deploy_pack.py",
         "scripts/test_resplit_pack.py",
     ]

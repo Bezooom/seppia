@@ -110,6 +110,18 @@ scripts/profile_nsys.sh -o /mnt/stash4t/tmp/seppia_bench -- \
 5. **CUDA Graph & Sync Sanity Check** — Concise post-summary block parsed from `cuda_api_sum` CSV reporting `cudaGraphLaunch` calls, eager `cudaLaunchKernel` / `cudaLaunchKernelExC` counts, and top sync calls (`cudaStreamSynchronize`, `cudaDeviceSynchronize`). Automatically flags when `cudaGraphLaunch == 0` while eager kernel launches dominate or when any `cudaDeviceSynchronize` stall occurs.
 6. Open `<output>.nsys-rep` in the Nsight Systems GUI to inspect GPU idle bubbles visually.
 
+### Automated 2-Min Real-Weight Smoke (`check_nsys_budget.py` & `check_serve_identity.py`)
+
+Mandatory before merging Qwen4 or kernel PRs:
+1. `python3 scripts/check_serve_identity.py --url http://127.0.0.1:8080 --concurrency 4 --long-prompt` — verifies repeat determinism, `Solo == C=4` batch identity, `Solo-after-C=4` lifecycle, `~1,500`-token prefill, and optional `--save-ref`/`--compare-ref` parity (~45s on 3090).
+2. `python3 scripts/check_nsys_budget.py --sqlite <trace>.sqlite --expect-pruned-head --baseline <base>.json --max-regress-pct 3.0 --strict` — fails on live `cudaGraphInstantiate*`, `cudaDeviceSynchronize`, eager storms, forbidden decode fallbacks (`pad_bf16_n`, `dequant_8bit_rows`, `dequant_s8tc_bf16`, `cublasLt`/`ampere_s16816gemm`/`cutlass::Kernel2`, `prefill_scan_wy`/`wgemm_q8`, unpruned `s8tc_q6k_{argmax,topk}`), or `> 3%` per-category `ms/rnd` regressions.
+
+### Hard Kernel Concurrency & Arch Invariants
+
+- Never share process-global mutable scratch (e.g. `q8_scratch_for_current_device()`) across concurrent CUDA streams (`main_stream` vs `aux_stream`/`bg_stream`).
+- Never compute worklist slot indices via `atomicAdd` independently across multiple CTAs (single-CTA worklist or deterministic rank only).
+- Gate `ld.relaxed.gpu.global` (`pdl_load_gpu_relaxed_*`) strictly on `__CUDA_ARCH__ >= 900` — never emit `LDG.E.STRONG.GPU` L1-bypassing loads on `sm_86`/`sm_89` inside inner MMA loops.
+
 ---
 
 ## 4. 1-Command Nsight Compute Kernel Profiler (`scripts/profile_ncu.sh`)
