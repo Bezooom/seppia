@@ -158,7 +158,8 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
         }
     }
     if (has_fast_head && batch_spec().supports_batch_trees) {
-        const std::array<WarmPair, 4> tree_pairs = {{{16, 2}, {24, 4}, {32, 4}, {32, 8}}};
+        const std::array<WarmPair, 6> tree_pairs = {
+            {{16, 2}, {16, 4}, {20, 4}, {24, 4}, {32, 4}, {32, 8}}};
         for (StepHeadKind hk : {StepHeadKind::pruned_argmax, StepHeadKind::pruned_topk}) {
             for (const WarmPair& tp : tree_pairs) {
                 if (static_cast<int>(tp.slots) > state_->max_slots ||

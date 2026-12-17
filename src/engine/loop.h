@@ -257,8 +257,9 @@ class Loop {
     void commit_batch_results(std::span<const std::size_t> decode_indices,
                               std::span<const models::SlotInput> slot_inputs,
                               const models::BatchResult& batch_result, bool used_spec,
-                              bool record_taps, int max_neural_slots, int max_suffix_slots,
-                              int max_verify_rows, int drafter_max_tokens, int stride_tokens);
+                              int batch_tree_nodes, bool record_taps, int max_neural_slots,
+                              int max_suffix_slots, int max_verify_rows, int drafter_max_tokens,
+                              int stride_tokens);
     void launch_next_batch_draft(std::span<const std::size_t> surviving_active_indices,
                                  int max_neural_slots, int max_suffix_slots, int max_verify_rows,
                                  int drafter_max_tokens, int stride_tokens);

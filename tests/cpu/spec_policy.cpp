@@ -290,6 +290,56 @@ void test_draft_policy_evict_cascade_and_online_knapsack() {
     SEPPIA_TEST_CHECK(c8_plan.verify_bucket_rows <= 48);
 }
 
+void test_draft_policy_batch_tree_nodes() {
+    draft::DraftPolicy cold(false);
+    SEPPIA_TEST_EQ(cold.choose_batch_tree_nodes(8, 4), 4);
+    SEPPIA_TEST_EQ(cold.choose_batch_tree_nodes(8, 4, true), 4);
+    const int det_c4 = cold.choose_batch_tree_nodes(4, 8, true);
+    SEPPIA_TEST_CHECK(det_c4 >= 4 && det_c4 <= 8);
+
+    std::array<int, 6> probed{};
+    for (int i = 0; i < 6; ++i) {
+        const int k = cold.choose_batch_tree_nodes(4, 8);
+        probed[static_cast<std::size_t>(i)] = k;
+        cold.observe_cost(4 * k, 12.0 + 0.1 * static_cast<double>(k));
+        cold.observe_batch_tree_accept(k, k == 5 ? 1.78 : (k == 6 ? 1.98 : 2.15));
+    }
+    SEPPIA_TEST_EQ(probed[0], 5);
+    SEPPIA_TEST_EQ(probed[1], 6);
+    SEPPIA_TEST_EQ(probed[2], 8);
+    SEPPIA_TEST_EQ(probed[3], 5);
+    SEPPIA_TEST_EQ(probed[4], 6);
+    SEPPIA_TEST_EQ(probed[5], 8);
+
+    draft::DraftPolicy steep(false);
+    for (int i = 0; i < 6; ++i) {
+        steep.observe_cost(16, 14.5);
+        steep.observe_cost(20, 16.0);
+        steep.observe_cost(24, 17.8);
+        steep.observe_cost(32, 20.0);
+        steep.observe_batch_tree_accept(5, 1.78);
+        steep.observe_batch_tree_accept(6, 1.98);
+        steep.observe_batch_tree_accept(8, 2.15);
+    }
+    const int steep_pick = steep.choose_batch_tree_nodes(4, 8);
+    SEPPIA_TEST_CHECK(steep_pick == 5 || steep_pick == 6);
+    SEPPIA_TEST_EQ(steep.choose_batch_tree_nodes(8, 4), 4);
+
+    draft::DraftPolicy flat(false);
+    for (int i = 0; i < 6; ++i) {
+        flat.observe_cost(16, 12.0);
+        flat.observe_cost(20, 12.5);
+        flat.observe_cost(24, 12.8);
+        flat.observe_cost(32, 13.125);
+        flat.observe_batch_tree_accept(5, 1.78);
+        flat.observe_batch_tree_accept(6, 1.98);
+        flat.observe_batch_tree_accept(8, 2.15);
+    }
+    SEPPIA_TEST_EQ(flat.choose_batch_tree_nodes(4, 8), 8);
+    SEPPIA_TEST_EQ(flat.choose_batch_tree_nodes(8, 4), 4);
+    SEPPIA_TEST_EQ(flat.choose_batch_tree_nodes(4, 8, true), det_c4);
+}
+
 }  // namespace
 
 int main() {
@@ -299,5 +349,6 @@ int main() {
         test_suffix_slot_pool_64_slots_isolation();
         test_slot_bucket_clamps_to_non_power_of_two_max_slots();
         test_draft_policy_evict_cascade_and_online_knapsack();
+        test_draft_policy_batch_tree_nodes();
     });
 }

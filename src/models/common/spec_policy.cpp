@@ -22,6 +22,12 @@ constexpr double k_cascade_optimistic_gain = 4.2;
 constexpr double k_evict_probe_delta_tokens = 0.15;
 constexpr double k_evict_hysteresis = 1.05;
 constexpr double k_batch_probe_avg_prob = 0.20;
+constexpr double k_tree_accept_prior_weight = 4.0;
+constexpr double k_tree_accept_alpha = 0.15;
+constexpr double k_tree_probe_samples = 2.0;
+
+constexpr std::array<double, DraftPolicy::k_batch_tree_slots> k_tree_accept_prior = {
+    1.50, 1.78, 1.98, 2.08, 2.15};
 
 constexpr std::array<float, DraftPolicy::k_chance_bins - 1> k_chance_edges = {
     0.30f, 0.50f, 0.70f, 0.80f, 0.90f, 0.95f, 0.98f, 0.995f};
@@ -202,6 +208,8 @@ void DraftPolicy::reset() noexcept {
     seen_round_.fill(0);
     chance_ok_.fill(0.0);
     chance_trials_.fill(0.0);
+    tree_accept_ema_ = k_tree_accept_prior;
+    tree_accept_samples_.fill(0.0);
 }
 
 int DraftPolicy::chance_bin(float prob) noexcept {
@@ -309,6 +317,79 @@ int DraftPolicy::choose_solo_tree_rows(float exp_tokens_5, float exp_tokens_8,
     return (e5 * c8 > e8 * c5 * k_evict_hysteresis) ? k_evict_tree_rows : k_full_tree_rows;
 }
 
+int DraftPolicy::choose_batch_tree_nodes(int active_slots, int max_nodes,
+                                         bool deterministic) const noexcept {
+    const int cap = std::min(max_nodes, k_max_batch_tree_nodes);
+    if (active_slots < 2 || cap <= k_min_batch_tree_nodes) return cap;
+
+    std::array<int, 4> cands{};
+    std::array<int, 4> buckets{};
+    int cand_count = 0;
+    for (const int k : {4, 5, 6, 8}) {
+        if (k < k_min_batch_tree_nodes || k > cap || active_slots * k > 32) continue;
+        const int b = models::pick_verify_bucket_rows(active_slots * k);
+        if (cand_count > 0 && buckets[static_cast<std::size_t>(cand_count - 1)] == b) {
+            cands[static_cast<std::size_t>(cand_count - 1)] = k;
+        } else if (cand_count == 0 || cands[static_cast<std::size_t>(cand_count - 1)] != k) {
+            cands[static_cast<std::size_t>(cand_count)] = k;
+            buckets[static_cast<std::size_t>(cand_count)] = b;
+            ++cand_count;
+        }
+    }
+    if (cand_count <= 1) return cand_count == 1 ? cands[0] : cap;
+
+    if (deterministic) {
+        int best_k = cands[static_cast<std::size_t>(cand_count - 1)];
+        double best_rate = -1.0;
+        for (int i = 0; i < cand_count; ++i) {
+            const int k = cands[static_cast<std::size_t>(i)];
+            const int b = buckets[static_cast<std::size_t>(i)];
+            const double acc =
+                k_tree_accept_prior[static_cast<std::size_t>(k - k_min_batch_tree_nodes)];
+            const double rate =
+                (1.0 + acc) / std::max(1e-6, prior_shape_[static_cast<std::size_t>(b)]);
+            if (rate > best_rate) {
+                best_rate = rate;
+                best_k = k;
+            }
+        }
+        return best_k;
+    }
+
+    int probe_k = 0;
+    double min_probe_samples = k_tree_probe_samples;
+    for (int i = 0; i < cand_count; ++i) {
+        const int k = cands[static_cast<std::size_t>(i)];
+        if (k < 5) continue;
+        const auto ti = static_cast<std::size_t>(k - k_min_batch_tree_nodes);
+        const int b = buckets[static_cast<std::size_t>(i)];
+        if (tree_accept_samples_[ti] < min_probe_samples) {
+            min_probe_samples = tree_accept_samples_[ti];
+            probe_k = k;
+        } else if (probe_k == 0 && is_unmeasured(b)) {
+            probe_k = k;
+        }
+    }
+    if (probe_k > 0) return probe_k;
+
+    int best_k = cands[static_cast<std::size_t>(cand_count - 1)];
+    double best_rate = -1.0;
+    double prev_acc = 0.0;
+    for (int i = 0; i < cand_count; ++i) {
+        const int k = cands[static_cast<std::size_t>(i)];
+        const int b = buckets[static_cast<std::size_t>(i)];
+        const auto ti = static_cast<std::size_t>(k - k_min_batch_tree_nodes);
+        const double acc = std::max(prev_acc, tree_accept_ema_[ti]);
+        prev_acc = acc;
+        const double rate = (1.0 + acc) / cost_ms(b);
+        if (rate > best_rate) {
+            best_rate = rate;
+            best_k = k;
+        }
+    }
+    return best_k;
+}
+
 bool DraftPolicy::should_try_solo_cascade(float depth7_prob, float exp_tokens_8,
                                           bool deterministic) const noexcept {
     if (deterministic || depth7_prob < k_cascade_min_depth7_prob || exp_tokens_8 <= 1.0f) {
@@ -369,6 +450,22 @@ void DraftPolicy::observe_chances(std::span<const float> step_probs,
         chance_ok_[bi] = k_chance_decay * chance_ok_[bi] + (i < clamped_acc ? 1.0 : 0.0);
         chance_trials_[bi] = k_chance_decay * chance_trials_[bi] + 1.0;
     }
+}
+
+void DraftPolicy::observe_batch_tree_accept(int tree_nodes,
+                                            double mean_accepted_drafts_per_slot) noexcept {
+    if (tree_nodes < k_min_batch_tree_nodes || tree_nodes > k_max_batch_tree_nodes ||
+        !std::isfinite(mean_accepted_drafts_per_slot)) {
+        return;
+    }
+    const auto ti = static_cast<std::size_t>(tree_nodes - k_min_batch_tree_nodes);
+    const double clamped =
+        std::clamp(mean_accepted_drafts_per_slot, 0.0, static_cast<double>(tree_nodes - 1));
+    const double samples = tree_accept_samples_[ti];
+    const double weight =
+        std::max(k_tree_accept_alpha, 1.0 / (k_tree_accept_prior_weight + samples + 1.0));
+    tree_accept_ema_[ti] = (1.0 - weight) * tree_accept_ema_[ti] + weight * clamped;
+    tree_accept_samples_[ti] = samples + 1.0;
 }
 
 BatchWindowPlan plan_batch_window(std::span<const SlotDraftCandidate> slots, int max_verify_rows,

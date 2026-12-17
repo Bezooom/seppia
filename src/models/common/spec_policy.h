@@ -85,6 +85,9 @@ class DraftPolicy {
     static constexpr int k_evict_tree_rows = 5;
     static constexpr int k_full_tree_rows = 8;
     static constexpr int k_cascade_bucket_rows = 16;
+    static constexpr int k_min_batch_tree_nodes = 4;
+    static constexpr int k_max_batch_tree_nodes = 8;
+    static constexpr int k_batch_tree_slots = k_max_batch_tree_nodes - k_min_batch_tree_nodes + 1;
 
     explicit DraftPolicy(bool has_offloaded_experts = false) noexcept;
 
@@ -98,6 +101,8 @@ class DraftPolicy {
 
     int choose_solo_tree_rows(float exp_tokens_5, float exp_tokens_8,
                               bool deterministic = false) const noexcept;
+    int choose_batch_tree_nodes(int active_slots, int max_nodes,
+                                bool deterministic = false) const noexcept;
     bool should_try_solo_cascade(float depth7_prob, float exp_tokens_8,
                                  bool deterministic = false) const noexcept;
     bool should_commit_solo_cascade(float exp_tokens_8, float exp_tokens_cascade,
@@ -106,6 +111,7 @@ class DraftPolicy {
 
     void observe_cost(int rows, double round_ms) noexcept;
     void observe_chances(std::span<const float> step_probs, int accepted_drafts) noexcept;
+    void observe_batch_tree_accept(int tree_nodes, double mean_accepted_drafts_per_slot) noexcept;
 
   private:
     static int chance_bin(float prob) noexcept;
@@ -123,6 +129,8 @@ class DraftPolicy {
     std::array<int64_t, k_max_rows + 1> seen_round_{};
     std::array<double, k_chance_bins> chance_ok_{};
     std::array<double, k_chance_bins> chance_trials_{};
+    std::array<double, k_batch_tree_slots> tree_accept_ema_{};
+    std::array<double, k_batch_tree_slots> tree_accept_samples_{};
 };
 static_assert(std::is_trivially_copyable_v<DraftPolicy>);
 static_assert(!std::is_polymorphic_v<DraftPolicy>);

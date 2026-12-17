@@ -501,9 +501,10 @@ int Loop::batch_tree_nodes_for_slots(std::span<const std::size_t> active_indices
         return 0;
     }
     const int n = static_cast<int>(active_indices.size());
-    const int nodes = draft::batch_tree_nodes(n, eff_verify_cap, drafter_max_tokens,
-                                              batch_spec_.has_offloaded_experts);
-    if (nodes < 4 || n * nodes > eff_verify_cap) return 0;
+    const int max_nodes = draft::batch_tree_nodes(n, eff_verify_cap, drafter_max_tokens,
+                                                  batch_spec_.has_offloaded_experts);
+    if (max_nodes < 4 || n * max_nodes > eff_verify_cap) return 0;
+    int min_slot_cap = max_nodes - 1;
     for (int i = 0; i < n; ++i) {
         const auto ui = static_cast<std::size_t>(i);
         if (suffix_strong != nullptr && suffix_strong[ui]) return 0;
@@ -525,8 +526,12 @@ int Loop::batch_tree_nodes_for_slots(std::span<const std::size_t> active_indices
             max_allowed_drafts != nullptr
                 ? max_allowed_drafts[ui]
                 : max_slot_draft_tokens(ar, n, eff_verify_cap, drafter_max_tokens);
-        if (cap_tokens < nodes - 1) return 0;
+        if (cap_tokens < 3) return 0;
+        min_slot_cap = std::min(min_slot_cap, cap_tokens);
     }
+    const int eff_max_nodes = std::min(max_nodes, min_slot_cap + 1);
+    const int nodes = batch_draft_policy_.choose_batch_tree_nodes(n, eff_max_nodes, false);
+    if (nodes < 4 || n * nodes > eff_verify_cap) return 0;
     return nodes;
 }
 
@@ -788,8 +793,9 @@ void Loop::collect_batch_proposals(std::span<const std::size_t> decode_indices,
 void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
                                 std::span<const models::SlotInput> slot_inputs,
                                 const models::BatchResult& batch_result, bool used_spec,
-                                bool record_taps, int max_neural_slots, int max_suffix_slots,
-                                int max_verify_rows, int drafter_max_tokens, int stride_tokens) {
+                                int batch_tree_nodes, bool record_taps, int max_neural_slots,
+                                int max_suffix_slots, int max_verify_rows, int drafter_max_tokens,
+                                int stride_tokens) {
     struct PendingSlotEmit {
         std::size_t active_index = 0;
         int32_t slot_id = -1;
@@ -811,6 +817,8 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
     std::vector<std::size_t> surviving_active_indices;
     observed_slots.reserve(static_cast<std::size_t>(active_decode_count));
     surviving_active_indices.reserve(static_cast<std::size_t>(active_decode_count));
+    int tree_accept_sum = 0;
+    int tree_accept_slots = 0;
 
     for (int decode_index = 0; decode_index < active_decode_count; ++decode_index) {
         const auto didx = static_cast<std::size_t>(decode_index);
@@ -868,6 +876,10 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
                 emit.grammar_rejected ? committed_tokens : accepted_tokens;
             const int accepted_drafts = std::max(0, effective_accepted - 1);
             active_req.req->stats.spec_accepted_tokens += accepted_drafts;
+            if (batch_tree_nodes >= draft::DraftPolicy::k_min_batch_tree_nodes) {
+                tree_accept_sum += accepted_drafts;
+                ++tree_accept_slots;
+            }
             const int proposed_drafts = slot_inputs[didx].draft_tokens;
             const int tested_drafts = std::min(proposed_drafts, accepted_drafts + 1);
             constexpr float k_slot_accept_decay = 0.85f;
@@ -921,6 +933,12 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
                 surviving_active_indices.push_back(active_index);
             }
         }
+    }
+
+    if (batch_tree_nodes >= draft::DraftPolicy::k_min_batch_tree_nodes && tree_accept_slots > 0) {
+        batch_draft_policy_.observe_batch_tree_accept(
+            batch_tree_nodes,
+            static_cast<double>(tree_accept_sum) / static_cast<double>(tree_accept_slots));
     }
 
     if (drafter_ != nullptr && !observed_slots.empty()) {
@@ -1828,8 +1846,8 @@ void Loop::step_batched_decode() {
     has_batch_prev_step_end_ = true;
 
     commit_batch_results(decode_indices, slot_inputs, batch_result, window_plan.use_spec,
-                         record_taps, max_neural_slots, max_suffix_slots, max_verify_rows,
-                         drafter_max_tokens, stride_tokens);
+                         used_batch_tree ? batch_tree_nodes : 0, record_taps, max_neural_slots,
+                         max_suffix_slots, max_verify_rows, drafter_max_tokens, stride_tokens);
 }
 
 }  // namespace seppia::engine

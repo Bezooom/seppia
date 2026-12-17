@@ -168,9 +168,31 @@ void DFlash2::warm_slots(std::span<const int> slot_counts, int verify_row_cap, S
             supports_tree_mode()
                 ? draft::batch_tree_nodes(active_slot_count, slot_row_cap, cfg_.block_size - 1)
                 : 0;
-        const std::array<std::pair<int, bool>, 2> configs = {
-            {{lin_block, false}, {tree_block, true}}};
-        for (const auto& [block_tokens, is_tree] : configs) {
+        std::array<std::pair<int, bool>, 5> configs{};
+        int config_count = 0;
+        configs[static_cast<std::size_t>(config_count++)] = {lin_block, false};
+        if (tree_block >= 4) {
+            std::array<int, 4> tree_cands{};
+            std::array<int, 4> tree_buckets{};
+            int tc = 0;
+            for (const int k : {4, 5, 6, 8}) {
+                if (k < 4 || k > tree_block || active_slot_count * k > 32) continue;
+                const int b = models::pick_verify_bucket_rows(active_slot_count * k);
+                if (tc > 0 && tree_buckets[static_cast<std::size_t>(tc - 1)] == b) {
+                    tree_cands[static_cast<std::size_t>(tc - 1)] = k;
+                } else if (tc == 0 || tree_cands[static_cast<std::size_t>(tc - 1)] != k) {
+                    tree_cands[static_cast<std::size_t>(tc)] = k;
+                    tree_buckets[static_cast<std::size_t>(tc)] = b;
+                    ++tc;
+                }
+            }
+            for (int i = 0; i < tc; ++i) {
+                configs[static_cast<std::size_t>(config_count++)] = {
+                    tree_cands[static_cast<std::size_t>(i)], true};
+            }
+        }
+        for (int ci = 0; ci < config_count; ++ci) {
+            const auto [block_tokens, is_tree] = configs[static_cast<std::size_t>(ci)];
             if (clamped) break;
             if (block_tokens < 2 || active_slot_count * block_tokens > k_max_batch_draft_rows) {
                 continue;
