@@ -510,11 +510,13 @@ void emit_solo_deferred_commit(const State& st, const Weights& w, const ModelCon
 
 void emit_batch_deferred_commit(const State& st, const Weights& w, const ModelConfig& model,
                                 const kernels::SlotInput* slots_dev, const int32_t* accepted_dev,
-                                int capture_slots, Stream stream) {
+                                const kernels::SlotTreeCommit* slot_commits_dev, int capture_slots,
+                                Stream stream) {
     if (st.has_ple && st.ple_conv_in_stash != nullptr) {
         kernels_q4::ple_dilated_conv1d_commit_slots(
             st.ple_conv_in_stash, st.ple_conv, st.ple_conv_slot_stride,
-            eff_hc_count(model) * model.hidden, slots_dev, accepted_dev, capture_slots, stream);
+            eff_hc_count(model) * model.hidden, slots_dev, accepted_dev, capture_slots, stream,
+            slot_commits_dev);
     }
     if (st.num_full <= 0) return;
 
@@ -524,19 +526,34 @@ void emit_batch_deferred_commit(const State& st, const Weights& w, const ModelCo
     kernels::attn::QsaIndexAppendSlots append_args{
         .layers = n_full, .tail_slot_stride_elems = st.qsa_tail_slot_stride,
         .block_tables = st.dev_block_tables, .max_pages_per_slot = st.max_pages_per_slot,
-        .slots_dev = slots_dev, .slot_accepted_dev = accepted_dev, .bucket_slots = capture_slots,
+        .slots_dev = slots_dev, .slot_accepted_dev = accepted_dev,
+        .slot_commits_dev = slot_commits_dev, .bucket_slots = capture_slots,
         .norm_eps = model.rms_norm_eps, .rotary_dim = d.rotary_dim, .rope_theta = model.rope_theta,
         .head_dim = d.idx_hd, .compress_ratio = d.idx_ratio};
     fill_qsa_append_layers(append_args, st, w, model);
     std::copy_n(st.qsa_k_tail, n_full, append_args.k_raw_tail_base);
     kernels::attn::qsa_index_append_slots(append_args, stream);
 
-    if (!kv::is_sealed(st.kv_fmt)) return;
+    if (!kv::is_sealed(st.kv_fmt)) {
+        if (slot_commits_dev != nullptr) {
+            kernels::attn::GqaCompactKvSlots compact_args{
+                .format = st.kv_fmt, .layers = n_full, .slots_dev = slots_dev,
+                .slot_commits_dev = slot_commits_dev, .bucket_slots = capture_slots,
+                .block_tables = st.dev_block_tables, .max_pages_per_slot = st.max_pages_per_slot,
+                .k_page_stride_bytes = st.kv_k_page_stride,
+                .v_page_stride_bytes = st.kv_v_page_stride, .shape = shape};
+            std::copy_n(st.kv_k, n_full, compact_args.k_cache);
+            std::copy_n(st.kv_v, n_full, compact_args.v_cache);
+            kernels::attn::gqa_compact_kv_slots(compact_args, stream);
+        }
+        return;
+    }
 
     kernels::attn::GqaSealCommitSlots seal_commit{
         .layers = n_full, .slots_dev = slots_dev, .slot_accepted_dev = accepted_dev,
-        .bucket_slots = capture_slots, .sink_slot_stride_bytes = st.sink_slot_stride,
-        .win_slot_stride_bytes = st.win_slot_stride, .shape = shape};
+        .slot_commits_dev = slot_commits_dev, .bucket_slots = capture_slots,
+        .sink_slot_stride_bytes = st.sink_slot_stride, .win_slot_stride_bytes = st.win_slot_stride,
+        .shape = shape};
     std::copy_n(st.seal_kv_stash.data(), n_full, seal_commit.seal_kv_stash);
     std::copy_n(st.kv_k_sink, n_full, seal_commit.k_sink_base);
     std::copy_n(st.kv_v_sink, n_full, seal_commit.v_sink_base);
@@ -581,6 +598,7 @@ kernels::gdn::DeferredBanks make_gdn_deferred_banks(const State& st, int gdn_idx
         if (is_batch) {
             banks.prev_slot_offsets = st.step_in_dev->prev_slot_offsets;
             banks.prev_slot_accepted = st.step_in_dev->prev_slot_accepted;
+            banks.prev_slot_commits = st.step_in_dev->prev_slot_commits;
         } else {
             banks.prev_tree_commit = &st.step_in_dev->prev_tree_commit;
         }
@@ -640,14 +658,14 @@ bool qsa_run_batch_decode(nn::Ctx& c, const State& st, const LayerWeights& lw,
         proj.qg, proj.qg_row_stride, proj.k_src, proj.k_src_stride, proj.v_src, proj.v_src_stride,
         lw.qsa.q_norm, lw.qsa.k_norm, q, k, v, bs.slots_dev, bs.bucket_slots, tokens, d.q_heads,
         d.kv_heads, d.head_dim, d.rotary_dim, model.rms_norm_eps, model.rope_theta, true, c.stream,
-        direct_kv ? &kv_store : nullptr);
+        direct_kv ? &kv_store : nullptr, bs.slot_trees_dev);
     if (fork_idx) st.join_event.wait(main_stream);
     if (any_sparse || proj.copy_k_idx) {
         kernels_q4::qsa_idx_prep_slots_bf16(
             proj.idx_src, proj.idx_src_stride, lw.qsa.idx_q_norm, any_sparse ? q_idx : nullptr,
             proj.copy_k_idx ? k_idx : nullptr, bs.slots_dev, bs.bucket_slots, tokens, d.idx_q_heads,
             d.idx_kv_heads, d.idx_hd, d.rotary_dim, model.rms_norm_eps, model.rope_theta,
-            any_sparse, proj.copy_k_idx, c.stream);
+            any_sparse, proj.copy_k_idx, c.stream, bs.slot_trees_dev);
     }
     void* const seal_stash =
         kv::is_sealed(st.kv_fmt) ? st.seal_kv_stash[static_cast<std::size_t>(full_idx)] : nullptr;
@@ -685,7 +703,7 @@ bool qsa_run_batch_decode(nn::Ctx& c, const State& st, const LayerWeights& lw,
          .v_win_base = st.kv_v_win[full_idx], .win_slot_stride_bytes = st.win_slot_stride,
          .seal_kv_stash = seal_stash, .block_tables = st.dev_block_tables,
          .max_pages_per_slot = st.max_pages_per_slot, .slots_dev = bs.slots_dev,
-         .bucket_slots = bs.bucket_slots, .max_rows = tokens,
+         .slot_trees = bs.slot_trees_dev, .bucket_slots = bs.bucket_slots, .max_rows = tokens,
          .selected_blocks = use_sparse ? sel_blocks.data : nullptr,
          .top_blocks = use_sparse ? d.top_blocks : 0, .compress_ratio = d.idx_ratio,
          .budget_tokens = d.idx_budget, .read_only_verify = true, .scratch = dec_ws.data,
@@ -1472,7 +1490,7 @@ void Qwen4Runtime::run_ple_layer(nn::Ctx& c, const LayerWeights& lw,
                     weights_->ple_table.storage(), weights_->ple_uva_dev_ptr,
                     weights_->ple_dev_params, ple_tokens_dev, state_->dev_slot_ple_prev,
                     k_max_ple_ngram, batch_slots->slots_dev, batch_slots->bucket_slots, tokens,
-                    ple_emb.data, c.stream);
+                    ple_emb.data, c.stream, batch_slots->slot_trees_dev);
             } else if (!prefill_slices.empty()) {
                 for (const PrefillSlotSlice& sl : prefill_slices) {
                     kernels_q4::ple_uva_gather_dequant(
@@ -1527,7 +1545,7 @@ void Qwen4Runtime::run_ple_layer(nn::Ctx& c, const LayerWeights& lw,
             gated_norm.data, gated.data, lw.ple.conv_w, state_->ple_conv,
             state_->ple_conv_slot_stride, hc_state.data, state_->ple_conv_in_stash,
             batch_slots->slots_dev, batch_slots->bucket_slots, hc_dim, pp.conv_k, pp.ngram_size,
-            c.stream);
+            c.stream, batch_slots->slot_trees_dev);
     } else if (deferred != nullptr && deferred->ple_conv_in != nullptr) {
         float* const ple_conv_s =
             row_ptr(state_->ple_conv, slot_id, static_cast<int>(state_->ple_conv_slot_stride));
@@ -1699,7 +1717,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
                           state_->gdn_rec[gi], state_->gdn_rec_slot_stride, z_in, z_stride,
                           lw.gdn.norm_w, core_out.data, q8.qs, q8.ds, nullptr,
                           batch_slots->slots_dev, batch_slots->bucket_slots, tokens, banks,
-                          c.stream, ba_stride)
+                          c.stream, ba_stride, batch_slots->slot_trees_dev)
                     : kernels::gdn::conv1d_recurrent_deferred_norm_gated_q8(
                           shape, qkv_in, qkv_stride, lw.gdn.conv_w, a_ptr, b_ptr, lw.gdn.a_log,
                           lw.gdn.dt_bias, lw.gdn.a_is_neg_exp, rec_s, z_in, z_stride, lw.gdn.norm_w,
@@ -2516,7 +2534,9 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
                  : 1;
     const kernels::SlotInput* const slots_dev =
         is_batch ? state_->batch_sampler.slot_inputs_dev() : nullptr;
-    const BatchStepSlots batch_slots_val{slots_dev, capture_slots};
+    const kernels::TreeSpec* const batch_slot_trees_dev =
+        (is_batch && key.batch_tree()) ? state_->dev_batch_slot_trees : nullptr;
+    const BatchStepSlots batch_slots_val{slots_dev, capture_slots, batch_slot_trees_dev};
     const BatchStepSlots* const batch_slots_ptr = is_batch ? &batch_slots_val : nullptr;
 
     if (!c.is_measuring()) {
@@ -2537,11 +2557,18 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
                                               slots_dev, capture_slots, c.stream);
         }
         if (is_batch && state_->step_in_dev != nullptr && state_->dev_batch_tokens != nullptr) {
-            kernels_q4::patch_batch_draft_tokens(
-                state_->dev_batch_tokens, state_->batch_sampler.draft_token_ids_dev_mut(),
-                slots_dev, capture_slots, &state_->step_in_dev->dev_draft_tokens,
-                &state_->step_in_dev->dev_draft_stride, state_->step_in_dev->draft_src_idx, rows,
-                c.stream);
+            if (key.batch_tree() && state_->dev_batch_slot_trees != nullptr) {
+                kernels_q4::patch_batch_tree_specs(
+                    state_->dev_batch_tokens, state_->dev_batch_slot_trees, slots_dev,
+                    capture_slots, &state_->step_in_dev->dev_draft_slot_trees,
+                    state_->step_in_dev->draft_src_idx, rows, c.stream);
+            } else {
+                kernels_q4::patch_batch_draft_tokens(
+                    state_->dev_batch_tokens, state_->batch_sampler.draft_token_ids_dev_mut(),
+                    slots_dev, capture_slots, &state_->step_in_dev->dev_draft_tokens,
+                    &state_->step_in_dev->dev_draft_stride, state_->step_in_dev->draft_src_idx,
+                    rows, c.stream);
+            }
         }
     }
 
@@ -2708,10 +2735,11 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
             emit_pruned_or_s8tc(top_k, ids.data, vals.data);
             if (!c.is_measuring()) {
                 if (top_k == 1) {
-                    state_->batch_sampler.emit_sample_argmax(ids.data, eff_req, c.stream);
+                    state_->batch_sampler.emit_sample_argmax(ids.data, eff_req, c.stream,
+                                                             batch_slot_trees_dev);
                 } else {
                     state_->batch_sampler.emit_sample_topk(ids.data, vals.data, top_k, eff_req,
-                                                           c.stream);
+                                                           c.stream, batch_slot_trees_dev);
                 }
             }
         } else {
@@ -2730,13 +2758,17 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
                         : 0;
                 state_->batch_sampler.emit_apply_and_sample(state_->dev_batch_logits,
                                                             model_.vocab_size, eff_req, c.stream,
-                                                            key.has_modifiers());
+                                                            key.has_modifiers(),
+                                                            batch_slot_trees_dev);
             }
         }
         if (!c.is_measuring()) {
+            const kernels::SlotTreeCommit* const commits_dev =
+                batch_slot_trees_dev != nullptr ? state_->batch_sampler.slot_tree_commits_dev()
+                                                : nullptr;
             emit_batch_deferred_commit(*state_, *weights_, model_, slots_dev,
                                        state_->batch_sampler.slot_accepted_tokens_dev(),
-                                       capture_slots, c.stream);
+                                       commits_dev, capture_slots, c.stream);
         }
     } else {
         if (key.head_kind == StepHeadKind::pruned_argmax) {
@@ -2807,8 +2839,23 @@ model::GraphCaptureResult Qwen4Runtime::run_step_graph(const StepGraphKey& key, 
         replay = model::capture_or_replay(step_graphs_, key, s, emit_body);
         if (replay.status == model::GraphReplay::fallback) emit_body();
         model::record_graph_result(metric, replay);
+        const bool fb = (replay.status == model::GraphReplay::fallback);
+        const char* const fb_reason = replay.error ? replay.error : "capture_fallback";
+        if (key.mode == StepKind::solo_drafter_mega) {
+            perf::state().record_mega_graph(!fb, fb ? fb_reason : nullptr, fb);
+        }
+        if (key.mode == StepKind::batch_verify && key.batch_tree()) {
+            perf::state().record_batch_tree(!fb, fb ? fb_reason : nullptr, fb);
+        }
     } else {
         if (!graphs_enabled_) metric.hit(false, "disabled by config", false);
+        const char* const off_reason = graphs_enabled_ ? "eager" : "disabled by config";
+        if (key.mode == StepKind::solo_drafter_mega) {
+            perf::state().record_mega_graph(false, off_reason, false);
+        }
+        if (key.mode == StepKind::batch_verify && key.batch_tree()) {
+            perf::state().record_batch_tree(false, off_reason, false);
+        }
         emit_body();
     }
 
@@ -3368,6 +3415,36 @@ std::vector<PrefillResult> Qwen4Runtime::prefill_batch(std::span<const PrefillRe
                                                        draft::Drafter* drafter) {
     if (reqs.empty()) return {};
     if (reqs.size() == 1) return {prefill(reqs[0], drafter)};
+
+    const bool use_uva_ple = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
+    bool all_small_graphed =
+        graphs_enabled_ && state_->batch_pool_initialized && (!state_->has_ple || use_uva_ple) &&
+        state_->dev_batch_tokens != nullptr && state_->host_batch_tokens_pinned != nullptr;
+    for (const PrefillRequest& req : reqs) {
+        if (!all_small_graphed) break;
+        const int n = static_cast<int>(req.tokens.size());
+        const int b_rows = static_cast<int>(pick_step_row_bucket(n, cfg_.facts.vram_bytes));
+        if (!req.images.empty() || req.page_ids.empty() || req.start_pos <= 0 || n <= 0 ||
+            n > 16 || req.cancel.is_requested() || b_rows > state_->batch_logits_rows ||
+            (req.slot_id != 0 && req.slot_id >= state_->batch_logits_rows)) {
+            all_small_graphed = false;
+        }
+    }
+    if (all_small_graphed) {
+        std::vector<PrefillResult> results(reqs.size());
+        std::size_t slot0_idx = reqs.size();
+        for (std::size_t b = 0; b < reqs.size(); ++b) {
+            if (reqs[b].slot_id == 0) {
+                slot0_idx = b;
+                continue;
+            }
+            results[b] = prefill(reqs[b], drafter);
+        }
+        if (slot0_idx < reqs.size()) {
+            results[slot0_idx] = prefill(reqs[slot0_idx], drafter);
+        }
+        return results;
+    }
 
     const int effective_cap = std::min(prefill_chunk_cap(), state_->prefill_tok_ring_cap);
     const char* fallback_reason =

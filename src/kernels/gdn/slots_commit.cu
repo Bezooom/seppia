@@ -109,6 +109,7 @@ __global__ void __launch_bounds__(k_commit_conv_threads)
 commit_conv_all_layers_slots_kernel(const CommitLayerDesc* __restrict__ layers, int channels,
                                     const SlotInput* __restrict__ slots,
                                     const int32_t* __restrict__ slot_accepted,
+                                    const SlotTreeCommit* __restrict__ slot_commits,
                                     uint32_t zero_opaque) {
     const int c =
         static_cast<int>(blockIdx.x) * k_commit_conv_threads + static_cast<int>(threadIdx.x);
@@ -146,7 +147,9 @@ commit_conv_all_layers_slots_kernel(const CommitLayerDesc* __restrict__ layers, 
                 next_s[j] = old_s[0];
             }
         } else {
-            const int64_t row = static_cast<int64_t>(s.offset_rows + src_i);
+            const int src_step =
+                slot_commits ? static_cast<int>(slot_commits[b].path[src_i]) : src_i;
+            const int64_t row = static_cast<int64_t>(s.offset_rows + src_step);
             next_s[j] = __bfloat162float(desc.conv_in[row * ch + c]);
         }
     }
@@ -161,8 +164,9 @@ template <int k_head_dim, bool k_tiled_heads, bool k_evict_state>
 __global__ void __launch_bounds__(k_threads, 6)
 commit_rec_all_layers_slots_kernel(const CommitLayerDesc* __restrict__ layers, int k_heads,
                                    int v_per_k, float eps, const SlotInput* __restrict__ slots,
-                                   const int32_t* __restrict__ slot_accepted, int bucket_slots,
-                                   uint32_t zero_opaque) {
+                                   const int32_t* __restrict__ slot_accepted,
+                                   const SlotTreeCommit* __restrict__ slot_commits,
+                                   int bucket_slots, uint32_t zero_opaque) {
     using V = SlotVecTraits<k_head_dim>;
     using Vec = typename V::Vec;
     constexpr int k_elems = V::k_elems;
@@ -218,7 +222,9 @@ commit_rec_all_layers_slots_kernel(const CommitLayerDesc* __restrict__ layers, i
         for (int base = 0; base < acc; base += k_chunk) {
             const int chunk = min(k_chunk, acc - base);
             for (int c = wid; c < chunk; c += k_warps) {
-                const int64_t row = static_cast<int64_t>(s.offset_rows + base + c);
+                const int src_step =
+                    slot_commits ? static_cast<int>(slot_commits[b].path[base + c]) : (base + c);
+                const int64_t row = static_cast<int64_t>(s.offset_rows + src_step);
                 Vec kv_p = V::load_bf16(k_base + row * qkv_stride +
                                         static_cast<int64_t>(hk) * k_head_dim + i0);
                 const float kinv_p = rsqrtf(warp_reduce_sum(V::dot(kv_p, kv_p)) + eps);
@@ -265,7 +271,9 @@ commit_rec_all_layers_slots_kernel(const CommitLayerDesc* __restrict__ layers, i
         Vec s0 = V::template load_state<k_evict_state>(rec_state + off0);
         Vec s1 = V::template load_state<k_evict_state>(rec_state + off1);
         for (int step = 0; step < acc; ++step) {
-            const int64_t row = static_cast<int64_t>(s.offset_rows + step);
+            const int src_step =
+                slot_commits ? static_cast<int>(slot_commits[b].path[step]) : step;
+            const int64_t row = static_cast<int64_t>(s.offset_rows + src_step);
             Vec kv = V::load_bf16(k_base + row * qkv_stride +
                                   static_cast<int64_t>(hk) * k_head_dim + i0);
             const float kinv = rsqrtf(warp_reduce_sum(V::dot(kv, kv)) + eps);
@@ -299,7 +307,7 @@ commit_rec_all_layers_slots_kernel(const CommitLayerDesc* __restrict__ layers, i
 void commit_conv_all_layers_slots(const CommitLayerDesc* layers_dev, int num_layers, int channels,
                                   int conv_k, const SlotInput* slots_dev,
                                   const int32_t* slot_accepted_dev, int bucket_slots,
-                                  cudaStream_t stream) {
+                                  cudaStream_t stream, const SlotTreeCommit* slot_commits_dev) {
     SEPPIA_CHECK(num_layers >= 0 && channels > 0 && bucket_slots >= 0,
                  "gdn::commit_conv_all_layers_slots: invalid shape");
     SEPPIA_CHECK(conv_k >= 2 && conv_k <= 4,
@@ -314,17 +322,17 @@ void commit_conv_all_layers_slots(const CommitLayerDesc* layers_dev, int num_lay
         case 2:
             CUDA_CHECK(pdl_launch(commit_conv_all_layers_slots_kernel<2>, grid,
                                   dim3(k_commit_conv_threads), 0, stream, use_pdl, layers_dev,
-                                  channels, slots_dev, slot_accepted_dev, 0u));
+                                  channels, slots_dev, slot_accepted_dev, slot_commits_dev, 0u));
             break;
         case 3:
             CUDA_CHECK(pdl_launch(commit_conv_all_layers_slots_kernel<3>, grid,
                                   dim3(k_commit_conv_threads), 0, stream, use_pdl, layers_dev,
-                                  channels, slots_dev, slot_accepted_dev, 0u));
+                                  channels, slots_dev, slot_accepted_dev, slot_commits_dev, 0u));
             break;
         case 4:
             CUDA_CHECK(pdl_launch(commit_conv_all_layers_slots_kernel<4>, grid,
                                   dim3(k_commit_conv_threads), 0, stream, use_pdl, layers_dev,
-                                  channels, slots_dev, slot_accepted_dev, 0u));
+                                  channels, slots_dev, slot_accepted_dev, slot_commits_dev, 0u));
             break;
     }
 }
@@ -332,7 +340,7 @@ void commit_conv_all_layers_slots(const CommitLayerDesc* layers_dev, int num_lay
 void commit_rec_all_layers_slots(const Shape& shape, const CommitLayerDesc* layers_dev,
                                  int num_layers, const SlotInput* slots_dev,
                                  const int32_t* slot_accepted_dev, int bucket_slots,
-                                 cudaStream_t stream) {
+                                 cudaStream_t stream, const SlotTreeCommit* slot_commits_dev) {
     SEPPIA_CHECK(num_layers >= 0 && bucket_slots >= 0 && shape.k_heads > 0 && shape.v_heads > 0 &&
                      (shape.v_heads % shape.k_heads) == 0 &&
                      (shape.head_dim == 128 || shape.head_dim == 64),
@@ -352,18 +360,20 @@ void commit_rec_all_layers_slots(const Shape& shape, const CommitLayerDesc* laye
                                                    decltype(tiled_c)::value,
                                                    decltype(evict_c)::value>,
                 grid, dim3(k_threads), 0, stream, use_pdl, layers_dev, shape.k_heads,
-                shape.v_per_k(), shape.rms_eps, slots_dev, slot_accepted_dev, bucket_slots, 0u));
+                shape.v_per_k(), shape.rms_eps, slots_dev, slot_accepted_dev, slot_commits_dev,
+                bucket_slots, 0u));
         },
         shape.head_dim == 128, shape.head_map == HeadMap::tiled, evict);
 }
 
 void commit_all_layers_slots(const Shape& shape, const CommitLayerDesc* layers_dev, int num_layers,
                              const SlotInput* slots_dev, const int32_t* slot_accepted_dev,
-                             int bucket_slots, cudaStream_t stream) {
+                             int bucket_slots, cudaStream_t stream,
+                             const SlotTreeCommit* slot_commits_dev) {
     commit_conv_all_layers_slots(layers_dev, num_layers, shape.qkv_dim(), shape.conv_k, slots_dev,
-                                 slot_accepted_dev, bucket_slots, stream);
+                                 slot_accepted_dev, bucket_slots, stream, slot_commits_dev);
     commit_rec_all_layers_slots(shape, layers_dev, num_layers, slots_dev, slot_accepted_dev,
-                                bucket_slots, stream);
+                                bucket_slots, stream, slot_commits_dev);
 }
 
 }  // namespace seppia::kernels::gdn

@@ -370,6 +370,7 @@ struct GqaSealCommitSlots {
     int layers = 0;
     const SlotInput* slots_dev = nullptr;
     const int32_t* slot_accepted_dev = nullptr;
+    const SlotTreeCommit* slot_commits_dev = nullptr;
     int bucket_slots = 0;
     const void* seal_kv_stash[kv::k_max_full_visits]{};
     void* k_sink_base[kv::k_max_full_visits]{};
@@ -384,6 +385,25 @@ static_assert(std::is_trivially_copyable_v<GqaSealCommitSlots>);
 static_assert(!std::is_polymorphic_v<GqaSealCommitSlots>);
 
 void gqa_seal_commit_slots(const GqaSealCommitSlots& args, Stream stream);
+
+struct GqaCompactKvSlots {
+    kv::Format format = kv::Format::fp8;
+    int layers = 0;
+    const SlotInput* slots_dev = nullptr;
+    const SlotTreeCommit* slot_commits_dev = nullptr;
+    int bucket_slots = 0;
+    const int32_t* block_tables = nullptr;
+    int max_pages_per_slot = 0;
+    void* k_cache[kv::k_max_full_visits]{};
+    void* v_cache[kv::k_max_full_visits]{};
+    int64_t k_page_stride_bytes = 0;
+    int64_t v_page_stride_bytes = 0;
+    GqaShape shape{};
+};
+static_assert(std::is_trivially_copyable_v<GqaCompactKvSlots>);
+static_assert(!std::is_polymorphic_v<GqaCompactKvSlots>);
+
+void gqa_compact_kv_slots(const GqaCompactKvSlots& args, Stream stream);
 
 struct GqaSealStepSlots {
     kv::Format format = kv::Format::seal4;
@@ -431,6 +451,7 @@ struct GqaDecodePaged {
     const int32_t* block_tables = nullptr;
     int max_pages_per_slot = 0;
     const SlotInput* slots_dev = nullptr;
+    const TreeSpec* slot_trees = nullptr;
     int bucket_slots = 0;
     int max_rows = 0;
     const int32_t* selected_blocks = nullptr;
@@ -485,6 +506,7 @@ struct QsaIndexAppendSlots {
     int max_pages_per_slot = 0;
     const SlotInput* slots_dev = nullptr;
     const int32_t* slot_accepted_dev = nullptr;
+    const SlotTreeCommit* slot_commits_dev = nullptr;
     int bucket_slots = 0;
     float norm_eps = 1e-6f;
     int rotary_dim = 64;

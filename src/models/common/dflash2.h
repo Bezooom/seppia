@@ -308,6 +308,8 @@ struct BatchCommitSegment {
     int32_t row_offset = 0;
     int32_t row_count = 0;
     int64_t start_pos = 0;
+    uint8_t has_tree_path = 0;
+    int8_t tree_path[seppia::kernels::k_max_tree_nodes]{};
 };
 
 static_assert(std::is_trivially_copyable_v<BatchCommitSegment>);
@@ -344,6 +346,7 @@ struct BatchDeviceOutputs {
     int32_t draft_tokens[k_max_batch_draft_slots * k_max_block_size];
     float draft_confidences[k_max_batch_draft_slots * k_max_block_size];
     int32_t draft_counts[k_max_batch_draft_slots];
+    seppia::kernels::TreeSpec slot_trees[seppia::kernels::k_max_batch_tree_slots];
 };
 
 static_assert(std::is_trivially_copyable_v<BatchDeviceOutputs>);
@@ -362,6 +365,7 @@ struct BatchGraphKey {
     int num_slots = 0;
     int block_size = 0;
     int tier_idx = 0;
+    bool tree_mode = false;
     bool operator==(const BatchGraphKey&) const noexcept = default;
 };
 
@@ -510,6 +514,12 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
                    const weights::Dense& pred_codebook, const weights::Dense& succ_codebook,
                    BatchDeviceParams* params_dev, int num_slots, int draft_slots_per_req, int top_k,
                    int rank, float post_softcap, Stream stream);
+
+void selector_tree_slots(const int32_t* cand_ids, const float* unary_logits,
+                         const __nv_bfloat16* h_sel, const weights::Dense& pred_codebook,
+                         const weights::Dense& succ_codebook, BatchDeviceParams* params_dev,
+                         int num_slots, int draft_slots_per_req, int top_k, int rank,
+                         float post_softcap, Stream stream);
 
 }
 

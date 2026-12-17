@@ -173,6 +173,12 @@ BatchSpec Qwen4Runtime::batch_spec() const noexcept {
     }
     s.has_offloaded_experts = (weights_ != nullptr && weights_->moe_host_layers > 0);
     s.supports_device_drafts = (weights_ != nullptr && !weights_->embed_on_host);
+    const int gdn_hd = model_.gdn_head_dim > 0 ? model_.gdn_head_dim : k_gdn_head_dim;
+    const int gdn_ck = model_.gdn_conv_k > 0 ? model_.gdn_conv_k : k_gdn_conv_k;
+    s.supports_batch_trees =
+        s.supports_device_drafts &&
+        (!state_->has_ple || weights_->ple_uva_dev_ptr != nullptr) &&
+        (state_->num_gdn == 0 || (gdn_hd == 128 && gdn_ck == 4));
     return s;
 }
 
@@ -248,6 +254,9 @@ void Qwen4Runtime::allocate_gdn_stash(int max_rows) {
         sb, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::SlotInput), k_align);
     const std::size_t flush_acc_off = model::bump_offset(
         sb, static_cast<std::size_t>(k_max_active_slots) * sizeof(int32_t), k_align);
+    const std::size_t flush_commits_off = model::bump_offset(
+        sb, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::SlotTreeCommit),
+        k_align);
 
     state_->gdn_stash_arena.resize(sb.used_bytes(k_align));
     state_->gdn_stash_max_rows = max_rows;
@@ -293,6 +302,8 @@ void Qwen4Runtime::allocate_gdn_stash(int max_rows) {
         reinterpret_cast<kernels::SlotInput*>(state_->gdn_stash_arena.at(flush_slots_off));
     state_->dev_flush_gdn_accepted =
         reinterpret_cast<int32_t*>(state_->gdn_stash_arena.at(flush_acc_off));
+    state_->dev_flush_gdn_commits =
+        reinterpret_cast<kernels::SlotTreeCommit*>(state_->gdn_stash_arena.at(flush_commits_off));
     if (state_->num_full > 0 && state_->dev_qsa_k_idx_ptrs != nullptr) {
         CUDA_CHECK(cudaMemcpyAsync(
             state_->dev_qsa_k_idx_ptrs, host_qsa_ptrs.data(),
@@ -396,13 +407,23 @@ void Qwen4Runtime::flush_pending_gdn_if_needed(Stream stream) {
         CUDA_CHECK(cudaMemcpyAsync(state_->dev_flush_gdn_accepted,
                                    state_->host_flush_gdn_accepted_pinned,
                                    n_slots * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+        const kernels::SlotTreeCommit* flush_commits_dev = nullptr;
+        if (pending.batch_has_trees && state_->dev_flush_gdn_commits != nullptr &&
+            state_->host_flush_gdn_commits_pinned != nullptr) {
+            std::memcpy(state_->host_flush_gdn_commits_pinned, pending.batch_commits.data(),
+                        n_slots * sizeof(kernels::SlotTreeCommit));
+            CUDA_CHECK(cudaMemcpyAsync(
+                state_->dev_flush_gdn_commits, state_->host_flush_gdn_commits_pinned,
+                n_slots * sizeof(kernels::SlotTreeCommit), cudaMemcpyHostToDevice, s));
+            flush_commits_dev = state_->dev_flush_gdn_commits;
+        }
         const kernels::gdn::Shape shape =
             make_gdn_shape(model_, state_->gdn_rec.size(), cfg_.facts.l2_bytes, pending.head_map,
                            std::max(1, pending.batch_active_count), l2_persist_on);
         kernels::gdn::commit_all_layers_slots(shape, state_->dev_gdn_commit_descs[bu],
                                               state_->num_gdn, state_->dev_flush_gdn_slots,
                                               state_->dev_flush_gdn_accepted,
-                                              pending.batch_bucket_slots, s);
+                                              pending.batch_bucket_slots, s, flush_commits_dev);
         if (bank == 1) {
             const std::size_t conv_b =
                 static_cast<std::size_t>(state_->gdn_conv_slot_stride) * sizeof(float);
@@ -427,12 +448,15 @@ void Qwen4Runtime::flush_pending_gdn_if_needed(Stream stream) {
                                    s));
         CUDA_CHECK(cudaMemsetAsync(state_->step_in_dev->prev_slot_accepted, 0,
                                    sizeof(state_->step_in_dev->prev_slot_accepted), s));
+        CUDA_CHECK(cudaMemsetAsync(state_->step_in_dev->prev_slot_commits, 0,
+                                   sizeof(state_->step_in_dev->prev_slot_commits), s));
         CUDA_CHECK(cudaMemsetAsync(&state_->step_in_dev->cur_gdn_bank, 0, sizeof(int32_t), s));
     }
     if (StepInDev* hin = state_->step_io.in_host()) {
         wait_step_in_consumed();
         hin->prev_tree_commit.count = 0;
         std::memset(hin->prev_slot_accepted, 0, sizeof(hin->prev_slot_accepted));
+        for (auto& c : hin->prev_slot_commits) c = {};
         hin->cur_gdn_bank = 0;
     }
 }
@@ -460,6 +484,8 @@ void Qwen4Runtime::allocate_batch_state(const PoolConfig& cfg) {
             k_align);
         const std::size_t o_toks =
             model::bump_offset(b, static_cast<std::size_t>(max_rows) * sizeof(int32_t), k_align);
+        const std::size_t o_trees = model::bump_offset(
+            b, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::TreeSpec), k_align);
         const std::size_t o_emb =
             weights_->embed_on_host
                 ? model::bump_offset(b, static_cast<std::size_t>(max_rows) *
@@ -483,6 +509,8 @@ void Qwen4Runtime::allocate_batch_state(const PoolConfig& cfg) {
         state_->dev_slot_ple_prev =
             reinterpret_cast<int32_t*>(state_->slot_meta_arena.at(o_ple_prev));
         state_->dev_batch_tokens = reinterpret_cast<int32_t*>(state_->slot_meta_arena.at(o_toks));
+        state_->dev_batch_slot_trees =
+            reinterpret_cast<kernels::TreeSpec*>(state_->slot_meta_arena.at(o_trees));
         state_->dev_batch_embed_stage =
             weights_->embed_on_host
                 ? reinterpret_cast<__nv_bfloat16*>(state_->slot_meta_arena.at(o_emb))
@@ -530,8 +558,14 @@ void Qwen4Runtime::allocate_batch_state(const PoolConfig& cfg) {
             static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::SlotInput);
         const std::size_t flush_acc_b =
             static_cast<std::size_t>(k_max_active_slots) * sizeof(int32_t);
+        const std::size_t flush_commits_b =
+            static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::SlotTreeCommit);
+        const std::size_t batch_trees_b =
+            static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::TreeSpec);
         const std::size_t ho_flush_slots = model::bump_offset(hb, flush_slots_b, k_align);
         const std::size_t ho_flush_acc = model::bump_offset(hb, flush_acc_b, k_align);
+        const std::size_t ho_flush_commits = model::bump_offset(hb, flush_commits_b, k_align);
+        const std::size_t ho_batch_trees = model::bump_offset(hb, batch_trees_b, k_align);
         const std::size_t ho_flush_tc = model::bump_offset(hb, sizeof(kernels::TreeCommit), k_align);
         const std::size_t prefill_tok_bytes = static_cast<std::size_t>(ring_cap) * sizeof(int32_t);
         const std::size_t prefill_ple_bytes = static_cast<std::size_t>(slots) *
@@ -557,6 +591,10 @@ void Qwen4Runtime::allocate_batch_state(const PoolConfig& cfg) {
         state_->host_flush_gdn_slots_pinned =
             reinterpret_cast<kernels::SlotInput*>(hbase + ho_flush_slots);
         state_->host_flush_gdn_accepted_pinned = reinterpret_cast<int32_t*>(hbase + ho_flush_acc);
+        state_->host_flush_gdn_commits_pinned =
+            reinterpret_cast<kernels::SlotTreeCommit*>(hbase + ho_flush_commits);
+        state_->host_batch_slot_trees_pinned =
+            reinterpret_cast<kernels::TreeSpec*>(hbase + ho_batch_trees);
         state_->host_flush_tree_commit_pinned =
             reinterpret_cast<kernels::TreeCommit*>(hbase + ho_flush_tc);
         state_->host_prefill_tokens_pinned[0] = reinterpret_cast<int32_t*>(hbase + ho_prefill_tok0);

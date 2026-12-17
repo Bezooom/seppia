@@ -97,6 +97,7 @@ ple_dilated_conv_slots_kernel(const __nv_bfloat16* __restrict__ x_norm,
     kernels::pdl_launch_dependents();
 }
 
+template <bool k_tree>
 __global__ void __launch_bounds__(k_threads)
 ple_dilated_conv_deferred_slots_kernel(const __nv_bfloat16* __restrict__ x_norm,
                                        const __nv_bfloat16* __restrict__ gated_val,
@@ -105,8 +106,9 @@ ple_dilated_conv_deferred_slots_kernel(const __nv_bfloat16* __restrict__ x_norm,
                                        int64_t state_slot_stride_elems,
                                        __nv_bfloat16* __restrict__ hc_state,
                                        __nv_bfloat16* __restrict__ conv_in_stash,
-                                       const kernels::SlotInput* __restrict__ slots, int channels,
-                                       uint32_t zero_opaque) {
+                                       const kernels::SlotInput* __restrict__ slots,
+                                       const kernels::TreeSpec* __restrict__ slot_trees,
+                                       int channels, uint32_t zero_opaque) {
     const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
     const int b = static_cast<int>(blockIdx.y);
 
@@ -125,35 +127,59 @@ ple_dilated_conv_deferred_slots_kernel(const __nv_bfloat16* __restrict__ x_norm,
     const float w2 = conv_w[static_cast<int64_t>(c) * 4 + 2];
     const float w3 = conv_w[static_cast<int64_t>(c) * 4 + 3];
 
-    float s0 = st[0 * ch + c];
-    float s1 = st[1 * ch + c];
-    float s2 = st[2 * ch + c];
-    float s3 = st[3 * ch + c];
-    float s4 = st[4 * ch + c];
-    float s5 = st[5 * ch + c];
-    float s6 = st[6 * ch + c];
-    float s7 = st[7 * ch + c];
-    float s8 = st[8 * ch + c];
+    if constexpr (k_tree) {
+        __shared__ float s_hist[9 + kernels::k_max_tree_nodes][k_threads];
+        const int tx = static_cast<int>(threadIdx.x);
+        const kernels::TreeSpec& ts = slot_trees[b];
+        const int nt = min(n_tok, kernels::k_max_tree_nodes);
+#pragma unroll
+        for (int i = 0; i < 9; ++i) s_hist[i][tx] = st[i * ch + c];
+        for (int t = 0; t < nt; ++t) {
+            const int64_t off = static_cast<int64_t>(s.offset_rows + t) * ch + c;
+            const __nv_bfloat16 x_raw = x_norm[off];
+            if (conv_in_stash != nullptr) conv_in_stash[off] = x_raw;
+            const float xt = __bfloat162float(x_raw);
+            s_hist[9 + t][tx] = xt;
+            const float a0 = s_hist[static_cast<int>(ts.ple_anc[t][0]) + 9][tx];
+            const float a1 = s_hist[static_cast<int>(ts.ple_anc[t][1]) + 9][tx];
+            const float a2 = s_hist[static_cast<int>(ts.ple_anc[t][2]) + 9][tx];
+            const float acc = fmaf(w3, xt, fmaf(w2, a2, fmaf(w1, a1, w0 * a0)));
+            const float gv = __bfloat162float(gated_val[off]);
+            const float h = __bfloat162float(hc_state[off]);
+            hc_state[off] = __float2bfloat16_rn(h + gv + kernels::silu_f32(acc));
+        }
+    } else {
+        (void)slot_trees;
+        float s0 = st[0 * ch + c];
+        float s1 = st[1 * ch + c];
+        float s2 = st[2 * ch + c];
+        float s3 = st[3 * ch + c];
+        float s4 = st[4 * ch + c];
+        float s5 = st[5 * ch + c];
+        float s6 = st[6 * ch + c];
+        float s7 = st[7 * ch + c];
+        float s8 = st[8 * ch + c];
 
-    for (int t = 0; t < n_tok; ++t) {
-        const int64_t off = static_cast<int64_t>(s.offset_rows + t) * ch + c;
-        const __nv_bfloat16 x_raw = x_norm[off];
-        if (conv_in_stash != nullptr) conv_in_stash[off] = x_raw;
-        const float xt = __bfloat162float(x_raw);
-        const float acc = fmaf(w3, xt, fmaf(w2, s6, fmaf(w1, s3, w0 * s0)));
-        const float gv = __bfloat162float(gated_val[off]);
-        const float h = __bfloat162float(hc_state[off]);
-        hc_state[off] = __float2bfloat16_rn(h + gv + kernels::silu_f32(acc));
+        for (int t = 0; t < n_tok; ++t) {
+            const int64_t off = static_cast<int64_t>(s.offset_rows + t) * ch + c;
+            const __nv_bfloat16 x_raw = x_norm[off];
+            if (conv_in_stash != nullptr) conv_in_stash[off] = x_raw;
+            const float xt = __bfloat162float(x_raw);
+            const float acc = fmaf(w3, xt, fmaf(w2, s6, fmaf(w1, s3, w0 * s0)));
+            const float gv = __bfloat162float(gated_val[off]);
+            const float h = __bfloat162float(hc_state[off]);
+            hc_state[off] = __float2bfloat16_rn(h + gv + kernels::silu_f32(acc));
 
-        s0 = s1;
-        s1 = s2;
-        s2 = s3;
-        s3 = s4;
-        s4 = s5;
-        s5 = s6;
-        s6 = s7;
-        s7 = s8;
-        s8 = xt;
+            s0 = s1;
+            s1 = s2;
+            s2 = s3;
+            s3 = s4;
+            s4 = s5;
+            s5 = s6;
+            s6 = s7;
+            s7 = s8;
+            s8 = xt;
+        }
     }
     kernels::pdl_launch_dependents();
 }
@@ -163,6 +189,7 @@ ple_dilated_conv_commit_slots_kernel(const __nv_bfloat16* __restrict__ conv_in_s
                                      float* state_base, int64_t state_slot_stride_elems,
                                      int channels, const kernels::SlotInput* __restrict__ slots,
                                      const int32_t* __restrict__ slot_accepted,
+                                     const kernels::SlotTreeCommit* __restrict__ slot_commits,
                                      uint32_t zero_opaque) {
     const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
     const int b = static_cast<int>(blockIdx.y);
@@ -190,7 +217,10 @@ ple_dilated_conv_commit_slots_kernel(const __nv_bfloat16* __restrict__ conv_in_s
     auto resolve = [&](int j) -> float {
         const int src_i = acc - 9 + j;
         if (src_i < 0) return select_slot9(src_i + 9, o0, o1, o2, o3, o4, o5, o6, o7, o8);
-        const int64_t row = static_cast<int64_t>(s.offset_rows + src_i);
+        const int src_dt = (slot_commits != nullptr && src_i < kernels::k_max_tree_nodes)
+                               ? static_cast<int>(slot_commits[b].path[src_i])
+                               : src_i;
+        const int64_t row = static_cast<int64_t>(s.offset_rows + src_dt);
         return __bfloat162float(conv_in_stash[row * ch + c]);
     };
 
@@ -243,6 +273,7 @@ __device__ __forceinline__ __nv_bfloat16 slot_ple_dequant(const uint8_t* bp, int
 __device__ __forceinline__ uint64_t ple_hash_slot_row(const PleDeviceParams& p,
                                                       const int32_t* __restrict__ tokens,
                                                       const int32_t* __restrict__ prev_tokens,
+                                                      const int8_t* __restrict__ tree_parent,
                                                       int row0, int dt, int head) {
     const int n_prev = p.ngram_size - 1;
     const int target_n = (head / p.heads_per_ngram) + 2;
@@ -257,7 +288,11 @@ __device__ __forceinline__ uint64_t ple_hash_slot_row(const PleDeviceParams& p,
     for (int s = 1; s < target_n; ++s) {
         int32_t t = -1;
         if (!cut) {
-            --node;
+            if (node >= 0) {
+                node = (tree_parent != nullptr && node < kernels::k_max_tree_nodes)
+                           ? static_cast<int>(tree_parent[node])
+                           : (node - 1);
+            }
             if (node >= 0) {
                 t = tokens[row0 + node];
             } else {
@@ -288,6 +323,7 @@ ple_uva_gather_dequant_slots_kernel(const uint8_t* __restrict__ table_dev, PleDe
                                     const int32_t* __restrict__ slot_prev_tokens_dev,
                                     int prev_stride_elems,
                                     const kernels::SlotInput* __restrict__ slots_dev,
+                                    const kernels::TreeSpec* __restrict__ slot_trees_dev,
                                     int bucket_slots, int max_rows,
                                     __nv_bfloat16* __restrict__ out_bf16, uint32_t zero_opaque) {
     constexpr int k_block_bytes = slot_ple_block_bytes<k_fmt>();
@@ -320,9 +356,11 @@ ple_uva_gather_dequant_slots_kernel(const uint8_t* __restrict__ table_dev, PleDe
         slot_prev_tokens_dev
             ? (slot_prev_tokens_dev + static_cast<int64_t>(s.slot_id) * prev_stride_elems)
             : nullptr;
+    const int8_t* const tree_parent =
+        slot_trees_dev != nullptr ? slot_trees_dev[b].parent : nullptr;
     uint64_t row_id = 0;
     if (lane == 0) {
-        row_id = ple_hash_slot_row(params, tokens_dev, prev, s.offset_rows,
+        row_id = ple_hash_slot_row(params, tokens_dev, prev, tree_parent, s.offset_rows,
                                    row_idx - s.offset_rows, head);
     }
     const uint32_t lo = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(row_id), 0);
@@ -412,7 +450,8 @@ qsa_qkv_prep_slots_kernel(const __nv_bfloat16* qg, int qg_row_stride, const __nv
                           int k_row_stride, const __nv_bfloat16* v_src, int v_row_stride,
                           const float* __restrict__ q_norm_w, const float* __restrict__ k_norm_w,
                           __nv_bfloat16* q_out, __nv_bfloat16* k_out, __nv_bfloat16* v_out,
-                          const kernels::SlotInput* __restrict__ slots_dev, int bucket_slots,
+                          const kernels::SlotInput* __restrict__ slots_dev,
+                          const kernels::TreeSpec* __restrict__ slot_trees_dev, int bucket_slots,
                           int q_heads, int kv_heads, int total_slots, int head_dim, int rotary_dim,
                           float eps, float neg_2_log_theta_over_d, bool apply_rope,
                           QsaDirectKvStore kv_store, uint32_t zero_opaque) {
@@ -420,6 +459,7 @@ qsa_qkv_prep_slots_kernel(const __nv_bfloat16* qg, int qg_row_stride, const __nv
     __shared__ float s_rot[k_threads];
     __shared__ int64_t s_pos;
     __shared__ int s_phys_page;
+    __shared__ int s_kv_sub;
 
     const int blk = static_cast<int>(blockIdx.x);
     const int row_idx = blk / total_slots;
@@ -432,10 +472,16 @@ qsa_qkv_prep_slots_kernel(const __nv_bfloat16* qg, int qg_row_stride, const __nv
         const int b = find_slot_row(slots_dev, bucket_slots, row_idx);
         if (b >= 0) {
             const kernels::SlotInput si = slots_dev[b];
-            const int64_t pos = static_cast<int64_t>(si.seq_tokens) + (row_idx - si.offset_rows);
-            s_pos = pos;
+            const int dt = row_idx - si.offset_rows;
+            const int pos_off =
+                (slot_trees_dev != nullptr && dt >= 0 && dt < kernels::k_max_tree_nodes)
+                    ? static_cast<int>(slot_trees_dev[b].depth[dt])
+                    : dt;
+            s_pos = static_cast<int64_t>(si.seq_tokens) + pos_off;
             if (direct_kv) {
-                const int lp = static_cast<int>(pos >> 4);
+                const int64_t kv_pos = static_cast<int64_t>(si.seq_tokens) + dt;
+                const int lp = static_cast<int>(kv_pos >> 4);
+                s_kv_sub = static_cast<int>(kv_pos & 15);
                 s_phys_page =
                     (lp >= 0 && lp < kv_store.max_pages_per_slot)
                         ? kv_store.block_tables[static_cast<int64_t>(si.slot_id) *
@@ -443,10 +489,12 @@ qsa_qkv_prep_slots_kernel(const __nv_bfloat16* qg, int qg_row_stride, const __nv
                                                 lp]
                         : -1;
             } else {
+                s_kv_sub = 0;
                 s_phys_page = -1;
             }
         } else {
             s_pos = -1;
+            s_kv_sub = 0;
             s_phys_page = -1;
         }
     }
@@ -456,7 +504,7 @@ qsa_qkv_prep_slots_kernel(const __nv_bfloat16* qg, int qg_row_stride, const __nv
         return;
     }
 
-    const int sub = static_cast<int>(s_pos & 15);
+    const int sub = s_kv_sub;
     if (slot >= q_heads + kv_heads) {
         const int vh = slot - q_heads - kv_heads;
         if (tid < head_dim) {
@@ -528,7 +576,8 @@ __global__ void __launch_bounds__(k_idx_threads)
 qsa_idx_prep_slots_kernel(const __nv_bfloat16* qk_src, int src_row_stride,
                           const float* __restrict__ q_norm_w, __nv_bfloat16* q_out,
                           __nv_bfloat16* __restrict__ k_out,
-                          const kernels::SlotInput* __restrict__ slots_dev, int bucket_slots,
+                          const kernels::SlotInput* __restrict__ slots_dev,
+                          const kernels::TreeSpec* __restrict__ slot_trees_dev, int bucket_slots,
                           int idx_q_heads, int idx_kv_heads, int q_slots, int total_slots,
                           int head_dim, int rotary_dim, float eps, float neg_2_log_theta_over_d,
                           uint32_t zero_opaque) {
@@ -546,7 +595,12 @@ qsa_idx_prep_slots_kernel(const __nv_bfloat16* qk_src, int src_row_stride,
         const int b = find_slot_row(slots_dev, bucket_slots, row_idx);
         if (b >= 0) {
             const kernels::SlotInput si = slots_dev[b];
-            s_pos = static_cast<int64_t>(si.seq_tokens) + (row_idx - si.offset_rows);
+            const int dt = row_idx - si.offset_rows;
+            const int pos_off =
+                (slot_trees_dev != nullptr && dt >= 0 && dt < kernels::k_max_tree_nodes)
+                    ? static_cast<int>(slot_trees_dev[b].depth[dt])
+                    : dt;
+            s_pos = static_cast<int64_t>(si.seq_tokens) + pos_off;
         } else {
             s_pos = -1;
         }
@@ -601,24 +655,35 @@ void ple_dilated_conv1d_deferred_slots(const __nv_bfloat16* x_norm, const __nv_b
                                        int64_t state_slot_stride_elems, __nv_bfloat16* hc_state,
                                        __nv_bfloat16* conv_in_stash,
                                        const kernels::SlotInput* slots_dev, int bucket_slots,
-                                       int channels, int conv_k, int dilation,
-                                       cudaStream_t stream) {
+                                       int channels, int conv_k, int dilation, cudaStream_t stream,
+                                       const kernels::TreeSpec* slot_trees_dev) {
     if (bucket_slots <= 0 || channels <= 0) return;
     SEPPIA_CHECK(conv_k == 4 && dilation == 3,
                  "qwen4::ple_dilated_conv1d_deferred_slots: requires conv_k=4, dilation=3");
     const dim3 grid(static_cast<unsigned>(math::ceil_div(channels, k_threads)),
                     static_cast<unsigned>(bucket_slots));
-    CUDA_CHECK(kernels::pdl_launch(ple_dilated_conv_deferred_slots_kernel, grid, dim3(k_threads), 0,
-                                   stream, kernels::pdl_device_enabled(), x_norm, gated_val, conv_w,
-                                   state_base, state_slot_stride_elems, hc_state, conv_in_stash,
-                                   slots_dev, channels, 0u));
+    if (slot_trees_dev != nullptr) {
+        CUDA_CHECK(kernels::pdl_launch(ple_dilated_conv_deferred_slots_kernel<true>, grid,
+                                       dim3(k_threads), 0, stream, kernels::pdl_device_enabled(),
+                                       x_norm, gated_val, conv_w, state_base,
+                                       state_slot_stride_elems, hc_state, conv_in_stash, slots_dev,
+                                       slot_trees_dev, channels, 0u));
+    } else {
+        CUDA_CHECK(kernels::pdl_launch(ple_dilated_conv_deferred_slots_kernel<false>, grid,
+                                       dim3(k_threads), 0, stream, kernels::pdl_device_enabled(),
+                                       x_norm, gated_val, conv_w, state_base,
+                                       state_slot_stride_elems, hc_state, conv_in_stash, slots_dev,
+                                       static_cast<const kernels::TreeSpec*>(nullptr), channels,
+                                       0u));
+    }
 }
 
 void ple_dilated_conv1d_commit_slots(const __nv_bfloat16* conv_in_stash, float* state_base,
                                      int64_t state_slot_stride_elems, int channels,
                                      const kernels::SlotInput* slots_dev,
                                      const int32_t* slot_accepted_dev, int bucket_slots,
-                                     cudaStream_t stream) {
+                                     cudaStream_t stream,
+                                     const kernels::SlotTreeCommit* slot_commits_dev) {
     if (bucket_slots <= 0 || channels <= 0) return;
     SEPPIA_CHECK(conv_in_stash && state_base && slots_dev && slot_accepted_dev,
                  "qwen4::ple_dilated_conv1d_commit_slots: null pointer");
@@ -627,14 +692,15 @@ void ple_dilated_conv1d_commit_slots(const __nv_bfloat16* conv_in_stash, float* 
     CUDA_CHECK(kernels::pdl_launch(ple_dilated_conv_commit_slots_kernel, grid, dim3(k_threads), 0,
                                    stream, kernels::pdl_device_enabled(), conv_in_stash, state_base,
                                    state_slot_stride_elems, channels, slots_dev, slot_accepted_dev,
-                                   0u));
+                                   slot_commits_dev, 0u));
 }
 
 void ple_uva_gather_dequant_slots(weights::Storage storage, const void* table_dev,
                                   const PleDeviceParams& params, const int32_t* tokens_dev,
                                   const int32_t* slot_prev_tokens_dev, int prev_stride_elems,
                                   const kernels::SlotInput* slots_dev, int bucket_slots,
-                                  int max_rows, __nv_bfloat16* out_bf16, cudaStream_t stream) {
+                                  int max_rows, __nv_bfloat16* out_bf16, cudaStream_t stream,
+                                  const kernels::TreeSpec* slot_trees_dev) {
     if (bucket_slots <= 0 || max_rows <= 0) return;
     SEPPIA_CHECK(table_dev && tokens_dev && slots_dev && out_bf16,
                  "qwen4::ple_uva_gather_dequant_slots: null pointer");
@@ -647,29 +713,29 @@ void ple_uva_gather_dequant_slots(weights::Storage storage, const void* table_de
             CUDA_CHECK(kernels::pdl_launch(
                 ple_uva_gather_dequant_slots_kernel<weights::Storage::iq4_nl>, grid,
                 dim3(k_ple_uva_threads), 0, stream, use_pdl, table_u8, params, tokens_dev,
-                slot_prev_tokens_dev, prev_stride_elems, slots_dev, bucket_slots, max_rows,
-                out_bf16, 0u));
+                slot_prev_tokens_dev, prev_stride_elems, slots_dev, slot_trees_dev, bucket_slots,
+                max_rows, out_bf16, 0u));
             return;
         case weights::Storage::q4_1:
             CUDA_CHECK(kernels::pdl_launch(
                 ple_uva_gather_dequant_slots_kernel<weights::Storage::q4_1>, grid,
                 dim3(k_ple_uva_threads), 0, stream, use_pdl, table_u8, params, tokens_dev,
-                slot_prev_tokens_dev, prev_stride_elems, slots_dev, bucket_slots, max_rows,
-                out_bf16, 0u));
+                slot_prev_tokens_dev, prev_stride_elems, slots_dev, slot_trees_dev, bucket_slots,
+                max_rows, out_bf16, 0u));
             return;
         case weights::Storage::q8_0:
             CUDA_CHECK(kernels::pdl_launch(
                 ple_uva_gather_dequant_slots_kernel<weights::Storage::q8_0>, grid,
                 dim3(k_ple_uva_threads), 0, stream, use_pdl, table_u8, params, tokens_dev,
-                slot_prev_tokens_dev, prev_stride_elems, slots_dev, bucket_slots, max_rows,
-                out_bf16, 0u));
+                slot_prev_tokens_dev, prev_stride_elems, slots_dev, slot_trees_dev, bucket_slots,
+                max_rows, out_bf16, 0u));
             return;
         case weights::Storage::fp8_e4m3:
             CUDA_CHECK(kernels::pdl_launch(
                 ple_uva_gather_dequant_slots_kernel<weights::Storage::fp8_e4m3>, grid,
                 dim3(k_ple_uva_threads), 0, stream, use_pdl, table_u8, params, tokens_dev,
-                slot_prev_tokens_dev, prev_stride_elems, slots_dev, bucket_slots, max_rows,
-                out_bf16, 0u));
+                slot_prev_tokens_dev, prev_stride_elems, slots_dev, slot_trees_dev, bucket_slots,
+                max_rows, out_bf16, 0u));
             return;
         default:
             SEPPIA_CHECK(false, "qwen4::ple_uva_gather_dequant_slots: unsupported PLE storage");
@@ -684,7 +750,8 @@ void qsa_qkv_prep_slots_bf16(const __nv_bfloat16* qg, int qg_row_stride,
                              int bucket_slots, int max_rows, int q_heads, int kv_heads,
                              int head_dim, int rotary_dim, float eps, float rope_theta,
                              bool apply_rope, cudaStream_t stream,
-                             const QsaDirectKvStore* kv_store) {
+                             const QsaDirectKvStore* kv_store,
+                             const kernels::TreeSpec* slot_trees_dev) {
     if (bucket_slots <= 0 || max_rows <= 0) return;
     QsaDirectKvStore kv = kv_store != nullptr ? *kv_store : QsaDirectKvStore{};
     if (kv.k_cache != nullptr && kv.v_cache != nullptr) {
@@ -705,9 +772,9 @@ void qsa_qkv_prep_slots_bf16(const __nv_bfloat16* qg, int qg_row_stride,
     CUDA_CHECK(kernels::pdl_launch(qsa_qkv_prep_slots_kernel, grid, dim3(k_threads), 0, stream,
                                    kernels::pdl_device_enabled(), qg, qg_row_stride, k_src,
                                    k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w, q_out,
-                                   k_out, v_out, slots_dev, bucket_slots, q_heads, kv_heads,
-                                   total_slots, head_dim, rotary_dim, eps, neg_2_log_theta_over_d,
-                                   apply_rope, kv, 0u));
+                                   k_out, v_out, slots_dev, slot_trees_dev, bucket_slots, q_heads,
+                                   kv_heads, total_slots, head_dim, rotary_dim, eps,
+                                   neg_2_log_theta_over_d, apply_rope, kv, 0u));
 }
 
 void qsa_idx_prep_slots_bf16(const __nv_bfloat16* qk_src, int src_row_stride,
@@ -715,7 +782,7 @@ void qsa_idx_prep_slots_bf16(const __nv_bfloat16* qk_src, int src_row_stride,
                              const kernels::SlotInput* slots_dev, int bucket_slots, int max_rows,
                              int idx_q_heads, int idx_kv_heads, int head_dim, int rotary_dim,
                              float eps, float rope_theta, bool prepare_q, bool copy_k,
-                             cudaStream_t stream) {
+                             cudaStream_t stream, const kernels::TreeSpec* slot_trees_dev) {
     if (bucket_slots <= 0 || max_rows <= 0 || (!prepare_q && !copy_k)) return;
     const int q_slots = prepare_q ? idx_q_heads : 0;
     const int total_slots = q_slots + (copy_k ? idx_kv_heads : 0);
@@ -726,9 +793,9 @@ void qsa_idx_prep_slots_bf16(const __nv_bfloat16* qk_src, int src_row_stride,
     const dim3 grid(static_cast<unsigned>(max_rows * total_slots));
     CUDA_CHECK(kernels::pdl_launch(qsa_idx_prep_slots_kernel, grid, dim3(k_idx_threads), 0, stream,
                                    kernels::pdl_device_enabled(), qk_src, src_row_stride, q_norm_w,
-                                   q_out, k_out, slots_dev, bucket_slots, idx_q_heads, idx_kv_heads,
-                                   q_slots, total_slots, head_dim, rotary_dim, eps,
-                                   neg_2_log_theta_over_d, 0u));
+                                   q_out, k_out, slots_dev, slot_trees_dev, bucket_slots,
+                                   idx_q_heads, idx_kv_heads, q_slots, total_slots, head_dim,
+                                   rotary_dim, eps, neg_2_log_theta_over_d, 0u));
 }
 
 namespace {
@@ -1009,6 +1076,57 @@ void patch_batch_draft_tokens(int32_t* batch_tokens, int32_t* sampler_draft_toke
     patch_batch_draft_tokens_kernel<<<1, 32, 0, stream>>>(
         batch_tokens, sampler_draft_tokens, slots_dev, bucket_slots, src_tokens_ptr_dev,
         src_stride_dev, src_slot_idx_dev, max_rows);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+__global__ void __launch_bounds__(32)
+patch_batch_tree_specs_kernel(int32_t* __restrict__ batch_tokens,
+                              kernels::TreeSpec* __restrict__ dst_trees,
+                              const kernels::SlotInput* __restrict__ slots_dev, int bucket_slots,
+                              const kernels::TreeSpec* const* __restrict__ src_trees_ptr_dev,
+                              const int8_t* __restrict__ src_slot_idx_dev, int max_rows) {
+    const kernels::TreeSpec* const src_trees = *src_trees_ptr_dev;
+    if (src_trees == nullptr) return;
+    const int lane = static_cast<int>(threadIdx.x);
+    constexpr int k_words = static_cast<int>(sizeof(kernels::TreeSpec) / sizeof(uint32_t));
+    for (int b = 0; b < bucket_slots; ++b) {
+        const int src_idx = static_cast<int>(src_slot_idx_dev[b]);
+        if (src_idx < 0) continue;
+        const kernels::SlotInput s = slots_dev[b];
+        if (s.slot_id < 0) continue;
+        const auto* const src_u32 = reinterpret_cast<const uint32_t*>(src_trees + src_idx);
+        auto* const dst_u32 = reinterpret_cast<uint32_t*>(dst_trees + b);
+        for (int w = lane; w < k_words; w += 32) dst_u32[w] = src_u32[w];
+        __syncwarp();
+        if (lane == 0) {
+            const int n_nodes = max(
+                1, min(dst_trees[b].num_nodes,
+                       min(1 + max(0, s.draft_tokens), kernels::k_max_tree_nodes)));
+            dst_trees[b].num_nodes = n_nodes;
+            if (s.offset_rows >= 0 && s.offset_rows < max_rows) {
+                dst_trees[b].tokens[0] = batch_tokens[s.offset_rows];
+            }
+            for (int j = 1; j < n_nodes; ++j) {
+                if (s.offset_rows + j < max_rows) {
+                    batch_tokens[s.offset_rows + j] = dst_trees[b].tokens[j];
+                }
+            }
+        }
+        __syncwarp();
+    }
+}
+
+void patch_batch_tree_specs(int32_t* batch_tokens, kernels::TreeSpec* dst_trees_dev,
+                            const kernels::SlotInput* slots_dev, int bucket_slots,
+                            const kernels::TreeSpec* const* src_trees_ptr_dev,
+                            const int8_t* src_slot_idx_dev, int max_rows, cudaStream_t stream) {
+    if (bucket_slots <= 0 || max_rows <= 0) return;
+    SEPPIA_CHECK(batch_tokens != nullptr && dst_trees_dev != nullptr && slots_dev != nullptr &&
+                     src_trees_ptr_dev != nullptr && src_slot_idx_dev != nullptr,
+                 "qwen4::patch_batch_tree_specs: null pointer");
+    patch_batch_tree_specs_kernel<<<1, 32, 0, stream>>>(
+        batch_tokens, dst_trees_dev, slots_dev, bucket_slots, src_trees_ptr_dev, src_slot_idx_dev,
+        max_rows);
     CUDA_CHECK(cudaGetLastError());
 }
 

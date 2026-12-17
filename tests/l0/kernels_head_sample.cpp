@@ -1313,6 +1313,136 @@ bool test_verify_coupled_argmax_and_topk_slots(GpuContext& ctx) {
     return ok;
 }
 
+bool test_verify_coupled_slots_tree(GpuContext& ctx) {
+    bool ok = true;
+    constexpr int k_slots = 4;
+    constexpr int k_nodes = 8;
+    constexpr int k_rows = k_slots * k_nodes;
+    constexpr int k_top_k = 8;
+    constexpr int k_v = 128;
+
+    std::vector<kernels::SlotInput> h_slots(k_slots);
+    std::vector<kernels::TreeSpec> h_trees(k_slots);
+    for (int b = 0; b < k_slots; ++b) {
+        h_slots[sz(b)] = kernels::SlotInput{
+            .slot_id = b, .token_id = 1, .seq_tokens = 10, .draft_tokens = k_nodes - 1,
+            .offset_rows = b * k_nodes};
+        kernels::TreeSpec ts{};
+        ts.num_nodes = k_nodes;
+        const std::array<int8_t, 8> par = {-1, 0, 1, 2, 0, 4, 5, 4};
+        for (int i = 0; i < k_nodes; ++i) {
+            ts.parent[i] = par[sz(i)];
+            ts.depth[i] = (i == 0) ? 0 : static_cast<int8_t>(ts.depth[ts.parent[i]] + 1);
+            if (i > 0) ts.child_mask[ts.parent[i]] |= static_cast<uint8_t>(1u << i);
+            ts.tokens[i] = 20 + b * 10 + i;
+        }
+        h_trees[sz(b)] = ts;
+    }
+
+    std::vector<int32_t> h_argmax(k_rows, 99);
+    h_argmax[0 * k_nodes + 0] = h_trees[0].tokens[4];
+    h_argmax[0 * k_nodes + 4] = h_trees[0].tokens[7];
+    h_argmax[0 * k_nodes + 7] = 111;
+    h_argmax[1 * k_nodes + 0] = h_trees[1].tokens[1];
+    h_argmax[1 * k_nodes + 1] = h_trees[1].tokens[2];
+    h_argmax[1 * k_nodes + 2] = h_trees[1].tokens[3];
+    h_argmax[1 * k_nodes + 3] = 112;
+    h_argmax[2 * k_nodes + 0] = 113;
+    h_argmax[3 * k_nodes + 0] = h_trees[3].tokens[4];
+    h_argmax[3 * k_nodes + 4] = h_trees[3].tokens[5];
+    h_argmax[3 * k_nodes + 5] = h_trees[3].tokens[6];
+    h_argmax[3 * k_nodes + 6] = 114;
+
+    std::vector<head::SlotSampling> h_samp_g(k_slots);
+    for (int b = 0; b < k_slots; ++b) {
+        h_samp_g[sz(b)].params.temperature = 0.0f;
+        h_samp_g[sz(b)].params.top_k = 1;
+    }
+
+    DeviceArray<kernels::SlotInput> d_slots(h_slots);
+    DeviceArray<kernels::TreeSpec> d_trees(h_trees);
+    DeviceArray<head::SlotSampling> d_samp_g(h_samp_g);
+    DeviceArray<int32_t> d_argmax(h_argmax), d_tok(k_rows), d_acc(k_slots);
+    DeviceArray<kernels::SlotError> d_err(k_slots);
+    DeviceArray<kernels::SlotTreeCommit> d_commits(k_slots);
+
+    head::verify_coupled_argmax_slots(d_argmax.get(), k_slots, k_v, d_slots.get(), d_samp_g.get(),
+                                      nullptr, d_tok.get(), d_acc.get(), d_err.get(),
+                                      ctx.stream.get(), d_trees.get(), d_commits.get());
+    ctx.sync();
+    const auto tok_g = d_tok.download();
+    const auto acc_g = d_acc.download();
+    const auto com_g = d_commits.download();
+    ok &= (acc_g[0] == 3 && com_g[0].count == 3 && com_g[0].path[0] == 0 && com_g[0].path[1] == 4 &&
+           com_g[0].path[2] == 7 && tok_g[0] == h_trees[0].tokens[4] &&
+           tok_g[1] == h_trees[0].tokens[7] && tok_g[2] == 111);
+    ok &= (acc_g[1] == 4 && com_g[1].count == 4 && com_g[1].path[3] == 3 &&
+           tok_g[k_nodes + 3] == 112);
+    ok &= (acc_g[2] == 1 && com_g[2].count == 1 && com_g[2].path[0] == 0 &&
+           tok_g[2 * k_nodes] == 113);
+    ok &= (acc_g[3] == 4 && com_g[3].path[1] == 4 && com_g[3].path[2] == 5 &&
+           com_g[3].path[3] == 6 && tok_g[3 * k_nodes + 3] == 114);
+
+    HeadWs hws(k_rows);
+    std::vector<int32_t> h_ids(k_rows * k_top_k, 0);
+    std::vector<float> h_vals(k_rows * k_top_k, -100.0f);
+    std::vector<float> h_dense(k_rows * k_v, -100.0f);
+    for (int r = 0; r < k_rows; ++r) {
+        const int b = r / k_nodes;
+        for (int k = 0; k < k_top_k; ++k) {
+            const int32_t id = (k == 0) ? h_trees[sz(b)].tokens[4]
+                             : (k == 1) ? h_trees[sz(b)].tokens[1]
+                             : (k == 2) ? h_trees[sz(b)].tokens[5]
+                             : (k == 3) ? h_trees[sz(b)].tokens[7]
+                                        : (5 + k);
+            const float val = 2.0f - 0.15f * static_cast<float>(k) + 0.03f * static_cast<float>(r & 7);
+            h_ids[sz(r * k_top_k + k)] = id;
+            h_vals[sz(r * k_top_k + k)] = val;
+            h_dense[sz(r * k_v + id)] = val;
+        }
+    }
+    std::vector<head::SlotSampling> h_samp_s(k_slots);
+    for (int b = 0; b < k_slots; ++b) {
+        h_samp_s[sz(b)].params.temperature = 0.85f;
+        h_samp_s[sz(b)].params.top_k = k_top_k;
+        h_samp_s[sz(b)].params.top_p = 0.95f;
+        h_samp_s[sz(b)].rng_seed = 0x12345678ULL + static_cast<uint64_t>(b);
+        h_samp_s[sz(b)].rng_counter = 77ULL;
+        h_samp_s[sz(b)].has_gumbel_coupling = true;
+    }
+    DeviceArray<int32_t> d_ids(h_ids), d_tok_k(k_rows), d_acc_k(k_slots);
+    DeviceArray<float> d_vals(h_vals), d_dense(h_dense);
+    DeviceArray<head::SlotSampling> d_samp_s(h_samp_s);
+    DeviceArray<kernels::SlotError> d_err_k(k_slots);
+    DeviceArray<kernels::SlotTreeCommit> d_com_k(k_slots), d_com_d(k_slots);
+
+    head::verify_coupled_topk_slots(d_ids.get(), d_vals.get(), k_top_k, k_slots, k_v, d_slots.get(),
+                                    d_samp_s.get(), nullptr, d_tok_k.get(), d_acc_k.get(),
+                                    d_err_k.get(), ctx.stream.get(), d_trees.get(), d_com_k.get());
+    head::verify_coupled(d_dense.get(), k_slots, k_rows, k_v, k_v, d_slots.get(), d_samp_s.get(),
+                         nullptr, nullptr, 0, d_tok.get(), d_acc.get(), d_err.get(), hws.view(),
+                         ctx.stream.get(), d_trees.get(), d_com_d.get());
+    ctx.sync();
+
+    const auto tk = d_tok_k.download();
+    const auto ak = d_acc_k.download();
+    const auto ck = d_com_k.download();
+    const auto td = d_tok.download();
+    const auto ad = d_acc.download();
+    const auto cd = d_com_d.download();
+    for (int b = 0; b < k_slots; ++b) {
+        ok &= (ak[sz(b)] == ad[sz(b)] && ak[sz(b)] >= 1 && ck[sz(b)].count == ak[sz(b)] &&
+               cd[sz(b)].count == ad[sz(b)]);
+        for (int j = 0; j < ak[sz(b)]; ++j) {
+            ok &= (ck[sz(b)].path[j] == cd[sz(b)].path[j]);
+            ok &= (tk[sz(b * k_nodes + j)] == td[sz(b * k_nodes + j)]);
+        }
+    }
+    std::printf("%s verify_coupled_slots_tree (greedy + stochastic topk==dense parity)\n",
+                ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1334,6 +1464,7 @@ int main() {
         ok &= test_verify_accept_oob_draft_rejected(ctx);
         ok &= test_sample_slots_and_verify_coupled(ctx);
         ok &= test_verify_coupled_argmax_and_topk_slots(ctx);
+        ok &= test_verify_coupled_slots_tree(ctx);
         SEPPIA_TEST_CHECK(ok);
     });
 }

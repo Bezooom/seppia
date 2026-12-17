@@ -859,6 +859,25 @@ void test_thinking_guard_mid_round_and_forced_tokens() {
     for (int32_t tok : forced_copy) SEPPIA_TEST_CHECK(c->try_accept(tok));
     SEPPIA_TEST_CHECK(!c->is_active());
     SEPPIA_TEST_CHECK(c->pending_forced_tokens().empty());
+
+    auto loop_c = engine.wrap_thinking_guard(
+        ThinkingGuardOptions{.budget_tokens = 1536, .loop_ngram_tokens = 16},
+        std::vector<int32_t>{q_open}, nullptr);
+    SEPPIA_TEST_CHECK(!loop_c->is_active());
+    SEPPIA_TEST_CHECK(!loop_c->may_activate_within(64));
+    SEPPIA_TEST_CHECK(!loop_c->may_activate_mid_round());
+    const std::vector<int32_t> wide_pool = pick_plain_tokens(qfmt, 64);
+    uint32_t lcg = 0x12345678u;
+    for (int i = 0; i < 1471; ++i) {
+        lcg = lcg * 1664525u + 1013904223u;
+        const int32_t tok = wide_pool[static_cast<std::size_t>((lcg >> 26) & 63u)];
+        SEPPIA_TEST_CHECK(loop_c->try_accept(tok));
+        SEPPIA_TEST_CHECK(!loop_c->is_active());
+    }
+    SEPPIA_TEST_CHECK(!loop_c->may_activate_within(64));
+    SEPPIA_TEST_CHECK(loop_c->try_accept(wide_pool[0]));
+    SEPPIA_TEST_CHECK(loop_c->may_activate_within(64));
+    SEPPIA_TEST_CHECK(loop_c->may_activate_mid_round());
 }
 
 }  // namespace

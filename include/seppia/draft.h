@@ -72,6 +72,7 @@ struct ProposeSlot {
     uint64_t rng_seed = 0;
     uint64_t rng_counter = 0;
     bool has_gumbel_coupling = false;
+    bool want_tree = false;
 };
 static_assert(std::is_trivially_copyable_v<ProposeSlot>);
 static_assert(!std::is_polymorphic_v<ProposeSlot>);
@@ -81,6 +82,8 @@ struct ObserveSlot {
     int32_t start_pos = 0;
     int32_t offset_rows = 0;
     int32_t accepted_tokens = 0;
+    bool has_tree_path = false;
+    std::array<int8_t, 8> tree_path{};
 };
 static_assert(std::is_trivially_copyable_v<ObserveSlot>);
 static_assert(!std::is_polymorphic_v<ObserveSlot>);
@@ -91,7 +94,10 @@ struct BatchProposeHandle {
     int32_t slot_count = 0;
     int32_t max_draft_tokens = 0;
     bool pending = false;
+    bool has_slot_trees = false;
+    int32_t tree_nodes = 0;
     const int32_t* draft_tokens_dev = nullptr;
+    const void* slot_trees_dev = nullptr;
     int32_t draft_stride_tokens = 0;
     std::array<int8_t, k_max_handle_slots> request_to_batch_idx{};
 };

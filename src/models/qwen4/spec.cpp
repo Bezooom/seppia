@@ -509,14 +509,27 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                         sampler.params.temperature, constraint)
                      : 0;
         const bool is_wide = (wide_k >= wide_policy.min_wide_draft_tokens);
+        if (is_wide) {
+            perf::state().record_wide_suffix(true);
+        } else if (!can_wide) {
+            const char* const wide_off = kv::is_sealed(state_->kv_fmt)
+                                             ? "sealed_kv"
+                                             : (max_wide_rows <= k_max_decode_m
+                                                    ? "row_cap"
+                                                    : ((constrain_round || may_activate)
+                                                           ? "constraint"
+                                                           : "sampling_head"));
+            perf::state().record_wide_suffix(false, wide_off, false);
+        }
         bool is_tree = !is_wide && round_tree_ok && prop.tree_spec_dev != nullptr &&
                        rem_ctx >= k_max_decode_m && (rem_force < 0 || rem_force >= 2);
         bool is_cascade = false;
         int cascade_k = 0;
+        const bool greedy_det = (sampler.params.temperature <= 0.0f);
         int tree_m = k_max_decode_m;
         bool tree_spec_staged = false;
         if (is_tree && prop.tree_spec_5_dev != nullptr && have_prev_tree_meta) {
-            tree_m = solo_draft_policy_.choose_solo_tree_rows(ema_exp_5, ema_exp_8);
+            tree_m = solo_draft_policy_.choose_solo_tree_rows(ema_exp_5, ema_exp_8, greedy_det);
         }
         constexpr int k_cascade_bucket = draft::DraftPolicy::k_cascade_bucket_rows;
         const bool want_cascade_probe =
@@ -526,7 +539,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             prop.tree_meta_dev != nullptr && state_->host_tree_meta_pinned != nullptr &&
             high_accept_streak >= 2 && have_prev_tree_meta &&
             prev_tree_meta.depth7_prob >= 0.45f &&
-            solo_draft_policy_.should_try_solo_cascade(ema_depth7, ema_exp_8);
+            solo_draft_policy_.should_try_solo_cascade(ema_depth7, ema_exp_8, greedy_det);
         if (want_cascade_probe) {
             if (!tree_meta_queued) {
                 CUDA_CHECK(cudaMemcpyAsync(state_->host_tree_meta_pinned, prop.tree_meta_dev,
@@ -540,7 +553,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
             const int pass1_depth = meta.spine_len - 1;
             const bool can_cascade =
                 meta.spine_len >= 6 && meta.spine_len <= k_max_decode_m &&
-                solo_draft_policy_.should_try_solo_cascade(meta.depth7_prob, meta.exp_tokens_8);
+                solo_draft_policy_.should_try_solo_cascade(meta.depth7_prob, meta.exp_tokens_8,
+                                                           greedy_det);
             if (can_cascade) {
                 const void* const src_spec =
                     (tree_m == k_evict_tree_m && prop.tree_spec_5_dev != nullptr)
@@ -572,7 +586,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                         meta.exp_spine > 0.0f ? meta.exp_spine : meta.exp_tokens_8;
                     const float exp_cascade = base_spine_e + meta.depth7_prob * sum_p2;
                     if (solo_draft_policy_.should_commit_solo_cascade(
-                            meta.exp_tokens_8, exp_cascade, k_cascade_bucket)) {
+                            meta.exp_tokens_8, exp_cascade, k_cascade_bucket, greedy_det)) {
                         is_tree = false;
                         is_cascade = true;
                         cascade_k = total_draft_k;
@@ -589,6 +603,13 @@ SpecStats Qwen4Runtime::run_spec_decode(
             }
         }
         const bool use_mega = is_tree && !may_activate && can_mega_head && rem_spec >= tree_m;
+        if (is_tree && !use_mega) {
+            if (may_activate) {
+                perf::state().record_mega_graph(false, "constraint", false);
+            } else if (!can_mega_head) {
+                perf::state().record_mega_graph(false, "non_mega_head", false);
+            }
+        }
         const bool paged_slot0 = (slot0_block_table() != nullptr);
 
         int accepted = 0;

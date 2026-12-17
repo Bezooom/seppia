@@ -23,6 +23,23 @@ constexpr int offloaded_slot_block_size(int active_slots) noexcept {
                              : 7;
 }
 
+constexpr int batch_tree_nodes(int active_slots, int verify_row_cap, int max_draft_tokens,
+                               bool has_offloaded_experts = false) noexcept {
+    if (active_slots < 2 || active_slots > kernels::k_max_batch_tree_slots ||
+        max_draft_tokens < 3) {
+        return 0;
+    }
+    const int eff_cap = (verify_row_cap > 0) ? std::min(verify_row_cap, 32) : 32;
+    int nodes = eff_cap / active_slots;
+    if (has_offloaded_experts) {
+        const int off_cap = active_slots >= 5 ? 4 : (active_slots == 4 ? 5 : 6);
+        if (nodes > off_cap) nodes = off_cap;
+    }
+    const int max_nodes = std::min(kernels::k_max_tree_nodes, max_draft_tokens + 1);
+    if (nodes > max_nodes) nodes = max_nodes;
+    return nodes >= 4 ? nodes : 0;
+}
+
 constexpr int effective_verify_row_cap(int active_slots, int max_verify_rows,
                                        bool has_offloaded_experts) noexcept {
     if (active_slots <= 0 || max_verify_rows <= active_slots) {
@@ -79,10 +96,13 @@ class DraftPolicy {
     bool is_unmeasured(int rows) const noexcept;
     bool is_configured() const noexcept { return is_configured_; }
 
-    int choose_solo_tree_rows(float exp_tokens_5, float exp_tokens_8) const noexcept;
-    bool should_try_solo_cascade(float depth7_prob, float exp_tokens_8) const noexcept;
+    int choose_solo_tree_rows(float exp_tokens_5, float exp_tokens_8,
+                              bool deterministic = false) const noexcept;
+    bool should_try_solo_cascade(float depth7_prob, float exp_tokens_8,
+                                 bool deterministic = false) const noexcept;
     bool should_commit_solo_cascade(float exp_tokens_8, float exp_tokens_cascade,
-                                    int cascade_bucket_rows) const noexcept;
+                                    int cascade_bucket_rows,
+                                    bool deterministic = false) const noexcept;
 
     void observe_cost(int rows, double round_ms) noexcept;
     void observe_chances(std::span<const float> step_probs, int accepted_drafts) noexcept;

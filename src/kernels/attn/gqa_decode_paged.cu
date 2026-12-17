@@ -261,7 +261,7 @@ __global__ void __launch_bounds__(k_tc_nt, Tag::k_is_seal ? 3 : 4)
 gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, float* partials,
                            uint32_t zero_opaque) {
     __shared__ __align__(128) GqaTcCoopSmem<Tag::k_is_seal> sm;
-    __shared__ int s_meta[4];
+    __shared__ int s_meta[6];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -292,15 +292,22 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
         }
         if (b >= 0) {
             const SlotInput s = args.slots_dev[b];
+            const int dt_i = row_idx - s.offset_rows;
             s_meta[0] = s.slot_id;
             s_meta[1] = s.seq_tokens;
             s_meta[2] = s.offset_rows;
-            s_meta[3] = row_idx - s.offset_rows;
+            s_meta[3] = dt_i;
+            s_meta[4] = 1 + s.draft_tokens;
+            s_meta[5] = (args.slot_trees != nullptr && dt_i >= 0 && dt_i < k_max_tree_nodes)
+                            ? static_cast<int>(args.slot_trees[b].attn_mask[dt_i])
+                            : -1;
         } else {
             s_meta[0] = -1;
             s_meta[1] = 0;
             s_meta[2] = 0;
             s_meta[3] = 0;
+            s_meta[4] = 0;
+            s_meta[5] = -1;
         }
     }
     __syncthreads();
@@ -328,7 +335,9 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
     const int pos0 = s_meta[1];
     const int row0 = s_meta[2];
     const int dt = s_meta[3];
-    const int ctx_len = pos0 + dt + 1;
+    const int slot_m = s_meta[4];
+    const int tree_mask = s_meta[5];
+    const int ctx_len = (tree_mask >= 0) ? (pos0 + slot_m) : (pos0 + dt + 1);
     const int boundary = Tag::k_is_seal ? kv::seal_boundary(pos0) : 0;
 
     const int n_pool_blocks = (args.read_only_verify ? pos0 : ctx_len) / args.compress_ratio;
@@ -414,6 +423,10 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
                 } else {
                     tok = u;
                 }
+            }
+            if (tree_mask >= 0 && tok >= pos0) {
+                const int j = tok - pos0;
+                if (j >= slot_m || ((tree_mask >> j) & 1) == 0) tok = -1;
             }
             sm.s_tok[tid] = tok;
         }
@@ -843,6 +856,7 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, float scale_log
     using S = GqaTcDenseMSmem<Tag::k_is_seal>;
     extern __shared__ __align__(128) char smc[];
     __shared__ int s_meta[4];
+    __shared__ uint8_t s_attn_mask[k_max_tree_nodes];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -869,6 +883,10 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, float scale_log
         s_meta[1] = s.seq_tokens;
         s_meta[2] = s.offset_rows;
         s_meta[3] = 1 + s.draft_tokens;
+        if (args.slot_trees != nullptr) {
+            const TreeSpec& ts = args.slot_trees[slot_b];
+            for (int i = 0; i < k_max_tree_nodes; ++i) s_attn_mask[i] = ts.attn_mask[i];
+        }
     }
     __syncthreads();
 
@@ -940,7 +958,7 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, float scale_log
     const int chunk = (((max_ctx + eff_splits - 1) / eff_splits) + 15) & ~15;
     const int s_lo = sp * chunk;
     const int s_hi = (s_lo + chunk < max_ctx) ? (s_lo + chunk) : max_ctx;
-    const int my_ctx = pos0 + warp + 1;
+    const int my_ctx = (args.slot_trees != nullptr) ? (pos0 + slot_m) : (pos0 + warp + 1);
     const int my_lim = s_hi < my_ctx ? s_hi : my_ctx;
     const uint16_t* const s_q_w = s_q + warp * 8 * k_gqa_d;
 
@@ -974,8 +992,15 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, float scale_log
         if (active_tile) {
             float s[4];
             gqa_tc_qk_score<Tag>(s_k, s_q_w, lane, s);
-            const bool v0 = (t0 + gid) < my_lim;
-            const bool v1 = (t0 + gid + 8) < my_lim;
+            const int k0 = t0 + gid;
+            const int k1 = t0 + gid + 8;
+            bool v0 = k0 < my_lim;
+            bool v1 = k1 < my_lim;
+            if (args.slot_trees != nullptr) {
+                const uint8_t mask = (warp < k_max_tree_nodes) ? s_attn_mask[warp] : uint8_t{0};
+                if (v0 && k0 >= pos0) v0 = (((mask >> (k0 - pos0)) & 1u) != 0u);
+                if (v1 && k1 >= pos0) v1 = (((mask >> (k1 - pos0)) & 1u) != 0u);
+            }
             gqa_tc_softmax_step(s, v0, v1, scale_log2e, m0, m1, l0, l1, o, pb0, pb1);
         }
 

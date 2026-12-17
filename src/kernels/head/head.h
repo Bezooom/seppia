@@ -319,13 +319,16 @@ void verify_coupled_argmax_slots(const int32_t* target_argmax_dev, int bucket_sl
                                  const SlotInput* slots_dev, const SlotSampling* sampling_dev,
                                  const int32_t* draft_tokens_dev, int32_t* out_tokens_dev,
                                  int32_t* out_accepted_dev, SlotError* out_errors_dev,
-                                 Stream stream);
+                                 Stream stream, const TreeSpec* slot_trees_dev = nullptr,
+                                 SlotTreeCommit* out_commits_dev = nullptr);
 
 void verify_coupled_topk_slots(const int32_t* topk_ids_dev, const float* topk_vals_dev, int top_k,
                                int bucket_slots, int vocab, const SlotInput* slots_dev,
                                const SlotSampling* sampling_dev, const int32_t* draft_tokens_dev,
                                int32_t* out_tokens_dev, int32_t* out_accepted_dev,
-                               SlotError* out_errors_dev, Stream stream);
+                               SlotError* out_errors_dev, Stream stream,
+                               const TreeSpec* slot_trees_dev = nullptr,
+                               SlotTreeCommit* out_commits_dev = nullptr);
 
 void sample_slots(const float* logits_dev, int bucket_slots, int vocab, int64_t logits_stride_elems,
                   const SlotInput* slots_dev, const SlotSampling* sampling_dev,
@@ -338,6 +341,7 @@ void verify_coupled(const float* logits_dev, int bucket_slots, int total_rows, i
                     const SlotSampling* sampling_dev, const int32_t* draft_tokens_dev,
                     const uint32_t* bitmasks_dev, int bitmask_stride_words,
                     int32_t* out_tokens_dev, int32_t* out_accepted_dev, SlotError* out_errors_dev,
-                    const Workspace& ws, Stream stream);
+                    const Workspace& ws, Stream stream, const TreeSpec* slot_trees_dev = nullptr,
+                    SlotTreeCommit* out_commits_dev = nullptr);
 
 }  // namespace seppia::kernels::head

@@ -1,5 +1,6 @@
 #include "models/common/dflash2.h"
 #include "models/common/spec_helpers.h"
+#include "models/common/spec_policy.h"
 
 #include "core/check.h"
 #include "core/cuda_check.h"
@@ -162,57 +163,70 @@ void DFlash2::warm_slots(std::span<const int> slot_counts, int verify_row_cap, S
         const int active_slot_count = bucket_list[static_cast<std::size_t>(bi)];
         const int slot_row_cap =
             (active_slot_count >= 5 && verify_row_cap > 32) ? 32 : verify_row_cap;
-        const int block_tokens = batch_block_size(active_slot_count, slot_row_cap, cfg_.block_size);
-        bool need_any_tier = false;
-        for (int tier = 0; tier < tier_count; ++tier) {
-            if (!batch_draft_graphs_.contains(BatchGraphKey{active_slot_count, block_tokens, tier})) {
-                need_any_tier = true;
-                break;
+        const int lin_block = batch_block_size(active_slot_count, slot_row_cap, cfg_.block_size);
+        const int tree_block =
+            supports_tree_mode()
+                ? draft::batch_tree_nodes(active_slot_count, slot_row_cap, cfg_.block_size - 1)
+                : 0;
+        const std::array<std::pair<int, bool>, 2> configs = {
+            {{lin_block, false}, {tree_block, true}}};
+        for (const auto& [block_tokens, is_tree] : configs) {
+            if (clamped) break;
+            if (block_tokens < 2 || active_slot_count * block_tokens > k_max_batch_draft_rows) {
+                continue;
             }
-        }
-        if (!need_any_tier) continue;
+            bool need_any_tier = false;
+            for (int tier = 0; tier < tier_count; ++tier) {
+                if (!batch_draft_graphs_.contains(
+                        BatchGraphKey{active_slot_count, block_tokens, tier, is_tree})) {
+                    need_any_tier = true;
+                    break;
+                }
+            }
+            if (!need_any_tier) continue;
 
-        BatchDeviceInputs& host_in = host_params->in;
-        host_in = {};
-        host_in.num_slots = active_slot_count;
-        host_in.block_size = block_tokens;
-        for (int batch_idx = 0; batch_idx < active_slot_count; ++batch_idx) {
-            host_in.anchor_tokens[batch_idx] = cfg_.mask_token_id;
-            host_in.prefix_lens[batch_idx] = 0;
-            host_in.temperatures[batch_idx] = 0.0f;
-            host_in.rng_seeds[batch_idx] = 0;
-            host_in.rng_counters[batch_idx] = 0;
-            host_in.has_gumbel[batch_idx] = 0;
-            for (int pos = 0; pos < block_tokens; ++pos) {
-                host_in.block_ids[batch_idx * block_tokens + pos] = cfg_.mask_token_id;
+            BatchDeviceInputs& host_in = host_params->in;
+            host_in = {};
+            host_in.num_slots = active_slot_count;
+            host_in.block_size = block_tokens;
+            for (int batch_idx = 0; batch_idx < active_slot_count; ++batch_idx) {
+                host_in.anchor_tokens[batch_idx] = cfg_.mask_token_id;
+                host_in.prefix_lens[batch_idx] = 0;
+                host_in.temperatures[batch_idx] = 0.0f;
+                host_in.rng_seeds[batch_idx] = 0;
+                host_in.rng_counters[batch_idx] = 0;
+                host_in.has_gumbel[batch_idx] = 0;
+                for (int pos = 0; pos < block_tokens; ++pos) {
+                    host_in.block_ids[batch_idx * block_tokens + pos] = cfg_.mask_token_id;
+                }
+                for (int layer = 0; layer < cfg_.num_layers; ++layer) {
+                    host_in.k_rings[layer][batch_idx] = slot_layer_k_ring(batch_idx, layer);
+                    host_in.v_rings[layer][batch_idx] = slot_layer_v_ring(batch_idx, layer);
+                }
             }
-            for (int layer = 0; layer < cfg_.num_layers; ++layer) {
-                host_in.k_rings[layer][batch_idx] = slot_layer_k_ring(batch_idx, layer);
-                host_in.v_rings[layer][batch_idx] = slot_layer_v_ring(batch_idx, layer);
-            }
-        }
-        CUDA_CHECK(cudaMemcpyAsync(&batch_params_dev_->in, &host_in, sizeof(BatchDeviceInputs),
-                                   cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(&batch_params_dev_->in, &host_in, sizeof(BatchDeviceInputs),
+                                       cudaMemcpyHostToDevice, stream));
 
-        for (int tier = 0; tier < tier_count; ++tier) {
-            const BatchGraphKey key{active_slot_count, block_tokens, tier};
-            if (batch_draft_graphs_.contains(key)) continue;
-            if (!has_warm_headroom()) {
-                clamped = true;
-                break;
+            for (int tier = 0; tier < tier_count; ++tier) {
+                const BatchGraphKey key{active_slot_count, block_tokens, tier, is_tree};
+                if (batch_draft_graphs_.contains(key)) continue;
+                if (!has_warm_headroom()) {
+                    clamped = true;
+                    break;
+                }
+                auto run_pass = [&]() {
+                    nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+                    run_draft_pass(ctx, tier, is_tree, active_slot_count, block_tokens);
+                };
+                run_pass();
+                cuda::sync_setup(stream);
+                const auto replay = model::capture_only(batch_draft_graphs_, key, stream, run_pass);
+                if (replay.status == model::GraphReplay::fallback) {
+                    perf::state().note("graph_warm_capture_failed",
+                                       replay.error ? replay.error : "dflash2: boot capture fallback");
+                }
+                warmed_any = true;
             }
-            auto run_pass = [&]() {
-                nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-                run_draft_pass(ctx, tier, false, active_slot_count, block_tokens);
-            };
-            run_pass();
-            cuda::sync_setup(stream);
-            const auto replay = model::capture_only(batch_draft_graphs_, key, stream, run_pass);
-            if (replay.status == model::GraphReplay::fallback) {
-                perf::state().note("graph_warm_capture_failed",
-                                   replay.error ? replay.error : "dflash2: boot capture fallback");
-            }
-            warmed_any = true;
         }
     }
 
@@ -334,6 +348,9 @@ void DFlash2::observe_slots(std::span<const draft::ObserveSlot> slots,
     std::array<BatchCommitSegment, k_max_batch_draft_slots> segments{};
     std::array<BatchCommitSegment, k_max_batch_draft_slots> sparse_segments{};
     std::array<int, k_max_batch_draft_slots> source_row_offsets{};
+    std::array<uint8_t, k_max_batch_draft_slots> seg_has_tree{};
+    std::array<std::array<int8_t, seppia::kernels::k_max_tree_nodes>, k_max_batch_draft_slots>
+        seg_tree_paths{};
     int segment_count = 0;
     int total_rows = 0;
     int max_row_end = 0;
@@ -351,13 +368,30 @@ void DFlash2::observe_slots(std::span<const draft::ObserveSlot> slots,
         }
         if (slot.offset_rows != total_rows) is_contiguous = false;
         const int64_t commit_start = static_cast<int64_t>(std::max(0, slot.start_pos - 1));
-        segments[static_cast<std::size_t>(segment_count)] =
+        const auto seg_u = static_cast<std::size_t>(segment_count);
+        segments[seg_u] =
             BatchCommitSegment{slot.slot_id, total_rows, slot.accepted_tokens, commit_start};
-        sparse_segments[static_cast<std::size_t>(segment_count)] =
+        sparse_segments[seg_u] =
             BatchCommitSegment{slot.slot_id, slot.offset_rows, slot.accepted_tokens, commit_start};
-        source_row_offsets[static_cast<std::size_t>(segment_count)] = slot.offset_rows;
+        source_row_offsets[seg_u] = slot.offset_rows;
+        int slot_max_end = slot.offset_rows + slot.accepted_tokens;
+        if (slot.has_tree_path && slot.accepted_tokens <= seppia::kernels::k_max_tree_nodes) {
+            bool non_contig = false;
+            for (int j = 0; j < slot.accepted_tokens; ++j) {
+                const int8_t p = slot.tree_path[static_cast<std::size_t>(j)];
+                sparse_segments[seg_u].tree_path[j] = p;
+                seg_tree_paths[seg_u][static_cast<std::size_t>(j)] = p;
+                if (static_cast<int>(p) != j) non_contig = true;
+                slot_max_end = std::max(slot_max_end, slot.offset_rows + static_cast<int>(p) + 1);
+            }
+            if (non_contig) {
+                sparse_segments[seg_u].has_tree_path = 1u;
+                seg_has_tree[seg_u] = 1u;
+                is_contiguous = false;
+            }
+        }
         total_rows += slot.accepted_tokens;
-        max_row_end = std::max(max_row_end, slot.offset_rows + slot.accepted_tokens);
+        max_row_end = std::max(max_row_end, slot_max_end);
         ++segment_count;
     }
     if (segment_count == 0 || total_rows == 0) return;
@@ -479,12 +513,23 @@ void DFlash2::observe_slots(std::span<const draft::ObserveSlot> slots,
         const auto* src_taps = reinterpret_cast<const __nv_bfloat16*>(taps_bf16_dev);
         const std::size_t row_bytes = static_cast<std::size_t>(tap_cols) * sizeof(__nv_bfloat16);
         for (int seg_idx = 0; seg_idx < segment_count; ++seg_idx) {
-            const BatchCommitSegment& segment = segments[static_cast<std::size_t>(seg_idx)];
-            const int src_row = source_row_offsets[static_cast<std::size_t>(seg_idx)];
+            const auto seg_u = static_cast<std::size_t>(seg_idx);
+            const BatchCommitSegment& segment = segments[seg_u];
+            const int src_row = source_row_offsets[seg_u];
             __nv_bfloat16* dst_ptr = commit_taps_stage_dev_ +
                                      static_cast<std::size_t>(segment.row_offset) *
                                          static_cast<std::size_t>(tap_cols);
-            if (tap_row_stride_elems == tap_cols) {
+            if (seg_has_tree[seg_u] != 0u) {
+                for (int j = 0; j < segment.row_count; ++j) {
+                    const int s_row =
+                        src_row + static_cast<int>(seg_tree_paths[seg_u][static_cast<std::size_t>(j)]);
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        dst_ptr + static_cast<std::size_t>(j) * static_cast<std::size_t>(tap_cols),
+                        src_taps + static_cast<std::size_t>(s_row) *
+                                       static_cast<std::size_t>(tap_row_stride_elems),
+                        row_bytes, cudaMemcpyDeviceToDevice, stream));
+                }
+            } else if (tap_row_stride_elems == tap_cols) {
                 CUDA_CHECK(cudaMemcpyAsync(
                     dst_ptr,
                     src_taps + static_cast<std::size_t>(src_row) * static_cast<std::size_t>(tap_cols),
@@ -579,7 +624,22 @@ draft::BatchProposeHandle DFlash2::propose_slots_begin(draft::Source source,
               });
 
     const int exec_slots = bucket_batch_slots(active_slot_count, slot_count_);
-    const int block_tokens = batch_block_size(exec_slots, verify_row_cap, cfg_.block_size);
+    bool want_tree = supports_tree_mode() && exec_slots <= seppia::kernels::k_max_batch_tree_slots;
+    int min_req_nodes = std::min(seppia::kernels::k_max_tree_nodes, cfg_.block_size);
+    for (int batch_idx = 0; want_tree && batch_idx < active_slot_count; ++batch_idx) {
+        const draft::ProposeSlot& req =
+            slots[static_cast<std::size_t>(valid_indices[static_cast<std::size_t>(batch_idx)])];
+        if (!req.want_tree) {
+            want_tree = false;
+            break;
+        }
+        min_req_nodes = std::min(min_req_nodes, req.max_draft_tokens + 1);
+    }
+    if (want_tree && (min_req_nodes < 4 || exec_slots * min_req_nodes > k_max_batch_draft_rows)) {
+        want_tree = false;
+    }
+    const int block_tokens =
+        want_tree ? min_req_nodes : batch_block_size(exec_slots, verify_row_cap, cfg_.block_size);
     auto* host_params = reinterpret_cast<BatchDeviceParams*>(batch_io_pinned_.data());
     BatchDeviceInputs& host_in = host_params->in;
     host_in.num_slots = exec_slots;
@@ -678,11 +738,11 @@ draft::BatchProposeHandle DFlash2::propose_slots_begin(draft::Source source,
 
     auto run_pass = [&]() {
         nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-        run_draft_pass(ctx, active_tier_, false, exec_slots, block_tokens);
+        run_draft_pass(ctx, active_tier_, want_tree, exec_slots, block_tokens);
     };
     if (use_cuda_graphs_) {
         kernels::prewarm_topk_attributes();
-        const BatchGraphKey key{exec_slots, block_tokens, active_tier_};
+        const BatchGraphKey key{exec_slots, block_tokens, active_tier_, want_tree};
         const auto replay = model::capture_or_replay(batch_draft_graphs_, key, stream, run_pass);
         if (replay.status == model::GraphReplay::fallback) {
             perf::state().note("dflash2_batch_graph_fallback",
@@ -701,7 +761,10 @@ draft::BatchProposeHandle DFlash2::propose_slots_begin(draft::Source source,
     handle.slot_count = active_slot_count;
     handle.max_draft_tokens = block_tokens - 1;
     handle.pending = true;
+    handle.has_slot_trees = want_tree;
+    handle.tree_nodes = want_tree ? block_tokens : 0;
     handle.draft_tokens_dev = batch_params_dev_->out.draft_tokens;
+    handle.slot_trees_dev = want_tree ? batch_params_dev_->out.slot_trees : nullptr;
     handle.draft_stride_tokens = k_max_block_size;
     handle.request_to_batch_idx.fill(-1);
     for (int batch_idx = 0; batch_idx < active_slot_count; ++batch_idx) {

@@ -163,6 +163,9 @@ class Sampler {
     int32_t* sampled_tokens_dev() const noexcept { return dev_sampled_tokens_; }
     int32_t* slot_accepted_tokens_dev() const noexcept { return dev_slot_accepted_tokens_; }
     SlotError* slot_errors_dev() const noexcept { return dev_slot_errors_; }
+    kernels::SlotTreeCommit* slot_tree_commits_dev() const noexcept {
+        return dev_slot_tree_commits_;
+    }
 
     void reset_slot(int slot_id, Stream stream);
     void copy_slot(int dst_slot, int src_slot, Stream stream);
@@ -178,13 +181,15 @@ class Sampler {
     int32_t* draft_token_ids_dev_mut() const noexcept { return dev_draft_token_ids_; }
 
     void emit_apply_and_sample(float* logits_dev, int64_t logits_stride_elems,
-                               const BatchRequest& req, Stream stream,
-                               bool has_modifiers = true);
+                               const BatchRequest& req, Stream stream, bool has_modifiers = true,
+                               const kernels::TreeSpec* slot_trees_dev = nullptr);
 
-    void emit_sample_argmax(const int32_t* argmax_dev, const BatchRequest& req, Stream stream);
+    void emit_sample_argmax(const int32_t* argmax_dev, const BatchRequest& req, Stream stream,
+                            const kernels::TreeSpec* slot_trees_dev = nullptr);
 
     void emit_sample_topk(const int32_t* topk_ids_dev, const float* topk_vals_dev, int top_k,
-                          const BatchRequest& req, Stream stream);
+                          const BatchRequest& req, Stream stream,
+                          const kernels::TreeSpec* slot_trees_dev = nullptr);
 
     BatchResult download_and_commit(const BatchRequest& req, Stream stream,
                                     const float* logits_dev = nullptr,
@@ -233,6 +238,7 @@ class Sampler {
     int32_t* dev_sampled_tokens_ = nullptr;
     int32_t* dev_slot_accepted_tokens_ = nullptr;
     SlotError* dev_slot_errors_ = nullptr;
+    kernels::SlotTreeCommit* dev_slot_tree_commits_ = nullptr;
     uint32_t* dev_bitmasks_ = nullptr;
     uint32_t* dev_penalty_counts_ = nullptr;
     int32_t* dev_penalty_tokens_ = nullptr;
@@ -248,6 +254,7 @@ class Sampler {
     int32_t* host_sampled_tokens_ = nullptr;
     int32_t* host_slot_accepted_tokens_ = nullptr;
     SlotError* host_slot_errors_ = nullptr;
+    kernels::SlotTreeCommit* host_slot_tree_commits_ = nullptr;
     uint32_t* host_bitmasks_ = nullptr;
     int32_t* host_penalty_tokens_ = nullptr;
     int32_t* host_bias_ids_ = nullptr;

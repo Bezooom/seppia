@@ -647,9 +647,16 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                                    ? cfg.final_logit_softcapping
                                    : 0.0f;
         if (batched) {
-            kernels::selector_walk(cand_ids.data, unary_logits.data, h_sel.data, v.pred_codebook,
-                                   v.succ_codebook, v.batch_params, num_slots, pred_per_slot, top_k,
-                                   rank, post_cap, c.stream);
+            if (v.tree_mode) {
+                kernels::selector_tree_slots(cand_ids.data, unary_logits.data, h_sel.data,
+                                             v.pred_codebook, v.succ_codebook, v.batch_params,
+                                             num_slots, pred_per_slot, top_k, rank, post_cap,
+                                             c.stream);
+            } else {
+                kernels::selector_walk(cand_ids.data, unary_logits.data, h_sel.data,
+                                       v.pred_codebook, v.succ_codebook, v.batch_params, num_slots,
+                                       pred_per_slot, top_k, rank, post_cap, c.stream);
+            }
         } else if (v.tree_mode) {
             kernels::selector_tree(cand_ids.data, unary_logits.data, h_sel.data, v.pred_codebook,
                                    v.succ_codebook, v.params, num_pred, top_k, rank, post_cap,
@@ -2240,13 +2247,13 @@ void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode, int num_s
     dv.succ_codebook = succ_codebook_;
     dv.layers = layers_;
     dv.embed_stage_dev = embed_stage_dev_;
+    dv.tree_mode = tree_mode;
     if (batched) {
         dv.batch_params = batch_params_dev_;
         dv.batch_num_slots = num_slots;
         dv.batch_block_size = block_size;
     } else {
         dv.params = params_dev_;
-        dv.tree_mode = tree_mode;
     }
     if (compact_q4_buf_.data() != nullptr && st.hot_offset > 0 &&
         st.hot_offset <= compact_q4_vocab_ && st.row_map_dev != nullptr) {

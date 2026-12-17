@@ -95,6 +95,7 @@ inline constexpr uint8_t k_step_flag_has_modifiers = 1u << 2;
 inline constexpr uint8_t k_step_flag_has_bitmask = 1u << 3;
 inline constexpr uint8_t k_step_flag_sparse_qsa = 1u << 4;
 inline constexpr uint8_t k_step_flag_draft_ctx_proj = 1u << 5;
+inline constexpr uint8_t k_step_flag_batch_tree = 1u << 6;
 
 struct StepGraphKey {
     uint8_t bucket_rows = 1;
@@ -119,6 +120,7 @@ struct StepGraphKey {
     constexpr bool draft_ctx_proj() const noexcept {
         return (flags & k_step_flag_draft_ctx_proj) != 0u;
     }
+    constexpr bool batch_tree() const noexcept { return (flags & k_step_flag_batch_tree) != 0u; }
     constexpr bool operator==(const StepGraphKey&) const noexcept = default;
 };
 
@@ -134,7 +136,9 @@ struct StepInDev {
     kernels_q4::SoloStepArgs solo_args{};
     int32_t prev_slot_offsets[k_max_active_slots]{};
     int32_t prev_slot_accepted[k_max_active_slots]{};
+    kernels::SlotTreeCommit prev_slot_commits[k_max_active_slots]{};
     const int32_t* dev_draft_tokens = nullptr;
+    const kernels::TreeSpec* dev_draft_slot_trees = nullptr;
     int32_t dev_draft_stride = 0;
     int8_t draft_src_idx[k_max_active_slots]{};
 };
@@ -221,6 +225,7 @@ static_assert(!std::is_polymorphic_v<PrefillSlotSlice>);
 struct BatchStepSlots {
     const kernels::SlotInput* slots_dev = nullptr;
     int bucket_slots = 0;
+    const kernels::TreeSpec* slot_trees_dev = nullptr;
 };
 
 inline int eff_hc_count(const ModelConfig& m) noexcept {
@@ -238,12 +243,14 @@ inline int eff_full_interval(const ModelConfig& m) noexcept {
 struct PendingGdnState {
     bool solo_active = false;
     bool batch_active = false;
+    bool batch_has_trees = false;
     int32_t cur_bank = 0;
     kernels::TreeCommit solo_commit{};
     int batch_bucket_slots = 0;
     int batch_active_count = 0;
     std::array<kernels::SlotInput, k_max_active_slots> batch_slots{};
     std::array<int32_t, k_max_active_slots> batch_accepted{};
+    std::array<kernels::SlotTreeCommit, k_max_active_slots> batch_commits{};
     kernels::gdn::HeadMap head_map = kernels::gdn::HeadMap::grouped;
 };
 
@@ -550,6 +557,7 @@ struct State {
     kernels::TreeCommit* dev_flush_tree_commit = nullptr;
     kernels::SlotInput* dev_flush_gdn_slots = nullptr;
     int32_t* dev_flush_gdn_accepted = nullptr;
+    kernels::SlotTreeCommit* dev_flush_gdn_commits = nullptr;
     PendingGdnState pending_gdn{};
 
     int max_slots = 1;
@@ -576,6 +584,8 @@ struct State {
     __nv_bfloat16* host_batch_embed_stage_pinned = nullptr;
     kernels::SlotInput* host_flush_gdn_slots_pinned = nullptr;
     int32_t* host_flush_gdn_accepted_pinned = nullptr;
+    kernels::SlotTreeCommit* host_flush_gdn_commits_pinned = nullptr;
+    kernels::TreeSpec* host_batch_slot_trees_pinned = nullptr;
     kernels::TreeCommit* host_flush_tree_commit_pinned = nullptr;
     int prefill_tok_ring_cap = 0;
     std::array<int32_t*, 2> host_prefill_tokens_pinned = {nullptr, nullptr};
@@ -586,6 +596,7 @@ struct State {
     int32_t* dev_block_tables = nullptr;
     int32_t* dev_slot_ple_prev = nullptr;
     int32_t* dev_batch_tokens = nullptr;
+    kernels::TreeSpec* dev_batch_slot_trees = nullptr;
     __nv_bfloat16* dev_batch_embed_stage = nullptr;
     float* dev_batch_logits = nullptr;
     uint16_t* dev_batch_taps = nullptr;

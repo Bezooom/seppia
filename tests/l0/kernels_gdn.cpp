@@ -2549,6 +2549,320 @@ void run_gdn_roofline_matrix(const GpuContext& ctx) {
     });
 }
 
+kernels::TreeSpec build_dfs_tree_spec(const std::vector<int8_t>& parent) {
+    const int n = static_cast<int>(parent.size());
+    kernels::TreeSpec ts{};
+    ts.num_nodes = n;
+    for (int i = 0; i < kernels::k_max_tree_nodes; ++i) {
+        ts.parent[i] = -1;
+        ts.load_slot[i] = -1;
+        ts.save_slot[i] = -1;
+    }
+    std::array<int, kernels::k_max_tree_nodes> rem{};
+    for (int i = 0; i < n; ++i) {
+        ts.parent[i] = parent[static_cast<std::size_t>(i)];
+        if (i == 0) {
+            ts.depth[0] = 0;
+            ts.attn_mask[0] = 1u;
+        } else {
+            const int p = ts.parent[i];
+            ts.depth[i] = static_cast<int8_t>(ts.depth[p] + 1);
+            ts.attn_mask[i] = static_cast<uint8_t>(ts.attn_mask[p] | (1u << i));
+            ts.child_mask[p] |= static_cast<uint8_t>(1u << i);
+            ++rem[static_cast<std::size_t>(p)];
+        }
+        int cur = i;
+        int prev_cnt = 0;
+        for (int k = 2; k >= 0; --k) {
+            if (cur >= 0) cur = ts.parent[cur];
+            if (cur >= 0) {
+                ts.gdn_anc[i][k] = static_cast<int8_t>(cur);
+            } else {
+                ++prev_cnt;
+                ts.gdn_anc[i][k] = static_cast<int8_t>(-prev_cnt);
+            }
+        }
+    }
+    std::array<int, kernels::k_max_tree_stack> stack_node{};
+    std::array<int, kernels::k_max_tree_stack> stack_rem{};
+    int sp = 0;
+    for (int c = 0; c < n; ++c) {
+        if (c > 0 && ts.parent[c] != c - 1) {
+            int slot = sp - 1;
+            while (slot >= 0 && stack_node[static_cast<std::size_t>(slot)] != ts.parent[c]) --slot;
+            ts.load_slot[c] = static_cast<int8_t>(slot);
+            if (--stack_rem[static_cast<std::size_t>(slot)] == 0) sp = slot;
+        }
+        if (rem[static_cast<std::size_t>(c)] > 1) {
+            ts.save_slot[c] = static_cast<int8_t>(sp);
+            stack_node[static_cast<std::size_t>(sp)] = c;
+            stack_rem[static_cast<std::size_t>(sp)] = rem[static_cast<std::size_t>(c)] - 1;
+            ++sp;
+        }
+    }
+    return ts;
+}
+
+bool test_conv1d_recurrent_deferred_norm_gated_slots_tree(const GpuContext& ctx, Rng& rng) {
+    bool ok = true;
+    double max_err = 0.0;
+
+    const std::vector<int8_t> p4a = {-1, 0, 1, 0};
+    const std::vector<int8_t> p4b = {-1, 0, 0, 2};
+    const std::vector<int8_t> p6a = {-1, 0, 1, 2, 1, 0};
+    const std::vector<int8_t> p6b = {-1, 0, 1, 0, 3, 3};
+    const std::vector<int8_t> p8a = {-1, 0, 1, 2, 3, 2, 1, 0};
+    const std::vector<int8_t> p8b = {-1, 0, 1, 2, 1, 0, 5, 6};
+
+    struct TreeCase {
+        int slots;
+        int nodes;
+        std::vector<kernels::TreeSpec> trees;
+    };
+    const std::vector<TreeCase> cases = {
+        {4, 6, {build_dfs_tree_spec(p6a), build_dfs_tree_spec(p6b),
+                build_dfs_tree_spec(p6a), build_dfs_tree_spec(p6b)}},
+        {4, 8, {build_dfs_tree_spec(p8a), build_dfs_tree_spec(p8b),
+                build_dfs_tree_spec(p8a), build_dfs_tree_spec(p8b)}},
+        {8, 4, {build_dfs_tree_spec(p4a), build_dfs_tree_spec(p4b),
+                build_dfs_tree_spec(p4a), build_dfs_tree_spec(p4b),
+                build_dfs_tree_spec(p4a), build_dfs_tree_spec(p4b),
+                build_dfs_tree_spec(p4a), build_dfs_tree_spec(p4b)}},
+    };
+
+    for (gdn::HeadMap hm : {gdn::HeadMap::grouped, gdn::HeadMap::tiled}) {
+        gdn::Shape s{};
+        s.k_heads = 4;
+        s.v_heads = 8;
+        s.head_dim = 128;
+        s.conv_k = 4;
+        s.head_map = hm;
+        const int ch = s.qkv_dim();
+        const int val_dim = s.value_dim();
+        const int qkvz_stride = ch + val_dim;
+        const std::size_t conv_stride = s.conv_state_elems();
+        const std::size_t rec_stride = s.recurrent_state_elems();
+        constexpr int k_pool_slots = 8;
+
+        const std::vector<float> cw = randn(rng, static_cast<std::size_t>(ch) * s.conv_k, 0.3);
+        const std::vector<float> a_log = randn(rng, s.v_heads, 0.2, -1.0);
+        const std::vector<float> dt = randn(rng, s.v_heads, 0.2, 0.0);
+        const std::vector<float> nw = randn(rng, s.head_dim, 0.3, 1.0);
+        DeviceArray<float> d_cw(cw), d_alog(a_log), d_dt(dt), d_nw(nw);
+
+        for (const TreeCase& tc : cases) {
+            const int bs = tc.slots;
+            const int total_rows = tc.slots * tc.nodes;
+            const std::vector<float> cs0 =
+                randn(rng, static_cast<std::size_t>(k_pool_slots) * conv_stride, 0.3);
+            const std::vector<float> rs0 =
+                randn(rng, static_cast<std::size_t>(k_pool_slots) * rec_stride, 0.15);
+
+            std::vector<kernels::SlotInput> slots(static_cast<std::size_t>(bs));
+            for (int b = 0; b < bs; ++b) {
+                slots[static_cast<std::size_t>(b)].slot_id = b;
+                slots[static_cast<std::size_t>(b)].offset_rows = b * tc.nodes;
+                slots[static_cast<std::size_t>(b)].draft_tokens = tc.nodes - 1;
+            }
+            DeviceArray<kernels::SlotInput> d_slots(slots);
+            DeviceArray<kernels::TreeSpec> d_trees(tc.trees);
+
+            const std::vector<float> r1_qkvz =
+                randn_bf16(rng, static_cast<std::size_t>(total_rows) * qkvz_stride, 0.5);
+            const std::vector<float> r1_ba =
+                randn_bf16(rng, static_cast<std::size_t>(total_rows) * 2 * s.v_heads, 0.4);
+            const std::vector<float> r2_qkvz =
+                randn_bf16(rng, static_cast<std::size_t>(total_rows) * qkvz_stride, 0.5);
+            const std::vector<float> r2_ba =
+                randn_bf16(rng, static_cast<std::size_t>(total_rows) * 2 * s.v_heads, 0.4);
+            DeviceArray<uint16_t> d_r1_qkvz(to_bf16(r1_qkvz)), d_r1_ba(to_bf16(r1_ba));
+            DeviceArray<uint16_t> d_r2_qkvz(to_bf16(r2_qkvz)), d_r2_ba(to_bf16(r2_ba));
+
+            DeviceArray<float> d_cs0(cs0), d_cs1(cs0), d_rs(rs0);
+            DeviceArray<uint16_t> d_qkv0(static_cast<std::size_t>(total_rows) * ch);
+            DeviceArray<uint16_t> d_qkv1(static_cast<std::size_t>(total_rows) * ch);
+            DeviceArray<uint16_t> d_cin0(static_cast<std::size_t>(total_rows) * ch);
+            DeviceArray<uint16_t> d_cin1(static_cast<std::size_t>(total_rows) * ch);
+            DeviceArray<uint16_t> d_a0(static_cast<std::size_t>(total_rows) * s.v_heads);
+            DeviceArray<uint16_t> d_a1(static_cast<std::size_t>(total_rows) * s.v_heads);
+            DeviceArray<uint16_t> d_b0(static_cast<std::size_t>(total_rows) * s.v_heads);
+            DeviceArray<uint16_t> d_b1(static_cast<std::size_t>(total_rows) * s.v_heads);
+            DeviceArray<uint16_t> d_out1(static_cast<std::size_t>(total_rows) * val_dim);
+            DeviceArray<uint16_t> d_out2(static_cast<std::size_t>(total_rows) * val_dim);
+
+            std::vector<int32_t> h_prev_off(k_pool_slots, 0), h_prev_acc(k_pool_slots, 0);
+            std::vector<kernels::SlotTreeCommit> h_prev_commits(k_pool_slots);
+            DeviceArray<int32_t> d_bank(std::vector<int32_t>{0});
+            DeviceArray<int32_t> d_prev_off(h_prev_off), d_prev_acc(h_prev_acc);
+            DeviceArray<kernels::SlotTreeCommit> d_prev_commits(h_prev_commits);
+
+            gdn::DeferredBanks banks{};
+            banks.conv_state[0] = d_cs0.get();
+            banks.conv_state[1] = d_cs1.get();
+            banks.qkv_conv[0] = reinterpret_cast<__nv_bfloat16*>(d_qkv0.get());
+            banks.qkv_conv[1] = reinterpret_cast<__nv_bfloat16*>(d_qkv1.get());
+            banks.conv_in[0] = reinterpret_cast<__nv_bfloat16*>(d_cin0.get());
+            banks.conv_in[1] = reinterpret_cast<__nv_bfloat16*>(d_cin1.get());
+            banks.a[0] = reinterpret_cast<__nv_bfloat16*>(d_a0.get());
+            banks.a[1] = reinterpret_cast<__nv_bfloat16*>(d_a1.get());
+            banks.b[0] = reinterpret_cast<__nv_bfloat16*>(d_b0.get());
+            banks.b[1] = reinterpret_cast<__nv_bfloat16*>(d_b1.get());
+            banks.cur_bank_dev = d_bank.get();
+            banks.prev_slot_offsets = d_prev_off.get();
+            banks.prev_slot_accepted = d_prev_acc.get();
+            banks.prev_slot_commits = d_prev_commits.get();
+
+            const auto* r1q = reinterpret_cast<const __nv_bfloat16*>(d_r1_qkvz.get());
+            const auto* r1b = reinterpret_cast<const __nv_bfloat16*>(d_r1_ba.get());
+            gdn::conv1d_recurrent_deferred_norm_gated_slots(
+                s, r1q, qkvz_stride, d_cw.get(), static_cast<int64_t>(conv_stride), r1b + s.v_heads,
+                r1b, d_alog.get(), d_dt.get(), true, d_rs.get(), static_cast<int64_t>(rec_stride),
+                r1q + ch, qkvz_stride, d_nw.get(), reinterpret_cast<__nv_bfloat16*>(d_out1.get()),
+                nullptr, nullptr, nullptr, d_slots.get(), bs, total_rows, banks, ctx.stream.get(),
+                2 * s.v_heads, d_trees.get());
+            ctx.sync();
+            const auto h_out1 = bf16_download(d_out1);
+
+            std::vector<float> cs_after_r1 = cs0;
+            std::vector<float> rs_after_r1 = rs0;
+            auto run_path_ref = [&](const std::vector<float>& qkvz_src,
+                                    const std::vector<float>& ba_src, int row0,
+                                    const std::vector<int>& path, const float* cs_in,
+                                    const float* rs_in, std::vector<float>& out_last,
+                                    std::vector<float>* cs_out, std::vector<float>* rs_out) {
+                const int plen = static_cast<int>(path.size());
+                std::vector<float> px(static_cast<std::size_t>(plen) * ch);
+                std::vector<float> pg(static_cast<std::size_t>(plen) * s.v_heads);
+                std::vector<float> pb(static_cast<std::size_t>(plen) * s.v_heads);
+                for (int i = 0; i < plen; ++i) {
+                    const int r = row0 + path[static_cast<std::size_t>(i)];
+                    std::copy_n(qkvz_src.data() + static_cast<std::size_t>(r) * qkvz_stride, ch,
+                                px.data() + static_cast<std::size_t>(i) * ch);
+                    for (int h = 0; h < s.v_heads; ++h) {
+                        const float av = ba_src[static_cast<std::size_t>(r) * 2 * s.v_heads + s.v_heads + h];
+                        const float bv = ba_src[static_cast<std::size_t>(r) * 2 * s.v_heads + h];
+                        pg[static_cast<std::size_t>(i) * s.v_heads + h] =
+                            static_cast<float>(static_cast<double>(a_log[static_cast<std::size_t>(h)]) *
+                                               softplus_f64(static_cast<double>(av) +
+                                                            static_cast<double>(dt[static_cast<std::size_t>(h)])));
+                        pb[static_cast<std::size_t>(i) * s.v_heads + h] =
+                            static_cast<float>(1.0 / (1.0 + std::exp(-static_cast<double>(bv))));
+                    }
+                }
+                const std::vector<float> cs_v(cs_in, cs_in + conv_stride);
+                const std::vector<float> rs_v(rs_in, rs_in + rec_stride);
+                const ConvRef cr = conv1d_silu_ref(px, cw, &cs_v, plen, ch, s.conv_k);
+                std::vector<float> cr_bf16(cr.out.size());
+                for (std::size_t i = 0; i < cr.out.size(); ++i) {
+                    cr_bf16[i] = __bfloat162float(__float2bfloat16_rn(static_cast<float>(cr.out[i])));
+                }
+                const DeltaRef dr = delta_rule_ref(s, cr_bf16, ch, 0, s.key_dim(), 2 * s.key_dim(),
+                                                   pg, pb, &rs_v, plen);
+                const int last_r = row0 + path.back();
+                out_last.resize(static_cast<std::size_t>(val_dim));
+                for (int h = 0; h < s.v_heads; ++h) {
+                    double ss = 0.0;
+                    for (int d = 0; d < s.head_dim; ++d) {
+                        const double v =
+                            dr.out[(static_cast<std::size_t>(plen - 1) * s.v_heads + h) * s.head_dim + d];
+                        ss += v * v;
+                    }
+                    const double inv = 1.0 / std::sqrt(ss / s.head_dim + s.rms_eps);
+                    for (int d = 0; d < s.head_dim; ++d) {
+                        const std::size_t hd = static_cast<std::size_t>(h) * s.head_dim + d;
+                        const double v =
+                            dr.out[(static_cast<std::size_t>(plen - 1) * s.v_heads + h) * s.head_dim + d];
+                        const double zv = qkvz_src[static_cast<std::size_t>(last_r) * qkvz_stride + ch + hd];
+                        out_last[hd] = static_cast<float>(
+                            v * inv * static_cast<double>(nw[static_cast<std::size_t>(d)]) *
+                            (1.0 / (1.0 + std::exp(-zv))));
+                    }
+                }
+                if (cs_out != nullptr) {
+                    cs_out->resize(conv_stride);
+                    for (std::size_t i = 0; i < conv_stride; ++i) (*cs_out)[i] = static_cast<float>(cr.state[i]);
+                }
+                if (rs_out != nullptr) {
+                    rs_out->resize(rec_stride);
+                    for (std::size_t i = 0; i < rec_stride; ++i) (*rs_out)[i] = static_cast<float>(dr.state[i]);
+                }
+            };
+
+            for (int b = 0; b < bs; ++b) {
+                const auto& ts = tc.trees[static_cast<std::size_t>(b)];
+                const int r0 = slots[static_cast<std::size_t>(b)].offset_rows;
+                for (int node = 0; node < tc.nodes; ++node) {
+                    std::vector<int> path;
+                    for (int cur = node; cur >= 0; cur = ts.parent[cur]) path.push_back(cur);
+                    std::reverse(path.begin(), path.end());
+                    std::vector<float> ref_y;
+                    run_path_ref(r1_qkvz, r1_ba, r0, path, cs0.data() + b * conv_stride,
+                                 rs0.data() + b * rec_stride, ref_y, nullptr, nullptr);
+                    const float* got_y = h_out1.data() + static_cast<std::size_t>(r0 + node) * val_dim;
+                    for (int i = 0; i < val_dim; ++i) {
+                        max_err = std::max(max_err, std::fabs(static_cast<double>(got_y[i]) -
+                                                              static_cast<double>(ref_y[static_cast<std::size_t>(i)])));
+                    }
+                }
+                const int leaf = tc.nodes - 1;
+                std::vector<int> commit_path;
+                for (int cur = leaf; cur >= 0; cur = ts.parent[cur]) commit_path.push_back(cur);
+                std::reverse(commit_path.begin(), commit_path.end());
+                h_prev_off[static_cast<std::size_t>(b)] = r0;
+                h_prev_acc[static_cast<std::size_t>(b)] = static_cast<int32_t>(commit_path.size());
+                h_prev_commits[static_cast<std::size_t>(b)] = {};
+                h_prev_commits[static_cast<std::size_t>(b)].count =
+                    static_cast<int8_t>(commit_path.size());
+                for (std::size_t i = 0; i < commit_path.size(); ++i) {
+                    h_prev_commits[static_cast<std::size_t>(b)].path[i] =
+                        static_cast<int8_t>(commit_path[i]);
+                }
+                std::vector<float> dummy_y, cs_next, rs_next;
+                run_path_ref(r1_qkvz, r1_ba, r0, commit_path, cs0.data() + b * conv_stride,
+                             rs0.data() + b * rec_stride, dummy_y, &cs_next, &rs_next);
+                std::copy(cs_next.begin(), cs_next.end(), cs_after_r1.data() + b * conv_stride);
+                std::copy(rs_next.begin(), rs_next.end(), rs_after_r1.data() + b * rec_stride);
+            }
+
+            d_bank.upload(std::vector<int32_t>{1});
+            d_prev_off.upload(h_prev_off);
+            d_prev_acc.upload(h_prev_acc);
+            d_prev_commits.upload(h_prev_commits);
+            const auto* r2q = reinterpret_cast<const __nv_bfloat16*>(d_r2_qkvz.get());
+            const auto* r2b = reinterpret_cast<const __nv_bfloat16*>(d_r2_ba.get());
+            gdn::conv1d_recurrent_deferred_norm_gated_slots(
+                s, r2q, qkvz_stride, d_cw.get(), static_cast<int64_t>(conv_stride), r2b + s.v_heads,
+                r2b, d_alog.get(), d_dt.get(), true, d_rs.get(), static_cast<int64_t>(rec_stride),
+                r2q + ch, qkvz_stride, d_nw.get(), reinterpret_cast<__nv_bfloat16*>(d_out2.get()),
+                nullptr, nullptr, nullptr, d_slots.get(), bs, total_rows, banks, ctx.stream.get(),
+                2 * s.v_heads, d_trees.get());
+            ctx.sync();
+            const auto h_out2 = bf16_download(d_out2);
+            for (int b = 0; b < bs; ++b) {
+                const auto& ts = tc.trees[static_cast<std::size_t>(b)];
+                const int r0 = slots[static_cast<std::size_t>(b)].offset_rows;
+                for (int node = 0; node < tc.nodes; ++node) {
+                    std::vector<int> path;
+                    for (int cur = node; cur >= 0; cur = ts.parent[cur]) path.push_back(cur);
+                    std::reverse(path.begin(), path.end());
+                    std::vector<float> ref_y;
+                    run_path_ref(r2_qkvz, r2_ba, r0, path, cs_after_r1.data() + b * conv_stride,
+                                 rs_after_r1.data() + b * rec_stride, ref_y, nullptr, nullptr);
+                    const float* got_y = h_out2.data() + static_cast<std::size_t>(r0 + node) * val_dim;
+                    for (int i = 0; i < val_dim; ++i) {
+                        max_err = std::max(max_err, std::fabs(static_cast<double>(got_y[i]) -
+                                                              static_cast<double>(ref_y[static_cast<std::size_t>(i)])));
+                    }
+                }
+            }
+        }
+    }
+    ok &= (max_err < 2e-2);
+    std::printf("%s conv1d_recurrent_deferred_norm_gated_slots_tree (max_err=%.2e)\n",
+                ok ? "PASS" : "FAIL", max_err);
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2579,6 +2893,7 @@ int main(int argc, char** argv) {
         ok &= test_deferred_commit_fold_slots(ctx, rng);
         ok &= test_conv1d_recurrent_deferred_norm_gated_q8(ctx, rng);
         ok &= test_conv1d_recurrent_deferred_norm_gated_slots(ctx, rng);
+        ok &= test_conv1d_recurrent_deferred_norm_gated_slots_tree(ctx, rng);
         ok &= test_l2_persist_raii(ctx);
         SEPPIA_TEST_CHECK(ok);
         if (bench) run_bench(ctx);

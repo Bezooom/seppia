@@ -288,10 +288,16 @@ double DraftPolicy::cost_ms(int rows) const noexcept {
     return std::max(1e-6, scale * base_cost(clamped));
 }
 
-int DraftPolicy::choose_solo_tree_rows(float exp_tokens_5, float exp_tokens_8) const noexcept {
+int DraftPolicy::choose_solo_tree_rows(float exp_tokens_5, float exp_tokens_8,
+                                       bool deterministic) const noexcept {
     if (exp_tokens_5 <= 0.0f || exp_tokens_8 <= 0.0f) return k_full_tree_rows;
     const double e5 = static_cast<double>(exp_tokens_5);
     const double e8 = std::max(e5, static_cast<double>(exp_tokens_8));
+    if (deterministic) {
+        const double c5 = prior_shape_[static_cast<std::size_t>(k_evict_tree_rows)];
+        const double c8 = prior_shape_[static_cast<std::size_t>(k_full_tree_rows)];
+        return (e5 * c8 > e8 * c5 * k_evict_hysteresis) ? k_evict_tree_rows : k_full_tree_rows;
+    }
     if (is_unmeasured(k_evict_tree_rows) && (e8 - e5) < k_evict_probe_delta_tokens) {
         return k_evict_tree_rows;
     }
@@ -303,8 +309,11 @@ int DraftPolicy::choose_solo_tree_rows(float exp_tokens_5, float exp_tokens_8) c
     return (e5 * c8 > e8 * c5 * k_evict_hysteresis) ? k_evict_tree_rows : k_full_tree_rows;
 }
 
-bool DraftPolicy::should_try_solo_cascade(float depth7_prob, float exp_tokens_8) const noexcept {
-    if (depth7_prob < k_cascade_min_depth7_prob || exp_tokens_8 <= 1.0f) return false;
+bool DraftPolicy::should_try_solo_cascade(float depth7_prob, float exp_tokens_8,
+                                          bool deterministic) const noexcept {
+    if (deterministic || depth7_prob < k_cascade_min_depth7_prob || exp_tokens_8 <= 1.0f) {
+        return false;
+    }
     if (is_unmeasured(k_cascade_bucket_rows)) return true;
     const double e8 = static_cast<double>(exp_tokens_8);
     const double optimistic_e16 =
@@ -315,12 +324,15 @@ bool DraftPolicy::should_try_solo_cascade(float depth7_prob, float exp_tokens_8)
 }
 
 bool DraftPolicy::should_commit_solo_cascade(float exp_tokens_8, float exp_tokens_cascade,
-                                             int cascade_bucket_rows) const noexcept {
+                                             int cascade_bucket_rows,
+                                             bool deterministic) const noexcept {
     if (exp_tokens_cascade <= exp_tokens_8 + 0.5f) return false;
     const int bucket = std::clamp(cascade_bucket_rows, k_full_tree_rows + 1, k_max_rows);
-    if (is_unmeasured(bucket)) return true;
-    const double c8 = cost_ms(k_full_tree_rows);
-    const double cb = cost_ms(bucket);
+    if (!deterministic && is_unmeasured(bucket)) return true;
+    const double c8 = deterministic ? prior_shape_[static_cast<std::size_t>(k_full_tree_rows)]
+                                    : cost_ms(k_full_tree_rows);
+    const double cb =
+        deterministic ? prior_shape_[static_cast<std::size_t>(bucket)] : cost_ms(bucket);
     return static_cast<double>(exp_tokens_cascade) * c8 >
            static_cast<double>(exp_tokens_8) * cb;
 }

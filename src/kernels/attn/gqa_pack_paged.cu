@@ -487,7 +487,10 @@ gqa_seal_commit_slots_kernel(GqaSealCommitSlots args, uint32_t zero_opaque) {
         static_cast<int64_t>(s.slot_id) * args.win_slot_stride_bytes);
 
     for (int dt = 0; dt < acc; ++dt) {
-        const int64_t row = static_cast<int64_t>(s.offset_rows + dt);
+        const int src_dt = (args.slot_commits_dev != nullptr && dt < k_max_tree_nodes)
+                               ? static_cast<int>(args.slot_commits_dev[b].path[dt])
+                               : dt;
+        const int64_t row = static_cast<int64_t>(s.offset_rows + src_dt);
         const int64_t t = static_cast<int64_t>(s.seq_tokens) + dt;
         const uint16_t kv_k = stash[((row * 2 + 0) * kv_heads + g) * k_gqa_d + d];
         const uint16_t kv_v = stash[((row * 2 + 1) * kv_heads + g) * k_gqa_d + d];
@@ -501,6 +504,66 @@ gqa_seal_commit_slots_kernel(GqaSealCommitSlots args, uint32_t zero_opaque) {
             k_win[dst_off] = kv_k;
             v_win[dst_off] = kv_v;
         }
+    }
+    pdl_launch_dependents();
+}
+
+template <typename ElemT>
+__global__ void __launch_bounds__(256)
+gqa_compact_kv_slots_kernel(GqaCompactKvSlots args, uint32_t zero_opaque) {
+    const int layer = static_cast<int>(blockIdx.x);
+    const int g = static_cast<int>(blockIdx.y);
+    const int b = static_cast<int>(blockIdx.z);
+    const int d = static_cast<int>(threadIdx.x);
+
+    pdl_wait_fenced(zero_opaque);
+    const SlotInput s = args.slots_dev[b];
+    if (s.slot_id < 0 || d >= k_gqa_d) {
+        pdl_launch_dependents();
+        return;
+    }
+    const SlotTreeCommit commit = args.slot_commits_dev[b];
+    const int n = min(static_cast<int>(commit.count), min(1 + s.draft_tokens, k_max_tree_nodes));
+    if (n <= 1) {
+        pdl_launch_dependents();
+        return;
+    }
+
+    const int kv_heads = args.shape.kv_heads;
+    const int32_t* const bt =
+        args.block_tables + static_cast<int64_t>(s.slot_id) * args.max_pages_per_slot;
+    auto* const k_cache = static_cast<char*>(args.k_cache[layer]);
+    auto* const v_cache = static_cast<char*>(args.v_cache[layer]);
+    const int64_t pos0 = static_cast<int64_t>(s.seq_tokens);
+
+    for (int i = 1; i < n; ++i) {
+        const int src_idx = static_cast<int>(commit.path[i]);
+        if (src_idx == i || src_idx < 0) continue;
+        const int64_t src_t = pos0 + src_idx;
+        const int64_t dst_t = pos0 + i;
+        const int src_lp = static_cast<int>(src_t >> 4);
+        const int dst_lp = static_cast<int>(dst_t >> 4);
+        if (src_lp < 0 || src_lp >= args.max_pages_per_slot || dst_lp < 0 ||
+            dst_lp >= args.max_pages_per_slot) {
+            continue;
+        }
+        const int src_pp = bt[src_lp];
+        const int dst_pp = bt[dst_lp];
+        if (src_pp < 0 || dst_pp < 0) continue;
+        const int64_t src_sub_off =
+            (static_cast<int64_t>(src_t & 15) * kv_heads + g) * k_gqa_d + d;
+        const int64_t dst_sub_off =
+            (static_cast<int64_t>(dst_t & 15) * kv_heads + g) * k_gqa_d + d;
+        auto* const ks = reinterpret_cast<const ElemT*>(
+            k_cache + static_cast<int64_t>(src_pp) * args.k_page_stride_bytes);
+        auto* const kd = reinterpret_cast<ElemT*>(
+            k_cache + static_cast<int64_t>(dst_pp) * args.k_page_stride_bytes);
+        auto* const vs = reinterpret_cast<const ElemT*>(
+            v_cache + static_cast<int64_t>(src_pp) * args.v_page_stride_bytes);
+        auto* const vd = reinterpret_cast<ElemT*>(
+            v_cache + static_cast<int64_t>(dst_pp) * args.v_page_stride_bytes);
+        kd[dst_sub_off] = ks[src_sub_off];
+        vd[dst_sub_off] = vs[src_sub_off];
     }
     pdl_launch_dependents();
 }
@@ -726,6 +789,35 @@ void gqa_seal_commit_slots(const GqaSealCommitSlots& args, Stream stream) {
                     static_cast<unsigned>(args.bucket_slots));
     CUDA_CHECK(pdl_launch(gqa_seal_commit_slots_kernel, grid, dim3(256), 0, cu_stream,
                           pdl_device_enabled(), args, 0u));
+}
+
+void gqa_compact_kv_slots(const GqaCompactKvSlots& args, Stream stream) {
+    SEPPIA_CHECK(args.layers >= 0 && args.layers <= kv::k_max_full_visits &&
+                     args.bucket_slots >= 0 && args.bucket_slots <= k_max_active_slots,
+                 "attn::gqa_compact_kv_slots: invalid dimensions");
+    if (args.layers == 0 || args.bucket_slots == 0) return;
+    SEPPIA_CHECK(args.slots_dev && args.slot_commits_dev && args.block_tables &&
+                     args.max_pages_per_slot > 0 && args.shape.head_dim == k_gqa_d &&
+                     args.shape.kv_heads > 0,
+                 "attn::gqa_compact_kv_slots: invalid arguments");
+    if (kv::is_sealed(args.format)) return;
+    GqaCompactKvSlots a = args;
+    a.k_page_stride_bytes =
+        resolve_k_stride(a.format, a.shape.kv_heads, a.shape.head_dim, a.k_page_stride_bytes);
+    a.v_page_stride_bytes =
+        resolve_v_stride(a.format, a.shape.kv_heads, a.shape.head_dim, a.v_page_stride_bytes);
+    auto cu_stream = static_cast<cudaStream_t>(stream);
+    const dim3 grid(static_cast<unsigned>(a.layers), static_cast<unsigned>(a.shape.kv_heads),
+                    static_cast<unsigned>(a.bucket_slots));
+    const bool use_pdl = pdl_device_enabled();
+    if (a.format == kv::Format::bf16) {
+        CUDA_CHECK(pdl_launch(gqa_compact_kv_slots_kernel<uint16_t>, grid, dim3(256), 0, cu_stream,
+                              use_pdl, a, 0u));
+    } else {
+        SEPPIA_CHECK(a.format == kv::Format::fp8, "attn::gqa_compact_kv_slots: unsupported format");
+        CUDA_CHECK(pdl_launch(gqa_compact_kv_slots_kernel<uint8_t>, grid, dim3(256), 0, cu_stream,
+                              use_pdl, a, 0u));
+    }
 }
 
 void gqa_seal_step_slots(const GqaSealStepSlots& args, Stream stream) {

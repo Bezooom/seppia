@@ -2374,16 +2374,29 @@ fused_kv_norm_rope_store_kernel(const __nv_bfloat16* __restrict__ kv,
     if constexpr (Segmented) {
         const BatchCommitRings& r = (rings_dev != nullptr) ? *rings_dev : rings;
         int seg_idx = -1;
+        int step_in_seg = 0;
         for (int i = 0; i < r.segment_count; ++i) {
-            const int off = r.segments[i].row_offset;
-            if (token >= off && token < off + r.segments[i].row_count) {
-                seg_idx = i;
-                break;
+            const BatchCommitSegment& seg = r.segments[i];
+            if (seg.has_tree_path != 0u) {
+                for (int j = 0; j < seg.row_count; ++j) {
+                    if (token == seg.row_offset + static_cast<int>(seg.tree_path[j])) {
+                        seg_idx = i;
+                        step_in_seg = j;
+                        break;
+                    }
+                }
+                if (seg_idx >= 0) break;
+            } else {
+                const int off = seg.row_offset;
+                if (token >= off && token < off + seg.row_count) {
+                    seg_idx = i;
+                    step_in_seg = token - off;
+                    break;
+                }
             }
         }
         if (seg_idx < 0) return;
-        pos = r.segments[seg_idx].start_pos +
-              static_cast<int64_t>(token - r.segments[seg_idx].row_offset);
+        pos = r.segments[seg_idx].start_pos + static_cast<int64_t>(step_in_seg);
         dst_k_ring = r.k_rings[seg_idx];
         dst_v_ring = r.v_rings[seg_idx];
     } else {
@@ -4089,6 +4102,191 @@ selector_walk_segs_kernel(const int32_t* __restrict__ cand_ids,
     if (tid == 0) params->out.draft_counts[bi] = draft_slots_per_req;
 }
 
+template <CodebookFmt Fmt>
+__global__ void __launch_bounds__(512, 1)
+selector_tree_slots_kernel(const int32_t* __restrict__ cand_ids,
+                           const float* __restrict__ unary_logits,
+                           const __nv_bfloat16* __restrict__ h_sel,
+                           const void* __restrict__ pred_data,
+                           const void* __restrict__ pred_scales,
+                           const void* __restrict__ succ_data,
+                           const void* __restrict__ succ_scales,
+                           BatchDeviceParams* __restrict__ params, int draft_slots_per_req,
+                           int top_k, int rank, float post_softcap, uint32_t zero_opaque) {
+    constexpr int k_nodes = seppia::kernels::k_max_tree_nodes;
+    const int bi = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int k_slots = draft_slots_per_req;
+    const int num_nodes = k_slots + 1;
+
+    __shared__ __align__(16) float sm_ph[k_max_selector_rank];
+    __shared__ float sm_scores[16];
+    __shared__ float sm_cand_prob[k_nodes][16];
+    __shared__ float sm_cand_true_prob[k_nodes][16];
+    __shared__ uint8_t sm_cand_used[k_nodes][16];
+    __shared__ int32_t sm_raw_tok[k_nodes];
+    __shared__ float sm_raw_prob[k_nodes];
+    __shared__ float sm_true_prob[k_nodes];
+    __shared__ int8_t sm_raw_par[k_nodes];
+    __shared__ int8_t sm_raw_dep[k_nodes];
+    __shared__ int8_t sm_raw_nch[k_nodes];
+    __shared__ float sm_wbest_p[4];
+    __shared__ int sm_wbest_i[4];
+    __shared__ int sm_expand_u;
+    __shared__ int8_t sm_ch[k_nodes][k_nodes];
+    __shared__ int8_t sm_ch_cnt[k_nodes];
+    __shared__ int8_t sm_stk[k_nodes];
+    __shared__ int8_t sm_raw_to_dfs[k_nodes];
+    __shared__ int8_t sm_dfs_to_raw[k_nodes];
+    __shared__ int8_t sm_anc[k_nodes][k_nodes];
+    __shared__ int8_t sm_node_slot[k_nodes];
+    __shared__ int8_t sm_last_child_dfs[k_nodes];
+
+    pdl_wait_fenced(zero_opaque);
+    const float raw_temp = pdl_ldg_dep_f32(&params->in.temperatures[bi]);
+    const float tree_temp = (raw_temp <= 0.0f) ? 1.25f : 1.60f;
+    constexpr float k_depth_decay = 0.95f;
+    const int max_width = min(top_k, 4);
+
+    if (tid == 0) {
+        sm_raw_tok[0] = pdl_ldg_dep_i32(&params->in.anchor_tokens[bi]);
+        sm_raw_par[0] = -1;
+        sm_raw_dep[0] = 0;
+        sm_raw_nch[0] = 0;
+        sm_raw_prob[0] = 1.0f;
+        sm_true_prob[0] = 1.0f;
+        sm_expand_u = 0;
+    }
+    __syncthreads();
+
+    const float inv_t = 1.0f / tree_temp;
+    const float inv_t_raw = (raw_temp > 0.0f) ? (1.0f / fmaxf(raw_temp, 1e-6f)) : 1.0f;
+    const std::size_t slot_c_base =
+        static_cast<std::size_t>(bi * k_slots) * static_cast<std::size_t>(top_k);
+    const std::size_t slot_h_base =
+        static_cast<std::size_t>(bi * k_slots) * static_cast<std::size_t>(rank);
+
+    for (int step = 0; step < k_slots; ++step) {
+        const int u = sm_expand_u;
+        if (u >= 0) {
+            const int s = static_cast<int>(sm_raw_dep[u]);
+            const int32_t pred_tok = sm_raw_tok[u];
+            const std::size_t h_off = slot_h_base + static_cast<std::size_t>(s) *
+                                                        static_cast<std::size_t>(rank);
+            load_pred_h_to_smem<Fmt>(pred_data, pred_scales, h_sel, pred_tok, h_off, rank, tid,
+                                     sm_ph);
+            __syncthreads();
+
+            if (warp < top_k) {
+                const std::size_t c_idx =
+                    slot_c_base + static_cast<std::size_t>(s) * static_cast<std::size_t>(top_k) +
+                    static_cast<std::size_t>(warp);
+                const float dot = dot_succ_warp<Fmt>(succ_data, succ_scales, sm_ph,
+                                                     pdl_ldg_dep_i32(cand_ids + c_idx), rank, lane);
+                if (lane == 0) {
+                    float sc = pdl_ldg_dep_f32(unary_logits + c_idx) + dot;
+                    if (post_softcap > 0.0f) sc = post_softcap * tanhf(sc / post_softcap);
+                    sm_scores[warp] = sc;
+                }
+            }
+            __syncthreads();
+
+            if (tid < 16) {
+                const bool valid_k = tid < top_k;
+                const float sc = valid_k ? sm_scores[tid] : -INFINITY;
+                float mx = sc;
+#pragma unroll
+                for (int off = 8; off > 0; off >>= 1) {
+                    mx = fmaxf(mx, __shfl_xor_sync(0xFFFFu, mx, off));
+                }
+                const float e = valid_k ? __expf((sc - mx) * inv_t) : 0.0f;
+                const float e_raw = valid_k ? __expf((sc - mx) * inv_t_raw) : 0.0f;
+                float sum_e = e;
+                float sum_e_raw = e_raw;
+#pragma unroll
+                for (int off = 8; off > 0; off >>= 1) {
+                    sum_e += __shfl_xor_sync(0xFFFFu, sum_e, off);
+                    sum_e_raw += __shfl_xor_sync(0xFFFFu, sum_e_raw, off);
+                }
+                sm_cand_prob[u][tid] =
+                    e * ((sm_raw_prob[u] * k_depth_decay) / fmaxf(sum_e, 1e-30f));
+                sm_cand_true_prob[u][tid] = sm_true_prob[u] * (e_raw / fmaxf(sum_e_raw, 1e-30f));
+                sm_cand_used[u][tid] = valid_k ? uint8_t{0} : uint8_t{1};
+            }
+            __syncthreads();
+        }
+
+        if (tid < 128) {
+            const int ui = tid >> 4;
+            const int k = tid & 15;
+            float p = (ui <= step && sm_raw_dep[ui] < k_slots && sm_raw_nch[ui] < max_width &&
+                       sm_cand_used[ui][k] == 0)
+                          ? sm_cand_prob[ui][k]
+                          : -1.0f;
+            int idx = tid;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float op = __shfl_down_sync(0xFFFFFFFFu, p, off);
+                const int oi = __shfl_down_sync(0xFFFFFFFFu, idx, off);
+                if (op > p || (op == p && oi < idx)) {
+                    p = op;
+                    idx = oi;
+                }
+            }
+            if (lane == 0) {
+                sm_wbest_p[warp] = p;
+                sm_wbest_i[warp] = idx;
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            float best_p = sm_wbest_p[0];
+            int best_idx = sm_wbest_i[0];
+#pragma unroll
+            for (int w = 1; w < 4; ++w) {
+                if (sm_wbest_p[w] > best_p ||
+                    (sm_wbest_p[w] == best_p && sm_wbest_i[w] < best_idx)) {
+                    best_p = sm_wbest_p[w];
+                    best_idx = sm_wbest_i[w];
+                }
+            }
+            const int best_u = best_idx >> 4;
+            const int best_c = best_idx & 15;
+            const int v = step + 1;
+            const int s_par = static_cast<int>(sm_raw_dep[best_u]);
+            sm_cand_used[best_u][best_c] = 1;
+            sm_raw_nch[best_u]++;
+            sm_raw_tok[v] = cand_ids[slot_c_base +
+                                     static_cast<std::size_t>(s_par) *
+                                         static_cast<std::size_t>(top_k) +
+                                     static_cast<std::size_t>(best_c)];
+            sm_raw_par[v] = static_cast<int8_t>(best_u);
+            sm_raw_dep[v] = static_cast<int8_t>(s_par + 1);
+            sm_raw_nch[v] = 0;
+            sm_raw_prob[v] = best_p;
+            sm_true_prob[v] = sm_cand_true_prob[best_u][best_c];
+            sm_expand_u = (sm_raw_dep[v] < k_slots && step < k_slots - 1) ? v : -1;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        int32_t* tok_out = params->out.draft_tokens + bi * k_max_block_size;
+        float* conf_out = params->out.draft_confidences + bi * k_max_block_size;
+        pack_dfs_tree_spec<k_nodes>(num_nodes, sm_raw_tok, sm_raw_par, sm_raw_dep, sm_ch, sm_ch_cnt,
+                                    sm_stk, sm_raw_to_dfs, sm_dfs_to_raw, sm_anc, sm_node_slot,
+                                    sm_last_child_dfs, params->out.slot_trees[bi], tok_out);
+        for (int s = 0; s < k_slots; ++s) {
+            conf_out[s] = sm_true_prob[static_cast<int>(sm_dfs_to_raw[s + 1])];
+        }
+        params->out.draft_counts[bi] = k_slots;
+    }
+    pdl_launch_dependents();
+}
+
 template <int SplitK, int MBlocks>
 void launch_int4_gemv_split(dim3 grid, const __nv_bfloat16* x, int m, const uint32_t* qw,
                             const uint16_t* sc, int rows, int cols, __nv_bfloat16* out,
@@ -5129,6 +5327,31 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
     dispatch_codebook_fmt(pred_codebook, succ_codebook, rank, [&](auto fmt_tag, const void* ps, const void* ss) {
         constexpr CodebookFmt k_fmt = std::decay_t<decltype(fmt_tag)>::value;
         CUDA_CHECK(pdl_launch(selector_walk_segs_kernel<k_fmt>,
+                              dim3(static_cast<unsigned>(num_slots)), dim3(512), 0, stream, pdl,
+                              cand_ids, unary_logits, h_sel, pred_codebook.data, ps,
+                              succ_codebook.data, ss, params_dev, draft_slots_per_req, top_k, rank,
+                              post_softcap, 0u));
+    });
+}
+
+void selector_tree_slots(const int32_t* cand_ids, const float* unary_logits,
+                         const __nv_bfloat16* h_sel, const weights::Dense& pred_codebook,
+                         const weights::Dense& succ_codebook, BatchDeviceParams* params_dev,
+                         int num_slots, int draft_slots_per_req, int top_k, int rank,
+                         float post_softcap, Stream stream) {
+    if (num_slots <= 0 || draft_slots_per_req <= 0) return;
+    SEPPIA_CHECK(cand_ids != nullptr && unary_logits != nullptr && h_sel != nullptr &&
+                     pred_codebook.data != nullptr && succ_codebook.data != nullptr &&
+                     params_dev != nullptr,
+                 "dflash2::selector_tree_slots: null pointer");
+    SEPPIA_CHECK(num_slots <= seppia::kernels::k_max_batch_tree_slots &&
+                     draft_slots_per_req < seppia::kernels::k_max_tree_nodes && top_k >= 1 &&
+                     top_k <= 16 && rank >= 1 && rank <= k_max_selector_rank,
+                 "dflash2::selector_tree_slots: invalid shape");
+    const bool pdl = pdl_device_enabled();
+    dispatch_codebook_fmt(pred_codebook, succ_codebook, rank, [&](auto fmt_tag, const void* ps, const void* ss) {
+        constexpr CodebookFmt k_fmt = std::decay_t<decltype(fmt_tag)>::value;
+        CUDA_CHECK(pdl_launch(selector_tree_slots_kernel<k_fmt>,
                               dim3(static_cast<unsigned>(num_slots)), dim3(512), 0, stream, pdl,
                               cand_ids, unary_logits, h_sel, pred_codebook.data, ps,
                               succ_codebook.data, ss, params_dev, draft_slots_per_req, top_k, rank,

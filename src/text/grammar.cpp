@@ -424,16 +424,9 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
     bool may_activate_within(int tokens) const noexcept override {
         const int margin = std::max(1, tokens);
         if (phase_ == Phase::thinking) {
-            const bool near_budget =
-                budget_tokens_ > 0 && (budget_tokens_ - think_tokens_) <= margin;
-            const bool near_loop = loop_ngram_tokens_ > 0 &&
-                                   (think_tokens_ + margin) >= loop_ngram_tokens_ * 2;
-            if (near_budget || near_loop) return true;
+            if (budget_tokens_ > 0 && (budget_tokens_ - think_tokens_) <= margin) return true;
         } else if (phase_ == Phase::waiting_open) {
-            const bool near_budget = budget_tokens_ > 0 && budget_tokens_ <= margin;
-            const bool near_loop =
-                loop_ngram_tokens_ > 0 && margin >= loop_ngram_tokens_ * 2;
-            if (near_budget || near_loop) return true;
+            if (budget_tokens_ > 0 && budget_tokens_ <= margin) return true;
         }
         return inner_ != nullptr && inner_->may_activate_within(margin);
     }

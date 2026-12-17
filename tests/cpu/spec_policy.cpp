@@ -235,6 +235,7 @@ void test_draft_policy_evict_cascade_and_online_knapsack() {
 
     SEPPIA_TEST_CHECK(!policy.should_try_solo_cascade(0.20f, 4.0f));
     SEPPIA_TEST_CHECK(policy.should_try_solo_cascade(0.55f, 5.2f));
+    SEPPIA_TEST_CHECK(!policy.should_try_solo_cascade(0.80f, 5.5f, /*deterministic=*/true));
     SEPPIA_TEST_CHECK(!policy.should_commit_solo_cascade(5.2f, 5.5f, 16));
     SEPPIA_TEST_CHECK(policy.should_commit_solo_cascade(5.2f, 8.2f, 16));
 

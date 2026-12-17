@@ -8,6 +8,7 @@ namespace seppia::kernels {
 inline constexpr int k_max_tree_nodes = 8;
 inline constexpr int k_max_tree_stack = 3;
 inline constexpr int k_max_commit_tokens = 128;
+inline constexpr int k_max_batch_tree_slots = 8;
 
 struct TreeSpec {
     int8_t parent[k_max_tree_nodes];
@@ -32,6 +33,16 @@ struct TreeCommit {
 
 static_assert(std::is_trivially_copyable_v<TreeCommit>);
 static_assert(!std::is_polymorphic_v<TreeCommit>);
+
+struct alignas(4) SlotTreeCommit {
+    int8_t count = 0;
+    int8_t path[k_max_tree_nodes]{};
+    int8_t pad[3]{};
+};
+
+static_assert(std::is_trivially_copyable_v<SlotTreeCommit>);
+static_assert(!std::is_polymorphic_v<SlotTreeCommit>);
+static_assert(sizeof(SlotTreeCommit) == 12);
 
 inline constexpr TreeSpec make_linear_tree_spec(int num_nodes) noexcept {
     TreeSpec ts{};

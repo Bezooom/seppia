@@ -258,6 +258,7 @@ verify_coupled_rows_kernel(const float* __restrict__ logits, int bucket_slots, i
                            int64_t stride, const SlotInput* __restrict__ slots,
                            const SlotSampling* __restrict__ sampling,
                            const uint32_t* __restrict__ bitmasks, int bitmask_stride_words,
+                           const TreeSpec* __restrict__ slot_trees,
                            int32_t* __restrict__ row_tokens, uint8_t* __restrict__ row_errors) {
     __shared__ Reduce red;
     __shared__ SlotSingleSelect sel;
@@ -272,7 +273,10 @@ verify_coupled_rows_kernel(const float* __restrict__ logits, int bucket_slots, i
         const int r1 = r0 + 1 + si.draft_tokens;
         if (r >= r0 && r < r1) {
             owner = b;
-            step_off = r - r0;
+            const int dt = r - r0;
+            step_off = (slot_trees != nullptr && dt < k_max_tree_nodes)
+                           ? static_cast<int>(slot_trees[b].depth[dt])
+                           : dt;
             break;
         }
     }
@@ -304,17 +308,20 @@ __global__ void __launch_bounds__(64)
 verify_coupled_commit_kernel(int bucket_slots, int vocab, const SlotInput* __restrict__ slots,
                              const SlotSampling* __restrict__ sampling,
                              const int32_t* __restrict__ draft_tokens,
+                             const TreeSpec* __restrict__ slot_trees,
                              const int32_t* __restrict__ row_tokens,
                              const uint8_t* __restrict__ row_errors,
                              int32_t* __restrict__ out_tokens,
                              int32_t* __restrict__ out_accepted,
-                             SlotError* __restrict__ out_errors) {
+                             SlotError* __restrict__ out_errors,
+                             SlotTreeCommit* __restrict__ out_commits) {
     const int b = static_cast<int>(threadIdx.x);
     if (b >= bucket_slots) return;
     const SlotInput si = slots[b];
     if (si.slot_id < 0) {
         out_accepted[b] = 0;
         out_errors[b] = SlotError::none;
+        if (out_commits != nullptr) out_commits[b] = SlotTreeCommit{};
         return;
     }
 
@@ -323,12 +330,68 @@ verify_coupled_commit_kernel(int bucket_slots, int vocab, const SlotInput* __res
     const int draft_base = r0 - b;
     const int32_t forced_id = FromArgmax ? sampling[b].forced_token_id : -1;
 
+    if (slot_trees != nullptr) {
+        const TreeSpec& ts = slot_trees[b];
+        const int n_nodes = max(1, min(ts.num_nodes, min(1 + draft_count, k_max_tree_nodes)));
+        uint64_t path_u64 = 0ULL;
+        out_errors[b] = SlotError::none;
+        int cur = 0;
+        int emitted = 0;
+        while (cur >= 0 && cur < n_nodes && emitted < n_nodes) {
+            if constexpr (!FromArgmax) {
+                if (row_errors[r0 + cur] != 0u) {
+                    out_errors[b] = SlotError::invalid_logits;
+                    out_accepted[b] = 0;
+                    out_tokens[r0] = -1;
+                    if (out_commits != nullptr) out_commits[b] = SlotTreeCommit{};
+                    return;
+                }
+            }
+            const int32_t target_id =
+                (FromArgmax && emitted == 0 && forced_id >= 0) ? forced_id : row_tokens[r0 + cur];
+            if constexpr (FromArgmax) {
+                if (target_id < 0 || target_id >= vocab) {
+                    out_errors[b] = SlotError::invalid_logits;
+                    out_accepted[b] = 0;
+                    out_tokens[r0] = -1;
+                    if (out_commits != nullptr) out_commits[b] = SlotTreeCommit{};
+                    return;
+                }
+            }
+            path_u64 |= (static_cast<uint64_t>(static_cast<uint8_t>(cur)) << (emitted * 8));
+            out_tokens[r0 + emitted] = target_id;
+            ++emitted;
+            int next_c = -1;
+            uint32_t cm = static_cast<uint32_t>(ts.child_mask[cur]);
+            while (cm != 0u) {
+                const int c = __ffs(static_cast<int>(cm)) - 1;
+                cm &= (cm - 1u);
+                if (c > cur && c < n_nodes && ts.tokens[c] == target_id) {
+                    next_c = c;
+                    break;
+                }
+            }
+            if (next_c < 0) break;
+            cur = next_c;
+        }
+        out_accepted[b] = emitted;
+        if (out_commits != nullptr) {
+            out_commits[b].count = static_cast<int8_t>(emitted);
+#pragma unroll
+            for (int j = 0; j < k_max_tree_nodes; ++j) {
+                out_commits[b].path[j] = static_cast<int8_t>((path_u64 >> (j * 8)) & 0xFFu);
+            }
+        }
+        return;
+    }
+
     if constexpr (!FromArgmax) {
         for (int j = 0; j <= draft_count; ++j) {
             if (row_errors[r0 + j] != 0u) {
                 out_errors[b] = SlotError::invalid_logits;
                 out_accepted[b] = 0;
                 out_tokens[r0] = -1;
+                if (out_commits != nullptr) out_commits[b] = SlotTreeCommit{};
                 return;
             }
         }
@@ -344,6 +407,7 @@ verify_coupled_commit_kernel(int bucket_slots, int vocab, const SlotInput* __res
                 out_errors[b] = SlotError::invalid_logits;
                 out_accepted[b] = 0;
                 out_tokens[r0] = -1;
+                if (out_commits != nullptr) out_commits[b] = SlotTreeCommit{};
                 return;
             }
         }
@@ -356,6 +420,14 @@ verify_coupled_commit_kernel(int bucket_slots, int vocab, const SlotInput* __res
         }
     }
     out_accepted[b] = emitted;
+    if (out_commits != nullptr) {
+        const int cnt = min(emitted, k_max_tree_nodes);
+        out_commits[b].count = static_cast<int8_t>(cnt);
+#pragma unroll
+        for (int j = 0; j < k_max_tree_nodes; ++j) {
+            out_commits[b].path[j] = (j < cnt) ? static_cast<int8_t>(j) : int8_t{0};
+        }
+    }
 }
 
 __device__ __forceinline__ float penalize_logit_slot(float z, int count, float presence,
@@ -440,9 +512,11 @@ verify_coupled_topk_slots_kernel(const int32_t* __restrict__ topk_ids,
                                  const SlotInput* __restrict__ slots,
                                  const SlotSampling* __restrict__ sampling,
                                  const int32_t* __restrict__ draft_tokens,
+                                 const TreeSpec* __restrict__ slot_trees,
                                  int32_t* __restrict__ out_tokens,
                                  int32_t* __restrict__ out_accepted,
-                                 SlotError* __restrict__ out_errors) {
+                                 SlotError* __restrict__ out_errors,
+                                 SlotTreeCommit* __restrict__ out_commits) {
     __shared__ float sm_z[k_max_pruned_topk];
     __shared__ float sm_w[k_max_pruned_topk];
     __shared__ int sm_cut;
@@ -454,6 +528,7 @@ verify_coupled_topk_slots_kernel(const int32_t* __restrict__ topk_ids,
         if (lane == 0) {
             out_accepted[b] = 0;
             out_errors[b] = SlotError::none;
+            if (out_commits != nullptr) out_commits[b] = SlotTreeCommit{};
         }
         return;
     }
@@ -462,6 +537,10 @@ verify_coupled_topk_slots_kernel(const int32_t* __restrict__ topk_ids,
     const int r0 = si.offset_rows;
     const int d_cnt = si.draft_tokens > 0 ? si.draft_tokens : 0;
     const int draft_base = r0 - b;
+    const bool use_tree = (slot_trees != nullptr);
+    const int n_nodes =
+        use_tree ? max(1, min(slot_trees[b].num_nodes, min(1 + d_cnt, k_max_tree_nodes)))
+                 : (1 + d_cnt);
     const bool greedy = (ss.params.temperature <= 0.0f || ss.params.top_k == 1);
     const float softcap = ss.params.softcap;
     const float inv_softcap = softcap > 0.0f ? (1.0f / softcap) : 0.0f;
@@ -471,9 +550,11 @@ verify_coupled_topk_slots_kernel(const int32_t* __restrict__ topk_ids,
     const unsigned long long seed = static_cast<unsigned long long>(ss.rng_seed);
 
     int emitted = 0;
+    int cur = 0;
+    uint64_t path_u64 = 0ULL;
     SlotError final_err = SlotError::none;
 
-    for (int j = 0; j <= d_cnt; ++j) {
+    for (int j = 0; j < n_nodes; ++j) {
         int32_t tgt = -1;
         SlotError row_err = SlotError::none;
 
@@ -481,7 +562,7 @@ verify_coupled_topk_slots_kernel(const int32_t* __restrict__ topk_ids,
             tgt = ss.forced_token_id;
         } else {
             const std::size_t row_off =
-                static_cast<std::size_t>(r0 + j) * static_cast<std::size_t>(top_k);
+                static_cast<std::size_t>(r0 + cur) * static_cast<std::size_t>(top_k);
             const int c0 = lane;
             const int c1 = lane + 32;
             const bool v0 = (c0 < eff_k);
@@ -585,18 +666,34 @@ verify_coupled_topk_slots_kernel(const int32_t* __restrict__ topk_ids,
             break;
         }
 
-        int stop = 0;
+        int next_cur = -1;
         if (lane == 0) {
             out_tokens[r0 + j] = tgt;
+            if (j < k_max_tree_nodes) {
+                path_u64 |= (static_cast<uint64_t>(static_cast<uint8_t>(cur)) << (j * 8));
+            }
             emitted = j + 1;
-            if (j < d_cnt) {
+            if (use_tree) {
+                uint32_t cm = static_cast<uint32_t>(slot_trees[b].child_mask[cur]);
+                while (cm != 0u) {
+                    const int c = __ffs(static_cast<int>(cm)) - 1;
+                    cm &= (cm - 1u);
+                    if (c > cur && c < n_nodes && slot_trees[b].tokens[c] == tgt) {
+                        next_cur = c;
+                        break;
+                    }
+                }
+            } else if (j < d_cnt) {
                 const int32_t draft_id =
                     draft_tokens != nullptr ? draft_tokens[draft_base + j] : -1;
-                if (draft_id < 0 || draft_id >= vocab || draft_id != tgt) stop = 1;
+                if (draft_id >= 0 && draft_id < vocab && draft_id == tgt) {
+                    next_cur = j + 1;
+                }
             }
         }
-        stop = __shfl_sync(0xFFFFFFFFu, stop, 0);
-        if (stop != 0) break;
+        next_cur = __shfl_sync(0xFFFFFFFFu, next_cur, 0);
+        if (next_cur < 0) break;
+        cur = next_cur;
     }
 
     if (lane == 0) {
@@ -604,8 +701,16 @@ verify_coupled_topk_slots_kernel(const int32_t* __restrict__ topk_ids,
         if (final_err != SlotError::none) {
             out_accepted[b] = 0;
             out_tokens[r0] = -1;
+            if (out_commits != nullptr) out_commits[b] = SlotTreeCommit{};
         } else {
             out_accepted[b] = emitted;
+            if (out_commits != nullptr) {
+                out_commits[b].count = static_cast<int8_t>(min(emitted, k_max_tree_nodes));
+#pragma unroll
+                for (int j = 0; j < k_max_tree_nodes; ++j) {
+                    out_commits[b].path[j] = static_cast<int8_t>((path_u64 >> (j * 8)) & 0xFFu);
+                }
+            }
         }
     }
 }
@@ -640,7 +745,8 @@ void verify_coupled_argmax_slots(const int32_t* target_argmax_dev, int bucket_sl
                                  const SlotInput* slots_dev, const SlotSampling* sampling_dev,
                                  const int32_t* draft_tokens_dev, int32_t* out_tokens_dev,
                                  int32_t* out_accepted_dev, SlotError* out_errors_dev,
-                                 Stream stream) {
+                                 Stream stream, const TreeSpec* slot_trees_dev,
+                                 SlotTreeCommit* out_commits_dev) {
     SEPPIA_CHECK(bucket_slots >= 1 && bucket_slots <= k_max_active_slots && vocab > 0,
                  "head::verify_coupled_argmax_slots: invalid dimensions");
     SEPPIA_CHECK(target_argmax_dev != nullptr && slots_dev != nullptr && sampling_dev != nullptr &&
@@ -648,8 +754,9 @@ void verify_coupled_argmax_slots(const int32_t* target_argmax_dev, int bucket_sl
                      out_errors_dev != nullptr,
                  "head::verify_coupled_argmax_slots: null pointer");
     verify_coupled_commit_kernel<true><<<1, 64, 0, stream>>>(
-        bucket_slots, vocab, slots_dev, sampling_dev, draft_tokens_dev, target_argmax_dev, nullptr,
-        out_tokens_dev, out_accepted_dev, out_errors_dev);
+        bucket_slots, vocab, slots_dev, sampling_dev, draft_tokens_dev, slot_trees_dev,
+        target_argmax_dev, nullptr, out_tokens_dev, out_accepted_dev, out_errors_dev,
+        out_commits_dev);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -657,7 +764,8 @@ void verify_coupled_topk_slots(const int32_t* topk_ids_dev, const float* topk_va
                                int bucket_slots, int vocab, const SlotInput* slots_dev,
                                const SlotSampling* sampling_dev, const int32_t* draft_tokens_dev,
                                int32_t* out_tokens_dev, int32_t* out_accepted_dev,
-                               SlotError* out_errors_dev, Stream stream) {
+                               SlotError* out_errors_dev, Stream stream,
+                               const TreeSpec* slot_trees_dev, SlotTreeCommit* out_commits_dev) {
     SEPPIA_CHECK(bucket_slots >= 1 && bucket_slots <= k_max_active_slots && vocab > 0 &&
                      top_k >= 1 && top_k <= k_max_pruned_topk,
                  "head::verify_coupled_topk_slots: invalid dimensions");
@@ -667,7 +775,7 @@ void verify_coupled_topk_slots(const int32_t* topk_ids_dev, const float* topk_va
                  "head::verify_coupled_topk_slots: null pointer");
     verify_coupled_topk_slots_kernel<<<static_cast<unsigned>(bucket_slots), 32, 0, stream>>>(
         topk_ids_dev, topk_vals_dev, top_k, vocab, slots_dev, sampling_dev, draft_tokens_dev,
-        out_tokens_dev, out_accepted_dev, out_errors_dev);
+        slot_trees_dev, out_tokens_dev, out_accepted_dev, out_errors_dev, out_commits_dev);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -696,7 +804,8 @@ void verify_coupled(const float* logits_dev, int bucket_slots, int total_rows, i
                     const SlotSampling* sampling_dev, const int32_t* draft_tokens_dev,
                     const uint32_t* bitmasks_dev, int bitmask_stride_words, int32_t* out_tokens_dev,
                     int32_t* out_accepted_dev, SlotError* out_errors_dev, const Workspace& ws,
-                    Stream stream) {
+                    Stream stream, const TreeSpec* slot_trees_dev,
+                    SlotTreeCommit* out_commits_dev) {
     SEPPIA_CHECK(bucket_slots >= 1 && bucket_slots <= k_max_active_slots,
                  "head::verify_coupled: bucket_slots out of range");
     SEPPIA_CHECK(total_rows >= 1 && total_rows <= k_max_spec_verify_rows,
@@ -714,12 +823,12 @@ void verify_coupled(const float* logits_dev, int bucket_slots, int total_rows, i
 
     verify_coupled_rows_kernel<<<static_cast<unsigned>(total_rows), k_block, 0, stream>>>(
         logits_dev, bucket_slots, vocab, logits_stride_elems, slots_dev, sampling_dev, bitmasks_dev,
-        bitmask_stride_words, row_tokens, row_errors);
+        bitmask_stride_words, slot_trees_dev, row_tokens, row_errors);
     CUDA_CHECK(cudaGetLastError());
 
     verify_coupled_commit_kernel<false><<<1, 64, 0, stream>>>(
-        bucket_slots, vocab, slots_dev, nullptr, draft_tokens_dev, row_tokens, row_errors,
-        out_tokens_dev, out_accepted_dev, out_errors_dev);
+        bucket_slots, vocab, slots_dev, nullptr, draft_tokens_dev, slot_trees_dev, row_tokens,
+        row_errors, out_tokens_dev, out_accepted_dev, out_errors_dev, out_commits_dev);
     CUDA_CHECK(cudaGetLastError());
 }
 

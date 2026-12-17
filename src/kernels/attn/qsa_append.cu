@@ -104,13 +104,16 @@ __device__ __forceinline__ void qsa_append_one_block(
 
 __device__ __forceinline__ void qsa_save_tail_warp(const uint16_t* __restrict__ k_raw,
                                                    int compress_ratio, int tokens, int64_t p0,
-                                                   float* __restrict__ k_raw_tail, int lane) {
+                                                   float* __restrict__ k_raw_tail, int lane,
+                                                   const int8_t* __restrict__ path = nullptr) {
     const int64_t n_end = p0 + tokens;
     const int64_t tail_start = (n_end / compress_ratio) * compress_ratio;
     const int64_t write_lo = p0 > tail_start ? p0 : tail_start;
     for (int64_t t = write_lo; t < n_end; ++t) {
+        const int dt = static_cast<int>(t - p0);
+        const int row_off = path != nullptr ? static_cast<int>(path[dt]) : dt;
         float v[4];
-        load_bf16x4(k_raw + static_cast<std::size_t>(t - p0) * k_qsa_head_dim + 4 * lane, v);
+        load_bf16x4(k_raw + static_cast<std::size_t>(row_off) * k_qsa_head_dim + 4 * lane, v);
         const int slot = static_cast<int>(t % compress_ratio);
         *reinterpret_cast<float4*>(
             k_raw_tail + static_cast<std::size_t>(slot) * k_qsa_head_dim + 4 * lane) =
@@ -310,7 +313,8 @@ __device__ __forceinline__ void qsa_append_one_block_paged(
     const uint16_t* __restrict__ k_raw, const float* __restrict__ k_norm_weight, float norm_eps,
     int rotary_dim, float neg_2_log_theta_over_d, int compress_ratio, int64_t p0, int64_t b,
     const int32_t* __restrict__ block_table, int max_pages, const float* __restrict__ k_raw_tail,
-    uint8_t* __restrict__ k_pool_fp8, float* s_vec_w, int lane) {
+    uint8_t* __restrict__ k_pool_fp8, float* s_vec_w, int lane,
+    const int8_t* __restrict__ path = nullptr) {
     const int blocks_per_page = k_kv_page_tokens / compress_ratio;
     const int bpp_shift = __ffs(blocks_per_page) - 1;
     const int lp = static_cast<int>(b >> bpp_shift);
@@ -329,8 +333,10 @@ __device__ __forceinline__ void qsa_append_one_block_paged(
             mu[2] += v.z;
             mu[3] += v.w;
         } else {
+            const int dt = static_cast<int>(t - p0);
+            const int row_off = path != nullptr ? static_cast<int>(path[dt]) : dt;
             float v[4];
-            load_bf16x4(k_raw + static_cast<int64_t>(t - p0) * k_qsa_head_dim + 4 * lane, v);
+            load_bf16x4(k_raw + static_cast<int64_t>(row_off) * k_qsa_head_dim + 4 * lane, v);
 #pragma unroll
             for (int e = 0; e < 4; ++e) mu[e] += v[e];
         }
@@ -425,6 +431,8 @@ qsa_append_slots_kernel(QsaIndexAppendSlots args, float neg_2_log_theta_over_d,
         return;
     }
 
+    const int8_t* const path =
+        args.slot_commits_dev != nullptr ? args.slot_commits_dev[b_slot].path : nullptr;
     const int64_t p0 = s.seq_tokens;
     const int64_t b_start = p0 / args.compress_ratio;
     const int64_t b_end = (p0 + acc) / args.compress_ratio;
@@ -439,7 +447,7 @@ qsa_append_slots_kernel(QsaIndexAppendSlots args, float neg_2_log_theta_over_d,
         qsa_append_one_block_paged(k_raw, args.k_norm_weight[f], args.norm_eps, args.rotary_dim,
                                    neg_2_log_theta_over_d, args.compress_ratio, p0, b, bt,
                                    args.max_pages_per_slot, k_raw_tail, args.k_pool_fp8[f],
-                                   s_vec[warp], lane);
+                                   s_vec[warp], lane, path);
     }
     __syncthreads();
     if (warp == 0) {
@@ -448,7 +456,7 @@ qsa_append_slots_kernel(QsaIndexAppendSlots args, float neg_2_log_theta_over_d,
         float* const k_raw_tail =
             args.k_raw_tail_base[f] +
             static_cast<int64_t>(s.slot_id) * args.tail_slot_stride_elems;
-        qsa_save_tail_warp(k_raw, args.compress_ratio, acc, p0, k_raw_tail, lane);
+        qsa_save_tail_warp(k_raw, args.compress_ratio, acc, p0, k_raw_tail, lane, path);
     }
     pdl_launch_dependents();
 }

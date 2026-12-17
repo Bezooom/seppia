@@ -763,6 +763,12 @@ class LiveEngine final : public Engine {
             engine_perf_.decode_graph.replays.load(std::memory_order_relaxed);
         const int spec_replays_before =
             engine_perf_.spec_graph.replays.load(std::memory_order_relaxed);
+        const int mega_replays_before =
+            engine_perf_.mega_graph.replays.load(std::memory_order_relaxed);
+        const int wide_replays_before =
+            engine_perf_.wide_suffix.replays.load(std::memory_order_relaxed);
+        const int batch_tree_replays_before =
+            engine_perf_.batch_tree.replays.load(std::memory_order_relaxed);
         GenerateStats stats =
             loop_->generate(prompt, max_new_tokens, sampling, stop_ids, on_tokens, cancel,
                             on_prefill, on_token_logprobs, on_prefill_progress);
@@ -792,6 +798,22 @@ class LiveEngine final : public Engine {
                 perf_scope.spec_off_reason = engine_perf_.spec_graph.reason_str();
             }
         }
+        auto sync_scoped = [](perf::ScopedGraph& dst, const perf::GraphStats& src,
+                              int replays_before) {
+            if (dst.seen || !src.seen.load(std::memory_order_acquire)) return;
+            const int replays_after = src.replays.load(std::memory_order_relaxed);
+            const int delta = std::max(0, replays_after - replays_before);
+            const bool is_off = src.off.load(std::memory_order_acquire);
+            if (delta == 0 && !is_off) return;
+            dst.seen = true;
+            dst.replays = delta;
+            dst.off = is_off;
+            dst.warn_off = src.warn_off.load(std::memory_order_acquire);
+            if (dst.off) dst.off_reason = src.reason_str();
+        };
+        sync_scoped(perf_scope.mega_graph, engine_perf_.mega_graph, mega_replays_before);
+        sync_scoped(perf_scope.wide_suffix, engine_perf_.wide_suffix, wide_replays_before);
+        sync_scoped(perf_scope.batch_tree, engine_perf_.batch_tree, batch_tree_replays_before);
         engine_perf_.drain_worker_notes(perf_scope);
         finalize_request_metrics(perf_scope, stats);
         return stats;

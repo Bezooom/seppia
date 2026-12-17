@@ -185,19 +185,22 @@ void ple_dilated_conv1d_deferred_slots(const __nv_bfloat16* x_norm, const __nv_b
                                        int64_t state_slot_stride_elems, __nv_bfloat16* hc_state,
                                        __nv_bfloat16* conv_in_stash,
                                        const kernels::SlotInput* slots_dev, int bucket_slots,
-                                       int channels, int conv_k, int dilation, cudaStream_t stream);
+                                       int channels, int conv_k, int dilation, cudaStream_t stream,
+                                       const kernels::TreeSpec* slot_trees_dev = nullptr);
 
 void ple_dilated_conv1d_commit_slots(const __nv_bfloat16* conv_in_stash, float* state_base,
                                      int64_t state_slot_stride_elems, int channels,
                                      const kernels::SlotInput* slots_dev,
                                      const int32_t* slot_accepted_dev, int bucket_slots,
-                                     cudaStream_t stream);
+                                     cudaStream_t stream,
+                                     const kernels::SlotTreeCommit* slot_commits_dev = nullptr);
 
 void ple_uva_gather_dequant_slots(weights::Storage storage, const void* table_dev,
                                   const PleDeviceParams& params, const int32_t* tokens_dev,
                                   const int32_t* slot_prev_tokens_dev, int prev_stride_elems,
                                   const kernels::SlotInput* slots_dev, int bucket_slots,
-                                  int max_rows, __nv_bfloat16* out_bf16, cudaStream_t stream);
+                                  int max_rows, __nv_bfloat16* out_bf16, cudaStream_t stream,
+                                  const kernels::TreeSpec* slot_trees_dev = nullptr);
 
 void qsa_qkv_prep_slots_bf16(const __nv_bfloat16* qg, int qg_row_stride,
                              const __nv_bfloat16* k_src, int k_row_stride,
@@ -207,14 +210,16 @@ void qsa_qkv_prep_slots_bf16(const __nv_bfloat16* qg, int qg_row_stride,
                              int bucket_slots, int max_rows, int q_heads, int kv_heads,
                              int head_dim, int rotary_dim, float eps, float rope_theta,
                              bool apply_rope, cudaStream_t stream,
-                             const QsaDirectKvStore* kv_store = nullptr);
+                             const QsaDirectKvStore* kv_store = nullptr,
+                             const kernels::TreeSpec* slot_trees_dev = nullptr);
 
 void qsa_idx_prep_slots_bf16(const __nv_bfloat16* qk_src, int src_row_stride,
                              const float* q_norm_w, __nv_bfloat16* q_out, __nv_bfloat16* k_out,
                              const kernels::SlotInput* slots_dev, int bucket_slots, int max_rows,
                              int idx_q_heads, int idx_kv_heads, int head_dim, int rotary_dim,
                              float eps, float rope_theta, bool prepare_q, bool copy_k,
-                             cudaStream_t stream);
+                             cudaStream_t stream,
+                             const kernels::TreeSpec* slot_trees_dev = nullptr);
 
 void copy_strided_bf16(const __nv_bfloat16* src, int src_row_stride, __nv_bfloat16* dst,
                        int dst_row_stride, int rows, int cols, cudaStream_t stream);
@@ -230,6 +235,11 @@ void patch_batch_draft_tokens(int32_t* batch_tokens, int32_t* sampler_draft_toke
                               const int32_t* const* src_tokens_ptr_dev,
                               const int32_t* src_stride_dev, const int8_t* src_slot_idx_dev,
                               int max_rows, cudaStream_t stream);
+
+void patch_batch_tree_specs(int32_t* batch_tokens, kernels::TreeSpec* dst_trees_dev,
+                            const kernels::SlotInput* slots_dev, int bucket_slots,
+                            const kernels::TreeSpec* const* src_trees_ptr_dev,
+                            const int8_t* src_slot_idx_dev, int max_rows, cudaStream_t stream);
 
 struct SoloStepArgs {
     int64_t verify_pos[2]{};

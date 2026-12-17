@@ -173,6 +173,7 @@ struct DeferredBanks {
     const TreeCommit* prev_tree_commit = nullptr;
     const int32_t* prev_slot_offsets = nullptr;
     const int32_t* prev_slot_accepted = nullptr;
+    const SlotTreeCommit* prev_slot_commits = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<DeferredBanks>);
 static_assert(!std::is_polymorphic_v<DeferredBanks>);
@@ -295,7 +296,7 @@ bool conv1d_recurrent_deferred_norm_gated_slots(
     int64_t rec_slot_stride_elems, const __nv_bfloat16* z, int z_stride, const float* norm_w,
     __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters,
     const SlotInput* slots_dev, int bucket_slots, int total_rows, cudaStream_t stream,
-    int ba_stride = 0);
+    int ba_stride = 0, const TreeSpec* slot_trees = nullptr);
 
 bool conv1d_recurrent_deferred_norm_gated_slots(
     const Shape& shape, const __nv_bfloat16* qkv_raw, int qkv_stride, const float* conv_w,
@@ -304,21 +305,24 @@ bool conv1d_recurrent_deferred_norm_gated_slots(
     int64_t rec_slot_stride_elems, const __nv_bfloat16* z, int z_stride, const float* norm_w,
     __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters,
     const SlotInput* slots_dev, int bucket_slots, int total_rows, const DeferredBanks& banks,
-    cudaStream_t stream, int ba_stride = 0);
+    cudaStream_t stream, int ba_stride = 0, const TreeSpec* slot_trees = nullptr);
 
 void commit_conv_all_layers_slots(const CommitLayerDesc* layers_dev, int num_layers, int channels,
                                   int conv_k, const SlotInput* slots_dev,
                                   const int32_t* slot_accepted_dev, int bucket_slots,
-                                  cudaStream_t stream);
+                                  cudaStream_t stream,
+                                  const SlotTreeCommit* slot_commits_dev = nullptr);
 
 void commit_rec_all_layers_slots(const Shape& shape, const CommitLayerDesc* layers_dev,
                                  int num_layers, const SlotInput* slots_dev,
                                  const int32_t* slot_accepted_dev, int bucket_slots,
-                                 cudaStream_t stream);
+                                 cudaStream_t stream,
+                                 const SlotTreeCommit* slot_commits_dev = nullptr);
 
 void commit_all_layers_slots(const Shape& shape, const CommitLayerDesc* layers_dev, int num_layers,
                              const SlotInput* slots_dev, const int32_t* slot_accepted_dev,
-                             int bucket_slots, cudaStream_t stream);
+                             int bucket_slots, cudaStream_t stream,
+                             const SlotTreeCommit* slot_commits_dev = nullptr);
 
 [[nodiscard]] std::size_t prefill_workspace_bytes(const Shape& shape, int tokens) noexcept;
 

@@ -157,6 +157,23 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
             return;
         }
     }
+    if (has_fast_head && batch_spec().supports_batch_trees) {
+        const std::array<WarmPair, 4> tree_pairs = {{{16, 2}, {24, 4}, {32, 4}, {32, 8}}};
+        for (StepHeadKind hk : {StepHeadKind::pruned_argmax, StepHeadKind::pruned_topk}) {
+            for (const WarmPair& tp : tree_pairs) {
+                if (static_cast<int>(tp.slots) > state_->max_slots ||
+                    static_cast<int>(tp.rows) > state_->batch_logits_rows) {
+                    continue;
+                }
+                const bool want_ctx_proj = can_overlap_draft_ctx_proj(static_cast<int>(tp.rows));
+                const uint8_t tflags =
+                    current_step_flags(true, false, want_ctx_proj) | k_step_flag_batch_tree;
+                if (!warm_key(StepGraphKey{tp.rows, hk, StepKind::batch_verify, tflags, tp.slots})) {
+                    return;
+                }
+            }
+        }
+    }
     for (StepHeadKind hk : heads) {
         if (hk != StepHeadKind::dense_logits && !has_fast_head) continue;
         for (const WarmPair& p : pairs) {
@@ -306,6 +323,9 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
                      capture_slots >= 1 && exec_rows <= state_->batch_logits_rows,
                  "qwen4::step_batch: bucket dimensions out of range");
 
+    const bool use_batch_tree = req.has_batch_trees() && batch_spec().supports_batch_trees &&
+                                state_->dev_batch_slot_trees != nullptr &&
+                                capture_slots <= kernels::k_max_batch_tree_slots;
     BatchRequest effective_req = req;
     effective_req.bucket_slots = capture_slots;
     effective_req.verify_bucket_rows = req.is_spec_verify() ? exec_rows : 0;
@@ -313,12 +333,16 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
         flush_pending_gdn_if_needed(stream);
     }
     if (state_->pending_gdn.batch_active) {
-        bool can_fold = true;
+        bool can_fold = !(state_->pending_gdn.batch_has_trees && !use_batch_tree);
         for (int pi = 0; can_fold && pi < state_->pending_gdn.batch_bucket_slots; ++pi) {
             const int32_t sid =
                 state_->pending_gdn.batch_slots[static_cast<std::size_t>(pi)].slot_id;
             const int32_t acc = state_->pending_gdn.batch_accepted[static_cast<std::size_t>(pi)];
             if (sid < 0 || acc <= 0) continue;
+            if (use_batch_tree && acc > kernels::k_max_tree_nodes) {
+                can_fold = false;
+                break;
+            }
             bool found = false;
             for (int bi = 0; bi < req.active_slots; ++bi) {
                 if (req.slots[static_cast<std::size_t>(bi)].slot_id == sid) {
@@ -355,8 +379,13 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
     in.cur_gdn_bank = next_gdn_bank;
     in.active_rows = req.total_rows > 0 ? req.total_rows : exec_rows;
     in.active_slots = req.active_slots;
-    if (!weights_->embed_on_host && req.dev_drafts.tokens_dev != nullptr &&
-        req.dev_drafts.stride_tokens > 0) {
+    if (use_batch_tree && req.dev_drafts.use_trees && req.dev_drafts.slot_trees_dev != nullptr) {
+        in.dev_draft_slot_trees = req.dev_drafts.slot_trees_dev;
+        for (int b = 0; b < k_max_active_slots; ++b) {
+            in.draft_src_idx[b] = req.dev_drafts.slot_src_idx[static_cast<std::size_t>(b)];
+        }
+    } else if (!use_batch_tree && !weights_->embed_on_host && req.dev_drafts.tokens_dev != nullptr &&
+               req.dev_drafts.stride_tokens > 0) {
         in.dev_draft_tokens = req.dev_drafts.tokens_dev;
         in.dev_draft_stride = req.dev_drafts.stride_tokens;
         for (int b = 0; b < k_max_active_slots; ++b) {
@@ -373,6 +402,17 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
             if (ps.slot_id >= 0 && ps.slot_id < k_max_active_slots && acc > 0) {
                 in.prev_slot_offsets[ps.slot_id] = ps.offset_rows;
                 in.prev_slot_accepted[ps.slot_id] = acc;
+                if (state_->pending_gdn.batch_has_trees) {
+                    in.prev_slot_commits[ps.slot_id] =
+                        state_->pending_gdn.batch_commits[static_cast<std::size_t>(pi)];
+                } else {
+                    kernels::SlotTreeCommit lin{};
+                    lin.count = static_cast<int8_t>(std::min(acc, kernels::k_max_tree_nodes));
+                    for (int j = 0; j < static_cast<int>(lin.count); ++j) {
+                        lin.path[j] = static_cast<int8_t>(j);
+                    }
+                    in.prev_slot_commits[ps.slot_id] = lin;
+                }
             }
         }
     }
@@ -397,14 +437,54 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
         if (slot_input.slot_id < 0) continue;
         state_->host_batch_tokens_pinned[slot_input.offset_rows] = slot_input.token_id;
         const int draft_base = slot_input.offset_rows - slot_idx;
-        for (int draft_idx = 0; draft_idx < slot_input.draft_tokens; ++draft_idx) {
-            state_->host_batch_tokens_pinned[slot_input.offset_rows + 1 + draft_idx] =
-                req.draft_token_ids[static_cast<std::size_t>(draft_base + draft_idx)];
+        if (use_batch_tree && !req.slot_trees.empty() &&
+            slot_idx < static_cast<int>(req.slot_trees.size())) {
+            const kernels::TreeSpec& ts = req.slot_trees[static_cast<std::size_t>(slot_idx)];
+            const int n_nodes = std::min(ts.num_nodes, 1 + slot_input.draft_tokens);
+            for (int j = 1; j < n_nodes; ++j) {
+                state_->host_batch_tokens_pinned[slot_input.offset_rows + j] = ts.tokens[j];
+            }
+        } else if (!req.draft_token_ids.empty()) {
+            for (int draft_idx = 0; draft_idx < slot_input.draft_tokens; ++draft_idx) {
+                if (draft_base + draft_idx < static_cast<int>(req.draft_token_ids.size())) {
+                    state_->host_batch_tokens_pinned[slot_input.offset_rows + 1 + draft_idx] =
+                        req.draft_token_ids[static_cast<std::size_t>(draft_base + draft_idx)];
+                }
+            }
         }
     }
     CUDA_CHECK(cudaMemcpyAsync(state_->dev_batch_tokens, state_->host_batch_tokens_pinned,
                                static_cast<std::size_t>(exec_rows) * sizeof(int32_t),
                                cudaMemcpyHostToDevice, stream));
+    if (use_batch_tree && (!req.slot_trees.empty() || !req.dev_drafts.use_trees)) {
+        for (int slot_idx = 0; slot_idx < capture_slots; ++slot_idx) {
+            if (slot_idx < req.active_slots &&
+                slot_idx < static_cast<int>(req.slot_trees.size())) {
+                kernels::TreeSpec ts = req.slot_trees[static_cast<std::size_t>(slot_idx)];
+                ts.tokens[0] = req.slots[static_cast<std::size_t>(slot_idx)].token_id;
+                state_->host_batch_slot_trees_pinned[slot_idx] = ts;
+            } else if (slot_idx < req.active_slots) {
+                const SlotInput& si = req.slots[static_cast<std::size_t>(slot_idx)];
+                kernels::TreeSpec ts = kernels::make_linear_tree_spec(
+                    std::min(1 + std::max(0, si.draft_tokens), kernels::k_max_tree_nodes));
+                ts.tokens[0] = si.token_id;
+                const int draft_base = si.offset_rows - slot_idx;
+                for (int j = 1; j < ts.num_nodes; ++j) {
+                    if (draft_base + j - 1 < static_cast<int>(req.draft_token_ids.size())) {
+                        ts.tokens[j] =
+                            req.draft_token_ids[static_cast<std::size_t>(draft_base + j - 1)];
+                    }
+                }
+                state_->host_batch_slot_trees_pinned[slot_idx] = ts;
+            } else {
+                state_->host_batch_slot_trees_pinned[slot_idx] = kernels::make_linear_tree_spec(1);
+            }
+        }
+        CUDA_CHECK(cudaMemcpyAsync(
+            state_->dev_batch_slot_trees, state_->host_batch_slot_trees_pinned,
+            static_cast<std::size_t>(capture_slots) * sizeof(kernels::TreeSpec),
+            cudaMemcpyHostToDevice, stream));
+    }
 
     if (weights_->embed_on_host && state_->dev_batch_embed_stage != nullptr) {
         const std::size_t embed_row_bytes =
@@ -496,6 +576,7 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
     const bool overlap_ctx_proj =
         req.record_taps && can_overlap_draft_ctx_proj(exec_rows);
     uint8_t step_flags = current_step_flags(true, sparse_qsa, overlap_ctx_proj);
+    if (use_batch_tree) step_flags |= k_step_flag_batch_tree;
     if (head_kind == StepHeadKind::dense_logits) {
         if (sk.has_modifiers) step_flags |= k_step_flag_has_modifiers;
         if (sk.has_bitmask && effective_req.bitmasks_host != nullptr &&
@@ -536,6 +617,7 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
     if (state_->num_gdn > 0) {
         PendingGdnState next_pending{};
         next_pending.cur_bank = next_gdn_bank;
+        next_pending.batch_has_trees = use_batch_tree;
         next_pending.batch_bucket_slots = capture_slots;
         next_pending.batch_active_count = req.active_slots;
         next_pending.head_map = first_gdn_head_map(*weights_);
@@ -549,11 +631,22 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
                         ? result.slot_accepted_tokens[bu]
                         : 0;
                 next_pending.batch_accepted[bu] = acc;
+                if (use_batch_tree && b < static_cast<int>(result.slot_tree_commits.size())) {
+                    next_pending.batch_commits[bu] = result.slot_tree_commits[bu];
+                } else {
+                    kernels::SlotTreeCommit lin{};
+                    lin.count = static_cast<int8_t>(std::min(acc, kernels::k_max_tree_nodes));
+                    for (int j = 0; j < static_cast<int>(lin.count); ++j) {
+                        lin.path[j] = static_cast<int8_t>(j);
+                    }
+                    next_pending.batch_commits[bu] = lin;
+                }
                 if (next_pending.batch_slots[bu].slot_id >= 0 && acc > 0) any_accepted = true;
             } else {
                 next_pending.batch_slots[bu] = SlotInput{};
                 next_pending.batch_slots[bu].slot_id = -1;
                 next_pending.batch_accepted[bu] = 0;
+                next_pending.batch_commits[bu] = kernels::SlotTreeCommit{};
             }
         }
         if (any_accepted) {

@@ -1430,6 +1430,251 @@ void bench_gqa_decode_paged_cold_l2(GpuContext& ctx, Rng& rng) {
     }
 }
 
+bool test_gqa_paged_tree_mask_and_compact(GpuContext& ctx, Rng& rng, kv::Format fmt) {
+    constexpr int k_q_heads = 16;
+    constexpr int k_kv_heads = 2;
+    constexpr int k_d = 256;
+    constexpr int k_slots = 4;
+    constexpr int k_nodes = 6;
+    constexpr int k_total_rows = k_slots * k_nodes;
+    constexpr int k_max_pages_per_slot = 8;
+    constexpr int k_total_pages = 32;
+    const std::array<int, k_slots> k_lens = {18, 33, 15, 42};
+
+    attn::GqaShape shape{k_q_heads, k_kv_heads, k_d};
+    const float scale = 1.0f / std::sqrt(static_cast<float>(k_d));
+    const bool sealed = kv::is_sealed(fmt);
+    const int64_t ks = sealed ? static_cast<int64_t>(k_kv_heads) * attn::gqa_seal_k_block_bytes(fmt, k_d)
+                              : (fmt == kv::Format::bf16 ? int64_t{16} * k_kv_heads * k_d * 2
+                                                         : int64_t{16} * k_kv_heads * k_d);
+    const int64_t vs = sealed ? static_cast<int64_t>(k_kv_heads) * attn::gqa_seal_v_block_bytes(fmt, k_d)
+                              : ks;
+    const int64_t as = static_cast<int64_t>(k_kv_heads) * attn::gqa_seal_aux_block_bytes(k_d);
+    const int64_t sink_stride = static_cast<int64_t>(attn::gqa_seal_sink_bytes(k_kv_heads, k_d));
+    const int64_t win_stride = static_cast<int64_t>(attn::gqa_seal_win_bytes(k_kv_heads, k_d));
+
+    DeviceArray<uint8_t> d_k(static_cast<std::size_t>(k_total_pages) * static_cast<std::size_t>(ks));
+    DeviceArray<uint8_t> d_v(static_cast<std::size_t>(k_total_pages) * static_cast<std::size_t>(vs));
+    DeviceArray<uint8_t> d_aux(static_cast<std::size_t>(k_total_pages) * static_cast<std::size_t>(as));
+    DeviceArray<uint8_t> d_ksink(static_cast<std::size_t>(k_slots) * static_cast<std::size_t>(sink_stride));
+    DeviceArray<uint8_t> d_vsink(static_cast<std::size_t>(k_slots) * static_cast<std::size_t>(sink_stride));
+    DeviceArray<uint8_t> d_kwin(static_cast<std::size_t>(k_slots) * static_cast<std::size_t>(win_stride));
+    DeviceArray<uint8_t> d_vwin(static_cast<std::size_t>(k_slots) * static_cast<std::size_t>(win_stride));
+    DeviceArray<uint16_t> d_stash(static_cast<std::size_t>(k_total_rows) * 2u * k_kv_heads * k_d);
+
+    std::vector<int32_t> bt(static_cast<std::size_t>(k_slots * k_max_pages_per_slot), -1);
+    int next_page = 0;
+    std::vector<std::vector<float>> hist_k(k_slots), hist_v(k_slots);
+    for (int s = 0; s < k_slots; ++s) {
+        const int need_p = (k_lens[static_cast<std::size_t>(s)] + k_nodes + 1 + 15) / 16;
+        for (int p = 0; p < need_p; ++p) {
+            bt[static_cast<std::size_t>(s * k_max_pages_per_slot + p)] = next_page++;
+        }
+        hist_k[static_cast<std::size_t>(s)] =
+            randn_bf16(rng, static_cast<std::size_t>(k_lens[static_cast<std::size_t>(s)]) * k_kv_heads * k_d, 0.35);
+        hist_v[static_cast<std::size_t>(s)] =
+            randn_bf16(rng, static_cast<std::size_t>(k_lens[static_cast<std::size_t>(s)]) * k_kv_heads * k_d, 0.35);
+    }
+    DeviceArray<int32_t> d_bt(bt);
+    for (int s = 0; s < k_slots; ++s) {
+        DeviceArray<uint16_t> dk_s(to_bf16(hist_k[static_cast<std::size_t>(s)]));
+        DeviceArray<uint16_t> dv_s(to_bf16(hist_v[static_cast<std::size_t>(s)]));
+        attn::gqa_pack_kv_paged(
+            {.format = fmt, .k = dk_s.get(), .v = dv_s.get(), .tokens = k_lens[static_cast<std::size_t>(s)],
+             .pos0 = 0, .block_table = d_bt.get() + s * k_max_pages_per_slot,
+             .max_pages = k_max_pages_per_slot, .k_cache = d_k.get(), .v_cache = d_v.get(),
+             .aux_cache = d_aux.get(), .k_page_stride_bytes = ks, .v_page_stride_bytes = vs,
+             .aux_page_stride_bytes = as,
+             .k_sink = d_ksink.get() + s * sink_stride, .v_sink = d_vsink.get() + s * sink_stride,
+             .k_win = d_kwin.get() + s * win_stride, .v_win = d_vwin.get() + s * win_stride,
+             .shape = shape},
+            ctx.stream.get());
+    }
+
+    std::vector<kernels::TreeSpec> h_trees(k_slots);
+    std::vector<SlotInput> h_slots(k_slots);
+    for (int s = 0; s < k_slots; ++s) {
+        kernels::TreeSpec ts{};
+        ts.num_nodes = k_nodes;
+        const std::array<int8_t, 6> par =
+            (s % 2 == 0) ? std::array<int8_t, 6>{-1, 0, 1, 2, 1, 0}
+                         : std::array<int8_t, 6>{-1, 0, 1, 0, 3, 3};
+        for (int i = 0; i < k_nodes; ++i) {
+            ts.parent[i] = par[static_cast<std::size_t>(i)];
+            ts.depth[i] = (i == 0) ? 0 : static_cast<int8_t>(ts.depth[ts.parent[i]] + 1);
+            ts.attn_mask[i] =
+                (i == 0) ? uint8_t{1} : static_cast<uint8_t>(ts.attn_mask[ts.parent[i]] | (1u << i));
+        }
+        h_trees[static_cast<std::size_t>(s)] = ts;
+        h_slots[static_cast<std::size_t>(s)] = SlotInput{
+            .slot_id = s, .seq_tokens = k_lens[static_cast<std::size_t>(s)],
+            .draft_tokens = k_nodes - 1, .offset_rows = s * k_nodes};
+    }
+    DeviceArray<kernels::TreeSpec> d_trees(h_trees);
+    DeviceArray<SlotInput> d_slots(h_slots);
+
+    const std::vector<float> q_f = randn_bf16(rng, static_cast<std::size_t>(k_total_rows) * k_q_heads * k_d, 0.4);
+    const std::vector<float> k_f = randn_bf16(rng, static_cast<std::size_t>(k_total_rows) * k_kv_heads * k_d, 0.4);
+    const std::vector<float> v_f = randn_bf16(rng, static_cast<std::size_t>(k_total_rows) * k_kv_heads * k_d, 0.4);
+    DeviceArray<uint16_t> d_q(to_bf16(q_f)), d_k_in(to_bf16(k_f)), d_v_in(to_bf16(v_f));
+    DeviceArray<uint16_t> d_out(static_cast<std::size_t>(k_total_rows) * k_q_heads * k_d);
+    DeviceArray<uint8_t> d_ws(attn::gqa_decode_paged_scratch_bytes(k_total_rows, shape));
+
+    attn::gqa_pack_kv_slots(
+        {.format = fmt, .k = d_k_in.get(), .v = d_v_in.get(), .slots_dev = d_slots.get(),
+         .bucket_slots = k_slots, .max_rows = k_total_rows, .block_tables = d_bt.get(),
+         .max_pages_per_slot = k_max_pages_per_slot, .k_cache = d_k.get(), .v_cache = d_v.get(),
+         .k_page_stride_bytes = ks, .v_page_stride_bytes = vs, .k_sink_base = d_ksink.get(),
+         .v_sink_base = d_vsink.get(), .sink_slot_stride_bytes = sink_stride,
+         .k_win_base = d_kwin.get(), .v_win_base = d_vwin.get(), .win_slot_stride_bytes = win_stride,
+         .seal_kv_stash = sealed ? d_stash.get() : nullptr, .shape = shape},
+        ctx.stream.get());
+    attn::gqa_decode_paged(
+        {.q = d_q.get(), .format = fmt, .k_cache = d_k.get(), .v_cache = d_v.get(),
+         .aux_cache = d_aux.get(), .k_page_stride_bytes = ks, .v_page_stride_bytes = vs,
+         .aux_page_stride_bytes = as, .k_sink_base = d_ksink.get(), .v_sink_base = d_vsink.get(),
+         .sink_slot_stride_bytes = sink_stride, .k_win_base = d_kwin.get(), .v_win_base = d_vwin.get(),
+         .win_slot_stride_bytes = win_stride, .seal_kv_stash = sealed ? d_stash.get() : nullptr,
+         .block_tables = d_bt.get(), .max_pages_per_slot = k_max_pages_per_slot,
+         .slots_dev = d_slots.get(), .slot_trees = d_trees.get(), .bucket_slots = k_slots,
+         .max_rows = k_total_rows, .read_only_verify = true, .scale = scale, .scratch = d_ws.get(),
+         .scratch_bytes = d_ws.bytes(), .out = d_out.get(), .shape = shape, .sms = ctx.facts.sms},
+        ctx.stream.get());
+    ctx.sync();
+
+    const auto got = bf16_download(d_out);
+    double max_err = 0.0;
+    for (int s = 0; s < k_slots; ++s) {
+        const auto& ts = h_trees[static_cast<std::size_t>(s)];
+        for (int dt = 0; dt < k_nodes; ++dt) {
+            std::vector<float> kv_k = hist_k[static_cast<std::size_t>(s)];
+            std::vector<float> kv_v = hist_v[static_cast<std::size_t>(s)];
+            int kv_len = k_lens[static_cast<std::size_t>(s)];
+            for (int j = 0; j < k_nodes; ++j) {
+                if (((ts.attn_mask[dt] >> j) & 1u) == 0u) continue;
+                const std::size_t row = static_cast<std::size_t>(s * k_nodes + j);
+                kv_k.insert(kv_k.end(), k_f.begin() + static_cast<std::ptrdiff_t>(row * k_kv_heads * k_d),
+                            k_f.begin() + static_cast<std::ptrdiff_t>((row + 1) * k_kv_heads * k_d));
+                kv_v.insert(kv_v.end(), v_f.begin() + static_cast<std::ptrdiff_t>(row * k_kv_heads * k_d),
+                            v_f.begin() + static_cast<std::ptrdiff_t>((row + 1) * k_kv_heads * k_d));
+                ++kv_len;
+            }
+            const std::size_t qrow = static_cast<std::size_t>(s * k_nodes + dt);
+            const std::vector<float> q_row(
+                q_f.begin() + static_cast<std::ptrdiff_t>(qrow * k_q_heads * k_d),
+                q_f.begin() + static_cast<std::ptrdiff_t>((qrow + 1) * k_q_heads * k_d));
+            const auto ref = gqa_attention_oracle(q_row, kv_k, kv_v, {}, k_q_heads, k_kv_heads, k_d,
+                                                  kv_len, scale);
+            for (int i = 0; i < k_q_heads * k_d; ++i) {
+                max_err = std::max(max_err, std::fabs(static_cast<double>(got[qrow * k_q_heads * k_d + i]) -
+                                                      ref[static_cast<std::size_t>(i)]));
+            }
+        }
+    }
+
+    std::vector<kernels::SlotTreeCommit> h_commits(k_slots);
+    std::vector<int32_t> h_acc(k_slots, 3);
+    for (int s = 0; s < k_slots; ++s) {
+        h_commits[static_cast<std::size_t>(s)].count = 3;
+        h_commits[static_cast<std::size_t>(s)].path[0] = 0;
+        h_commits[static_cast<std::size_t>(s)].path[1] = (s % 2 == 0) ? 1 : 3;
+        h_commits[static_cast<std::size_t>(s)].path[2] = (s % 2 == 0) ? 4 : 5;
+    }
+    DeviceArray<kernels::SlotTreeCommit> d_commits(h_commits);
+    DeviceArray<int32_t> d_acc(h_acc);
+    if (sealed) {
+        attn::GqaSealCommitSlots sc{
+            .layers = 1, .slots_dev = d_slots.get(), .slot_accepted_dev = d_acc.get(),
+            .slot_commits_dev = d_commits.get(), .bucket_slots = k_slots,
+            .sink_slot_stride_bytes = sink_stride, .win_slot_stride_bytes = win_stride,
+            .shape = shape};
+        sc.seal_kv_stash[0] = d_stash.get();
+        sc.k_sink_base[0] = d_ksink.get();
+        sc.v_sink_base[0] = d_vsink.get();
+        sc.k_win_base[0] = d_kwin.get();
+        sc.v_win_base[0] = d_vwin.get();
+        attn::gqa_seal_commit_slots(sc, ctx.stream.get());
+    } else {
+        attn::GqaCompactKvSlots cmp{
+            .format = fmt, .layers = 1, .slots_dev = d_slots.get(),
+            .slot_commits_dev = d_commits.get(), .bucket_slots = k_slots,
+            .block_tables = d_bt.get(), .max_pages_per_slot = k_max_pages_per_slot,
+            .k_page_stride_bytes = ks, .v_page_stride_bytes = vs, .shape = shape};
+        cmp.k_cache[0] = d_k.get();
+        cmp.v_cache[0] = d_v.get();
+        attn::gqa_compact_kv_slots(cmp, ctx.stream.get());
+    }
+
+    std::vector<SlotInput> h_next_slots(k_slots);
+    for (int s = 0; s < k_slots; ++s) {
+        h_next_slots[static_cast<std::size_t>(s)] = SlotInput{
+            .slot_id = s, .seq_tokens = k_lens[static_cast<std::size_t>(s)] + 3,
+            .draft_tokens = 0, .offset_rows = s};
+    }
+    DeviceArray<SlotInput> d_next_slots(h_next_slots);
+    const std::vector<float> qn = randn_bf16(rng, static_cast<std::size_t>(k_slots) * k_q_heads * k_d, 0.4);
+    const std::vector<float> kn = randn_bf16(rng, static_cast<std::size_t>(k_slots) * k_kv_heads * k_d, 0.4);
+    const std::vector<float> vn = randn_bf16(rng, static_cast<std::size_t>(k_slots) * k_kv_heads * k_d, 0.4);
+    DeviceArray<uint16_t> d_qn(to_bf16(qn)), d_kn(to_bf16(kn)), d_vn(to_bf16(vn));
+    DeviceArray<uint16_t> d_outn(static_cast<std::size_t>(k_slots) * k_q_heads * k_d);
+    attn::gqa_pack_kv_slots(
+        {.format = fmt, .k = d_kn.get(), .v = d_vn.get(), .slots_dev = d_next_slots.get(),
+         .bucket_slots = k_slots, .max_rows = k_slots, .block_tables = d_bt.get(),
+         .max_pages_per_slot = k_max_pages_per_slot, .k_cache = d_k.get(), .v_cache = d_v.get(),
+         .k_page_stride_bytes = ks, .v_page_stride_bytes = vs, .k_sink_base = d_ksink.get(),
+         .v_sink_base = d_vsink.get(), .sink_slot_stride_bytes = sink_stride,
+         .k_win_base = d_kwin.get(), .v_win_base = d_vwin.get(), .win_slot_stride_bytes = win_stride,
+         .seal_kv_stash = nullptr, .shape = shape},
+        ctx.stream.get());
+    attn::gqa_decode_paged(
+        {.q = d_qn.get(), .format = fmt, .k_cache = d_k.get(), .v_cache = d_v.get(),
+         .aux_cache = d_aux.get(), .k_page_stride_bytes = ks, .v_page_stride_bytes = vs,
+         .aux_page_stride_bytes = as, .k_sink_base = d_ksink.get(), .v_sink_base = d_vsink.get(),
+         .sink_slot_stride_bytes = sink_stride, .k_win_base = d_kwin.get(), .v_win_base = d_vwin.get(),
+         .win_slot_stride_bytes = win_stride, .seal_kv_stash = nullptr,
+         .block_tables = d_bt.get(), .max_pages_per_slot = k_max_pages_per_slot,
+         .slots_dev = d_next_slots.get(), .bucket_slots = k_slots, .max_rows = k_slots,
+         .read_only_verify = false, .scale = scale, .scratch = d_ws.get(),
+         .scratch_bytes = d_ws.bytes(), .out = d_outn.get(), .shape = shape, .sms = ctx.facts.sms},
+        ctx.stream.get());
+    ctx.sync();
+
+    const auto gotn = bf16_download(d_outn);
+    double compact_err = 0.0;
+    for (int s = 0; s < k_slots; ++s) {
+        std::vector<float> kv_k = hist_k[static_cast<std::size_t>(s)];
+        std::vector<float> kv_v = hist_v[static_cast<std::size_t>(s)];
+        for (int j = 0; j < 3; ++j) {
+            const std::size_t row =
+                static_cast<std::size_t>(s * k_nodes + h_commits[static_cast<std::size_t>(s)].path[j]);
+            kv_k.insert(kv_k.end(), k_f.begin() + static_cast<std::ptrdiff_t>(row * k_kv_heads * k_d),
+                        k_f.begin() + static_cast<std::ptrdiff_t>((row + 1) * k_kv_heads * k_d));
+            kv_v.insert(kv_v.end(), v_f.begin() + static_cast<std::ptrdiff_t>(row * k_kv_heads * k_d),
+                        v_f.begin() + static_cast<std::ptrdiff_t>((row + 1) * k_kv_heads * k_d));
+        }
+        const std::size_t s_sz = static_cast<std::size_t>(s);
+        kv_k.insert(kv_k.end(), kn.begin() + static_cast<std::ptrdiff_t>(s_sz * k_kv_heads * k_d),
+                    kn.begin() + static_cast<std::ptrdiff_t>((s_sz + 1) * k_kv_heads * k_d));
+        kv_v.insert(kv_v.end(), vn.begin() + static_cast<std::ptrdiff_t>(s_sz * k_kv_heads * k_d),
+                    vn.begin() + static_cast<std::ptrdiff_t>((s_sz + 1) * k_kv_heads * k_d));
+        const std::vector<float> q_row(qn.begin() + static_cast<std::ptrdiff_t>(s_sz * k_q_heads * k_d),
+                                       qn.begin() + static_cast<std::ptrdiff_t>((s_sz + 1) * k_q_heads * k_d));
+        const auto ref = gqa_attention_oracle(q_row, kv_k, kv_v, {}, k_q_heads, k_kv_heads, k_d,
+                                              k_lens[s_sz] + 4, scale);
+        for (int i = 0; i < k_q_heads * k_d; ++i) {
+            compact_err = std::max(compact_err,
+                                   std::fabs(static_cast<double>(gotn[s_sz * k_q_heads * k_d + i]) -
+                                             ref[static_cast<std::size_t>(i)]));
+        }
+    }
+
+    const double tol = (fmt == kv::Format::bf16) ? 1.5e-2 : (fmt == kv::Format::fp8 ? 3.5e-2 : 6.0e-2);
+    const bool ok = (max_err < tol && compact_err < tol);
+    std::printf("%s gqa_paged_tree_mask_and_compact[%s] (tree_err=%.2e compact_err=%.2e)\n",
+                ok ? "PASS" : "FAIL", kv::name_of(fmt).data(), max_err, compact_err);
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1460,6 +1705,9 @@ int main(int argc, char** argv) {
         ok &= test_qsa_index_select_paged_tc_parity(ctx, rng);
         ok &= test_gdn_slots_parity_and_deferred_commit(ctx, rng);
         ok &= test_inkling2_decode_paged_smem_alignment(ctx, rng);
+        ok &= test_gqa_paged_tree_mask_and_compact(ctx, rng, kv::Format::bf16);
+        ok &= test_gqa_paged_tree_mask_and_compact(ctx, rng, kv::Format::fp8);
+        ok &= test_gqa_paged_tree_mask_and_compact(ctx, rng, kv::Format::seal4);
         SEPPIA_TEST_CHECK(ok);
     });
 }

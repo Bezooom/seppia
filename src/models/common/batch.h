@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels/common/slot_input.h"
+#include "kernels/common/tree_spec.h"
 #include "kernels/head/head.h"
 #include "seppia/engine.h"
 
@@ -96,6 +97,7 @@ struct BatchSpec {
     int packed_prefill_cap_tokens = 0;
     bool has_offloaded_experts = false;
     bool supports_device_drafts = false;
+    bool supports_batch_trees = false;
 
     constexpr bool supports_batching() const noexcept { return max_slots > 1; }
     constexpr bool supports_packed_prefill() const noexcept {
@@ -136,7 +138,9 @@ struct PageKey {
 
 struct DeviceDraftSource {
     const int32_t* tokens_dev = nullptr;
+    const kernels::TreeSpec* slot_trees_dev = nullptr;
     int stride_tokens = 0;
+    bool use_trees = false;
     std::array<int8_t, k_max_active_slots> slot_src_idx{};
 };
 static_assert(std::is_trivially_copyable_v<DeviceDraftSource>);
@@ -150,6 +154,7 @@ struct BatchRequest {
     std::span<const SlotInput> slots{};
     std::span<const SlotSampling> sampling{};
     std::span<const int32_t> draft_token_ids{};
+    std::span<const kernels::TreeSpec> slot_trees{};
     DeviceDraftSource dev_drafts{};
     const uint32_t* bitmasks_host = nullptr;
     int bitmask_stride_words = 0;
@@ -157,12 +162,16 @@ struct BatchRequest {
     bool allow_graph = true;
 
     constexpr bool is_spec_verify() const noexcept { return verify_bucket_rows > 0; }
+    constexpr bool has_batch_trees() const noexcept {
+        return !slot_trees.empty() || (dev_drafts.use_trees && dev_drafts.slot_trees_dev != nullptr);
+    }
 };
 
 struct BatchResult {
     std::span<const int32_t> sampled_tokens{};
     std::span<const int32_t> slot_accepted_tokens{};
     std::span<const SlotError> slot_errors{};
+    std::span<const kernels::SlotTreeCommit> slot_tree_commits{};
     std::span<const TokenLogprob> logprobs{};
     const uint16_t* verified_taps_bf16_dev = nullptr;
     int tap_row_stride_elems = 0;
