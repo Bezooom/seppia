@@ -68,10 +68,12 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                 if after_batch:
                     state.post_batch_hit = True
             try:
-                if state.mode == "batch_drift":
-                    time.sleep(0.03)
+                if state.mode in ("clean", "batch_drift", "post_batch_crash") and not after_batch:
+                    time.sleep(0.015)
                     with state.lock:
-                        concurrent = concurrent or state.in_flight > 1
+                        if state.in_flight > 1:
+                            concurrent = True
+                            state.saw_concurrent = True
                 if state.mode == "long_fail" and len(prompt) > 2000:
                     self._send_json(500, {"error": "invalid_logits on long prefill"})
                     return

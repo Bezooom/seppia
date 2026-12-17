@@ -212,11 +212,8 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
 
     state_->kv_fmt = resolve_kv_format(cfg_.profile.precision.kv);
     state_->aux_stream = cuda::OwnedStream::create(false);
-    state_->bg_stream = cuda::OwnedStream::create(false);
     state_->fork_event = cuda::Event::create();
     state_->join_event = cuda::Event::create();
-    state_->bg_fork_event = cuda::Event::create();
-    state_->bg_join_event = cuda::Event::create();
     state_->ev_in_consumed = cuda::Event::create();
     state_->prefill_draft_event = cuda::Event::create();
     state_->prefill_tok_done[0] = cuda::Event::create();
@@ -277,9 +274,6 @@ Qwen4Runtime::~Qwen4Runtime() noexcept {
     if (state_ && state_->aux_stream) {
         cuda::clear_l2_access_window(state_->aux_stream.get());
     }
-    if (state_ && state_->bg_stream) {
-        cuda::clear_l2_access_window(state_->bg_stream.get());
-    }
     if (state_) state_->l2_persist_partition.reset();
     if (state_) {
         if (state_->step_in_in_flight && state_->ev_in_consumed) {
@@ -295,9 +289,6 @@ Qwen4Runtime::~Qwen4Runtime() noexcept {
     }
     if (state_ && state_->ple_copy_stream) {
         cuda::drain_teardown(state_->ple_copy_stream.get());
-    }
-    if (state_ && state_->bg_stream) {
-        cuda::drain_teardown(state_->bg_stream.get());
     }
     if (state_ && state_->aux_stream) {
         cuda::drain_teardown(state_->aux_stream.get());
@@ -507,7 +498,6 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
 
         cuda::clear_l2_access_window(stream_.get());
         if (state_->aux_stream) cuda::clear_l2_access_window(state_->aux_stream.get());
-        if (state_->bg_stream) cuda::clear_l2_access_window(state_->bg_stream.get());
         state_->l2_persist_partition.reset();
         state_->l2_persist_window_bytes = 0;
         const std::size_t per_slot_rec_bytes =
@@ -539,9 +529,6 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
                 if (cuda::apply_l2_access_window(stream_.get(), spec)) {
                     if (state_->aux_stream) {
                         (void)cuda::apply_l2_access_window(state_->aux_stream.get(), spec);
-                    }
-                    if (state_->bg_stream) {
-                        (void)cuda::apply_l2_access_window(state_->bg_stream.get(), spec);
                     }
                     state_->l2_persist_window_bytes = win_bytes;
                 } else {
@@ -585,11 +572,6 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
         const std::size_t o_step_out = model::bump_offset(b, sizeof(StepOutDev), k_align_bytes);
         const std::size_t o_tree_spec =
             model::bump_offset(b, sizeof(kernels::TreeSpec), k_align_bytes);
-        const std::size_t o_tok =
-            model::bump_offset(b, k_max_step_rows * sizeof(int32_t), k_align_bytes);
-        const std::size_t o_pos = model::bump_offset(b, 2 * sizeof(int64_t), k_align_bytes);
-        const std::size_t o_ple_prev =
-            model::bump_offset(b, k_max_ple_ngram * sizeof(int32_t), k_align_bytes);
         const std::size_t o_emb = model::bump_offset(
             b, static_cast<std::size_t>(k_max_step_rows) * model_.hidden * 2, k_align_bytes);
         const std::size_t o_hc = model::bump_offset(
@@ -657,9 +639,6 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
         state_->step_out_dev = reinterpret_cast<StepOutDev*>(state_->fixed_io_arena.at(o_step_out));
         state_->dev_tree_spec =
             reinterpret_cast<kernels::TreeSpec*>(state_->fixed_io_arena.at(o_tree_spec));
-        state_->dev_tokens = reinterpret_cast<int32_t*>(state_->fixed_io_arena.at(o_tok));
-        state_->dev_pos = reinterpret_cast<int64_t*>(state_->fixed_io_arena.at(o_pos));
-        state_->dev_ple_prev = reinterpret_cast<int32_t*>(state_->fixed_io_arena.at(o_ple_prev));
         state_->dev_embed_stage =
             reinterpret_cast<__nv_bfloat16*>(state_->fixed_io_arena.at(o_emb));
         state_->dev_hc_mid = reinterpret_cast<__nv_bfloat16*>(state_->fixed_io_arena.at(o_hc));
@@ -735,13 +714,10 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
         }
         state_->io_pinned = pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(io_bytes);
         std::byte* p = state_->io_pinned.data();
-        state_->host_tokens_pinned = reinterpret_cast<int32_t*>(p);
-        state_->host_pos_pinned = reinterpret_cast<int64_t*>(p + 64);
         state_->host_out_token_pinned = reinterpret_cast<int32_t*>(p + 128);
         state_->host_accept_pinned = reinterpret_cast<kernels::head::AcceptResult*>(p + 192);
         state_->host_draft_count_pinned = reinterpret_cast<int32_t*>(p + 256);
         state_->host_draft_tokens_pinned = reinterpret_cast<int32_t*>(p + 320);
-        state_->host_emitted_pinned = reinterpret_cast<int32_t*>(p + 384);
         state_->host_ple_prev_ring = reinterpret_cast<int32_t*>(p + 2048);
         state_->ple_prev_ring_slot = 0;
         state_->host_bitmask_pinned = reinterpret_cast<uint32_t*>(p + 4096);
@@ -800,7 +776,7 @@ std::size_t Qwen4Runtime::measure_decode_scratch_bytes(int max_batch_rows) const
 
     auto probe = [&](const StepGraphKey& key) {
         nn::Ctx m = nn::Ctx::measure();
-        emit_step(m, key, nullptr);
+        forward_step(m, key, nullptr);
         decode_bytes = std::max(decode_bytes, m.total_bytes());
     };
 

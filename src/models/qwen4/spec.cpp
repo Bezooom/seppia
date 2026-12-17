@@ -43,17 +43,6 @@ int32_t sample_token_host(State& st, int vocab_size, Stream stream, const nn::Sa
     return *st.host_out_token_pinned;
 }
 
-void fill_ple_prev_in(const State& st, const Weights& w, StepInDev& in) noexcept {
-    const int n_prev = std::min(k_max_ple_ngram - 1,
-                                std::max(0, w.ple_table.params().ngram_size - 1));
-    for (int i = 0; i < k_max_ple_ngram; ++i) in.ple_prev[i] = -1;
-    if (st.host_slot_ple_prev.empty()) return;
-    const auto& src = st.host_slot_ple_prev[0];
-    for (int i = 0; i < n_prev; ++i) {
-        in.ple_prev[i] = src[static_cast<std::size_t>(i)];
-    }
-}
-
 std::pair<const int32_t*, const float*> slice_topk_rows(nn::Ctx& c, const State& st, int rows,
                                                         int req_k, Stream s) {
     if (req_k <= 0 || req_k >= k_graph_top_k) {
@@ -94,8 +83,7 @@ void Qwen4Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
     in.pos[1] = static_cast<int64_t>(position) + state_->rope_pos_delta;
     in.active_rows = m;
     in.active_slots = 1;
-    fill_ple_prev_in(*state_, *weights_, in);
-    state_->last_set_m = m;
+    fill_ple_prev_slot0(*state_, *weights_, in.ple_prev);
     state_->cur_pos = position;
 }
 
@@ -291,8 +279,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
     std::array<int32_t, k_max_step_rows + 1> batch_tokens{};
     std::array<int32_t, k_max_step_rows + 1> committed{};
 
-    auto stage_deferred_in = [&](int round_pos, int next_bank, int active_rows,
-                                 int req_top_k) -> StepInDev& {
+    auto stage_deferred_in = [&](int round_pos, int next_bank, int active_rows) -> StepInDev& {
         wait_step_in_consumed();
         StepInDev& in = *state_->step_io.in_host();
         in = {};
@@ -301,8 +288,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         in.cur_gdn_bank = next_bank;
         in.active_rows = active_rows;
         in.active_slots = 1;
-        in.requested_top_k = req_top_k;
-        fill_ple_prev_in(*state_, *weights_, in);
+        fill_ple_prev_slot0(*state_, *weights_, in.ple_prev);
         if (state_->pending_gdn.solo_active) {
             in.prev_tree_commit = state_->pending_gdn.solo_commit;
         }
@@ -345,8 +331,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         if (is_tree) {
             ensure_kv_capacity(round_pos + k_max_decode_m);
             next_gdn_bank = state_->pending_gdn.cur_bank ^ 1;
-            StepInDev& in = stage_deferred_in(round_pos, next_gdn_bank, k_max_decode_m,
-                                              use_fast_greedy ? 1 : sampler.params.top_k);
+            StepInDev& in = stage_deferred_in(round_pos, next_gdn_bank, k_max_decode_m);
             in.solo_args.verify_pos[0] = in.pos[0];
             in.solo_args.verify_pos[1] = in.pos[1];
             in.solo_args.commit_pos0 = static_cast<int64_t>(round_pos);
@@ -511,9 +496,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             for (int i = m; i < exec_rows; ++i) batch_tokens[static_cast<std::size_t>(i)] = 0;
 
             next_gdn_bank = state_->pending_gdn.cur_bank ^ 1;
-            StepInDev& in = stage_deferred_in(
-                round_pos, next_gdn_bank, m,
-                use_fast_greedy ? 1 : (use_fast_topk ? sampler.params.top_k : 0));
+            StepInDev& in = stage_deferred_in(round_pos, next_gdn_bank, m);
             for (int i = 0; i < exec_rows; ++i) {
                 in.tokens[i] = batch_tokens[static_cast<std::size_t>(i)];
             }

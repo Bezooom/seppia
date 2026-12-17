@@ -86,7 +86,7 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
             const auto replay = model::capture_only(step_graphs_, key, stream, [&] {
                 nn::Ctx ctx = nn::Ctx::over(state_->decode_scratch.data(),
                                             state_->decode_scratch.capacity_bytes(), stream);
-                emit_step(ctx, key, nullptr);
+                forward_step(ctx, key, nullptr);
             });
             if (replay.status == model::GraphReplay::fallback) {
                 perf::state().note("graph_warm_capture_failed",
@@ -114,11 +114,7 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
         }
         if (slot0.new_page_id >= 0 && slot0.new_logical_page >= 0 &&
             slot0.new_logical_page < state_->max_pages_per_slot) {
-            auto& pages = state_->host_slot_pages[0];
-            if (static_cast<int>(pages.size()) <= slot0.new_logical_page) {
-                pages.resize(static_cast<std::size_t>(slot0.new_logical_page + 1), -1);
-            }
-            pages[static_cast<std::size_t>(slot0.new_logical_page)] = slot0.new_page_id;
+            record_host_slot_page(*state_, 0, slot0.new_logical_page, slot0.new_page_id);
             if (state_->dev_block_tables != nullptr) {
                 state_->host_batch_tokens_pinned[0] = slot0.new_page_id;
                 CUDA_CHECK(cudaMemcpyAsync(state_->dev_block_tables + slot0.new_logical_page,
@@ -135,14 +131,7 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
         in.pos[1] = static_cast<int64_t>(slot0.seq_tokens) + state_->rope_pos_delta;
         in.active_rows = 1;
         in.active_slots = 1;
-        if (state_->has_ple && !state_->host_slot_ple_prev.empty()) {
-            const int n_prev = std::min(k_max_ple_ngram - 1,
-                                        std::max(0, weights_->ple_table.params().ngram_size - 1));
-            for (int i = 0; i < k_max_ple_ngram; ++i) in.ple_prev[i] = -1;
-            for (int i = 0; i < n_prev; ++i) {
-                in.ple_prev[i] = state_->host_slot_ple_prev[0][static_cast<std::size_t>(i)];
-            }
-        }
+        fill_ple_prev_slot0(*state_, *weights_, in.ple_prev);
 
         const std::array<int32_t, 1> tok_arr{slot0.token_id};
         stage_embed_if_host(tok_arr);
@@ -308,8 +297,7 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
             cfg_.facts.l2_bytes * 9u;
     std::optional<Qwen4L2SuspendGuard> l2_suspend;
     if (suspend_l2) {
-        l2_suspend.emplace(stream, state_->aux_stream ? state_->aux_stream.get() : nullptr,
-                           state_->bg_stream ? state_->bg_stream.get() : nullptr);
+        l2_suspend.emplace(stream, state_->aux_stream ? state_->aux_stream.get() : nullptr, nullptr);
     }
 
     state_->batch_sampler.stage_request(effective_req, stream);
@@ -360,8 +348,7 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
     }
 
     if (use_uva_ple) {
-        const int prev_token_count = std::min(
-            k_max_ple_ngram - 1, std::max(0, weights_->ple_table.params().ngram_size - 1));
+        const int prev_token_count = ple_prev_count(*weights_);
         for (int slot_idx = 0; slot_idx < req.active_slots; ++slot_idx) {
             const SlotInput& slot_input = req.slots[static_cast<std::size_t>(slot_idx)];
             if (slot_input.slot_id < 0) continue;
@@ -440,15 +427,8 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
 
     for (int slot_idx = 0; slot_idx < req.active_slots; ++slot_idx) {
         const SlotInput& slot_input = req.slots[static_cast<std::size_t>(slot_idx)];
-        if (slot_input.slot_id >= 0 && slot_input.new_page_id >= 0 &&
-            slot_input.new_logical_page >= 0 &&
-            slot_input.new_logical_page < state_->max_pages_per_slot) {
-            auto& pages = state_->host_slot_pages[static_cast<std::size_t>(slot_input.slot_id)];
-            if (static_cast<int>(pages.size()) <= slot_input.new_logical_page) {
-                pages.resize(static_cast<std::size_t>(slot_input.new_logical_page + 1), -1);
-            }
-            pages[static_cast<std::size_t>(slot_input.new_logical_page)] = slot_input.new_page_id;
-        }
+        record_host_slot_page(*state_, slot_input.slot_id, slot_input.new_logical_page,
+                              slot_input.new_page_id);
     }
 
     if (state_->num_gdn > 0) {

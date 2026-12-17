@@ -120,7 +120,6 @@ struct StepInDev {
     int32_t cur_gdn_bank = 0;
     int32_t active_rows = 1;
     int32_t active_slots = 1;
-    int32_t requested_top_k = 0;
     kernels::TreeSpec tree_spec{};
     kernels::TreeCommit prev_tree_commit{};
     kernels_q4::SoloStepArgs solo_args{};
@@ -210,8 +209,19 @@ static_assert(!std::is_polymorphic_v<PrefillSlotSlice>);
 struct BatchStepSlots {
     const kernels::SlotInput* slots_dev = nullptr;
     int bucket_slots = 0;
-    bool is_spec = false;
 };
+
+inline int eff_hc_count(const ModelConfig& m) noexcept {
+    return m.hc_count > 0 ? m.hc_count : k_hc_count;
+}
+
+inline int eff_hc_lowrank(const ModelConfig& m) noexcept {
+    return m.hc_lowrank > 0 ? m.hc_lowrank : k_hc_lowrank;
+}
+
+inline int eff_full_interval(const ModelConfig& m) noexcept {
+    return m.full_attn_interval > 0 ? m.full_attn_interval : k_full_interval;
+}
 
 struct PendingGdnState {
     bool solo_active = false;
@@ -537,9 +547,6 @@ struct State {
     kernels::TreeSpec* dev_tree_spec = nullptr;
     StepIoBuffer step_io;
     bool step_in_in_flight = false;
-    int32_t* dev_tokens = nullptr;
-    int64_t* dev_pos = nullptr;
-    int32_t* dev_ple_prev = nullptr;
     __nv_bfloat16* dev_embed_stage = nullptr;
     __nv_bfloat16* dev_hc_mid = nullptr;
     float* dev_logits = nullptr;
@@ -575,11 +582,8 @@ struct State {
     int prefill_chunk_cap = 0;
 
     cuda::OwnedStream aux_stream;
-    cuda::OwnedStream bg_stream;
     cuda::Event fork_event;
     cuda::Event join_event;
-    cuda::Event bg_fork_event;
-    cuda::Event bg_join_event;
     cuda::Event ev_in_consumed;
     cuda::Event prefill_draft_event;
     bool prefill_draft_pending = false;
@@ -600,27 +604,46 @@ struct State {
     PlePrefetchWorker ple_prefetch;
 
     cuda::PinnedHost io_pinned;
-    int32_t* host_tokens_pinned = nullptr;
-    int64_t* host_pos_pinned = nullptr;
     int32_t* host_ple_prev_ring = nullptr;
     int ple_prev_ring_slot = 0;
     int32_t* host_out_token_pinned = nullptr;
     kernels::head::AcceptResult* host_accept_pinned = nullptr;
     int32_t* host_draft_count_pinned = nullptr;
     int32_t* host_draft_tokens_pinned = nullptr;
-    int32_t* host_emitted_pinned = nullptr;
     uint32_t* host_bitmask_pinned = nullptr;
 
     model::PrunedHead pruned_unembed;
 
     int cur_pos = 0;
     int64_t rope_pos_delta = 0;
-    int last_set_m = 1;
     std::array<int32_t, k_max_step_rows> last_set_tokens{};
     int32_t solo_linear_token = 0;
     int32_t solo_linear_accepted = 0;
     SlotError solo_linear_error = SlotError::none;
 };
+
+inline int ple_prev_count(const Weights& w) noexcept {
+    return std::min(k_max_ple_ngram - 1, std::max(0, w.ple_table.params().ngram_size - 1));
+}
+
+inline void fill_ple_prev_slot0(const State& st, const Weights& w, int32_t* dst) noexcept {
+    for (int i = 0; i < k_max_ple_ngram; ++i) dst[i] = -1;
+    if (!st.has_ple || st.host_slot_ple_prev.empty()) return;
+    const int n_prev = ple_prev_count(w);
+    const auto& src = st.host_slot_ple_prev[0];
+    for (int i = 0; i < n_prev; ++i) dst[i] = src[static_cast<std::size_t>(i)];
+}
+
+inline void record_host_slot_page(State& st, int slot_id, int logical_page, int page_id) {
+    if (slot_id < 0 || page_id < 0 || logical_page < 0 || logical_page >= st.max_pages_per_slot) {
+        return;
+    }
+    auto& pages = st.host_slot_pages[static_cast<std::size_t>(slot_id)];
+    if (static_cast<int>(pages.size()) <= logical_page) {
+        pages.resize(static_cast<std::size_t>(logical_page + 1), -1);
+    }
+    pages[static_cast<std::size_t>(logical_page)] = page_id;
+}
 
 std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfig& model,
                                       Stream stream);
@@ -780,23 +803,38 @@ class Qwen4Runtime final : public ModelRuntime {
     void set_kv_mapped_tokens(int target_tokens);
     void grow_kv_mapped(int target_tokens);
     void shrink_kv_mapped(int target_tokens);
-    void stage_ple_sync_slot(int slot, std::span<const int32_t> tokens,
-                             std::span<const int32_t> prev_tokens);
     void stage_ple_from_slot(int slot, int slot_id, std::span<const int32_t> tokens);
     void submit_ple_prefetch_rows(int slot, std::vector<int32_t> row_ids);
     void submit_ple_prefetch(int slot, std::span<const int32_t> tokens,
                              std::span<const int32_t> prev_tokens);
-    void upload_prefill_tokens(std::span<const PrefillRequest> reqs, int32_t* dev_tokens_dst,
-                               bool upload_ple_prev, cudaStream_t stream);
-    void upload_prefill_tokens_single(std::span<const int32_t> tokens, int32_t* dev_tokens_dst,
-                                      cudaStream_t stream);
-    void emit_prefill_batch_logits(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> hc_state,
-                                   nn::Tensor<const __nv_bfloat16> final_h_all,
-                                   std::span<const PrefillRequest> reqs,
-                                   std::span<const PrefillSlotSlice> slices,
-                                   std::span<PrefillResult> results) const;
+    struct PrefillImageSpan {
+        int begin = 0;
+        int end = 0;
+        const void* emb_dev = nullptr;
+    };
+    struct PrefillSlice {
+        PrefillSlotSlice kv{};
+        std::span<const int32_t> raw_tokens{};
+        std::span<const int32_t> safe_tokens{};
+        bool record_taps = false;
+        bool wants_logits = false;
+        float* logits_out = nullptr;
+    };
+    void upload_prefill_tokens_ring(std::span<const PrefillSlice> slices, bool use_safe_tokens,
+                                    int32_t* dev_tokens_dst, bool upload_ple_prev,
+                                    cudaStream_t stream);
+    void emit_prefill_logits(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> hc_state,
+                             nn::Tensor<const __nv_bfloat16> final_h_all,
+                             std::span<PrefillSlice> slices) const;
+    void run_prefill_chunk(std::span<PrefillSlice> slices, bool packed_slices, int total_tokens,
+                           bool use_ple_async, bool ple_uva, int chunk_ple_slot,
+                           const std::function<void()>& on_ple_consumed, const int32_t* mrope_host,
+                           std::span<const PrefillImageSpan> image_spans, bool reuse_tap_final_h,
+                           draft::Drafter* active_drafter, bool async_solo_draft, bool paged_solo);
+    void emit_attn_out(nn::Ctx& c, const weights::Dense& w, nn::Tensor<const __nv_bfloat16> in,
+                       nn::Tensor<__nv_bfloat16> out, bool in_q8_ready,
+                       const kernels_q4::HcWriteSpec* hc_write) const;
     void shift_slot_ple_prev(int slot_id, std::span<const int32_t> tokens) noexcept;
-    void upload_ple_prev_from_slot(int slot_id);
     void stage_embed_if_host(std::span<const int32_t> tokens);
     void wait_step_in_consumed() noexcept;
 
@@ -814,7 +852,6 @@ class Qwen4Runtime final : public ModelRuntime {
         const kernels::TreeSpec* tree_spec = nullptr;
     };
 
-    kernels::gdn::DeferredBanks make_gdn_deferred_banks(int gdn_idx, bool is_batch) const noexcept;
     void run_ple_layer(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<__nv_bfloat16> hc_state,
                        int tokens, const DeferredStash* deferred, const int32_t* ple_tokens_dev,
                        int slot_id = 0, std::span<const PrefillSlotSlice> prefill_slices = {},
@@ -849,8 +886,8 @@ class Qwen4Runtime final : public ModelRuntime {
                    std::span<const PrefillSlotSlice> prefill_slices = {},
                    const BatchStepSlots* batch_slots = nullptr) const;
 
-    void emit_step(nn::Ctx& c, const StepGraphKey& key,
-                   const BatchRequest* batch_req = nullptr) const;
+    void forward_step(nn::Ctx& c, const StepGraphKey& key,
+                      const BatchRequest* batch_req = nullptr) const;
     model::GraphCaptureResult run_step_graph(const StepGraphKey& key, bool allow_graph,
                                              const BatchRequest* batch_req = nullptr);
     void flush_pending_gdn_if_needed(Stream stream = nullptr);
