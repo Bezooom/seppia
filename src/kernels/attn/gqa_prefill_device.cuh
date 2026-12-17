@@ -46,6 +46,31 @@ static_assert(GqaSparseGroupedSmem<true>::k_bytes <= 28672);
 static_assert(GqaSparseGroupedSmem<true>::k_buf_bytes == 4096 * sizeof(uint32_t));
 static_assert(GqaSparseGroupedSmem<false>::k_tile_bytes == k_pf_nw * 2 * k_gqa_d * sizeof(float));
 
+inline constexpr int k_pf_u8_nw = 8;
+inline constexpr int k_pf_u8_nt = k_pf_u8_nw * 32;
+inline constexpr int k_pf_u8_kv_tile = 64;
+inline constexpr int k_pf_u8_max_bm_blocks = 65536;
+inline constexpr int k_pf_u8_max_unique = 4096;
+
+template <bool IsSeal>
+struct GqaSparseGroupedU8Smem {
+    static constexpr int k_tile_bytes = k_pf_u8_kv_tile * k_gqa_d * 2;
+    static constexpr int k_buf_off = 0;
+    static constexpr int k_buf_bytes = 2 * k_tile_bytes;
+    static constexpr int k_ulist_off = k_buf_off + k_buf_bytes;
+    static constexpr int k_ulist_bytes = k_pf_u8_max_unique * 4;
+    static constexpr int k_bkt_off = k_ulist_off + k_ulist_bytes;
+    static constexpr int k_bkt_bytes = 32 * 4;
+    static constexpr int k_lut_off = k_bkt_off + k_bkt_bytes;
+    static constexpr int k_bytes = k_lut_off + (IsSeal ? k_seal_lut_bytes : 0);
+};
+
+static_assert(GqaSparseGroupedU8Smem<false>::k_bytes <= 86016);
+static_assert(GqaSparseGroupedU8Smem<true>::k_bytes <= 90112);
+static_assert(GqaSparseGroupedU8Smem<false>::k_buf_bytes >= k_pf_u8_max_bm_blocks);
+static_assert(GqaSparseGroupedU8Smem<false>::k_tile_bytes >= k_pf_u8_nw * 8 * k_gqa_d * 2);
+static_assert(GqaSparseGroupedU8Smem<false>::k_tile_bytes >= k_pf_u8_nw * 2 * k_gqa_d * sizeof(float));
+
 template <bool IsSeal>
 struct GqaSparseSmem {
     static constexpr int k_q_off = 0;
@@ -422,6 +447,11 @@ __device__ __forceinline__ void stage_grouped_seal_tile(
 inline constexpr bool can_group_sparse(const GqaPrefill& args) noexcept {
     return args.compress_ratio >= 1 && args.compress_ratio <= 16 &&
            (16 % args.compress_ratio) == 0 && args.top_blocks <= k_qsa_max_top_blocks;
+}
+
+inline constexpr bool can_group_sparse_u8(const GqaPrefill& args, int kv_len) noexcept {
+    return can_group_sparse(args) && args.pos_dev == nullptr &&
+           (kv_len / args.compress_ratio) < k_pf_u8_max_bm_blocks;
 }
 
 void launch_gqa_prefill_sparse(const GqaPrefill& args, bool rotate_q_out, int dense_tokens,

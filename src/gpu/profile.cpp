@@ -144,7 +144,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
                     ? SlidingPrefillPath::split_1024_l2
                     : SlidingPrefillPath::whole_chunk;
             p.ctx = CtxLimit{CtxMode::fixed, 262144};
-            p.prefill_chunk_tokens = 4096;
+            p.prefill_chunk_tokens = 8192;
             p.drafter = draft::Kind::dspark;
             p.is_embed_host = false;
             p.vision_mode = VisionMode::resident;
@@ -156,9 +156,9 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
                     facts.has_fp8 ? weights::DenseFormat::fp8 : weights::DenseFormat::bf16;
                 p.precision.kv = facts.has_fp8 ? kv::Format::fp8 : kv::Format::int8;
                 p.ctx = CtxLimit{CtxMode::fixed, 65536};
-                p.prefill_chunk_tokens = (facts.vram_bytes >= 48 * k_gib)
-                                             ? (facts.cc() >= 120 ? 8192 : 4096)
-                                             : 2048;
+                p.prefill_chunk_tokens = (facts.cc() >= 120)
+                                             ? 8192
+                                             : (facts.vram_bytes >= 48 * k_gib ? 4096 : 2048);
                 p.drafter = draft::Kind::dspark;
                 p.is_embed_host = false;
                 p.vision_mode = VisionMode::resident;

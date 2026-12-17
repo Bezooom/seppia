@@ -250,12 +250,14 @@ float* gdn_rec_slot_ptr(const State& st, std::size_t gi, int slot_id) noexcept {
 
 constexpr int k_min_qsa_sel_slice = 16;
 
-std::size_t qsa_select_ws_bytes(int tokens, int blocks) noexcept {
-    constexpr std::size_t k_max_sel_scratch_bytes = std::size_t{32} << 20;
+std::size_t qsa_select_ws_bytes(int tokens, int blocks, std::size_t l2_bytes = 0) noexcept {
+    const std::size_t cap_bytes =
+        l2_bytes > 0 ? std::clamp(l2_bytes / 2u, std::size_t{24} << 20, std::size_t{64} << 20)
+                     : (std::size_t{32} << 20);
     const std::size_t full_b = kernels::attn::qsa_index_select_scratch_bytes(tokens, blocks);
     const std::size_t min_b =
         kernels::attn::qsa_index_select_scratch_bytes(std::min(tokens, k_min_qsa_sel_slice), blocks);
-    return std::max(min_b, std::min(full_b, k_max_sel_scratch_bytes));
+    return std::max(min_b, std::min(full_b, cap_bytes));
 }
 
 float* prefill_logit_dst(const State& st, int slot_id, int vocab) noexcept {
@@ -701,15 +703,16 @@ void qsa_run_prefill_slices(nn::Ctx& c, const State& st, const LayerWeights& lw,
                             bool is_packed, int tokens, const int64_t* pos_dev,
                             const int32_t* mrope_thw, bool any_sparse, bool sparse_qsa,
                             bool has_deferred, bool stash_k_idx, const int8_t* tree_depth,
-                            __nv_bfloat16* q, __nv_bfloat16* k, __nv_bfloat16* v,
-                            __nv_bfloat16* q_idx, __nv_bfloat16* k_idx, __nv_bfloat16* attn_out) {
+                            std::size_t l2_bytes, __nv_bfloat16* q, __nv_bfloat16* k,
+                            __nv_bfloat16* v, __nv_bfloat16* q_idx, __nv_bfloat16* k_idx,
+                            __nv_bfloat16* attn_out) {
     auto sel_blocks = ((any_sparse || c.is_measuring()) && d.top_blocks > 0)
                           ? c.alloc<int32_t>(tokens, d.top_blocks)
                           : nn::Tensor<int32_t>{};
     if (c.is_measuring()) {
         if (d.top_blocks > 0) {
             auto sel_sc = c.scope();
-            (void)c.alloc_ws(qsa_select_ws_bytes(tokens, st.max_qsa_blocks));
+            (void)c.alloc_ws(qsa_select_ws_bytes(tokens, st.max_qsa_blocks, l2_bytes));
         }
         return;
     }
@@ -751,13 +754,23 @@ void qsa_run_prefill_slices(nn::Ctx& c, const State& st, const LayerWeights& lw,
                 pos_dev ? st.max_qsa_blocks
                         : std::min(st.max_qsa_blocks, (sl.start_pos + sl.tokens) / d.idx_ratio);
             if (blocks_for_alloc > 0) {
-                auto sel_ws = c.alloc_ws(qsa_select_ws_bytes(sl.tokens, blocks_for_alloc));
-                const std::size_t bytes_per_tok =
-                    kernels::attn::qsa_index_select_scratch_bytes(1, blocks_for_alloc);
+                auto sel_ws = c.alloc_ws(qsa_select_ws_bytes(sl.tokens, blocks_for_alloc, l2_bytes));
+                const std::size_t score_row_bytes =
+                    static_cast<std::size_t>(blocks_for_alloc) * sizeof(float);
                 int sel_slice = sl.tokens;
-                if (pos_dev == nullptr && bytes_per_tok > 0) {
-                    sel_slice =
-                        std::clamp(static_cast<int>(sel_ws.bytes / bytes_per_tok), 1, sl.tokens);
+                if (pos_dev == nullptr && score_row_bytes > 0) {
+                    const int score_fit =
+                        std::clamp(static_cast<int>(sel_ws.bytes / score_row_bytes), 1, sl.tokens);
+                    if (score_fit > k_min_qsa_sel_slice) {
+                        sel_slice = score_fit;
+                    } else {
+                        const std::size_t bytes_per_tok =
+                            kernels::attn::qsa_index_select_scratch_bytes(1, blocks_for_alloc);
+                        sel_slice = bytes_per_tok > 0
+                                        ? std::clamp(static_cast<int>(sel_ws.bytes / bytes_per_tok),
+                                                     1, sl.tokens)
+                                        : sl.tokens;
+                    }
                     if (sel_slice >= k_min_qsa_sel_slice && sel_slice < sl.tokens) {
                         sel_slice &= ~(k_min_qsa_sel_slice - 1);
                     }
@@ -830,6 +843,8 @@ Qwen4Runtime::QuantAct Qwen4Runtime::prepare_prefill_act(
     for (const weights::Dense* w : ws) {
         if (w == nullptr || w->data == nullptr) continue;
         if (cfg_.facts.has_fp8 &&
+            !kernels::dense::supports_block_gemm_120a(*w, x.rows, cfg_.facts,
+                                                      cfg_.profile.precision.paths) &&
             (can_prefill_quant_dense(*w, x.rows) || can_prefill_native_fp8(*w, x.rows))) {
             ++fp8_n;
         } else if (cfg_.facts.cc_major >= 8 && x.rows >= 128 && (x.cols % 32) == 0 &&
@@ -2063,8 +2078,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(
     } else {
         qsa_run_prefill_slices(c, *state_, lw, model_, d, shape, full_idx, proj, slices, is_packed,
                                tokens, pos_dev, mrope_thw, any_sparse, sparse_qsa,
-                               deferred != nullptr, stash_k_idx, tree_depth, q.data, k.data, v.data,
-                               q_idx.data, k_idx.data, attn_out.data);
+                               deferred != nullptr, stash_k_idx, tree_depth, cfg_.facts.l2_bytes,
+                               q.data, k.data, v.data, q_idx.data, k_idx.data, attn_out.data);
     }
 
     emit_attn_out(c, lw.qsa.o, attn_out, out, attn_q8_ready, hc_write);
