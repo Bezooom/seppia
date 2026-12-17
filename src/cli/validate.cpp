@@ -742,7 +742,8 @@ int validate(int argc, char** argv) {
         const bool with_spec =
             f.engine.spec ||
             (base.overrides.drafter.has_value() && *base.overrides.drafter != draft::Kind::none) ||
-            (ap.given("--drafter") && f.engine.drafter == "auto");
+            (ap.given("--drafter") && f.engine.drafter == "auto") ||
+            base.drafter.weights_path.has_value();
         for (const auto& [key, cases] : groups) {
             Options opt = base;
             if (!ap.given("--profile") && base.preset == gpu::Preset::auto_pick) {

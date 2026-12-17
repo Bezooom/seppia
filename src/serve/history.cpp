@@ -375,7 +375,7 @@ void StatsHistory::record_sample(HistorySample sample) {
         while (samples_.size() >= capacity_) samples_.pop_front();
         samples_.push_back(std::move(sample));
     }
-    broadcast_sse("stats", payload);
+    broadcast_sse("sample", payload);
 }
 
 void StatsHistory::record_request(RequestRecord record) {

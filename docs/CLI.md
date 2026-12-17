@@ -5,8 +5,9 @@ Complete reference for all `seppia` subcommands, CLI flags, aliases, profiles, w
 > **Precedence:** CLI flags always override `SEPPIA_*` environment variables, which override GPU profile defaults.
 > **Help output:** `seppia <command> --help` shows common flags; `seppia <command> --help-all` lists every flag including advanced options.
 > **Parsing conventions:**
-> - **Options** accept `--flag VALUE` or `--flag=VALUE`. Use `--` to end option parsing and treat remaining tokens as positional arguments.
-> - **Byte sizes** (`SIZE`) accept decimal numbers with binary suffixes: `b`, `k`/`kb`/`kib` (`1024`), `m`/`mb`/`mib` (`1024^2`), `g`/`gb`/`gib` (`1024^3`), `t`/`tb`/`tib` (`1024^4`), case-insensitive (e.g. `512m`, `16gb`, `1.5gib`).
+> - **Options** accept `--flag VALUE` or `--flag=VALUE` (underscore variants like `--vram_budget` normalize to kebab-case `--vram-budget`). Use `--` to end option parsing and treat remaining tokens as positional arguments.
+> - **Toggles** accept `on`/`off`/`1`/`0`/`true`/`false` (plus `auto` where supported); bare `--flag` enables `on` and `--no-<flag>` aliases `off`.
+> - **Byte sizes** (`SIZE`) accept decimal numbers with binary suffixes: `b`, `k`/`kb`/`kib` (`1024`), `m`/`mb`/`mib` (`1024^2`), `g`/`gb`/`gib` (`1024^3`), `t`/`tb`/`tib` (`1024^4`), case-insensitive (e.g. `512m`, `16gb`, `1.5gib`). Canonical byte-budget flags require an explicit unit suffix (bare non-zero integers are rejected so `4096` is never misread as 4 KiB).
 > - **Boolean env vars** accept `1`/`0`, `true`/`false`, `on`/`off`, `yes`/`no` (or any non-zero/zero integer).
 
 ---
@@ -25,6 +26,7 @@ Usage: `seppia <command> [MODEL] [options]`
 | `bench` | End-to-end throughput and `llm-serving-bench` v3.3 benchmark runner |
 | `ppl` | Exact teacher-forced cross-entropy NLL and perplexity evaluation via `LogitsSession` |
 | `validate` | Verify full-vocab logits, greedy generation paths, and speculative decoding invariance |
+| `plan` | Dry-run GPU/RAM/NVMe memory planner (reads checkpoint headers only) |
 | `doctor` | Inspect build metadata, CUDA GPU capabilities, model sidecars, KV/qcache/suffix caches, and local agent histories |
 
 ### Global & Built-in Options
@@ -40,40 +42,54 @@ Usage: `seppia <command> [MODEL] [options]`
 
 ## 2. Engine & Model Loading Flags
 
-Shared by `serve`, `bench`, `ppl`, `validate`, and `warmup`. Flags marked *(advanced)* appear under `--help-all`.
+Shared by `serve`, `bench`, `ppl`, `validate`, `warmup`, and `plan`. Flags marked *(advanced)* appear under `--help-all`.
 
 | Flag | Env Var | Default | Description |
 |---|---|---|---|
-| `MODEL` *(positional)* | `SEPPIA_MODEL`, `SEPPIA_MODEL_PATH` | — | Model checkpoint directory (Safetensors) or `.gguf` file (`SEPPIA_MODEL` takes priority over `SEPPIA_MODEL_PATH`) |
+| `MODEL` *(positional)* | `SEPPIA_MODEL`, `SEPPIA_MODEL_PATH` | — | Model checkpoint directory (Safetensors) or `.gguf` file (`SEPPIA_MODEL` takes priority over `SEPPIA_MODEL_PATH`; mutually exclusive with `--model`/`--models-config` in `serve`) |
 | `--device N` | `SEPPIA_DEVICE` | `0` | CUDA device index (`>= 0`) |
 | `--profile {auto,3090,4090,5090,none}` *(advanced)* | `SEPPIA_PROFILE` | `auto` | GPU serving profile preset (see [Section 7](#7-profiles--warmup-presets)) |
-| `--quant COMP=FMT[,...]` | `SEPPIA_DENSE`, `SEPPIA_DRAFT_QUANT`, `SEPPIA_KV`, `SEPPIA_VISION_QUANT` | Profile default | Repeatable quantization spec; components: `dense`, `exl3_dense`, `draft`, `kv`, `vision` (details below) |
+| `--quant COMP=FMT[,...]` | `SEPPIA_QUANT`, `SEPPIA_DENSE`, `SEPPIA_EXL3_DENSE`, `SEPPIA_DRAFTER_QUANT`/`SEPPIA_DRAFT_QUANT`, `SEPPIA_KV`, `SEPPIA_VISION_QUANT` | Profile default | Repeatable quantization spec (`_` normalizes to `-`); components: `dense`, `exl3-dense` (`exl3_dense`), `drafter` (`draft`), `kv`, `vision` (details below) |
 | `--ctx N\|auto\|auto:CAP` | `SEPPIA_CTX` | Profile default | Fixed context tokens (`>= 16`), `auto` (fits free VRAM up to `512000`), or `auto:CAP` (auto-fit capped at `CAP`) |
-| `--prefill-chunk N` *(advanced)* | `SEPPIA_PREFILL_CHUNK` | Profile default (`2048` / `3072` / `4096`) | Prompt tokens processed per prefill chunk (`> 0`) |
-| `--vram-budget SIZE\|auto` | `SEPPIA_VRAM_BUDGET` | `auto` | Hard VRAM cap (`0 < SIZE <= 1024gb`, unit suffix required, e.g. `8gb`, `12gb`, `16gb`, `12288mb`), or `auto`/`off`/`none`/`0` for all free VRAM minus 512 MiB margin. Budgets `< 20 GiB` automatically default to `--embed-host on` and `kv=seal2` unless explicitly overridden. Excess MoE experts spill to pinned host RAM via the on-device LRU cache |
-| `--moe-host-mb MiB\|SIZE\|auto\|off` *(advanced)* | `SEPPIA_MOE_HOST_MB` | `auto` | MoE expert bytes kept in pinned host RAM (`auto` fits `--vram-budget`, `off`/`none` disables, bare integer is MiB, or specify a unit like `6gb`) |
-| `--embed-host [auto\|on\|off]`, `--no-embed-host` | `SEPPIA_EMBED_HOST` | Profile default | Keep BF16 embedding table in pinned host RAM (bare `--embed-host` sets `on`; `--no-embed-host` aliases `--embed-host off`) |
+| `--prefill-chunk N` *(advanced)* | `SEPPIA_PREFILL_CHUNK` | Profile default (`2048` / `4096`) | Prompt tokens processed per prefill chunk (`> 0`) |
+| `--vram-budget SIZE\|auto` | `SEPPIA_VRAM_BUDGET` | `auto` | Hard VRAM cap (`0 < SIZE <= 1024gb`, unit suffix required, e.g. `8gb`, `12gb`, `16gb`, `12288mb`), or `auto`/`off`/`none`/`0` for all free VRAM minus safety floor. Excess MoE experts spill to pinned host RAM via the on-device LRU cache |
+| `--vram-reserve SIZE\|off` *(advanced)* | `SEPPIA_VRAM_RESERVE` | Auto | Explicit VRAM safety floor override (`unit required`, e.g. `512M`, `1G`, or `off`/`0`; mutually exclusive with legacy MiB alias `--vram-reserve-mib`) |
+| `--vram-reserve-mib N\|SIZE` *(advanced)* | `SEPPIA_VRAM_RESERVE_MIB` | Auto | Legacy MiB alias for `--vram-reserve` (bare integer = MiB, or explicit unit) |
+| `--moe-host-budget SIZE\|auto\|off` *(advanced)* | `SEPPIA_MOE_HOST_BUDGET` | `auto` | MoE expert bytes kept in pinned host RAM (`unit required`, `auto` fits `--vram-budget`, `off`/`none`/`0` disables; mutually exclusive with legacy MiB alias `--moe-host-mb`) |
+| `--moe-host-mb MiB\|SIZE\|auto\|off` *(advanced)* | `SEPPIA_MOE_HOST_MB` | `auto` | Legacy MiB alias for `--moe-host-budget` (bare integer = MiB, or explicit unit) |
+| `--peer-gpus LIST\|off` *(advanced)* | — | `off` | Comma-separated peer GPU indices for Tier-1 expert offload (e.g. `1,2`) |
+| `--plan-reclaim CARD:SIZE` *(advanced)* | — | — | Expected reclaimable VRAM per GPU for dry-run planning (`unit required`, repeatable; mutually exclusive with legacy MiB alias `--plan-reclaim-mib`) |
+| `--plan-reclaim-mib CARD:MIB` *(advanced)* | — | — | Legacy MiB alias for `--plan-reclaim` (repeatable) |
+| `--gpu-plan` | — | `false` | Print dry-run GPU/RAM memory plan and exit without loading weights |
+| `--embed-host [auto\|on\|off]`, `--no-embed-host` | `SEPPIA_EMBED_HOST` | `auto` *(memory planner)* | Keep BF16 embedding table in pinned host RAM (`auto` lets the memory planner decide; bare `--embed-host` sets `on`; `--no-embed-host` aliases `off`; accepts `1/0/true/false`) |
+| `--max-batch auto\|N` | `SEPPIA_MAX_BATCH` | `auto` | Maximum concurrent batch slots (`auto` or `1..64`) |
+| `--cache-isolation {global,tenant,off}` | `SEPPIA_CACHE_ISOLATION` | `global` | KV prefix cache isolation mode |
+| `--itl-target-ms N` *(advanced)* | `SEPPIA_ITL_TARGET_MS` | `0` (off) | Target inter-token latency in ms for chunked prefill (`0` disables) |
 | `--ple-path PATH` *(advanced)* | `SEPPIA_PLE_PATH` | Auto-discovered | External Qwen4 Per-Layer Embedding (PLE) n-gram table checkpoint path |
 | `--ple-io {auto,direct,mmap,ram}` *(advanced)* | `SEPPIA_PLE_IO` | `auto` | Qwen4 PLE n-gram table I/O mode (`auto` prefers pinned UVA RAM -> `mmap` -> `direct`; `direct` forces batched async `O_DIRECT` SSD streaming; `mmap` uses OS page cache; `ram` pins in host RAM via UVA) |
 | `--ple-cache auto\|off\|SIZE` *(advanced)* | `SEPPIA_PLE_CACHE` | `auto` | Bounded direct-mapped host-RAM cache for `io=direct` SSD-streamed PLE tables (`auto` sizes up to `min(spare/4, 2 GiB, table/4)`, `off`/`none`/`0` disables, bare integer is MiB, or specify a unit like `512mb`/`1gb`) |
+| `--extra-weights PATH` *(advanced)* | — | — | Additional weight overlay file or directory (GGUF, Safetensors, or Pack v3; repeatable) |
+| `--verify-pack` *(advanced)* | — | `false` | Verify SHA-256 checksums of all mounted Pack v3 archives before loading |
 | `--layer-policy SPEC` *(advanced)* | `SEPPIA_LAYER_POLICY` | — | Per-layer dense weight precision override (syntax below) |
 | `--quant-override-dir DIR` *(advanced)* | `SEPPIA_QUANT_OVERRIDE_DIR` | — | Directory containing GPTQ INT4 Safetensors per-layer overrides |
-| `--kv-grow [on\|off]`, `--no-kv-grow` | `SEPPIA_KV_GROW` | `on` | Elastic CUDA VMM KV cache growth on demand (bare `--kv-grow` sets `on`; `--no-kv-grow` aliases `--kv-grow off`) |
+| `--kv-grow [on\|off]`, `--no-kv-grow` | `SEPPIA_KV_GROW` | `on` | Elastic CUDA VMM KV cache growth on demand (`on/off/1/0/true/false`; bare `--kv-grow` sets `on`; `--no-kv-grow` aliases `off`) |
+| `--prompt-skip [on\|off]`, `--no-prompt-skip` *(advanced)* | `SEPPIA_PROMPT_SKIP` | `on` | Prefill tail-only prompt skip optimization |
+| `--multi-slot-spec [on\|off]`, `--no-multi-slot-spec` *(advanced)* | `SEPPIA_MULTI_SLOT_SPEC` | `on` | Multi-slot speculative decoding |
 | `--qcache-dir DIR` *(advanced)* | `SEPPIA_QCACHE_DIR` | `~/.cache/seppia/qcache` | Directory for the on-disk quantized dense weight cache (`.qcache`) |
-| `--no-qcache` *(advanced)* | `SEPPIA_NO_QCACHE` | `false` | Disable the on-disk quantized dense weight cache |
-| `--no-cuda-graphs` *(advanced)* | `SEPPIA_CUDA_GRAPHS` | Graphs `on` | Disable CUDA Graph capture and replay (runs eager kernel launches) |
+| `--qcache [on\|off]`, `--no-qcache` *(advanced)* | `SEPPIA_QCACHE`, `SEPPIA_NO_QCACHE` | `on` | On-disk quantized dense weight cache (`--qcache on` overrides `SEPPIA_NO_QCACHE=1`) |
+| `--cuda-graphs [on\|off]`, `--no-cuda-graphs` *(advanced)* | `SEPPIA_CUDA_GRAPHS` | `on` | CUDA Graph capture and replay (`--cuda-graphs on` overrides `SEPPIA_CUDA_GRAPHS=0`) |
 
 ### `--quant` Components & Allowed Formats
 
-Pass one or more comma-separated `COMP=FMT` pairs (flag is repeatable):
+Pass one or more comma-separated `COMP=FMT` pairs (flag is repeatable; `_` in component names normalizes to `-`):
 
 | Component | Allowed Formats | Env Var Equivalent |
 |---|---|---|
-| `dense` | `bf16`, `fp8`, `int8`, `int4` *(parser also accepts GGUF/EXL3 storage names: `q4_0`, `q5_0`, `q8_0`, `q4_k`, `q5_k`, `q6_k`, `iq4_nl`, `iq4_xs`, `mxfp4`, `exl3`)* | `SEPPIA_DENSE` |
-| `exl3_dense` | `native`, `q8_0` | — |
-| `draft` | `int4`, `int8`, `bf16` | `SEPPIA_DRAFT_QUANT` |
-| `kv` | `bf16`, `fp8`, `int8`, `k8v4`, `int4`, `fp4`, `tq4`, `tq3`, `seal4`, `seal42`, `seal3`, `seal2` | `SEPPIA_KV` |
-| `vision` | `auto`, `bf16`, `fp8`, `int8`, `int4`, `w4a8` *(alias for `int4`)* | `SEPPIA_VISION_QUANT` |
+| `dense` | `auto`, `native`, `bf16`, `fp8`, `int8`, `int4` *(parser also accepts GGUF/EXL3 storage names: `q4_0`, `q5_0`, `q8_0`, `q4_k`, `q5_k`, `q6_k`, `iq4_nl`, `iq4_xs`, `mxfp4`, `exl3`)* | `SEPPIA_QUANT`, `SEPPIA_DENSE` |
+| `exl3-dense` *(alias: `exl3_dense`)* | `native`, `q8_0` | `SEPPIA_QUANT`, `SEPPIA_EXL3_DENSE` |
+| `drafter` *(alias: `draft`)* | `int4`, `int8`, `bf16` | `SEPPIA_QUANT`, `SEPPIA_DRAFTER_QUANT`, `SEPPIA_DRAFT_QUANT` |
+| `kv` | `bf16`, `fp8`, `int8`, `k8v4`, `int4`, `fp4`, `tq4`, `tq3`, `seal4`, `seal42`, `seal3`, `seal2` | `SEPPIA_QUANT`, `SEPPIA_KV` |
+| `vision` | `auto`, `bf16`, `fp8`, `int8`, `int4`, `w4a8` *(alias for `int4`)* | `SEPPIA_QUANT`, `SEPPIA_VISION_QUANT` |
 
 *Native Hugging Face block-128 FP8 checkpoints (such as `Qwen/Qwen4-35B-A3B-FP8`) auto-detect native `fp8_block` MoE experts, FP8 UVA PLE tables, and `tiktoken.model` automatically; set `--quant dense=fp8` or `--quant dense=bf16` to select dense projection precision.*
 
@@ -97,10 +113,12 @@ Shared engine flags controlling speculative decoding. `--drafter` and `--spec` a
 |---|---|---|---|
 | `--drafter {auto,none,dspark,dflash2,mtp,suffix,hybrid}` | `SEPPIA_DRAFTER` | `auto` | Speculative drafter backend (`auto`: GPU profile default + `DFlash2` auto-discovery) |
 | `--spec` | — | `false` | Shorthand for `--drafter dspark` (mutually exclusive with `--drafter`) |
-| `--drafter-path PATH` | `SEPPIA_DRAFTER_PATH` | `<MODEL>/dflash2` or `<MODEL>-DFlash2` | Path to external drafter weights (`DFlash2` / `DSpark`) |
-| `--draft-tokens N` *(advanced)* | `SEPPIA_DRAFT_TOKENS` | `7` | Maximum speculative draft tokens per round in `[1, 16]` (clamped per drafter: `<= 7` for `dspark`/`mtp`/`suffix`, `<= block_size - 1` for `dflash2`) |
-| `--draft-shortlist PATH` *(advanced)* | `SEPPIA_DRAFT_SHORTLIST` | — | Custom `uint32` draft vocabulary shortlist binary for `DSpark` |
-| `--min-confidence F` *(advanced)* | `SEPPIA_MIN_CONFIDENCE` | `0.8` *(MTP default `0.65` unless explicit)* | Minimum draft token probability threshold in `[0, 1]` (`0` disables adaptive cutoff) |
+| `--drafter-path PATH` | `SEPPIA_DRAFTER_PATH` | `<MODEL>/dflash2` or `<MODEL>-DFlash2` | Path to external drafter weights (`DFlash2` / `DSpark`); fails fast if path does not exist or if combined with `--drafter none` |
+| `--draft-tokens N`, `--drafter-tokens` *(advanced)* | `SEPPIA_DRAFT_TOKENS` | `7` | Maximum speculative draft tokens per round in `[1, 16]` (clamped per drafter: `<= 7` for `dspark`/`mtp`/`suffix`, `<= block_size - 1` for `dflash2`) |
+| `--draft-shortlist PATH`, `--drafter-shortlist` *(advanced)* | `SEPPIA_DRAFT_SHORTLIST` | — | Custom `uint32` draft vocabulary shortlist binary for `DSpark` |
+| `--draft-experts N`, `--drafter-experts` *(advanced)* | `SEPPIA_DRAFT_EXPERTS` | `0` (all) | Active expert subset for native drafter (`0` keeps all, or `[3, 128]`) |
+| `--draft-profile PATH`, `--drafter-profile` *(advanced)* | `SEPPIA_DRAFT_PROFILE` | — | Expert ID profile list for `--draft-experts` pruning |
+| `--min-confidence F`, `--drafter-min-confidence` *(advanced)* | `SEPPIA_MIN_CONFIDENCE` | `0.8` *(MTP default `0.65` unless explicit)* | Minimum draft token probability threshold in `[0, 1]` (`0` disables adaptive cutoff) |
 | `--suffix-corpus PATH` | `SEPPIA_SUFFIX_CORPUS` | — | Tier-2 suffix corpus binary (`.bin`) built with `seppia suffix-build` (requires an active drafter; rejected with `--drafter none` or `--profile none`) |
 
 ---
@@ -111,9 +129,9 @@ Shared engine flags for multi-tier prefix caching (pinned host RAM and NVMe disk
 
 | Flag | Env Var | Default | Description |
 |---|---|---|---|
-| `--kv-host-budget SIZE\|auto\|off` | `SEPPIA_KV_HOST_BUDGET` | `auto` | Pinned host-RAM KV prefix parking budget (`auto` sizes safely from available RAM; `off`/`none`/`0` disables) |
+| `--kv-host-budget SIZE\|auto\|off` | `SEPPIA_KV_HOST_BUDGET` | `auto` | Pinned host-RAM KV prefix parking budget (`auto` sizes safely from available RAM; `off`/`none`/`0` disables; explicit unit suffix required, e.g. `4G`, `512M`) |
 | `--kv-disk off\|auto\|DIR`, `--kv-disk-dir` | `SEPPIA_KV_DISK_DIR` | `off` *(`auto` in `warmup`)* | NVMe KV parking directory (`auto` uses `$SEPPIA_KV_DISK_DIR` or `~/.cache/seppia/kv`; `--kv-disk-dir` is an alias) |
-| `--kv-disk-budget SIZE` | `SEPPIA_KV_DISK_BUDGET` | `16gb` *(when `--kv-disk` active)* | NVMe KV parking byte budget (`> 0`; requires `--kv-disk` or `SEPPIA_KV_DISK_DIR`) |
+| `--kv-disk-budget SIZE` | `SEPPIA_KV_DISK_BUDGET` | `16gb` *(when `--kv-disk` active)* | NVMe KV parking byte budget (`> 0`, explicit unit suffix required, e.g. `16G`; requires `--kv-disk` or `SEPPIA_KV_DISK_DIR`) |
 | `--min-park-tokens N` *(advanced)* | `SEPPIA_MIN_PARK_TOKENS` | `256` | Minimum prompt token length eligible for KV parking (`>= 0`) |
 
 ---
@@ -124,7 +142,8 @@ Shared engine flags for multi-tier prefix caching (pinned host RAM and NVMe disk
 
 | Flag | Env Var | Default | Description |
 |---|---|---|---|
-| `--vision [auto\|on\|off\|PATH]`, `--no-vision`, `--vision-path`, `--mmproj` | `SEPPIA_VISION`, `SEPPIA_VISION_PATH` | Profile default | Enable/disable the vision tower or pass an `mmproj-*.gguf` sidecar / Safetensors directory (bare `--vision` sets `on`; `--no-vision` aliases `--vision off`; `--vision-path` and `--mmproj` alias `--vision`) |
+| `--vision [auto\|on\|off\|resident\|dynamic]`, `--no-vision` | `SEPPIA_VISION` | Profile default | Vision tower mode (`resident` keeps weights in VRAM; `dynamic` streams on demand; bare `--vision` sets `on`; `--no-vision` aliases `off`; `--vision=PATH` inline form still sets weights path, while space-separated `--vision MODEL` never steals positional `MODEL`) |
+| `--vision-path PATH`, `--mmproj PATH` | `SEPPIA_VISION_PATH` | Auto-discovered | Explicit `mmproj-*.gguf` sidecar or Safetensors vision directory (auto-enables vision; rejected with `--vision off`) |
 | `--image-max-tokens N` *(serve, advanced)* | — | `4096` | Max tokens (`40x40` tiles) per single image (`1 <= N <= 4096`); larger images downscale to fit |
 | `--max-image-tokens N` *(serve, advanced)* | — | `32768` | Max total image tokens across all images in a single request (`>= 0`) |
 | `--max-images N` *(serve, advanced)* | — | `16` | Max images accepted per request (`>= 0`); extra images are omitted with a system note |
@@ -156,7 +175,7 @@ When `--profile auto` (the default) is active, `seppia` detects RTX 3090 (`sm_86
 |---|---|---|---|---:|---|---|---|---|
 | `3090` | `int8` | `k8v4` | `auto` (`<= 512K`) | `2048` | `dspark` | `on` | `off` | `moe_down_nvfp4=split_k`, `moe_down_mxfp8=fused_persistent`, `prefill_gemm=heuristic`, `sliding_prefill=whole_chunk` |
 | `4090` | `int8` | `k8v4` | `auto` (`<= 512K`) | `2048` | `dspark` | `on` | `off` | `moe_down_nvfp4=split_k`, `moe_down_mxfp8=split_k`, `prefill_gemm=pinned_algo`, `sliding_prefill=split_1024_l2` |
-| `5090` | `fp8` | `fp8` | `262144` | `3072` | `dspark` | `off` | `on` | `moe_down_*=fused_persistent`, `moe_mma=block_scaled_120a` (on `sm_120a`), `pdl=on`, `sliding_prefill=split_1024_l2` |
+| `5090` | `fp8` | `fp8` | `262144` | `4096` | `dspark` | `off` | `on` | `moe_down_*=fused_persistent`, `moe_mma=block_scaled_120a` (on `sm_120a`), `pdl=on`, `sliding_prefill=split_1024_l2` |
 | `auto` (`>= 30 GiB`) | `fp8` *(or `bf16`)* | `fp8` *(or `int8`)* | `65536` | `2048` on `30–47 GiB` / `4096` on `>= 48 GiB` | `dspark` | `off` | `on` | Auto-selected from GPU `Facts` (`has_fp8`, `has_clusters`, `has_pdl`, `l2_bytes`) |
 | `auto` (`< 30 GiB`) | `int8` | `k8v4` | `auto` (`<= 512K`) | `2048` | `dspark` | `on` | `off` | Auto-selected from GPU `Facts` |
 | `none` | `bf16` | `fp8` *(or `int8`)* | `65536` | `2048` | `none` | `off` | `on` | Unoptimized baseline (`gates_router=non_coop`, `l2_hints` if supported) |
@@ -197,22 +216,42 @@ In addition to all [Engine](#2-engine--model-loading-flags), [Drafter](#3-specul
 
 | Flag | Env Var | Default | Description |
 |---|---|---|---|
-| `--host ADDR` | — | `127.0.0.1` | Bind address (non-loopback without `--api-key` logs a startup warning) |
-| `--port PORT` | — | `8003` | TCP listen port (`0..65535`) |
+| `--host ADDR` | — | `127.0.0.1` | Bind address (mutually exclusive with `--listen`; non-loopback without `--api-key` logs a startup warning) |
+| `--port PORT` | — | `8003` | TCP listen port (`0..65535`; mutually exclusive with `--listen`) |
+| `--listen HOST:PORT` | `SEPPIA_LISTEN` | — | Combined `host:port` or `[ipv6]:port` listen address (mutually exclusive with `--host` and `--port`) |
+| `--admin-host ADDR` | — | `127.0.0.1` | Bind address for isolated admin/HUD/metrics listener |
+| `--admin-port PORT` | — | `0` (shared) | Isolated port for `/admin/*`, `/hud`, and `/metrics` routes (`0` shares main listener) |
 | `--api-key KEY` | `SEPPIA_API_KEY` | *(no auth)* | Require `Authorization: Bearer KEY` or `x-api-key: KEY` on all `/v1/*` routes (mutually exclusive with `--api-key-file`; empty/newline keys rejected) |
 | `--api-key-file PATH` | `SEPPIA_API_KEY` | *(no auth)* | Read API key from `PATH`, keeping it out of the process list (mutually exclusive with `--api-key`) |
-| `--cors-origin ORIGIN` | — | `*` | `Access-Control-Allow-Origin` header value (`off` disables CORS header) |
+| `--admin-api-key KEY` | `SEPPIA_ADMIN_API_KEY` | *(no auth)* | Require `X-Admin-Key: KEY` on `/admin/*` routes (mutually exclusive with `--admin-api-key-file`) |
+| `--admin-api-key-file PATH` | `SEPPIA_ADMIN_API_KEY` | *(no auth)* | Read admin key from `PATH` (mutually exclusive with `--admin-api-key`) |
+| `--unsafe-admin-no-auth` *(advanced)* | — | `false` | Explicitly allow non-loopback `--admin-host` with no admin key |
+| `--model ID=PATH[:cards=0]` | — | — | Repeatable multi-model catalog entry (mutually exclusive with positional `MODEL`) |
+| `--models-config JSON` | — | — | JSON catalog file describing multiple models (mutually exclusive with positional `MODEL`) |
+| `--max-loaded-models N` | — | `1` | Maximum simultaneously loaded models (`>= 1`) |
+| `--model-cache SIZE\|off` | — | `off` | Linux VMM RAM parking budget for evicted models (explicit unit suffix required, e.g. `4G`, `512M`, or `off`/`0`) |
+| `--queue-timeout-s S` | — | `60` | Max wait seconds for queued model swap (`> 0`) |
+| `--drain-timeout-s S` | — | `30` | Graceful shutdown drain timeout in seconds (`>= 0`) |
+| `--max-connections N` *(advanced)* | — | `1024` | Maximum concurrent TCP connections (`>= 1`) |
+| `--cors-origin ORIGIN` | `SEPPIA_CORS_ORIGIN` | `*` | `Access-Control-Allow-Origin` header value (`off` disables CORS header) |
 | `--model-id NAME` | — | Checkpoint name | Model ID reported by `/v1/models` and API responses |
 | `--max-model-len N` *(advanced)* | — | Engine `--ctx` | Override context length reported/enforced by the API (`>= 0`; `0` uses engine context) |
-| `--max-queue N` *(advanced)* | — | `4` | Maximum waiting requests queued behind the active generation job (`>= 0`) |
-| `--structured-outputs [on\|off]`, `--no-structured-outputs` | — | `on` | Enforce OpenAI `response_format` (`json_object` / `json_schema`) via vendored XGrammar (`off` returns HTTP `400`; bare flag sets `on`; `--no-structured-outputs` aliases `off`) |
+| `--max-queue N` *(advanced)* | — | `64` | Maximum waiting requests queued behind the active generation job (`>= 0`) |
+| `--zdr` | — | `false` | Zero data retention: disable request logging, KV disk cache, and cross-request cache reuse |
+| `--stats-history N` | — | `240` | Rolling telemetry history samples in `[0, 4096]` |
+| `--lora-dir DIR` | — | — | Jailed base directory for dynamic `/admin/lora/load` adapters |
+| `--log-format {text,json}` | — | `text` | Stderr log format |
+| `--lang LOCALE` | `SEPPIA_LANG` | `en` | UI/HUD locale: `auto`, `en`, `zh-CN`, `zh-TW`, `ja`, `ko`, `fr`, `de`, `es` |
+| `--rpm-limit N` | — | `0` (off) | Global requests-per-minute cap (`>= 0`) |
+| `--tpm-limit N` | — | `0` (off) | Global prompt tokens-per-minute cap (`>= 0`) |
+| `--structured-outputs [on\|off]`, `--no-structured-outputs` | — | `on` | Enforce OpenAI `response_format` (`json_object` / `json_schema`) via vendored XGrammar (`on/off/1/0/true/false`; `off` returns HTTP `400`; bare flag sets `on`; `--no-structured-outputs` aliases `off`) |
 | `--thinking-answer-reserve N` | — | `512` (`0` = off) | Reserve at least `min(N, max(min(64, max_new_tokens/2), max_new_tokens/3))` tokens for the final answer when thinking is enabled and no explicit request thinking budget is set (`>= 0`, `0` disables) |
-| `--thinking-loop-guard [off\|on\|N]` | — | `on` (`32`) | Force-close thinking when a trailing `N`-gram repeats within the last 2048 thinking tokens (`off` or `0` disables; bare flag or `on` uses `32`; `N` in `[8, 128]`) |
+| `--thinking-loop-guard [off\|on\|N]`, `--no-thinking-loop-guard` | — | `on` (`32`) | Force-close thinking when a trailing `N`-gram repeats within the last 2048 thinking tokens (`off`/`false`/`0` disables; bare flag or `on`/`true` uses `32`; `N` in `[8, 128]`) |
 | `--thinking-close-note TEXT` | — | `"I have thought enough; I will act now."` | Transition text inserted (with `\n\n` prefix) before `</think>` when `--thinking-answer-reserve` or a thinking budget closes thinking (`""` forces raw `</think>` only) |
 | `--thinking-loop-note TEXT` | — | `"I am repeating myself; let me stop thinking and give a direct answer now."` | Transition text inserted (with `\n\n` prefix) before `</think>` when `--thinking-loop-guard` closes thinking (`""` forces raw `</think>` only) |
 | `--log-level LEVEL` | — | `INFO` | Server log verbosity: `TRACE`, `DEBUG`, `INFO`, `WARN` (`WARNING`), `ERROR`, `OFF` (case-insensitive) |
 | `--hud` | — | `false` | Live terminal telemetry panel instead of per-request log lines (requires a TTY) |
-| `--no-banner` *(advanced)* | — | `false` | Suppress the startup banner and load progress HUD |
+| `--banner [on\|off]`, `--no-banner` *(advanced)* | `SEPPIA_BANNER` | `on` | Startup banner and load progress HUD (`--no-banner` aliases `--banner off`) |
 
 ---
 
@@ -233,6 +272,10 @@ Accepts all [Engine](#2-engine--model-loading-flags) flags plus:
 | `--runs N` | — | `3` | Repetitions per prompt / window `<= 32K` (`> 0`) |
 | `--effort LEVEL` | — | Model default | Reasoning effort passed to the chat template |
 | `--temperature F` | — | `0.0` | Sampling temperature in `[0, 2]` |
+| `--concurrency LIST` | — | — | Comma-separated concurrency levels (e.g. `1,4,8,16`) |
+| `--requests N` | — | `C` | Total requests per concurrency level (`>= 0`) |
+| `--mixed-prefill` | — | `false` | Mix staggered long prefills during concurrent decode |
+| `--par-test` | — | `false` | Verify concurrent greedy parity against `C=1` reference |
 | `--json PATH` | — | — | Write machine-readable JSON benchmark report to `PATH` |
 
 ### `seppia ppl`
@@ -305,6 +348,14 @@ Does not load the GPU or accept engine flags (reads tokenizer only).
 | `--max-tokens N` | — | `16M` | Corpus token budget (supports suffixes like `16M`, `500k`) |
 | `--stats` | — | `false` | Print per-source snippet counts, duplicates, secret redactions, and top tools |
 
+### `seppia plan`
+
+Accepts all [Engine](#2-engine--model-loading-flags) flags plus:
+
+| Flag | Env Var | Default | Description |
+|---|---|---|---|
+| `--json` | — | `false` | Emit machine-readable JSON memory plan to stdout |
+
 ### `seppia doctor`
 
 | Flag | Env Var | Default | Description |
@@ -327,8 +378,10 @@ All CLI flags take precedence over environment variables. Engine environment var
 | `SEPPIA_MODEL_PATH` | `MODEL` | — | Fallback model checkpoint directory or `.gguf` path if `SEPPIA_MODEL` is unset |
 | `SEPPIA_DEVICE` | `--device` | `0` | CUDA device index (`>= 0`) |
 | `SEPPIA_PROFILE` | `--profile` | `auto` | GPU serving profile: `auto`, `3090`, `4090`, `5090`, `none` |
-| `SEPPIA_DENSE` | `--quant dense=...` | Profile default | Dense weight format (`bf16`, `fp8`, `int8`, `int4`, or GGUF/EXL3 storage format name) |
-| `SEPPIA_DRAFT_QUANT` | `--quant draft=...` | Profile default | Drafter dense weight format: `int4`, `int8`, `bf16` |
+| `SEPPIA_QUANT` | `--quant` | Profile default | Compound comma-separated `COMP=FMT` quantization spec (`dense`, `exl3-dense`, `drafter`/`draft`, `kv`, `vision`; `_` normalizes to `-`) |
+| `SEPPIA_DENSE` | `--quant dense=...` | Profile default | Dense weight format (`auto`, `native`, `bf16`, `fp8`, `int8`, `int4`, or GGUF/EXL3 storage format name) |
+| `SEPPIA_EXL3_DENSE` | `--quant exl3-dense=...` | Profile default | EXL3 dense weight mode: `native`, `q8_0` |
+| `SEPPIA_DRAFTER_QUANT`, `SEPPIA_DRAFT_QUANT` | `--quant drafter=...` | Profile default | Drafter dense weight format: `int4`, `int8`, `bf16` |
 | `SEPPIA_KV` | `--quant kv=...` | Profile default | KV cache format: `bf16`, `fp8`, `int8`, `k8v4`, `int4`, `fp4`, `tq4`, `tq3`, `seal4`, `seal42`, `seal3`, `seal2` |
 | `SEPPIA_VISION_QUANT` | `--quant vision=...` | `auto` | Vision tower quantization: `auto`, `bf16`, `fp8`, `int8`, `int4`, `w4a8` |
 | `SEPPIA_CTX` | `--ctx` | Profile default | Fixed token count (`>= 16`), `auto` (up to `512000`), or `auto:CAP` |
@@ -340,7 +393,10 @@ All CLI flags take precedence over environment variables. Engine environment var
 | `SEPPIA_PLE_IO` | `--ple-io` | `auto` | Qwen4 PLE n-gram table I/O mode (`auto`, `direct`, `mmap`, or `ram`) |
 | `SEPPIA_PLE_CACHE` | `--ple-cache` | `auto` | Bounded host-RAM cache for `io=direct` PLE SSD streaming (`auto`, `off`/`none`/`0`, bare MiB integer, or size with unit) |
 | `SEPPIA_VRAM_BUDGET` | `--vram-budget` | `auto` | VRAM cap (`auto`/`off`/`none`/`0` or size with unit in `(0, 1024gb]`, e.g. `12gb`) |
-| `SEPPIA_MOE_HOST_MB` | `--moe-host-mb` | `auto` | MoE expert bytes in pinned host RAM (`auto`, `off`/`none`, bare MiB integer, or size with unit) |
+| `SEPPIA_VRAM_RESERVE` | `--vram-reserve` | Auto | VRAM safety floor override (`off`/`none`/`0` or size with explicit unit in `[0, 1024gb]`) |
+| `SEPPIA_VRAM_RESERVE_MIB` | `--vram-reserve-mib` | Auto | Legacy MiB alias for `SEPPIA_VRAM_RESERVE` (bare integer = MiB, or explicit unit) |
+| `SEPPIA_MOE_HOST_BUDGET` | `--moe-host-budget` | `auto` | MoE expert bytes in pinned host RAM (`auto`, `off`/`none`/`0`, or size with explicit unit) |
+| `SEPPIA_MOE_HOST_MB` | `--moe-host-mb` | `auto` | Legacy MiB alias for `SEPPIA_MOE_HOST_BUDGET` (bare MiB integer, or size with unit) |
 | `SEPPIA_LAYER_POLICY` | `--layer-policy` | — | Per-layer dense weight policy override (`target:format[,...]`) |
 | `SEPPIA_QUANT_OVERRIDE_DIR` | `--quant-override-dir` | — | Directory containing GPTQ INT4 Safetensors overrides |
 | `SEPPIA_ABLATE` | `--ablate` | — | Ablation Safetensors file path |
@@ -352,8 +408,13 @@ All CLI flags take precedence over environment variables. Engine environment var
 | `SEPPIA_KV_DISK_DIR` | `--kv-disk` | `off` | NVMe KV parking directory (`off`, `auto` → `~/.cache/seppia/kv`, or `DIR`) |
 | `SEPPIA_KV_DISK_BUDGET` | `--kv-disk-budget` | `16gb` *(when disk enabled)* | NVMe KV parking byte budget (`SIZE`, `> 0`) |
 | `SEPPIA_MIN_PARK_TOKENS` | `--min-park-tokens` | `256` | Minimum prompt tokens eligible for KV parking (`>= 0`) |
-| `SEPPIA_CUDA_GRAPHS` | `--no-cuda-graphs` | `1` (on) | Boolean; enable (`1`) or disable (`0`) CUDA Graph capture/replay |
+| `SEPPIA_CUDA_GRAPHS` | `--cuda-graphs` | `1` (on) | Boolean; enable (`1`) or disable (`0`) CUDA Graph capture/replay |
 | `SEPPIA_KV_GROW` | `--kv-grow` | `1` (on) | Boolean; enable (`1`) or disable (`0`) elastic CUDA VMM KV cache growth |
+| `SEPPIA_PROMPT_SKIP` | `--prompt-skip` | `1` (on) | Boolean; enable (`1`) or disable (`0`) prefill tail-only prompt skip |
+| `SEPPIA_MULTI_SLOT_SPEC` | `--multi-slot-spec` | `1` (on) | Boolean; enable (`1`) or disable (`0`) multi-slot speculative decoding |
+| `SEPPIA_MAX_BATCH` | `--max-batch` | `auto` | Maximum concurrent batch slots (`auto` or `1..64`) |
+| `SEPPIA_CACHE_ISOLATION` | `--cache-isolation` | `global` | KV prefix cache isolation mode: `global`, `tenant`, or `off` |
+| `SEPPIA_ITL_TARGET_MS` | `--itl-target-ms` | `0` (off) | Target inter-token latency in ms for chunked prefill (`>= 0`) |
 | `SEPPIA_PRUNED_UNEMBED` | — | `1` (on) | Boolean; enable (`1`) or disable (`0`) exact Tensor Core pruned unembedding |
 | `SEPPIA_L2_HINTS` | — | GPU default | Override L2 cache hint policy: `off` or `evict_first` (requires CUDA 13.4+ build/runtime, driver 12.4+, `sm_80+`) |
 | `SEPPIA_PDL` | — | GPU default | Override Programmatic Dependent Launch: `off` or `on` (requires `sm_90+`) |
@@ -381,13 +442,19 @@ All CLI flags take precedence over environment variables. Engine environment var
 | `SEPPIA_PLE_PRETOUCH` | — | `1` (on) | Boolean; enable (`1`) or disable (`0`) asynchronous host page pretouching for mmap PLE lookups |
 | `SEPPIA_VISION_RESIDENT` | — | `0` (off) | Boolean; force Qwen4 vision tower weights to stay VRAM-resident instead of streaming on demand |
 | `SEPPIA_QCACHE_DIR` | `--qcache-dir` | `~/.cache/seppia/qcache` | Custom directory for on-disk quantized dense weight caches (`.qcache`) |
-| `SEPPIA_NO_QCACHE` | `--no-qcache` | `0` (cache on) | Boolean; disable on-disk quantized dense weight cache (`1` disables) |
+| `SEPPIA_QCACHE` | `--qcache` | `1` (on) | Boolean; enable (`1`) or disable (`0`) on-disk quantized dense weight cache (takes precedence over `SEPPIA_NO_QCACHE`) |
+| `SEPPIA_NO_QCACHE` | `--no-qcache` | `0` (cache on) | Boolean; legacy inverse toggle disabling on-disk quantized dense weight cache (`1` disables) |
 
 ### Server, Host Memory & Pinning
 
 | Env Var | CLI Equivalent | Default | Allowed Values / Description |
 |---|---|---|---|
+| `SEPPIA_LISTEN` | `--listen` | — | Combined `host:port` or `[ipv6]:port` listen address when `--listen`/`--host`/`--port` are omitted |
 | `SEPPIA_API_KEY` | `--api-key`, `--api-key-file` | *(no auth)* | API key required on `/v1/*` routes when neither `--api-key` nor `--api-key-file` is passed |
+| `SEPPIA_ADMIN_API_KEY` | `--admin-api-key`, `--admin-api-key-file` | *(no auth)* | Admin key required on `/admin/*` routes when neither `--admin-api-key` nor `--admin-api-key-file` is passed |
+| `SEPPIA_CORS_ORIGIN` | `--cors-origin` | `*` | `Access-Control-Allow-Origin` header value (`off` disables CORS header) |
+| `SEPPIA_LANG` | `--lang` | `en` | Default UI/HUD locale (`auto`, `en`, `zh-CN`, `zh-TW`, `ja`, `ko`, `fr`, `de`, `es`) |
+| `SEPPIA_BANNER` | `--banner`, `--no-banner` | `1` (on) | Boolean; enable (`1`) or disable (`0`) startup banner and load progress HUD |
 | `SEPPIA_HOST_RAM_MB` | — | `0` (auto-detect) | Override detected host RAM total in MiB (`int`, `> 0`) for budget calculations |
 | `SEPPIA_HOST_PIN_LIMIT_MB` | — | Linux: `min(75% RAM, RAM - 4 GiB)`; Windows: `min(50% RAM, RAM - 4 GiB)` | Override maximum total CUDA pinned host RAM ceiling in MiB (`int`) |
 | `SEPPIA_HOST_PIN_HEADROOM_MB` | — | Linux: `clamp(RAM/16, 1–2 GiB)`; Windows: `clamp(RAM/8, 2–4 GiB)` | Override free host RAM headroom reserved before pinning in MiB (`int`) |

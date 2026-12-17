@@ -6,6 +6,7 @@
 #include "serve/i18n.h"
 #include "text/grammar.h"
 
+#include <cctype>
 #include <cmath>
 #include <filesystem>
 #include <initializer_list>
@@ -103,6 +104,8 @@ void add_flags(ArgParser& ap, ServeFlags& f) {
     ap.option("--host", "ADDR", "address to bind (default: 127.0.0.1)", &f.host);
     ap.option("--port", "PORT", "port to listen on (default: 8003)", &f.port);
     ap.option("--listen", "HOST:PORT", "combined host:port or [ipv6]:port listen address", &f.listen);
+    ap.exclusive({"--listen", "--host"});
+    ap.exclusive({"--listen", "--port"});
     ap.option("--admin-host", "ADDR", "address for isolated admin/HUD/metrics listener (default: 127.0.0.1)",
               &f.admin_host);
     ap.option("--admin-port", "PORT", "isolated port for admin/HUD/metrics routes (default: 0 = shared)",
@@ -111,12 +114,14 @@ void add_flags(ArgParser& ap, ServeFlags& f) {
               &f.api_key);
     ap.option("--api-key-file", "PATH", "read the key from a file, keeping it out of the process list",
               &f.api_key_file);
+    ap.exclusive({"--api-key", "--api-key-file"});
     add_admin_and_obs_flags(ap, f);
     ap.option("--model", "ID=PATH[:cards=0]", "repeatable multi-model catalog entry", &f.models);
     ap.option("--models-config", "JSON", "JSON catalog file describing multiple models", &f.models_config);
     ap.option("--max-loaded-models", "N", "maximum simultaneously loaded models (default: 1)",
               &f.max_loaded_models);
-    ap.option("--model-cache", "SIZE", "Linux VMM RAM parking budget for evicted models (default: 0)",
+    ap.option("--model-cache", "SIZE|off",
+              "Linux VMM RAM parking budget for evicted models (unit required, default: off)",
               &f.model_cache);
     ap.option("--queue-timeout-s", "S", "max wait seconds for queued model swap (default: 60)",
               &f.queue_timeout_s);
@@ -130,7 +135,9 @@ void add_flags(ArgParser& ap, ServeFlags& f) {
     ap.advanced_option("--max-model-len", "N", "override API context limit", &f.max_model_len);
     ap.option("--model-id", "NAME", "model name reported by API", &f.model_id);
     ap.option("--log-level", "LEVEL", "TRACE, DEBUG, INFO, WARN, ERROR, OFF (default: INFO)", &f.log_level);
-    ap.advanced_flag("--no-banner", "suppress startup banner", &f.no_banner);
+    ap.advanced_toggle("--banner", "on|off", "startup banner and load progress HUD (default: on)",
+                       &f.banner, "on", is_toggle_token);
+    ap.alias("--no-banner", "--banner", "off");
     ap.flag("--hud", "live console panel instead of per-request log lines", &f.hud);
     ap.option("--cors-origin", "ORIGIN", "CORS Access-Control-Allow-Origin (default: *, 'off' to disable)",
               &f.cors_origin);
@@ -145,15 +152,17 @@ void add_flags(ArgParser& ap, ServeFlags& f) {
               &f.repeat_last_n);
     ap.toggle("--structured-outputs", "on|off",
               "enforce response_format JSON schemas via XGrammar (default: on)",
-              &f.structured_outputs_opt, "on", [](std::string_view v) { return one_of(v, {"on", "off"}); });
+              &f.structured_outputs_opt, "on", is_toggle_token);
     ap.alias("--no-structured-outputs", "--structured-outputs", "off");
     ap.option("--thinking-answer-reserve", "N",
               "tokens reserved for final answer when thinking is enabled (default: 512, 0 = off)",
               &f.thinking_answer_reserve_tokens);
     ap.toggle("--thinking-loop-guard", "off|on|N",
               "force-close thinking on repeated N-gram [8, 128] (default: on = 32, off/0 disables)",
-              &f.thinking_loop_guard_opt, "on",
-              [](std::string_view v) { return one_of(v, {"off", "on"}) || is_signed_int_token(v); });
+              &f.thinking_loop_guard_opt, "on", [](std::string_view v) {
+                  return one_of(v, {"off", "on", "true", "false"}) || is_signed_int_token(v);
+              });
+    ap.alias("--no-thinking-loop-guard", "--thinking-loop-guard", "off");
     ap.option("--thinking-close-note", "TEXT",
               "text inserted before </think> on thinking budget close (\"\" for raw </think>)",
               &f.thinking_close_note);
@@ -211,10 +220,12 @@ void check_flags(const ArgParser& ap, const ServeFlags& f, int max_single_image_
     if (f.drain_timeout_s < 0.0 || !std::isfinite(f.drain_timeout_s)) {
         throw std::invalid_argument("--drain-timeout-s must be >= 0");
     }
-    if (!f.model_cache.empty()) (void)parse::bytes("--model-cache", f.model_cache);
-    if (!one_of(parse::trim_ascii(f.structured_outputs_opt), {"on", "off"})) {
-        throw std::invalid_argument("--structured-outputs must be 'on' or 'off'");
+    if (!f.engine.model.empty() && (!f.models.empty() || !f.models_config.empty())) {
+        throw std::invalid_argument("positional MODEL cannot be combined with --model or --models-config");
     }
+    if (!f.model_cache.empty()) (void)parse_model_cache_bytes(f.model_cache);
+    (void)parse_toggle_bool("--structured-outputs", f.structured_outputs_opt);
+    (void)parse_toggle_bool("--banner", f.banner);
     if (f.thinking_answer_reserve_tokens < 0) {
         throw std::invalid_argument("--thinking-answer-reserve must be >= 0");
     }
@@ -249,11 +260,22 @@ std::pair<std::string, int> parse_listen_addr(std::string_view addr) {
     return {std::move(host), port};
 }
 
+std::size_t parse_model_cache_bytes(std::string_view spec) {
+    const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
+    if (lower.empty()) parse::fail("--model-cache", spec, "empty model cache budget");
+    if (lower == "off" || lower == "none" || lower == "0") return 0;
+    if (!std::isalpha(static_cast<unsigned char>(lower.back()))) {
+        parse::fail("--model-cache", spec,
+                    "explicit unit suffix required (e.g. 512M, 4G, 16GiB, or off)");
+    }
+    return parse::bytes("--model-cache", spec);
+}
+
 int parse_thinking_loop_guard(std::string_view value) {
     const std::string_view trimmed = parse::trim_ascii(value);
     const std::string lower = parse::ascii_lower(trimmed);
-    if (lower == "off") return 0;
-    if (lower == "on") return text::k_default_thinking_loop_ngram_tokens;
+    if (lower == "off" || lower == "false") return 0;
+    if (lower == "on" || lower == "true") return text::k_default_thinking_loop_ngram_tokens;
     const int n = parse::number<int>("--thinking-loop-guard", value, trimmed);
     if (n == 0) return 0;
     if (n < text::k_min_thinking_loop_ngram_tokens || n > text::k_max_thinking_loop_ngram_tokens) {

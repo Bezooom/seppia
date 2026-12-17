@@ -173,7 +173,14 @@ int serve(int argc, char** argv) {
         std::cerr << "seppia serve: error: " << e.what() << "\n";
         return 2;
     }
-    const std::string so_lower = parse::ascii_lower(parse::trim_ascii(f.structured_outputs_opt));
+    const bool structured_outputs_enabled =
+        parse_toggle_bool("--structured-outputs", f.structured_outputs_opt);
+    bool show_banner = parse_toggle_bool("--banner", f.banner);
+    if (!ap.given("--banner")) {
+        if (const auto env_banner = env::flag("SEPPIA_BANNER"); env_banner.has_value()) {
+            show_banner = *env_banner;
+        }
+    }
 
     try {
         const std::string lower = parse::ascii_lower(parse::trim_ascii(f.log_level));
@@ -276,7 +283,7 @@ int serve(int argc, char** argv) {
         router_opts.max_queue_per_model = f.max_queue;
         router_opts.queue_timeout_s = f.queue_timeout_s;
         if (!f.model_cache.empty()) {
-            router_opts.ram_park_budget_bytes = parse::bytes("--model-cache", f.model_cache);
+            router_opts.ram_park_budget_bytes = parse_model_cache_bytes(f.model_cache);
         }
 
         auto factory = [](const serve::ModelSpec& spec) -> serve::LoadedModel {
@@ -296,7 +303,7 @@ int serve(int argc, char** argv) {
             {
                 const std::string load_label =
                     !f.model_id.empty() ? f.model_id : base_options.model_path.stem().string();
-                LoadProgressHud loader(!f.no_banner && os::is_tty_stdout(), load_label);
+                LoadProgressHud loader(show_banner && os::is_tty_stdout(), load_label);
                 engine = open_engine(base_options);
             }
             initial_stats = engine->live_stats();
@@ -325,7 +332,7 @@ int serve(int argc, char** argv) {
 
         serve::ServerOptions srv_opts;
         srv_opts.max_queue = f.max_queue;
-        srv_opts.structured_outputs = (so_lower == "on");
+        srv_opts.structured_outputs = structured_outputs_enabled;
         srv_opts.thinking_answer_reserve_tokens = f.thinking_answer_reserve_tokens;
         srv_opts.thinking_loop_ngram_tokens = thinking_loop_ngram_tokens;
         srv_opts.thinking_close_note = f.thinking_close_note;
@@ -371,7 +378,7 @@ int serve(int argc, char** argv) {
         }
         const std::string url = "http://" + f.host + ":" + std::to_string(server.port());
         const bool use_hud = f.hud && os::is_tty_stdout();
-        if (!f.no_banner && !use_hud) print_banner(initial_stats, url, has_colour());
+        if (show_banner && !use_hud) print_banner(initial_stats, url, has_colour());
 
         Hud panel;
         if (f.hud && !os::is_tty_stdout()) {
@@ -379,7 +386,7 @@ int serve(int argc, char** argv) {
         } else if (f.hud) {
             serve::ModelRouter* router_ptr = router.get();
             const std::string key_mode = api_key.empty() ? "none" : "required";
-            const bool schema_on = (so_lower == "on");
+            const bool schema_on = structured_outputs_enabled;
             const std::string hud_model_id = server.model_id();
             panel.start(
                 [router_ptr, url, key_mode, schema_on, hud_model_id, resolved_lang](HudState& st) {

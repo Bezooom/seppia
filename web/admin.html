@@ -171,7 +171,7 @@ th{position:sticky;top:0;background:var(--surface);color:var(--text-muted);font-
       <div class="field-grid">
         <div class="field"><label for="lim-queue">max_queue</label><input id="lim-queue" type="number" min="1" max="4096" class="mono"></div>
         <div class="field"><label for="lim-conn">max_connections</label><input id="lim-conn" type="number" min="1" max="65536" class="mono"></div>
-        <div class="field"><label for="lim-batch">max_batch</label><input id="lim-batch" type="number" min="1" max="512" class="mono"></div>
+        <div class="field"><label for="lim-batch">max_batch</label><input id="lim-batch" type="number" min="1" max="64" class="mono"></div>
         <div class="field"><label for="lim-rpm">rpm_limit (0=off)</label><input id="lim-rpm" type="number" min="0" max="1000000" class="mono"></div>
         <div class="field"><label for="lim-tpm">tpm_limit (0=off)</label><input id="lim-tpm" type="number" min="0" max="100000000" class="mono"></div>
       </div>
@@ -245,6 +245,7 @@ th{position:sticky;top:0;background:var(--surface);color:var(--text-muted);font-
   let tpsHist = [];
   let kvHist = [];
   let logRows = [];
+  let lastPowerLimitW = 0;
 
   if (isHud) {
     $('mode-badge').textContent = 'hud (read-only)';
@@ -327,6 +328,7 @@ th{position:sticky;top:0;background:var(--surface);color:var(--text-muted);font-
     setBar('b-vram', 'v-vram', vt > 0 ? (vu / vt) * 100 : 0, vt > 0 ? `${fmtGb(vu)}/${fmtGb(vt)}` : '—');
     setBar('b-util', 'v-util', g.util_pct || 0, g.util_pct != null ? `${Math.round(g.util_pct)}%` : '—');
     const pw = g.power_w, pl = g.power_limit_w;
+    if (pl > 0) lastPowerLimitW = Number(pl);
     setBar('b-pwr', 'v-pwr', pl > 0 ? (pw / pl) * 100 : 0, pw != null ? `${Math.round(pw)}/${Math.round(pl || 0)}W` : '—');
     setBar('b-tmp', 'v-tmp', g.temp_c || 0, g.temp_c != null ? `${Math.round(g.temp_c)}°C` : '—');
     $('m-ecc').textContent = `ECC corr:${g.ecc_corrected ?? 0} uncorr:${g.ecc_uncorrected ?? 0}`;
@@ -350,8 +352,40 @@ th{position:sticky;top:0;background:var(--surface);color:var(--text-muted);font-
     setBar('b-cpu', 'v-cpu', sys.cpu_pct || 0, sys.cpu_pct != null ? `${Math.round(sys.cpu_pct)}%` : '—');
 
     const pg = s.perf_gates || {};
-    $('m-gates').textContent = `decode_graph=${pg.decode_graph || 'N/A'} · spec_graph=${pg.spec_graph || 'N/A'} · l2=${pg.l2_hints || 'N/A'} · moe_mma=${pg.moe_mma || 'N/A'}`;
+    const notes = Array.isArray(pg.fallback_notes) ? pg.fallback_notes : [];
+    const noteSummary = notes.length > 0 ? ` · warn(${notes.map((n) => `${n.tag}×${n.count}`).join(',')})` : '';
+    $('m-gates').textContent = `decode_graph=${pg.decode_graph || 'N/A'} · spec_graph=${pg.spec_graph || 'N/A'} · l2=${pg.l2_hints || 'N/A'} · gemm_pin=${pg.prefill_gemm_pin || 'N/A'} · l2_split=${pg.sliding_l2_split || 'N/A'} · moe_mma=${pg.moe_mma || 'N/A'}${noteSummary}`;
     if (s.uptime_s != null) $('m-up').textContent = `up ${Math.round(s.uptime_s)}s`;
+
+    tpsHist.push(tps); if (tpsHist.length > 120) tpsHist.shift();
+    kvHist.push(kpct); if (kvHist.length > 120) kvHist.shift();
+    drawSpark('spark-tps-line', tpsHist, 10);
+    drawSpark('spark-kv-line', kvHist, 100);
+  }
+
+  function applySample(s) {
+    if (!s) return;
+    const tps = Number(s.decode_tok_s || 0);
+    $('m-tps').textContent = tps.toFixed(1);
+    $('m-queue').textContent = `${s.running || 0} run · ${s.waiting || 0} wait`;
+    if (s.spec_accept_rate > 0) $('m-spec').textContent = `accept ${Number(s.spec_accept_rate).toFixed(2)}/rnd`;
+
+    const vu = Number(s.vram_used_bytes || 0), vt = Number(s.vram_total_bytes || 0);
+    if (vt > 0) setBar('b-vram', 'v-vram', (vu / vt) * 100, `${fmtGb(vu)}/${fmtGb(vt)}`);
+    if (s.gpu_util_pct != null) setBar('b-util', 'v-util', s.gpu_util_pct, `${Math.round(s.gpu_util_pct)}%`);
+    if (s.gpu_power_w != null) {
+      const pl = lastPowerLimitW;
+      setBar('b-pwr', 'v-pwr', pl > 0 ? (s.gpu_power_w / pl) * 100 : 0, pl > 0 ? `${Math.round(s.gpu_power_w)}/${Math.round(pl)}W` : `${Math.round(s.gpu_power_w)}W`);
+    }
+    if (s.gpu_temp_c != null) setBar('b-tmp', 'v-tmp', s.gpu_temp_c, `${Math.round(s.gpu_temp_c)}°C`);
+
+    const ku = Number(s.kv_used_tokens || 0), km = Number(s.kv_max_tokens || 0);
+    const kpct = km > 0 ? (ku / km) * 100 : (Number(s.kv_l1_ratio || 0) * 100);
+    if (km > 0) setBar('b-kv1', 'v-kv1', kpct, `${ku}/${km}`);
+
+    const ru = Number(s.ram_used_bytes || 0), rt = Number(s.ram_total_bytes || 0);
+    if (rt > 0) setBar('b-ram', 'v-ram', (ru / rt) * 100, `${fmtGb(ru)}/${fmtGb(rt)}`);
+    if (s.cpu_pct != null) setBar('b-cpu', 'v-cpu', s.cpu_pct, `${Math.round(s.cpu_pct)}%`);
 
     tpsHist.push(tps); if (tpsHist.length > 120) tpsHist.shift();
     kvHist.push(kpct); if (kvHist.length > 120) kvHist.shift();
@@ -514,7 +548,11 @@ th{position:sticky;top:0;background:var(--surface);color:var(--text-muted);font-
           }
           if (!data) continue;
           let obj; try { obj = JSON.parse(data); } catch (_) { continue; }
-          if (ev === 'stats') applyStats(obj);
+          if (ev === 'sample') applySample(obj);
+          else if (ev === 'stats') {
+            if (obj.model != null || obj.gpu != null || obj.kv != null) applyStats(obj);
+            else applySample(obj);
+          }
           else if (ev === 'request') refreshAdmin();
           else if (ev === 'log') { logRows.push(obj); if (logRows.length > 512) logRows.shift(); renderLogs(); }
           else if (ev === 'state') { if (obj.draining != null) setDrain(Boolean(obj.draining)); refreshModels(); }

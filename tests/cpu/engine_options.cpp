@@ -273,10 +273,12 @@ void test_cli_quant_flags() {
         const Options opt_mtp = parse_engine_args({"seppia", "model", "--drafter", "mtp"});
         SEPPIA_TEST_CHECK(opt_mtp.overrides.drafter == draft::Kind::mtp);
         validate_options(opt_mtp);
+        test::TempDir df_tmp("seppia_test_dflash2_path");
+        const std::string df_dir = df_tmp.path().string();
         const Options opt_df =
-            parse_engine_args({"seppia", "model", "--drafter", "dflash2", "--drafter-path", "/tmp/dflash2"});
+            parse_engine_args({"seppia", "model", "--drafter", "dflash2", "--drafter-path", df_dir.c_str()});
         SEPPIA_TEST_CHECK(opt_df.overrides.drafter == draft::Kind::dflash2 &&
-                          opt_df.drafter.weights_path == std::filesystem::path("/tmp/dflash2") &&
+                          opt_df.drafter.weights_path == df_tmp.path() &&
                           !opt_df.drafter.min_confidence_explicit && !opt_df.drafter.max_tokens_explicit &&
                           opt_df.drafter.max_tokens == 7);
         const Options opt_d4 = parse_engine_args(
@@ -383,7 +385,7 @@ void test_arg_parser() {
         SEPPIA_TEST_CHECK(parse({"seppia", "model", "--no-vision"}).overrides.vision_mode ==
                           gpu::VisionMode::off);
         SEPPIA_TEST_CHECK(!parse({"seppia", "model", "--vision", "auto"}).overrides.vision_mode.has_value());
-        SEPPIA_TEST_CHECK(parse({"seppia", "model", "--vision", "/m/mmproj-f16.gguf"}).vision_path ==
+        SEPPIA_TEST_CHECK(parse({"seppia", "model", "--vision=/m/mmproj-f16.gguf"}).vision_path ==
                           std::filesystem::path("/m/mmproj-f16.gguf"));
         SEPPIA_TEST_CHECK(parse({"seppia", "model", "--vision-path", "/m/side"}).vision_path ==
                           std::filesystem::path("/m/side"));
@@ -909,12 +911,12 @@ void test_cli_flag_fixes_and_subcommands() {
         test::TempDir tmp("seppia_test_vision_dir");
         const std::string dir_str = tmp.path().string();
         test::ScopedEnv e_vis_off("SEPPIA_VISION", "off");
-        const Options vp = parse_engine_args({"seppia", "model", "--vision", dir_str.c_str()});
+        const Options vp = parse_engine_args({"seppia", "model", "--vision-path", dir_str.c_str()});
         SEPPIA_TEST_CHECK(vp.vision_path == tmp.path() &&
                           vp.overrides.vision_mode == gpu::VisionMode::resident &&
                           resolve_options(vp, f4090).profile.vision_mode == gpu::VisionMode::resident &&
                           resolve_options(vp, f3090).profile.vision_mode == gpu::VisionMode::resident);
-        const Options vp_gguf = parse_engine_args({"seppia", "model", "--vision", "/m/mmproj.gguf"});
+        const Options vp_gguf = parse_engine_args({"seppia", "model", "--vision=/m/mmproj.gguf"});
         SEPPIA_TEST_CHECK(vp_gguf.vision_path == std::filesystem::path("/m/mmproj.gguf") &&
                           vp_gguf.overrides.vision_mode == gpu::VisionMode::resident &&
                           resolve_options(vp_gguf, f4090).profile.vision_mode == gpu::VisionMode::resident);
@@ -1342,6 +1344,188 @@ void test_r3_batching_cli_flags() {
                        std::invalid_argument);
 }
 
+void test_tela_cli_ux_and_safety() {
+    constexpr std::size_t k_mib = std::size_t{1} << 20;
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+    auto err_engine = [](const std::vector<const char*>& args) -> std::string {
+        try {
+            (void)parse_engine_args(args);
+        } catch (const std::exception& e) {
+            return e.what();
+        }
+        return {};
+    };
+    auto parse_serve = [](const std::vector<const char*>& args) {
+        cli::ArgParser ap("seppia serve", "test");
+        cli::ServeFlags f{};
+        cli::add_flags(ap, f);
+        parse_argv_with(ap, args);
+        cli::check_flags(ap, f, 4096);
+        return f;
+    };
+
+    {
+        const Options q1 = parse_engine_args(
+            {"seppia", "model", "--quant", "drafter=int4,exl3-dense=q8_0"});
+        SEPPIA_TEST_CHECK(q1.overrides.draft == weights::DenseFormat::int4 &&
+                          q1.overrides.exl3_dense == weights::Exl3DenseMode::q8_0);
+        const Options q2 = parse_engine_args(
+            {"seppia", "model", "--quant", "draft=bf16,exl3_dense=native"});
+        SEPPIA_TEST_CHECK(q2.overrides.draft == weights::DenseFormat::bf16 &&
+                          q2.overrides.exl3_dense == weights::Exl3DenseMode::native);
+        const std::string bad_dq = err_engine({"seppia", "model", "--quant", "drafter=fp8"});
+        SEPPIA_TEST_CHECK(bad_dq.find("--quant") != std::string::npos &&
+                          bad_dq.find("overrides.draft") == std::string::npos);
+
+        test::ScopedEnv e_q("SEPPIA_QUANT", "dense=int8,kv=k8v4,drafter=int4,exl3-dense=q8_0");
+        const Options eq = options_from_env();
+        SEPPIA_TEST_CHECK(eq.overrides.dense == weights::DenseFormat::int8 &&
+                          eq.overrides.kv == kv::Format::k8v4 &&
+                          eq.overrides.draft == weights::DenseFormat::int4 &&
+                          eq.overrides.exl3_dense == weights::Exl3DenseMode::q8_0);
+
+        const Options u_norm =
+            parse_engine_args({"seppia", "model", "--vram_budget", "16gb", "--max_batch", "8",
+                               "--drafter-tokens", "5", "--drafter-min-confidence", "0.5"});
+        SEPPIA_TEST_EQ(u_norm.vram_budget_bytes, 16 * k_gib);
+        SEPPIA_TEST_EQ(u_norm.max_batch_slots, 8);
+        SEPPIA_TEST_EQ(u_norm.drafter.max_tokens, 5);
+        SEPPIA_TEST_NEAR(u_norm.drafter.min_confidence, 0.5f, 1e-6f);
+    }
+
+    {
+        for (const auto& bad : std::vector<std::vector<const char*>>{
+                 {"seppia", "model", "--kv-host-budget", "4096"},
+                 {"seppia", "model", "--kv-disk", "/tmp/kv", "--kv-disk-budget", "4096"},
+                 {"seppia", "model", "--vram-reserve", "512"},
+                 {"seppia", "model", "--moe-host-budget", "4096"},
+                 {"seppia", "model", "--plan-reclaim", "0:1024"},
+                 {"seppia", "model", "--vram-reserve", "512M", "--vram-reserve-mib", "512"},
+                 {"seppia", "model", "--moe-host-budget", "4G", "--moe-host-mb", "4096"},
+                 {"seppia", "model", "--plan-reclaim", "0:1G", "--plan-reclaim-mib", "0:1024"},
+             }) {
+            SEPPIA_TEST_THROWS((void)parse_engine_args(bad), std::exception);
+        }
+        {
+            test::ScopedEnv e_bad_hb("SEPPIA_KV_HOST_BUDGET", "4096");
+            SEPPIA_TEST_THROWS((void)options_from_env(), std::invalid_argument);
+        }
+        {
+            test::ScopedEnv e_bad_db("SEPPIA_KV_DISK_BUDGET", "4096");
+            SEPPIA_TEST_THROWS((void)options_from_env(), std::invalid_argument);
+        }
+        SEPPIA_TEST_THROWS((void)parse_serve({"seppia", "model", "--model-cache", "4096"}),
+                           std::invalid_argument);
+        const cli::ServeFlags mc_ok = parse_serve({"seppia", "model", "--model-cache", "4G"});
+        SEPPIA_TEST_EQ(cli::parse_model_cache_bytes(mc_ok.model_cache), 4 * k_gib);
+        SEPPIA_TEST_EQ(cli::parse_model_cache_bytes("off"), std::size_t{0});
+
+        const Options ok_b = parse_engine_args(
+            {"seppia", "model", "--kv-host-budget", "4G", "--kv-disk", "/tmp/kv",
+             "--kv-disk-budget", "16G", "--vram-reserve", "512M", "--moe-host-budget", "6G",
+             "--plan-reclaim", "0:2G"});
+        SEPPIA_TEST_EQ(ok_b.tier.host_budget_bytes, 4 * k_gib);
+        SEPPIA_TEST_EQ(ok_b.tier.disk_budget_bytes.value_or(0), 16 * k_gib);
+        SEPPIA_TEST_EQ(ok_b.vram_reserve_bytes.value_or(0), 512 * k_mib);
+        SEPPIA_TEST_EQ(ok_b.moe_host_bytes.value_or(0), 6 * k_gib);
+        SEPPIA_TEST_EQ(ok_b.plan_reclaim_bytes.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(ok_b.plan_reclaim_bytes[0].second, 2 * k_gib);
+    }
+
+    {
+        const Options vg = parse_engine_args({"seppia", "--vision", "/path/to/model.gguf"});
+        SEPPIA_TEST_CHECK(vg.overrides.vision_mode == gpu::VisionMode::resident &&
+                          vg.model_path == std::filesystem::path("/path/to/model.gguf") &&
+                          !vg.vision_path.has_value());
+
+        test::TempDir mdir("seppia_test_vision_model_dir");
+        const std::string mdir_s = mdir.path().string();
+        const Options vd = parse_engine_args({"seppia", "--vision", mdir_s.c_str()});
+        SEPPIA_TEST_CHECK(vd.overrides.vision_mode == gpu::VisionMode::resident &&
+                          vd.model_path == mdir.path() && !vd.vision_path.has_value());
+
+        const Options vt = parse_engine_args({"seppia", "--vision", "true", "/path/to/model.gguf"});
+        SEPPIA_TEST_CHECK(vt.overrides.vision_mode == gpu::VisionMode::resident &&
+                          vt.model_path == std::filesystem::path("/path/to/model.gguf"));
+        const Options vf = parse_engine_args({"seppia", "--vision", "0", "/path/to/model.gguf"});
+        SEPPIA_TEST_CHECK(vf.overrides.vision_mode == gpu::VisionMode::off &&
+                          vf.model_path == std::filesystem::path("/path/to/model.gguf"));
+        const Options vdp = parse_engine_args(
+            {"seppia", "model", "--vision", "dynamic", "--vision-path", "/m/mmproj.gguf"});
+        SEPPIA_TEST_CHECK(vdp.overrides.vision_mode == gpu::VisionMode::dynamic &&
+                          vdp.vision_path == std::filesystem::path("/m/mmproj.gguf"));
+        SEPPIA_TEST_THROWS(
+            (void)parse_engine_args({"seppia", "model", "--vision", "off", "--vision-path", "/m/mmproj.gguf"}),
+            cli::ArgError);
+    }
+
+    {
+        test::ScopedEnv e_cg("SEPPIA_CUDA_GRAPHS", "0");
+        test::ScopedEnv e_ps("SEPPIA_PROMPT_SKIP", "0");
+        test::ScopedEnv e_ms("SEPPIA_MULTI_SLOT_SPEC", "0");
+        const Options re_on = parse_engine_args(
+            {"seppia", "model", "--cuda-graphs", "on", "--prompt-skip", "1",
+             "--multi-slot-spec", "true", "--kv-grow", "0", "--embed-host", "1"});
+        SEPPIA_TEST_CHECK(re_on.use_cuda_graphs && re_on.allow_prompt_skip &&
+                          re_on.use_multi_slot_spec && !re_on.kv_grow &&
+                          re_on.overrides.is_embed_host == true);
+
+        const cli::ServeFlags sf_t = parse_serve(
+            {"seppia", "model", "--structured-outputs", "false", "--banner", "0",
+             "--thinking-loop-guard", "false"});
+        SEPPIA_TEST_CHECK(!cli::parse_toggle_bool("--structured-outputs", sf_t.structured_outputs_opt) &&
+                          !cli::parse_toggle_bool("--banner", sf_t.banner) &&
+                          cli::parse_thinking_loop_guard(sf_t.thinking_loop_guard_opt) == 0);
+        const cli::ServeFlags sf_hp = parse_serve({"seppia", "model", "--host", "0.0.0.0", "--port", "8080"});
+        SEPPIA_TEST_EQ(sf_hp.host, std::string("0.0.0.0"));
+        SEPPIA_TEST_EQ(sf_hp.port, 8080);
+        for (const auto& conflict : std::vector<std::vector<const char*>>{
+                 {"seppia", "model", "--listen", "0.0.0.0:8080", "--host", "127.0.0.1"},
+                 {"seppia", "model", "--listen", "0.0.0.0:8080", "--port", "8003"},
+                 {"seppia", "model", "--api-key", "k1", "--api-key-file", "/tmp/k"},
+                 {"seppia", "model", "--model", "m1=/tmp/m1"},
+             }) {
+            SEPPIA_TEST_THROWS((void)parse_serve(conflict), std::invalid_argument);
+        }
+    }
+
+    {
+        test::TempDir df_dir("seppia_test_drafter_none");
+        const std::string df_s = df_dir.path().string();
+        const std::string err_none =
+            err_engine({"seppia", "model", "--drafter", "none", "--drafter-path", df_s.c_str()});
+        SEPPIA_TEST_CHECK(err_none.find("--drafter-path") != std::string::npos &&
+                          err_none.find("--drafter none") != std::string::npos);
+        const std::string err_missing = err_engine(
+            {"seppia", "model", "--drafter-path", "/nonexistent/seppia/dflash2_weights"});
+        SEPPIA_TEST_CHECK(err_missing.find("--drafter-path does not exist") != std::string::npos);
+
+        auto val_err = [](auto mut) -> std::string {
+            Options o;
+            mut(o);
+            try {
+                validate_options(o);
+            } catch (const std::invalid_argument& e) {
+                return e.what();
+            }
+            return {};
+        };
+        SEPPIA_TEST_CHECK(val_err([](Options& o) { o.device_index = -1; }).find("--device") !=
+                          std::string::npos);
+        SEPPIA_TEST_CHECK(val_err([](Options& o) { o.max_batch_slots = 99; }).find("--max-batch") !=
+                          std::string::npos);
+        SEPPIA_TEST_CHECK(
+            val_err([](Options& o) { o.overrides.draft = weights::DenseFormat::fp8; })
+                .find("--quant drafter=") != std::string::npos);
+        SEPPIA_TEST_CHECK(
+            val_err([](Options& o) { o.drafter.min_confidence = 2.0f; }).find("--min-confidence") !=
+            std::string::npos);
+        SEPPIA_TEST_CHECK(
+            val_err([](Options& o) { o.tier.min_park_tokens = -1; }).find("--min-park-tokens") !=
+            std::string::npos);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1362,5 +1546,6 @@ int main() {
         test_extra_weights_and_verify_pack_cli();
         test_serve_cli_flags_and_listen_parse();
         test_r3_batching_cli_flags();
+        test_tela_cli_ux_and_safety();
     });
 }

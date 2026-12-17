@@ -915,6 +915,52 @@ void test_api_key_auth() {
                        "authentication_error", 401);
 }
 
+void test_admin_sse_sample_and_ui_copy() {
+    const text::ChatFormat fmt = make_inkling2_test_format();
+    FakeConfig cfg = make_reply_cfg("sse-test-model", fmt, inkling_reply("", "ok"), 8192);
+    cfg.initial_stats.perf_gates.decode_graph = "ON(replays=16)";
+    cfg.initial_stats.perf_gates.l2_hints = "ON";
+    cfg.initial_stats.perf_gates.moe_mma = "OFF(bf16 dequant MMA)";
+
+    serve::ServerOptions opts;
+    opts.model_id = "sse-test-model";
+    opts.stats_history_capacity = 16;
+    opts.separate_admin_listener = true;
+    opts.admin_host = "127.0.0.1";
+    opts.admin_port = 0;
+    TestServer ts(std::move(cfg), fmt, std::move(opts));
+
+    httplib::Client adm("127.0.0.1", ts.server.admin_port());
+    adm.set_read_timeout(5, 0);
+
+    const auto ev = get_raw(adm, "/admin/events?n=1", 200);
+    const auto parsed = parse_named_sse(ev.body);
+    SEPPIA_TEST_CHECK(!parsed.empty());
+    SEPPIA_TEST_EQ(parsed[0].event, std::string("sample"));
+    SEPPIA_TEST_CHECK(parsed[0].data.contains("decode_tok_s") &&
+                      parsed[0].data.contains("kv_used_tokens") &&
+                      parsed[0].data.contains("running") &&
+                      parsed[0].data.contains("waiting") &&
+                      !parsed[0].data.contains("model"));
+
+    const auto admin_page = get_raw(adm, "/admin", 200);
+    SEPPIA_TEST_CHECK(admin_page.body.find("function applySample(") != std::string::npos &&
+                      admin_page.body.find("ev === 'sample'") != std::string::npos);
+
+    const auto index_page = get_raw(ts.cli, "/", 200);
+    SEPPIA_TEST_CHECK(index_page.body.find("Native Anthropic /v1/messages") != std::string::npos &&
+                      index_page.body.find("Native OpenAI /v1/responses") != std::string::npos &&
+                      index_page.body.find("use a /v1/messages proxy") == std::string::npos &&
+                      index_page.body.find("Responses-to-Chat proxy") == std::string::npos);
+
+    const auto prom = get_raw(adm, "/metrics", 200);
+    SEPPIA_TEST_CHECK(
+        prom.body.find("seppia_perf_gate_active{model=\"sse-test-model\",gate=\"decode_graph\"} 1") !=
+            std::string::npos &&
+        prom.body.find("seppia_perf_gate_active{model=\"sse-test-model\",gate=\"moe_mma\"} 0") !=
+            std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -929,5 +975,6 @@ int main() {
         test_anthropic_messages_and_openai_responses();
         test_cached_tokens_usage();
         test_api_key_auth();
+        test_admin_sse_sample_and_ui_copy();
     });
 }

@@ -47,6 +47,12 @@ class ArgParser {
                 std::string bare, Accepts accepts);
 
     void advanced_flag(std::string name, std::string help, bool* out);
+    void advanced_toggle(std::string name, std::string metavar, std::string help, std::string* out,
+                         std::string bare, Accepts accepts) {
+        toggle(std::move(name), std::move(metavar), std::move(help), out, std::move(bare),
+               std::move(accepts));
+        args_.back().advanced = true;
+    }
     template <class... A>
     void advanced_option(A&&... a) {
         option(std::forward<A>(a)...);
@@ -130,10 +136,11 @@ struct EngineFlags {
     int draft_tokens = 7;
     int draft_experts = 0;
     std::string draft_profile;
-    bool no_prompt_skip = false;
+    std::string prompt_skip;
     std::string embed_host;
     std::string kv_grow;
     std::string vision;
+    std::string vision_path;
     std::string ple_path;
     std::string ple_io;
     std::string ple_cache;
@@ -149,9 +156,12 @@ struct EngineFlags {
     std::string control_layer_range;
     std::string kv_host_budget;
     std::string vram_budget;
+    std::string vram_reserve;
     std::string vram_reserve_mib;
+    std::string moe_host_budget;
     std::string moe_host_mb;
     std::string peer_gpus;
+    std::vector<std::string> plan_reclaim;
     std::vector<std::string> plan_reclaim_mib;
     bool gpu_plan = false;
     std::string kv_disk;
@@ -160,10 +170,10 @@ struct EngineFlags {
     std::string max_batch;
     std::string cache_isolation;
     int itl_target_ms = 0;
-    bool no_multi_slot_spec = false;
+    std::string multi_slot_spec;
     std::string qcache_dir;
-    bool no_qcache = false;
-    bool no_cuda_graphs = false;
+    std::string qcache;
+    std::string cuda_graphs;
     int device = 0;
 };
 
@@ -212,7 +222,7 @@ struct ServeFlags {
     double frequency_penalty = 0.0;
     double repeat_penalty = 1.0;
     int repeat_last_n = 0;
-    bool no_banner = false;
+    std::string banner = "on";
     bool hud = false;
     bool zdr = false;
     bool unsafe_admin_no_auth = false;
@@ -271,6 +281,10 @@ struct DoctorFlags {
     int device = 0;
     bool json_out = false;
 };
+
+bool is_toggle_token(std::string_view value);
+bool parse_toggle_bool(std::string_view key, std::string_view value);
+std::size_t parse_model_cache_bytes(std::string_view spec);
 
 std::filesystem::path default_kv_disk_dir();
 void add_engine_flags(ArgParser& ap, EngineFlags& flags);

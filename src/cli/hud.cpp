@@ -619,9 +619,10 @@ struct Hud::Impl {
 
     void note_perf(const perf::Summary& s) {
         std::lock_guard<std::mutex> lk(mu);
-        tracker.note_accept(s.spec_rounds > 0 ? static_cast<double>(s.spec_accepted_tokens) /
-                                                    static_cast<double>(s.spec_rounds)
-                                              : 0.0);
+        tracker.note_accept(s.spec_rounds > 0
+                                ? static_cast<double>(s.spec_accepted_tokens + s.spec_rounds) /
+                                      static_cast<double>(s.spec_rounds)
+                                : 0.0);
     }
 
     void note_log(std::string_view word, std::string_view fields) {

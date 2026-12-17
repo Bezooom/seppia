@@ -262,7 +262,31 @@ void render_gpu_section(std::string& out, const std::vector<int>& devs) {
     }
 }
 
+void render_perf_gates(std::string& out, const std::vector<ModelSnapshot>& snaps) {
+    append_header(out, "seppia_perf_gate_active",
+                  "Fast-path performance gate active indicator (1 = ON, 0 = OFF/N/A).", "gauge");
+    for (const ModelSnapshot& s : snaps) {
+        if (!s.live.has_value()) continue;
+        const std::string m = Metrics::escape_label(s.id);
+        const PerfGates& g = s.live->perf_gates;
+        const std::array<std::pair<const char*, const std::string*>, 6> gates{{
+            {"decode_graph", &g.decode_graph},
+            {"spec_graph", &g.spec_graph},
+            {"l2_hints", &g.l2_hints},
+            {"prefill_gemm_pin", &g.prefill_gemm_pin},
+            {"sliding_l2_split", &g.sliding_l2_split},
+            {"moe_mma", &g.moe_mma},
+        }};
+        for (const auto& [name, val] : gates) {
+            const bool active = val->starts_with("ON");
+            out += "seppia_perf_gate_active{model=\"" + m + "\",gate=\"" + name + "\"} " +
+                   (active ? "1\n" : "0\n");
+        }
+    }
+}
+
 void render_perf_notes(std::string& out, const std::vector<ModelSnapshot>& snaps) {
+    render_perf_gates(out, snaps);
     std::map<std::string, uint64_t> merged;
     auto add_note = [&](const std::string& tag, uint64_t count) {
         if (count == 0) return;
