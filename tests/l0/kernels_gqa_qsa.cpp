@@ -1307,6 +1307,88 @@ void test_gqa_seal_win_copy_backup_restore(const GpuContext& gpu, uint64_t seed)
     std::printf("  gqa_seal_win_copy_backup_restore (scalar + graphed dev-args): bit-exact PASS\n");
 }
 
+void test_gqa_outlier_dynamic_range(const GpuContext& gpu) {
+    constexpr int k_ctx = 96;
+    constexpr int k_m = 4;
+    constexpr int k_pos0 = k_ctx - k_m;
+    Rng rng(501);
+    auto q = randn_bf16(rng, static_cast<std::size_t>(k_m) * k_hq * k_d, 0.25);
+    auto k = randn_bf16(rng, static_cast<std::size_t>(k_ctx) * k_hkv * k_d, 0.5);
+    auto v = randn_bf16(rng, static_cast<std::size_t>(k_ctx) * k_hkv * k_d, 0.5);
+    for (int t = 0; t < k_ctx; ++t) {
+        for (int h = 0; h < k_hkv; ++h) {
+            const std::size_t base = (static_cast<std::size_t>(t) * k_hkv + h) * k_d;
+            const float sign = ((t + h) & 1) ? -1.0f : 1.0f;
+            k[base + 3] = sign * 900.0f;
+            v[base + 7] = sign * 1100.0f;
+            v[base + 135] = -sign * 850.0f;
+        }
+    }
+    const auto decode_bf16 = [](const std::vector<uint16_t>& src) {
+        std::vector<float> out(src.size());
+        for (std::size_t i = 0; i < src.size(); ++i) {
+            const uint32_t bits = static_cast<uint32_t>(src[i]) << 16;
+            std::memcpy(&out[i], &bits, sizeof(float));
+        }
+        return out;
+    };
+    const auto q_bf = to_bf16(q);
+    const auto k_bf = to_bf16(k);
+    const auto v_bf = to_bf16(v);
+    const auto q_f = decode_bf16(q_bf);
+    const auto k_f = decode_bf16(k_bf);
+    const auto v_f = decode_bf16(v_bf);
+    const auto ref = cpu_gqa_ref(q_f, k_f, v_f, nullptr, 0, 0, k_m, k_pos0);
+
+    const std::size_t sb = attn::gqa_decode_scratch_bytes(k_m, k_shape);
+    DeviceArray<uint16_t> d_q(q_bf), d_k(k_bf), d_v(v_bf), d_out(q_bf.size());
+    DeviceArray<uint8_t> d_sc(sb);
+
+    const auto run_fmt = [&](kv::Format fmt) -> std::pair<double, double> {
+        PackedKv kv_buf(fmt, k_ctx + 32);
+        kv_buf.pack(gpu, fmt, d_k.get(), d_v.get(), k_ctx);
+        attn::GqaDecode dec{};
+        dec.q = d_q.get();
+        dec.out = d_out.get();
+        dec.m = k_m;
+        dec.pos0 = k_pos0;
+        dec.format = fmt;
+        dec.shape = k_shape;
+        dec.scratch = d_sc.get();
+        dec.scratch_bytes = sb;
+        kv_buf.bind(dec);
+        attn::gqa_decode(dec, gpu.stream.get());
+        gpu.sync();
+        const auto got = decode_bf16(d_out.download());
+        double dot = 0.0;
+        double n_ref = 0.0;
+        double n_got = 0.0;
+        double max_abs = 0.0;
+        for (std::size_t i = 0; i < ref.size(); ++i) {
+            SEPPIA_TEST_CHECK(std::isfinite(got[i]));
+            dot += ref[i] * static_cast<double>(got[i]);
+            n_ref += ref[i] * ref[i];
+            n_got += static_cast<double>(got[i]) * static_cast<double>(got[i]);
+            max_abs = std::max(max_abs, std::abs(ref[i] - static_cast<double>(got[i])));
+        }
+        return {dot / (std::sqrt(n_ref) * std::sqrt(n_got) + 1e-12), max_abs};
+    };
+
+    const auto [cos_bf16, err_bf16] = run_fmt(kv::Format::bf16);
+    SEPPIA_TEST_CHECK(cos_bf16 >= 0.9999 && err_bf16 <= 16.0);
+
+    const auto [cos_fp8, err_fp8] = run_fmt(kv::Format::fp8);
+    SEPPIA_TEST_CHECK(std::isfinite(cos_fp8) && err_fp8 > 100.0);
+
+    for (kv::Format seal_fmt :
+         {kv::Format::seal4, kv::Format::seal42, kv::Format::seal3, kv::Format::seal2}) {
+        const auto [cos_s, err_s] = run_fmt(seal_fmt);
+        SEPPIA_TEST_CHECK(std::isfinite(cos_s) && std::isfinite(err_s));
+    }
+    std::printf("  gqa_outlier_dynamic_range (+-1100): bf16(cos=%.6f err=%.2f) fp8(cos=%.4f err=%.1f clipped) seal*: finite PASS\n",
+                cos_bf16, err_bf16, cos_fp8, err_fp8);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1413,5 +1495,6 @@ int main(int argc, char** argv) {
         test_gqa_seal_win_copy_backup_restore(gpu, 444);
         run_qsa_batch_append_parity(gpu, 4, 4, 17, 32, {32, 7, 1, 32, 19, 32}, true, 445);
         test_qsa_speculative_append_save_tail_false(gpu, 446);
+        test_gqa_outlier_dynamic_range(gpu);
     });
 }

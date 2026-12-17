@@ -96,8 +96,11 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     gpu::ModelFootprint fp = probe_standard_footprint(in.model_path, cfg, in.profile, in.loras,
                                                       in.vision_path, in.ple_path);
     fill_gqa_kv_footprints(cfg, fp, kv::Format::fp8, true);
-    fp.kv_by_format[static_cast<std::size_t>(kv::Format::k8v4)] = gpu::KvFormatFootprint{};
-    fp.kv_fallback[static_cast<std::size_t>(kv::Format::k8v4)] = kv::Format::fp8;
+    for (kv::Format unsupported : {kv::Format::int8, kv::Format::k8v4, kv::Format::int4,
+                                   kv::Format::fp4, kv::Format::tq4, kv::Format::tq3}) {
+        fp.kv_by_format[static_cast<std::size_t>(unsupported)] = gpu::KvFormatFootprint{};
+        fp.kv_fallback[static_cast<std::size_t>(unsupported)] = kv::Format::fp8;
+    }
     fp.has_slot_checkpoints = true;
     fp.bytes_per_checkpoint = std::size_t{64} << 20;
     return fp;

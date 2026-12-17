@@ -865,6 +865,93 @@ void test_vram_budget_floor_and_hardware_tier_sweep() {
     }
 }
 
+void test_zero_silent_kv_downgrade_contract() {
+    test::TempDir tmp("seppia_kv_contract");
+    const std::vector<std::byte> dummy_embed(16 * 16 * 2, std::byte{0});
+    const safetensors::WriteTensor wt{"model.embed_tokens.weight", weights::Storage::bf16, {16, 16},
+                                      dummy_embed};
+    safetensors::write_file(tmp.child("model.safetensors"), std::span(&wt, 1));
+
+    const std::array<gpu::DeviceSnapshot, 1> devs{make_dev(0, 96, 94)};
+    const gpu::HostSnapshot host = make_host(128, 96);
+
+    auto make_fp = [&](models::ArchFamily family_id, const ModelConfig& cfg) {
+        models::DetectedModel det{};
+        det.family = family_id;
+        det.config = cfg;
+        models::FootprintProbeInput in{};
+        in.model_path = tmp.path();
+        in.config = cfg;
+        in.profile = gpu::pick(make_dev(0, 96, 94).facts, gpu::Preset::auto_pick, {}, cfg);
+        return models::probe_footprint(det, in);
+    };
+
+    const auto check_family = [&](models::ArchFamily fam, const ModelConfig& cfg,
+                                  const std::vector<kv::Format>& expected_supported) {
+        const gpu::ModelFootprint fp = make_fp(fam, cfg);
+        for (std::size_t i = 0; i < kv::k_format_count; ++i) {
+            const auto fmt = static_cast<kv::Format>(i);
+            const bool want_ok = std::find(expected_supported.begin(), expected_supported.end(),
+                                           fmt) != expected_supported.end();
+            const bool has_fp = fp.kv_by_format[i].bytes_per_page > 0;
+            SEPPIA_TEST_EQ(has_fp, want_ok);
+
+            gpu::PlanRequest req{};
+            req.kv_format = fmt;
+            req.is_kv_format_explicit = true;
+            req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 4096};
+            req.max_batch_slots = 4;
+            req.max_decode_m = 8;
+            const auto plan = gpu::plan_memory(devs, host, fp, req);
+            if (want_ok) {
+                SEPPIA_TEST_CHECK(plan.is_feasible);
+                SEPPIA_TEST_CHECK(plan.resolved_kv_format == fmt);
+            } else {
+                SEPPIA_TEST_CHECK(!plan.is_feasible);
+                SEPPIA_TEST_CHECK(plan.reject_reason.find("unsupported") != std::string::npos);
+            }
+        }
+    };
+
+    check_family(models::ArchFamily::qwen4, ModelConfig::qwen4_35b_a3b(),
+                 {kv::Format::bf16, kv::Format::fp8, kv::Format::seal4, kv::Format::seal42,
+                  kv::Format::seal3, kv::Format::seal2});
+
+    ModelConfig ds_cfg{};
+    ds_cfg.hidden = 4096;
+    ds_cfg.num_layers = 8;
+    ds_cfg.q_heads = 32;
+    ds_cfg.kv_heads = 32;
+    ds_cfg.head_dim = 128;
+    ds_cfg.vocab_size = 65536;
+    check_family(models::ArchFamily::deepseek, ds_cfg, {kv::Format::bf16, kv::Format::fp8});
+
+    ModelConfig ink_cfg{};
+    ink_cfg.hidden = 1536;
+    ink_cfg.num_layers = 12;
+    ink_cfg.q_heads = 8;
+    ink_cfg.kv_heads = 2;
+    ink_cfg.head_dim = 256;
+    ink_cfg.vocab_size = 65536;
+    check_family(models::ArchFamily::inkling2, ink_cfg,
+                 {kv::Format::bf16, kv::Format::fp8, kv::Format::int8, kv::Format::k8v4,
+                  kv::Format::int4, kv::Format::fp4, kv::Format::tq4, kv::Format::tq3,
+                  kv::Format::seal4, kv::Format::seal42, kv::Format::seal3, kv::Format::seal2});
+
+    gpu::Facts sm86{};
+    sm86.cc_major = 8;
+    sm86.cc_minor = 6;
+    sm86.sms = 82;
+    sm86.vram_bytes = std::size_t{24} << 30;
+    sm86.l2_bytes = std::size_t{6} << 20;
+    sm86.has_fp8 = false;
+    for (gpu::Preset preset : {gpu::Preset::auto_pick, gpu::Preset::rtx_3090, gpu::Preset::none}) {
+        const gpu::Profile p = gpu::pick(sm86, preset, {}, ModelConfig::qwen4_35b_a3b());
+        SEPPIA_TEST_CHECK(p.precision.kv != kv::Format::fp8);
+        SEPPIA_TEST_CHECK(p.precision.dense != weights::DenseFormat::fp8);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -876,5 +963,6 @@ int main() {
         test_probe_footprint_and_cli_plan();
         test_dense_fp8_repack_planning();
         test_vram_budget_floor_and_hardware_tier_sweep();
+        test_zero_silent_kv_downgrade_contract();
     });
 }

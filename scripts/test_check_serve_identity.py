@@ -68,7 +68,7 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                 if after_batch:
                     state.post_batch_hit = True
             try:
-                if state.mode in ("clean", "batch_drift", "post_batch_crash") and not after_batch:
+                if state.mode in ("clean", "batch_drift", "post_batch_crash", "stutter_c16", "slot_leak", "bad_json") and not after_batch:
                     time.sleep(0.015)
                     with state.lock:
                         if state.in_flight > 1:
@@ -88,6 +88,12 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                     text += ":BATCH_CORRUPT"
                 elif state.mode == "alt_mode":
                     text += ":ALT_DRAFTER"
+                elif state.mode == "stutter_c16" and concurrent:
+                    text = "**493**\n\n3**\n\n3**\n\n3**\n\n"
+                elif state.mode == "slot_leak" and concurrent:
+                    text = f"{text} leaked SLOT_TAG_01 from another slot"
+                elif state.mode == "bad_json":
+                    text = '{"slot":"SLOT_TAG_01","planet":"Saturn"}{"slot":"SLOT_TAG_01'
 
                 self._send_json(
                     200,
@@ -107,7 +113,10 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                 with state.lock:
                     state.in_flight -= 1
 
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    class _LargeBacklogHTTPServer(ThreadingHTTPServer):
+        request_queue_size = 64
+
+    srv = _LargeBacklogHTTPServer(("127.0.0.1", 0), Handler)
     port = srv.server_address[1]
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()
@@ -191,6 +200,41 @@ def test_compare_ref_drift_and_empty_ref() -> None:
             s.server_close()
 
 
+def test_multi_concurrency_and_corruption_detectors() -> None:
+    assert csi.detect_stutter_corruption("**493**\n\n3**\n\n3**\n\n3**\n\n") is not None
+    assert csi.detect_stutter_corruption('{"slot":1,"ok":true}') is None
+
+    srv_ok, url_ok, _ = _start_mock("clean")
+    srv_st, url_st, _ = _start_mock("stutter_c16")
+    srv_lk, url_lk, _ = _start_mock("slot_leak")
+    srv_js, url_js, _ = _start_mock("bad_json")
+    try:
+        rep_ok = csi.run_identity_suite(
+            url_ok,
+            concurrency_levels=[4, 16],
+            run_long_prompt=True,
+            prefill_lengths=[1500, 4096],
+        )
+        assert rep_ok["passed"], rep_ok["failures"]
+        assert rep_ok["checks"]["batch_c4"] == "PASS"
+        assert rep_ok["checks"]["batch_c16"] == "PASS"
+        assert rep_ok["checks"]["long_prompt_4096"] == "PASS"
+
+        rep_st = csi.run_identity_suite(url_st, concurrency_levels=[4, 16], run_long_prompt=False)
+        assert not rep_st["passed"] and rep_st["checks"]["batch_c16"] == "FAIL"
+        assert any("duplicate-token stutter" in f for f in rep_st["failures"]), rep_st["failures"]
+
+        rep_lk = csi.run_identity_suite(url_lk, concurrency=4, run_long_prompt=False)
+        assert not rep_lk["passed"] and any("cross-slot tag leak" in f for f in rep_lk["failures"]), rep_lk["failures"]
+
+        rep_js = csi.run_identity_suite(url_js, concurrency=2, run_long_prompt=False)
+        assert not rep_js["passed"] and any("invalid JSON" in f for f in rep_js["failures"]), rep_js["failures"]
+    finally:
+        for s in (srv_ok, srv_st, srv_lk, srv_js):
+            s.shutdown()
+            s.server_close()
+
+
 def main() -> int:
     test_clean_pass_and_save_compare_ref()
     test_repeat_determinism_failure()
@@ -198,7 +242,8 @@ def main() -> int:
     test_post_batch_solo_lifecycle_failure()
     test_long_prompt_failure_and_skip()
     test_compare_ref_drift_and_empty_ref()
-    print("PASS test_check_serve_identity (6/6)")
+    test_multi_concurrency_and_corruption_detectors()
+    print("PASS test_check_serve_identity (7/7)")
     return 0
 
 

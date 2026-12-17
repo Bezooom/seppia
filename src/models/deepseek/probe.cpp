@@ -512,12 +512,15 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto fmt = static_cast<kv::Format>(i);
         const bool is_16 = (fmt == kv::Format::bf16);
+        const bool supported = is_16 || fmt == kv::Format::fp8;
         fp.kv_fallback[i] = is_16 ? kv::Format::bf16 : kv::Format::fp8;
-        fp.kv_by_format[i] = gpu::KvFormatFootprint{
-            .page_tokens = 16,
-            .bytes_per_page = (is_16 ? bpt_fp16 : bpt_fp8) * 16u,
-            .fixed_bytes = is_16 ? ring_fp16 : ring_fp8,
-        };
+        fp.kv_by_format[i] = supported
+                                 ? gpu::KvFormatFootprint{
+                                       .page_tokens = 16,
+                                       .bytes_per_page = (is_16 ? bpt_fp16 : bpt_fp8) * 16u,
+                                       .fixed_bytes = is_16 ? ring_fp16 : ring_fp8,
+                                   }
+                                 : gpu::KvFormatFootprint{};
     }
     return fp;
 }
