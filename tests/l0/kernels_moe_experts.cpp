@@ -1596,8 +1596,8 @@ void run_wave4_bench(const GpuContext& ctx) {
     for (int c = 0; c < copies_s8; ++c) {
         pool_s8.emplace_back(ctx.stream.get(), k_q4, F::iq4_xs, F::q4_k, G::split, true);
     }
-    for (const auto& [r, u] :
-         std::initializer_list<std::pair<int, int>>{{2, 14}, {4, 24}, {8, 38}, {20, 96}, {32, 136}}) {
+    for (const auto& [r, u] : std::initializer_list<std::pair<int, int>>{
+             {2, 14}, {4, 24}, {8, 38}, {20, 16}, {20, 96}, {32, 16}, {32, 136}}) {
         const int spc = std::max(1, k_q4.experts / u);
         const int total_slots = spc * copies_s8;
         std::vector<DeviceArray<int32_t>> didx_pool;

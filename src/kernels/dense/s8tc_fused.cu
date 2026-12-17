@@ -31,7 +31,7 @@ __device__ __forceinline__ void emit_swiglu_bf16_q8(float g_sum, float u_sum, ui
     if (q8_qs_out != nullptr) emit_q8_warp32(bf_bits, q8_qs_out, q8_ds_out, out_blk, lane);
 }
 
-template <weights::DenseFormat Fmt, int BT, l2::Evict Evict>
+template <weights::DenseFormat Fmt, int BT, l2::Evict Evict, int MTile = BT * 8>
 __global__ void __launch_bounds__(256)
 s8tc_gated_mix_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restrict__ q8_qs,
                       const float2* __restrict__ q8_ds, const __nv_bfloat16* __restrict__ xn,
@@ -39,9 +39,10 @@ s8tc_gated_mix_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __rest
                       std::size_t tap_row_elems, std::size_t tap_col_offset,
                       int32_t* __restrict__ q8_qs_out, float2* __restrict__ q8_ds_out,
                       int group_dim, int cols, int active_m) {
-    const int m_off = static_cast<int>(blockIdx.y) * (BT * 8);
+    static_assert(MTile >= 1 && MTile <= BT * 8);
+    const int m_off = static_cast<int>(blockIdx.y) * MTile;
     if (m_off >= active_m) return;
-    const int loc_m = min(BT * 8, active_m - m_off);
+    const int loc_m = min(MTile, active_m - m_off);
     const int qblk = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int wid = tid >> 5;
@@ -75,7 +76,8 @@ s8tc_gated_mix_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __rest
     accumulate_s8tc_k_loop<Fmt, BT, Evict>(tp, n_blks, lane, gid, gth, wpol, q8_qs_sub, q8_ds_sub,
                                            loc_m, acc);
 
-    __shared__ float s_acc[4][8][32];
+    constexpr int k_sm_m = (MTile < 8) ? MTile : 8;
+    __shared__ float s_acc[4][k_sm_m][32];
     const int lr0 = wid_dt * 16 + gid;
     const int lr1 = lr0 + 8;
     const int d0 = qblk * 32 + lr0;
@@ -422,14 +424,14 @@ s8tc_silu_q8_fused_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __
     if (row0 < rows && blk_start < blk1) {
         const uint8_t* tp =
             w_tiles + static_cast<std::size_t>(tile_idx) * static_cast<std::size_t>(n_blks) * k_tb;
-        if constexpr (BT >= 2 && (Fmt == weights::DenseFormat::iq3_xxs ||
-                                  Fmt == weights::DenseFormat::iq3_s ||
-                                  (BT == 4 && (Fmt == weights::DenseFormat::q3_k ||
-                                               Fmt == weights::DenseFormat::q4_k ||
-                                               Fmt == weights::DenseFormat::q5_k ||
-                                               Fmt == weights::DenseFormat::q6_k ||
-                                               Fmt == weights::DenseFormat::iq4_xs ||
-                                               Fmt == weights::DenseFormat::iq4_nl)))) {
+        constexpr bool k_iq3 =
+            (Fmt == weights::DenseFormat::iq3_xxs || Fmt == weights::DenseFormat::iq3_s);
+        if constexpr (BT >= 2 && (k_iq3 || (BT == 4 && (Fmt == weights::DenseFormat::q3_k ||
+                                                        Fmt == weights::DenseFormat::q4_k ||
+                                                        Fmt == weights::DenseFormat::q5_k ||
+                                                        Fmt == weights::DenseFormat::q6_k ||
+                                                        Fmt == weights::DenseFormat::iq4_xs ||
+                                                        Fmt == weights::DenseFormat::iq4_nl)))) {
             pdl_wait();
 #pragma unroll 1
             for (int blk = blk_start; blk < blk1; blk += k_warps) {
@@ -438,21 +440,56 @@ s8tc_silu_q8_fused_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __
                 mma_raw_tile_step<Fmt, BT, IsM1, IsM1>(cur, q8_qs, q8_ds, n_blks, blk, active_m,
                                                        gid, gth, acc);
             }
+        } else if constexpr (BT == 1 && !k_iq3) {
+            if (blk1 - blk0 == 32) {
+                const RawTile<Fmt> r0 = fetch_raw_tile<Fmt, Evict>(
+                    tp + static_cast<std::size_t>(blk_start + 0) * k_tb, lane, gid, wpol);
+                const RawTile<Fmt> r1 = fetch_raw_tile<Fmt, Evict>(
+                    tp + static_cast<std::size_t>(blk_start + 8) * k_tb, lane, gid, wpol);
+                const RawTile<Fmt> r2 = fetch_raw_tile<Fmt, Evict>(
+                    tp + static_cast<std::size_t>(blk_start + 16) * k_tb, lane, gid, wpol);
+                const RawTile<Fmt> r3 = fetch_raw_tile<Fmt, Evict>(
+                    tp + static_cast<std::size_t>(blk_start + 24) * k_tb, lane, gid, wpol);
+                pdl_wait();
+                mma_raw_tile_step<Fmt, 1, IsM1, IsM1>(r0, q8_qs, q8_ds, n_blks, blk_start + 0,
+                                                      active_m, gid, gth, acc);
+                mma_raw_tile_step<Fmt, 1, IsM1, IsM1>(r1, q8_qs, q8_ds, n_blks, blk_start + 8,
+                                                      active_m, gid, gth, acc);
+                mma_raw_tile_step<Fmt, 1, IsM1, IsM1>(r2, q8_qs, q8_ds, n_blks, blk_start + 16,
+                                                      active_m, gid, gth, acc);
+                mma_raw_tile_step<Fmt, 1, IsM1, IsM1>(r3, q8_qs, q8_ds, n_blks, blk_start + 24,
+                                                      active_m, gid, gth, acc);
+            } else {
+                RawTile<Fmt> cur = fetch_raw_tile<Fmt, Evict>(
+                    tp + static_cast<std::size_t>(blk_start) * k_tb, lane, gid, wpol);
+                pdl_wait();
+#pragma unroll 1
+                for (int blk = blk_start; blk < blk1; blk += k_warps) {
+                    RawTile<Fmt> nxt{};
+                    if (blk + k_warps < blk1) {
+                        nxt = fetch_raw_tile<Fmt, Evict>(
+                            tp + static_cast<std::size_t>(blk + k_warps) * k_tb, lane, gid, wpol);
+                    }
+                    mma_raw_tile_step<Fmt, 1, IsM1, IsM1>(cur, q8_qs, q8_ds, n_blks, blk, active_m,
+                                                          gid, gth, acc);
+                    cur = nxt;
+                }
+            }
         } else {
             RawTile<Fmt> cur = fetch_raw_tile<Fmt, Evict>(
                 tp + static_cast<std::size_t>(blk_start) * k_tb, lane, gid, wpol);
             pdl_wait();
-            int blk = blk_start;
 #pragma unroll 1
-            for (; blk + k_warps < blk1; blk += k_warps) {
-                const RawTile<Fmt> nxt = fetch_raw_tile<Fmt, Evict>(
-                    tp + static_cast<std::size_t>(blk + k_warps) * k_tb, lane, gid, wpol);
+            for (int blk = blk_start; blk < blk1; blk += k_warps) {
+                RawTile<Fmt> nxt{};
+                if (blk + k_warps < blk1) {
+                    nxt = fetch_raw_tile<Fmt, Evict>(
+                        tp + static_cast<std::size_t>(blk + k_warps) * k_tb, lane, gid, wpol);
+                }
                 mma_raw_tile_step<Fmt, BT, IsM1, IsM1>(cur, q8_qs, q8_ds, n_blks, blk, active_m,
                                                        gid, gth, acc);
                 cur = nxt;
             }
-            mma_raw_tile_step<Fmt, BT, IsM1, IsM1>(cur, q8_qs, q8_ds, n_blks, blk, active_m, gid,
-                                                   gth, acc);
         }
     } else {
         pdl_wait();
@@ -981,7 +1018,22 @@ void launch_s8tc_gated_mix_fmt(const weights::Dense& w, int m, const int32_t* q8
     }
     l2::dispatch_evict(use_l2, [&](auto ev_c) {
         constexpr l2::Evict k_ev = std::decay_t<decltype(ev_c)>::value;
-        if (m <= k_max_batch_decode_m && n_blks == 8) {
+        if (m >= 4 && m <= k_max_batch_decode_m && n_blks == 8) {
+            constexpr int k_mtile = 4;
+            const unsigned gy = static_cast<unsigned>((m + k_mtile - 1) / k_mtile);
+            const dim3 grid(static_cast<unsigned>(n_qblk), gy);
+            if (gy > 1u) {
+                CUDA_CHECK(pdl_launch(
+                    s8tc_gated_mix_kernel<Fmt, 1, l2::Evict::none, k_mtile>, grid, dim3(256), 0,
+                    stream, pdl, w_bytes, q8_qs, q8_ds, xn, out_bf16, tap, spec.tap_row_elems,
+                    spec.tap_col_offset, qs_o, ds_o, spec.group_dim, w.cols, m));
+            } else {
+                CUDA_CHECK(pdl_launch(
+                    s8tc_gated_mix_kernel<Fmt, 1, k_ev, k_mtile>, grid, dim3(256), 0, stream, pdl,
+                    w_bytes, q8_qs, q8_ds, xn, out_bf16, tap, spec.tap_row_elems,
+                    spec.tap_col_offset, qs_o, ds_o, spec.group_dim, w.cols, m));
+            }
+        } else if (m <= k_max_batch_decode_m && n_blks == 8) {
             const dim3 grid(static_cast<unsigned>(n_qblk), static_cast<unsigned>(split_s));
             if (split_s == 4) {
                 launch_gated_mix_split_bt<Fmt, 4, k_ev>(w_bytes, q8_qs, q8_ds, xn, split_partial,
@@ -1142,10 +1194,10 @@ void s8tc_silu_q8_fused(const weights::Dense& w, int m, const int32_t* q8_qs, co
     SEPPIA_CHECK(split_partial != nullptr && split_done != nullptr &&
                      row_pairs <= k_q8_done_max_tiles,
                  "dense::s8tc_silu_q8_fused: invalid split scratch or row_pairs");
-    const int max_partial_tiles =
-        static_cast<int>(k_q8_partial_floats / (static_cast<std::size_t>(m) * 16u));
-    const int max_sk = std::min({16, std::max(1, n_blks / 8),
-                                 std::max(1, max_partial_tiles / n_tiles)});
+    const int max_partial_tiles = static_cast<int>(
+        k_q8_partial_floats / (static_cast<std::size_t>(k_max_batch_decode_m) * 16u));
+    const int max_sk =
+        std::min({16, std::max(1, n_blks / 8), std::max(1, max_partial_tiles / n_tiles)});
     int split_k = pick_s8tc_split_k(n_tiles, n_blks, max_sk, eff_sms * 2);
     if (split_k == 1 && max_sk >= 2) split_k = 2;
     SEPPIA_CHECK(static_cast<std::size_t>(n_tiles) * static_cast<std::size_t>(split_k) *

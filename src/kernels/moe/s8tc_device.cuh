@@ -282,10 +282,85 @@ __device__ __forceinline__ void build_s8tc_worklist_cta256(
     }
 }
 
-template <ExpertFormat k_fmt, bool k_m1, l2::Evict E, class LoadBFn, class LoadDsFn>
-__device__ __forceinline__ void s8tc_mma_tile_sb(const uint8_t* __restrict__ tile_ptr, int sb,
-                                                 int lane, int gid, LoadBFn&& load_b,
-                                                 LoadDsFn&& load_ds, float (&acc)[4]) {
+template <ExpertFormat k_fmt, bool k_m1, int BT, class LoadBFn, class LoadDsFn>
+__device__ __forceinline__ void s8tc_mma_sub_q4_iq4(
+    int blk, uint32_t qx, uint32_t qy,
+    const std::conditional_t<k_fmt == ExpertFormat::iq4_xs, uint2, uint4>& h0,
+    const std::conditional_t<k_fmt == ExpertFormat::iq4_xs, uint2, uint4>& h1, float2 dm0, float2 dm1,
+    uint32_t sh0, uint32_t sh1, int sub, LoadBFn&& load_b, LoadDsFn&& load_ds,
+    float (&acc)[BT][4]) {
+    uint32_t a_op[4];
+    if constexpr (k_fmt == ExpertFormat::iq4_xs) {
+        a_op[0] = iq4_lo_to_s8x4(qx);
+        a_op[1] = iq4_lo_to_s8x4(qy);
+        a_op[2] = iq4_hi_to_s8x4(qx);
+        a_op[3] = iq4_hi_to_s8x4(qy);
+    } else {
+        a_op[0] = qx & 0x0F0F0F0Fu;
+        a_op[1] = qy & 0x0F0F0F0Fu;
+        a_op[2] = (qx >> 4) & 0x0F0F0F0Fu;
+        a_op[3] = (qy >> 4) & 0x0F0F0F0Fu;
+    }
+
+    float d0 = 0.0f;
+    float mn0 = 0.0f;
+    float d1 = 0.0f;
+    float mn1 = 0.0f;
+    if constexpr (BT > 1) {
+        if constexpr (k_fmt == ExpertFormat::iq4_xs) {
+            d0 = decode_iq4xs_subblock(h0.y, sh0, dm0.x, sub);
+            d1 = decode_iq4xs_subblock(h1.y, sh1, dm1.x, sub);
+        } else {
+            decode_q4k_subblock(h0, sub, dm0, d0, mn0);
+            decode_q4k_subblock(h1, sub, dm1, d1, mn1);
+        }
+    }
+#pragma unroll
+    for (int bt = 0; bt < BT; ++bt) {
+        uint32_t b0 = 0u;
+        uint32_t b1 = 0u;
+        load_b(bt, blk, b0, b1);
+        int32_t d_int[4];
+        mma_m16n8k32_s8_z(d_int, a_op, b0, b1);
+        float2 xd0{};
+        float2 xd1{};
+        load_ds(bt, blk, xd0, xd1);
+        if constexpr (BT == 1) {
+            if constexpr (k_fmt == ExpertFormat::iq4_xs) {
+                d0 = decode_iq4xs_subblock(h0.y, sh0, dm0.x, sub);
+                d1 = decode_iq4xs_subblock(h1.y, sh1, dm1.x, sub);
+            } else {
+                decode_q4k_subblock(h0, sub, dm0, d0, mn0);
+                decode_q4k_subblock(h1, sub, dm1, d1, mn1);
+            }
+        }
+        if constexpr (k_fmt == ExpertFormat::iq4_xs) {
+            acc[bt][0] = fmaf(d0 * xd0.x, static_cast<float>(d_int[0]), acc[bt][0]);
+            acc[bt][2] = fmaf(d1 * xd0.x, static_cast<float>(d_int[2]), acc[bt][2]);
+            if constexpr (!k_m1) {
+                acc[bt][1] = fmaf(d0 * xd1.x, static_cast<float>(d_int[1]), acc[bt][1]);
+                acc[bt][3] = fmaf(d1 * xd1.x, static_cast<float>(d_int[3]), acc[bt][3]);
+            }
+        } else {
+            acc[bt][0] =
+                fmaf(d0 * xd0.x, static_cast<float>(d_int[0]), fmaf(-mn0, xd0.y, acc[bt][0]));
+            acc[bt][2] =
+                fmaf(d1 * xd0.x, static_cast<float>(d_int[2]), fmaf(-mn1, xd0.y, acc[bt][2]));
+            if constexpr (!k_m1) {
+                acc[bt][1] =
+                    fmaf(d0 * xd1.x, static_cast<float>(d_int[1]), fmaf(-mn0, xd1.y, acc[bt][1]));
+                acc[bt][3] =
+                    fmaf(d1 * xd1.x, static_cast<float>(d_int[3]), fmaf(-mn1, xd1.y, acc[bt][3]));
+            }
+        }
+    }
+}
+
+template <ExpertFormat k_fmt, bool k_m1, int BT, l2::Evict E, class LoadBFn, class LoadDsFn>
+__device__ __forceinline__ void s8tc_mma_tile_sb_bt(const uint8_t* __restrict__ tile_ptr, int sb,
+                                                    int lane, int gid, LoadBFn&& load_b,
+                                                    LoadDsFn&& load_ds, float (&acc)[BT][4]) {
+    static_assert(BT == 1 || BT == 2);
     const uint64_t pol = l2::policy<E>();
     if constexpr (k_fmt == ExpertFormat::q2_k) {
         const auto* tile = reinterpret_cast<const MoeS8tcTileQ2_K*>(tile_ptr);
@@ -308,29 +383,6 @@ __device__ __forceinline__ void s8tc_mma_tile_sb(const uint8_t* __restrict__ til
                 const uint32_t a_hi[4] = {0u, 0u, (qv.z >> shift) & 0x03030303u,
                                           (qv.w >> shift) & 0x03030303u};
                 const int blk = sb * 8 + sub;
-                uint32_t b0 = 0u;
-                uint32_t b1 = 0u;
-                load_b(blk, b0, b1);
-
-                int32_t d_lo[4];
-                int32_t d_hi[4];
-                mma_m16n8k32_s8_z(d_lo, a_lo, b0, 0u);
-                mma_m16n8k32_s8_z(d_hi, a_hi, 0u, b1);
-
-                int s0 = __dp4a(static_cast<int32_t>(b0), 0x01010101, 0);
-                int s1 = __dp4a(static_cast<int32_t>(b1), 0x01010101, 0);
-                s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 1);
-                s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 2);
-                s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 1);
-                s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 2);
-                const int t0_lane = k_m1 ? 0 : (2 * gth) * 4;
-                const float sum_lo0 = static_cast<float>(__shfl_sync(0xFFFFFFFFu, s0, t0_lane));
-                const float sum_hi0 = static_cast<float>(__shfl_sync(0xFFFFFFFFu, s1, t0_lane));
-
-                float2 xd0{};
-                float2 xd1{};
-                load_ds(blk, xd0, xd1);
-
                 const uint32_t w0 = __ldg(sc0_u32 + (sub >> 1));
                 const uint32_t w1 = __ldg(sc1_u32 + (sub >> 1));
                 const int bsh = (sub & 1) * 16;
@@ -346,31 +398,59 @@ __device__ __forceinline__ void s8tc_mma_tile_sb(const uint8_t* __restrict__ til
                 const float ml0_r1 = dm1.y * static_cast<float>(b1_lo >> 4);
                 const float dl1_r1 = dm1.x * static_cast<float>(b1_hi & 0x0Fu);
                 const float ml1_r1 = dm1.y * static_cast<float>(b1_hi >> 4);
+                const int t0_lane = k_m1 ? 0 : (2 * gth) * 4;
 
-                const float v00 = fmaf(dl0_r0, static_cast<float>(d_lo[0]),
-                                       fmaf(-ml0_r0, sum_lo0,
-                                            fmaf(dl1_r0, static_cast<float>(d_hi[0]),
-                                                 -ml1_r0 * sum_hi0)));
-                const float v20 = fmaf(dl0_r1, static_cast<float>(d_lo[2]),
-                                       fmaf(-ml0_r1, sum_lo0,
-                                            fmaf(dl1_r1, static_cast<float>(d_hi[2]),
-                                                 -ml1_r1 * sum_hi0)));
-                acc[0] = fmaf(xd0.x, v00, acc[0]);
-                acc[2] = fmaf(xd0.x, v20, acc[2]);
-                if constexpr (!k_m1) {
-                    const int t1_lane = (2 * gth + 1) * 4;
-                    const float sum_lo1 = static_cast<float>(__shfl_sync(0xFFFFFFFFu, s0, t1_lane));
-                    const float sum_hi1 = static_cast<float>(__shfl_sync(0xFFFFFFFFu, s1, t1_lane));
-                    const float v01 = fmaf(dl0_r0, static_cast<float>(d_lo[1]),
-                                           fmaf(-ml0_r0, sum_lo1,
-                                                fmaf(dl1_r0, static_cast<float>(d_hi[1]),
-                                                     -ml1_r0 * sum_hi1)));
-                    const float v21 = fmaf(dl0_r1, static_cast<float>(d_lo[3]),
-                                           fmaf(-ml0_r1, sum_lo1,
-                                                fmaf(dl1_r1, static_cast<float>(d_hi[3]),
-                                                     -ml1_r1 * sum_hi1)));
-                    acc[1] = fmaf(xd1.x, v01, acc[1]);
-                    acc[3] = fmaf(xd1.x, v21, acc[3]);
+#pragma unroll
+                for (int bt = 0; bt < BT; ++bt) {
+                    uint32_t b0 = 0u;
+                    uint32_t b1 = 0u;
+                    load_b(bt, blk, b0, b1);
+
+                    int32_t d_lo[4];
+                    int32_t d_hi[4];
+                    mma_m16n8k32_s8_z(d_lo, a_lo, b0, 0u);
+                    mma_m16n8k32_s8_z(d_hi, a_hi, 0u, b1);
+
+                    int s0 = __dp4a(static_cast<int32_t>(b0), 0x01010101, 0);
+                    int s1 = __dp4a(static_cast<int32_t>(b1), 0x01010101, 0);
+                    s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 1);
+                    s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 2);
+                    s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 1);
+                    s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 2);
+                    const float sum_lo0 = static_cast<float>(__shfl_sync(0xFFFFFFFFu, s0, t0_lane));
+                    const float sum_hi0 = static_cast<float>(__shfl_sync(0xFFFFFFFFu, s1, t0_lane));
+
+                    float2 xd0{};
+                    float2 xd1{};
+                    load_ds(bt, blk, xd0, xd1);
+
+                    const float v00 = fmaf(dl0_r0, static_cast<float>(d_lo[0]),
+                                           fmaf(-ml0_r0, sum_lo0,
+                                                fmaf(dl1_r0, static_cast<float>(d_hi[0]),
+                                                     -ml1_r0 * sum_hi0)));
+                    const float v20 = fmaf(dl0_r1, static_cast<float>(d_lo[2]),
+                                           fmaf(-ml0_r1, sum_lo0,
+                                                fmaf(dl1_r1, static_cast<float>(d_hi[2]),
+                                                     -ml1_r1 * sum_hi0)));
+                    acc[bt][0] = fmaf(xd0.x, v00, acc[bt][0]);
+                    acc[bt][2] = fmaf(xd0.x, v20, acc[bt][2]);
+                    if constexpr (!k_m1) {
+                        const int t1_lane = (2 * gth + 1) * 4;
+                        const float sum_lo1 =
+                            static_cast<float>(__shfl_sync(0xFFFFFFFFu, s0, t1_lane));
+                        const float sum_hi1 =
+                            static_cast<float>(__shfl_sync(0xFFFFFFFFu, s1, t1_lane));
+                        const float v01 = fmaf(dl0_r0, static_cast<float>(d_lo[1]),
+                                               fmaf(-ml0_r0, sum_lo1,
+                                                    fmaf(dl1_r0, static_cast<float>(d_hi[1]),
+                                                         -ml1_r0 * sum_hi1)));
+                        const float v21 = fmaf(dl0_r1, static_cast<float>(d_lo[3]),
+                                               fmaf(-ml0_r1, sum_lo1,
+                                                    fmaf(dl1_r1, static_cast<float>(d_hi[3]),
+                                                         -ml1_r1 * sum_hi1)));
+                        acc[bt][1] = fmaf(xd1.x, v01, acc[bt][1]);
+                        acc[bt][3] = fmaf(xd1.x, v21, acc[bt][3]);
+                    }
                 }
             }
         }
@@ -402,32 +482,43 @@ __device__ __forceinline__ void s8tc_mma_tile_sb(const uint8_t* __restrict__ til
                 const uint32_t a_lo[4] = {dec_q3(qv.x, hm.x), dec_q3(qv.y, hm.y), 0u, 0u};
                 const uint32_t a_hi[4] = {0u, 0u, dec_q3(qv.z, hm.z), dec_q3(qv.w, hm.w)};
                 const int blk = sb * 8 + sub;
-                uint32_t b0 = 0u;
-                uint32_t b1 = 0u;
-                load_b(blk, b0, b1);
-
-                int32_t d_lo[4];
-                int32_t d_hi[4];
-                mma_m16n8k32_s8_z(d_lo, a_lo, b0, 0u);
-                mma_m16n8k32_s8_z(d_hi, a_hi, 0u, b1);
-
-                float2 xd0{};
-                float2 xd1{};
-                load_ds(blk, xd0, xd1);
-
                 float dl0_r0 = 0.0f, dl1_r0 = 0.0f, dl0_r1 = 0.0f, dl1_r1 = 0.0f;
                 decode_q3k_subblock_scales(r0_s0, r0_s1, r0_s2, d_r0, sub, dl0_r0, dl1_r0);
                 decode_q3k_subblock_scales(r1_s0, r1_s1, r1_s2, d_r1, sub, dl0_r1, dl1_r1);
 
-                acc[0] = fmaf(xd0.x, fmaf(dl0_r0, static_cast<float>(d_lo[0]),
-                                          dl1_r0 * static_cast<float>(d_hi[0])), acc[0]);
-                acc[2] = fmaf(xd0.x, fmaf(dl0_r1, static_cast<float>(d_lo[2]),
-                                          dl1_r1 * static_cast<float>(d_hi[2])), acc[2]);
-                if constexpr (!k_m1) {
-                    acc[1] = fmaf(xd1.x, fmaf(dl0_r0, static_cast<float>(d_lo[1]),
-                                              dl1_r0 * static_cast<float>(d_hi[1])), acc[1]);
-                    acc[3] = fmaf(xd1.x, fmaf(dl0_r1, static_cast<float>(d_lo[3]),
-                                              dl1_r1 * static_cast<float>(d_hi[3])), acc[3]);
+#pragma unroll
+                for (int bt = 0; bt < BT; ++bt) {
+                    uint32_t b0 = 0u;
+                    uint32_t b1 = 0u;
+                    load_b(bt, blk, b0, b1);
+
+                    int32_t d_lo[4];
+                    int32_t d_hi[4];
+                    mma_m16n8k32_s8_z(d_lo, a_lo, b0, 0u);
+                    mma_m16n8k32_s8_z(d_hi, a_hi, 0u, b1);
+
+                    float2 xd0{};
+                    float2 xd1{};
+                    load_ds(bt, blk, xd0, xd1);
+
+                    acc[bt][0] = fmaf(xd0.x,
+                                      fmaf(dl0_r0, static_cast<float>(d_lo[0]),
+                                           dl1_r0 * static_cast<float>(d_hi[0])),
+                                      acc[bt][0]);
+                    acc[bt][2] = fmaf(xd0.x,
+                                      fmaf(dl0_r1, static_cast<float>(d_lo[2]),
+                                           dl1_r1 * static_cast<float>(d_hi[2])),
+                                      acc[bt][2]);
+                    if constexpr (!k_m1) {
+                        acc[bt][1] = fmaf(xd1.x,
+                                          fmaf(dl0_r0, static_cast<float>(d_lo[1]),
+                                               dl1_r0 * static_cast<float>(d_hi[1])),
+                                          acc[bt][1]);
+                        acc[bt][3] = fmaf(xd1.x,
+                                          fmaf(dl0_r1, static_cast<float>(d_lo[3]),
+                                               dl1_r1 * static_cast<float>(d_hi[3])),
+                                          acc[bt][3]);
+                    }
                 }
             }
         }
@@ -450,61 +541,31 @@ __device__ __forceinline__ void s8tc_mma_tile_sb(const uint8_t* __restrict__ til
             dm0 = __half22float2(*reinterpret_cast<const __half2*>(&h0.x));
             dm1 = __half22float2(*reinterpret_cast<const __half2*>(&h1.x));
         }
-        auto run_sub = [&](int sub, uint32_t qx, uint32_t qy) {
-            uint32_t a_op[4];
-            if constexpr (k_fmt == ExpertFormat::iq4_xs) {
-                a_op[0] = iq4_lo_to_s8x4(qx);
-                a_op[1] = iq4_lo_to_s8x4(qy);
-                a_op[2] = iq4_hi_to_s8x4(qx);
-                a_op[3] = iq4_hi_to_s8x4(qy);
-            } else {
-                a_op[0] = qx & 0x0F0F0F0Fu;
-                a_op[1] = qy & 0x0F0F0F0Fu;
-                a_op[2] = (qx >> 4) & 0x0F0F0F0Fu;
-                a_op[3] = (qy >> 4) & 0x0F0F0F0Fu;
-            }
-            const int blk = sb * 8 + sub;
-            uint32_t b0 = 0u;
-            uint32_t b1 = 0u;
-            load_b(blk, b0, b1);
-            int32_t d_int[4];
-            mma_m16n8k32_s8_z(d_int, a_op, b0, b1);
-            float2 xd0{};
-            float2 xd1{};
-            load_ds(blk, xd0, xd1);
-            if constexpr (k_fmt == ExpertFormat::iq4_xs) {
-                const float d0 = decode_iq4xs_subblock(h0.y, sh0, dm0.x, sub);
-                const float d1 = decode_iq4xs_subblock(h1.y, sh1, dm1.x, sub);
-                acc[0] = fmaf(d0 * xd0.x, static_cast<float>(d_int[0]), acc[0]);
-                acc[2] = fmaf(d1 * xd0.x, static_cast<float>(d_int[2]), acc[2]);
-                if constexpr (!k_m1) {
-                    acc[1] = fmaf(d0 * xd1.x, static_cast<float>(d_int[1]), acc[1]);
-                    acc[3] = fmaf(d1 * xd1.x, static_cast<float>(d_int[3]), acc[3]);
-                }
-            } else {
-                float d0 = 0.0f;
-                float mn0 = 0.0f;
-                float d1 = 0.0f;
-                float mn1 = 0.0f;
-                decode_q4k_subblock(h0, sub, dm0, d0, mn0);
-                decode_q4k_subblock(h1, sub, dm1, d1, mn1);
-                acc[0] = fmaf(d0 * xd0.x, static_cast<float>(d_int[0]), fmaf(-mn0, xd0.y, acc[0]));
-                acc[2] = fmaf(d1 * xd0.x, static_cast<float>(d_int[2]), fmaf(-mn1, xd0.y, acc[2]));
-                if constexpr (!k_m1) {
-                    acc[1] = fmaf(d0 * xd1.x, static_cast<float>(d_int[1]), fmaf(-mn0, xd1.y, acc[1]));
-                    acc[3] = fmaf(d1 * xd1.x, static_cast<float>(d_int[3]), fmaf(-mn1, xd1.y, acc[3]));
-                }
-            }
-        };
         uint4 ql = l2::ld_stream<E>(&tile->ql[0][lane], pol);
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
             const uint4 cur = ql;
             if (g + 1 < 4) ql = l2::ld_stream<E>(&tile->ql[g + 1][lane], pol);
-            run_sub(2 * g, cur.x, cur.y);
-            run_sub(2 * g + 1, cur.z, cur.w);
+            s8tc_mma_sub_q4_iq4<k_fmt, k_m1, BT>(sb * 8 + 2 * g, cur.x, cur.y, h0, h1, dm0, dm1,
+                                                 sh0, sh1, 2 * g, load_b, load_ds, acc);
+            s8tc_mma_sub_q4_iq4<k_fmt, k_m1, BT>(sb * 8 + 2 * g + 1, cur.z, cur.w, h0, h1, dm0, dm1,
+                                                 sh0, sh1, 2 * g + 1, load_b, load_ds, acc);
         }
     }
+}
+
+template <ExpertFormat k_fmt, bool k_m1, l2::Evict E, class LoadBFn, class LoadDsFn>
+__device__ __forceinline__ void s8tc_mma_tile_sb(const uint8_t* __restrict__ tile_ptr, int sb,
+                                                 int lane, int gid, LoadBFn&& load_b,
+                                                 LoadDsFn&& load_ds, float (&acc)[4]) {
+    float acc1[1][4] = {{acc[0], acc[1], acc[2], acc[3]}};
+    auto lb = [&](int, int blk, uint32_t& b0, uint32_t& b1) { load_b(blk, b0, b1); };
+    auto ld = [&](int, int blk, float2& xd0, float2& xd1) { load_ds(blk, xd0, xd1); };
+    s8tc_mma_tile_sb_bt<k_fmt, k_m1, 1, E>(tile_ptr, sb, lane, gid, lb, ld, acc1);
+    acc[0] = acc1[0][0];
+    acc[1] = acc1[0][1];
+    acc[2] = acc1[0][2];
+    acc[3] = acc1[0][3];
 }
 
 template <ExpertFormat k_fmt, bool k_m1, l2::Evict E, class LoadBFn, class LoadDsFn>

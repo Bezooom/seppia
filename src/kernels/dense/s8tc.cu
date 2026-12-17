@@ -42,6 +42,95 @@ int pick_wave_balanced_split_k(int n_tiles, int n_blks, int max_sk, int eff_sms)
     return best_sk;
 }
 
+template <weights::DenseFormat Fmt, int BT, bool IsM1, int Step, l2::Evict Evict,
+          bool FullK = false>
+__device__ __forceinline__ void s8tc_accumulate_strided_k(
+    const uint8_t* __restrict__ tp, const int32_t* __restrict__ q8_qs,
+    const float2* __restrict__ q8_ds, int n_blks, int first_blk, int blk_end_arg, int loc_m,
+    int lane, int gid, int gth, uint64_t wpol, float (&acc)[BT][4]) {
+    constexpr std::size_t k_tb = s8tc_tile_bytes_ct<Fmt>();
+    constexpr bool k_iq3 =
+        (Fmt == weights::DenseFormat::iq3_xxs || Fmt == weights::DenseFormat::iq3_s);
+    constexpr bool k_no_prefetch =
+        (BT >= 2 && k_iq3) || (BT > 4) || (BT == 4 && Fmt == weights::DenseFormat::q3_k);
+    constexpr bool k_two_stage =
+        !k_no_prefetch && !k_iq3 && (Step == 4) && (BT == 3) &&
+        (Fmt == weights::DenseFormat::q8_0 || Fmt == weights::DenseFormat::q4_0 ||
+         Fmt == weights::DenseFormat::q4_k || Fmt == weights::DenseFormat::iq4_nl ||
+         Fmt == weights::DenseFormat::iq4_xs);
+    const int blk_end = FullK ? n_blks : blk_end_arg;
+    if (first_blk < blk_end) {
+        if constexpr (k_no_prefetch) {
+            pdl_wait();
+#pragma unroll 1
+            for (int blk = first_blk; blk < blk_end; blk += Step) {
+                const RawTile<Fmt> cur = fetch_raw_tile<Fmt, Evict>(
+                    tp + static_cast<std::size_t>(blk) * k_tb, lane, gid, wpol);
+                mma_raw_tile_step<Fmt, BT, IsM1, IsM1>(cur, q8_qs, q8_ds, n_blks, blk, loc_m, gid,
+                                                       gth, acc);
+            }
+        } else if constexpr (k_two_stage) {
+            RawTile<Fmt> r0 = fetch_raw_tile<Fmt, Evict>(
+                tp + static_cast<std::size_t>(first_blk) * k_tb, lane, gid, wpol);
+            if (first_blk + Step >= blk_end) {
+                pdl_wait();
+                mma_raw_tile_step<Fmt, BT, IsM1, IsM1>(r0, q8_qs, q8_ds, n_blks, first_blk, loc_m,
+                                                       gid, gth, acc);
+            } else {
+                RawTile<Fmt> r1 = fetch_raw_tile<Fmt, Evict>(
+                    tp + static_cast<std::size_t>(first_blk + Step) * k_tb, lane, gid, wpol);
+                pdl_wait();
+                int blk = first_blk;
+#pragma unroll 1
+                for (; blk + 2 * Step < blk_end; blk += Step) {
+                    const RawTile<Fmt> r2 = fetch_raw_tile<Fmt, Evict>(
+                        tp + static_cast<std::size_t>(blk + 2 * Step) * k_tb, lane, gid, wpol);
+                    mma_raw_tile_step<Fmt, BT, IsM1, IsM1>(r0, q8_qs, q8_ds, n_blks, blk, loc_m,
+                                                           gid, gth, acc);
+                    r0 = r1;
+                    r1 = r2;
+                }
+                mma_raw_tile_step<Fmt, BT, IsM1, IsM1>(r0, q8_qs, q8_ds, n_blks, blk, loc_m, gid,
+                                                       gth, acc);
+                mma_raw_tile_step<Fmt, BT, IsM1, IsM1>(r1, q8_qs, q8_ds, n_blks, blk + Step, loc_m,
+                                                       gid, gth, acc);
+            }
+        } else if constexpr (BT == 1 || BT == 3) {
+            RawTile<Fmt> cur = fetch_raw_tile<Fmt, Evict>(
+                tp + static_cast<std::size_t>(first_blk) * k_tb, lane, gid, wpol);
+            pdl_wait();
+#pragma unroll 1
+            for (int blk = first_blk; blk < blk_end; blk += Step) {
+                RawTile<Fmt> nxt{};
+                if (blk + Step < blk_end) {
+                    nxt = fetch_raw_tile<Fmt, Evict>(
+                        tp + static_cast<std::size_t>(blk + Step) * k_tb, lane, gid, wpol);
+                }
+                mma_raw_tile_step<Fmt, BT, IsM1, IsM1>(cur, q8_qs, q8_ds, n_blks, blk, loc_m, gid,
+                                                       gth, acc);
+                cur = nxt;
+            }
+        } else {
+            RawTile<Fmt> cur = fetch_raw_tile<Fmt, Evict>(
+                tp + static_cast<std::size_t>(first_blk) * k_tb, lane, gid, wpol);
+            pdl_wait();
+            int blk = first_blk;
+#pragma unroll 1
+            for (; blk + Step < blk_end; blk += Step) {
+                const RawTile<Fmt> nxt = fetch_raw_tile<Fmt, Evict>(
+                    tp + static_cast<std::size_t>(blk + Step) * k_tb, lane, gid, wpol);
+                mma_raw_tile_step<Fmt, BT, IsM1, IsM1>(cur, q8_qs, q8_ds, n_blks, blk, loc_m, gid,
+                                                       gth, acc);
+                cur = nxt;
+            }
+            mma_raw_tile_step<Fmt, BT, IsM1, IsM1>(cur, q8_qs, q8_ds, n_blks, blk, loc_m, gid, gth,
+                                                   acc);
+        }
+    } else {
+        pdl_wait();
+    }
+}
+
 template <weights::DenseFormat Fmt, int BT, int Warps, bool OutF32, l2::Evict Evict,
           bool IsM1 = false>
 __global__ void __launch_bounds__(Warps * 32)
@@ -78,64 +167,8 @@ s8tc_gemv_16r_sk_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __re
         acc[bt][3] = 0.0f;
     }
 
-    if (wid < n_blks) {
-        if constexpr (BT >= 2 && (Fmt == weights::DenseFormat::iq3_xxs ||
-                                  Fmt == weights::DenseFormat::iq3_s)) {
-            pdl_wait();
-#pragma unroll 1
-            for (int blk = wid; blk < n_blks; blk += Warps) {
-                const RawTile<Fmt> cur = fetch_raw_tile<Fmt, Evict>(
-                    tp + static_cast<std::size_t>(blk) * k_tb, lane, gid, wpol);
-                mma_raw_tile_step<Fmt, BT>(cur, q8_qs_sub, q8_ds_sub, n_blks, blk, loc_m, gid, gth,
-                                           acc);
-            }
-        } else if constexpr (BT > 4 || (BT == 4 && Fmt == weights::DenseFormat::q3_k)) {
-            RawTile<Fmt> cur = fetch_raw_tile<Fmt, Evict>(
-                tp + static_cast<std::size_t>(wid) * k_tb, lane, gid, wpol);
-            pdl_wait();
-            mma_raw_tile_step<Fmt, BT>(cur, q8_qs_sub, q8_ds_sub, n_blks, wid, loc_m, gid, gth,
-                                       acc);
-#pragma unroll 1
-            for (int blk = wid + Warps; blk < n_blks; blk += Warps) {
-                cur = fetch_raw_tile<Fmt, Evict>(tp + static_cast<std::size_t>(blk) * k_tb, lane,
-                                                 gid, wpol);
-                mma_raw_tile_step<Fmt, BT>(cur, q8_qs_sub, q8_ds_sub, n_blks, blk, loc_m, gid, gth,
-                                           acc);
-            }
-        } else if constexpr (BT == 1) {
-            RawTile<Fmt> cur = fetch_raw_tile<Fmt, Evict>(
-                tp + static_cast<std::size_t>(wid) * k_tb, lane, gid, wpol);
-            pdl_wait();
-            for (int blk = wid; blk < n_blks; blk += Warps) {
-                RawTile<Fmt> nxt{};
-                const int nblk = blk + Warps;
-                if (nblk < n_blks) {
-                    nxt = fetch_raw_tile<Fmt, Evict>(tp + static_cast<std::size_t>(nblk) * k_tb,
-                                                     lane, gid, wpol);
-                }
-                mma_raw_tile_step<Fmt, 1, IsM1, IsM1>(cur, q8_qs_sub, q8_ds_sub, n_blks, blk,
-                                                      loc_m, gid, gth, acc);
-                cur = nxt;
-            }
-        } else {
-            RawTile<Fmt> cur = fetch_raw_tile<Fmt, Evict>(
-                tp + static_cast<std::size_t>(wid) * k_tb, lane, gid, wpol);
-            pdl_wait();
-            int blk = wid;
-#pragma unroll 1
-            for (; blk + Warps < n_blks; blk += Warps) {
-                const RawTile<Fmt> nxt = fetch_raw_tile<Fmt, Evict>(
-                    tp + static_cast<std::size_t>(blk + Warps) * k_tb, lane, gid, wpol);
-                mma_raw_tile_step<Fmt, BT, IsM1, IsM1>(cur, q8_qs_sub, q8_ds_sub, n_blks, blk,
-                                                       loc_m, gid, gth, acc);
-                cur = nxt;
-            }
-            mma_raw_tile_step<Fmt, BT, IsM1, IsM1>(cur, q8_qs_sub, q8_ds_sub, n_blks, blk, loc_m,
-                                                   gid, gth, acc);
-        }
-    } else {
-        pdl_wait();
-    }
+    s8tc_accumulate_strided_k<Fmt, BT, IsM1, Warps, Evict, true>(
+        tp, q8_qs_sub, q8_ds_sub, n_blks, wid, n_blks, loc_m, lane, gid, gth, wpol, acc);
 
     if constexpr (IsM1) {
         if constexpr (m1_use_dp4a(Fmt)) {
@@ -311,36 +344,8 @@ s8tc_gemv_16r_splitk_fused_kernel(const uint8_t* __restrict__ w_tiles,
         acc[bt][3] = 0.0f;
     }
     const int first_blk = blk0 + wid;
-    if (first_blk < blk1) {
-        if constexpr (BT >= 2 && (Fmt == weights::DenseFormat::iq3_xxs ||
-                                  Fmt == weights::DenseFormat::iq3_s)) {
-            pdl_wait();
-#pragma unroll 1
-            for (int blk = first_blk; blk < blk1; blk += 4) {
-                const RawTile<Fmt> cur = fetch_raw_tile<Fmt, Evict>(
-                    tp + static_cast<std::size_t>(blk) * k_tb, lane, gid, wpol);
-                mma_raw_tile_step<Fmt, BT, IsM1, IsM1>(cur, q8_qs, q8_ds, n_blks, blk, loc_m, gid,
-                                                       gth, acc);
-            }
-        } else {
-            RawTile<Fmt> cur = fetch_raw_tile<Fmt, Evict>(
-                tp + static_cast<std::size_t>(first_blk) * k_tb, lane, gid, wpol);
-            pdl_wait();
-            int blk = first_blk;
-#pragma unroll 1
-            for (; blk + 4 < blk1; blk += 4) {
-                const RawTile<Fmt> nxt = fetch_raw_tile<Fmt, Evict>(
-                    tp + static_cast<std::size_t>(blk + 4) * k_tb, lane, gid, wpol);
-                mma_raw_tile_step<Fmt, BT, IsM1, IsM1>(cur, q8_qs, q8_ds, n_blks, blk, loc_m, gid,
-                                                       gth, acc);
-                cur = nxt;
-            }
-            mma_raw_tile_step<Fmt, BT, IsM1, IsM1>(cur, q8_qs, q8_ds, n_blks, blk, loc_m, gid, gth,
-                                                   acc);
-        }
-    } else {
-        pdl_wait();
-    }
+    s8tc_accumulate_strided_k<Fmt, BT, IsM1, 4, Evict>(tp, q8_qs, q8_ds, n_blks, first_blk, blk1,
+                                                       loc_m, lane, gid, gth, wpol, acc);
 
     if constexpr (IsM1) {
         if constexpr (m1_use_dp4a(Fmt)) {

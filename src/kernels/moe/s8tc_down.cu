@@ -64,19 +64,85 @@ s8tc_prep_down_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __re
     pdl_trigger();
 }
 
-template <ExpertFormat k_fmt, l2::Evict E>
-__global__ void __launch_bounds__(128, 8)
+template <ExpertFormat k_fmt, int BT, l2::Evict E>
+__device__ __forceinline__ void moe_down_run_sb(const uint8_t* __restrict__ w_strip,
+                                                const uint32_t* __restrict__ inter_qs,
+                                                const float2* __restrict__ inter_ds, int start_chunk,
+                                                int m_chunk, int n_sb, int n_blks, int lane,
+                                                int gid, int gth, float (&acc)[BT][4]) {
+    constexpr std::size_t k_tile_bytes = moe_s8tc_tile_bytes(k_fmt);
+    const int t0 = 2 * gth;
+    const int n_q = n_blks * 8;
+    if constexpr (BT == 1) {
+        const int off_g0 = (gid < m_chunk) ? ((start_chunk + gid) * n_q + gth) : -1;
+        const int off_00 = (t0 < m_chunk) ? ((start_chunk + t0) * n_blks) : -1;
+        const int off_10 = (t0 + 1 < m_chunk) ? ((start_chunk + t0 + 1) * n_blks) : -1;
+        auto load_b = [&](int, int blk, uint32_t& b0, uint32_t& b1) {
+            if (off_g0 >= 0) {
+                const int idx_q = off_g0 + blk * 8;
+                b0 = inter_qs[idx_q];
+                b1 = inter_qs[idx_q + 4];
+            }
+        };
+        auto load_ds = [&](int, int blk, float2& xd0, float2& xd1) {
+            xd0 = (off_00 >= 0) ? inter_ds[off_00 + blk] : make_float2(0.0f, 0.0f);
+            xd1 = (off_10 >= 0) ? inter_ds[off_10 + blk] : make_float2(0.0f, 0.0f);
+        };
+#pragma unroll 1
+        for (int sb = 0; sb < n_sb; ++sb) {
+            s8tc_mma_tile_sb_bt<k_fmt, false, 1, E>(
+                w_strip + static_cast<std::size_t>(sb) * k_tile_bytes, sb, lane, gid, load_b,
+                load_ds, acc);
+        }
+    } else {
+        auto load_b = [&](int bt, int blk, uint32_t& b0, uint32_t& b1) {
+            const int mi = bt * 8 + gid;
+            if (mi < m_chunk) {
+                const int idx_q = (start_chunk + mi) * n_q + blk * 8 + gth;
+                b0 = inter_qs[idx_q];
+                b1 = inter_qs[idx_q + 4];
+            }
+        };
+        auto load_ds = [&](int bt, int blk, float2& xd0, float2& xd1) {
+            const int m0 = bt * 8 + t0;
+            xd0 = (m0 < m_chunk) ? inter_ds[(start_chunk + m0) * n_blks + blk]
+                                 : make_float2(0.0f, 0.0f);
+            xd1 = (m0 + 1 < m_chunk) ? inter_ds[(start_chunk + m0 + 1) * n_blks + blk]
+                                     : make_float2(0.0f, 0.0f);
+        };
+#pragma unroll 1
+        for (int sb = 0; sb < n_sb; ++sb) {
+            s8tc_mma_tile_sb_bt<k_fmt, false, BT, E>(
+                w_strip + static_cast<std::size_t>(sb) * k_tile_bytes, sb, lane, gid, load_b,
+                load_ds, acc);
+        }
+    }
+}
+
+template <ExpertFormat k_fmt, int MaxBT, int Warps, l2::Evict E>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+__global__ void __launch_bounds__(
+    Warps * 32, (Warps == 8) ? ((MaxBT == 2) ? 2 : 3) : ((MaxBT == 1) ? 8 : 4))
+#else
+__global__ void __launch_bounds__(
+    Warps * 32, (Warps == 8) ? ((MaxBT == 2 && k_fmt == ExpertFormat::iq4_xs) ? 2 : 3)
+                             : ((MaxBT == 1) ? 8
+                                             : ((k_fmt == ExpertFormat::iq4_xs) ? 4 : 6)))
+#endif
 moe_down_s8tc_persistent_kernel(const S8tcWorklist* __restrict__ wl,
                                 const uint32_t* __restrict__ inter_qs,
                                 const float2* __restrict__ inter_ds, const float* __restrict__ wts,
                                 const uint8_t* __restrict__ w, int hidden, int inter,
                                 float* __restrict__ part_f32) {
+    static_assert(MaxBT == 1 || MaxBT == 2);
+    static_assert(Warps == 4 || Warps == 8);
     constexpr std::size_t k_tile_bytes = moe_s8tc_tile_bytes(k_fmt);
+    constexpr int k_rows_per_cta = Warps * 16;
 
-    __shared__ int s_slot[8];
-    __shared__ float s_tw[8];
+    __shared__ int s_slot[MaxBT * 8];
+    __shared__ float s_tw[MaxBT * 8];
 
-    const int tile64 = static_cast<int>(blockIdx.x);
+    const int tile_cta = static_cast<int>(blockIdx.x);
     const int u = static_cast<int>(blockIdx.y);
     pdl_wait();
     if (u >= pdl_load_gpu_relaxed_i32(&wl->n_active)) {
@@ -99,17 +165,18 @@ moe_down_s8tc_persistent_kernel(const S8tcWorklist* __restrict__ wl,
     const int gth = lane & 3;
     const int n_sb = inter >> 8;
     const int n_blks = inter >> 5;
-    const int row_base = tile64 * 64 + wid * 16;
+    const int row_base = tile_cta * k_rows_per_cta + wid * 16;
 
     const std::size_t strip_bytes = static_cast<std::size_t>(n_sb) * k_tile_bytes;
     const uint8_t* w_strip =
-        w + (static_cast<std::size_t>(e) * (static_cast<std::size_t>(hidden) >> 4) + tile64 * 4 +
-             wid) *
+        w + (static_cast<std::size_t>(e) * (static_cast<std::size_t>(hidden) >> 4) +
+             tile_cta * Warps + wid) *
                 strip_bytes;
 
 #pragma unroll 1
-    for (int chunk = 0; chunk < cnt; chunk += 8) {
-        const int m_chunk = min(8, cnt - chunk);
+    for (int chunk = 0; chunk < cnt; chunk += MaxBT * 8) {
+        const int m_chunk = min(MaxBT * 8, cnt - chunk);
+        const bool has_bt1 = (MaxBT == 2) && (m_chunk > 8);
         if (tid < m_chunk) {
             const int sl = pdl_load_gpu_relaxed_i32(&wl->sorted_slot[start + chunk + tid]);
             s_slot[tid] = sl;
@@ -120,46 +187,55 @@ moe_down_s8tc_persistent_kernel(const S8tcWorklist* __restrict__ wl,
         if (row_base < hidden) {
             const int t0 = 2 * gth;
             const int t1 = t0 + 1;
-            const int off_g = (gid < m_chunk) ? ((start + chunk + gid) * n_blks * 8 + gth) : -1;
-            const int off_0 = (t0 < m_chunk) ? ((start + chunk + t0) * n_blks) : -1;
-            const int off_1 = (t1 < m_chunk) ? ((start + chunk + t1) * n_blks) : -1;
-
-            auto load_b = [&](int blk, uint32_t& b0, uint32_t& b1) {
-                if (off_g >= 0) {
-                    const int idx_q = off_g + blk * 8;
-                    b0 = inter_qs[idx_q];
-                    b1 = inter_qs[idx_q + 4];
+            float acc[MaxBT][4];
+#pragma unroll
+            for (int bt = 0; bt < MaxBT; ++bt) {
+                acc[bt][0] = 0.0f;
+                acc[bt][1] = 0.0f;
+                acc[bt][2] = 0.0f;
+                acc[bt][3] = 0.0f;
+            }
+            if constexpr (MaxBT == 2) {
+                if (has_bt1) {
+                    moe_down_run_sb<k_fmt, 2, E>(w_strip, inter_qs, inter_ds, start + chunk,
+                                                 m_chunk, n_sb, n_blks, lane, gid, gth, acc);
+                } else {
+                    float acc1[1][4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+                    moe_down_run_sb<k_fmt, 1, E>(w_strip, inter_qs, inter_ds, start + chunk,
+                                                 m_chunk, n_sb, n_blks, lane, gid, gth, acc1);
+                    acc[0][0] = acc1[0][0];
+                    acc[0][1] = acc1[0][1];
+                    acc[0][2] = acc1[0][2];
+                    acc[0][3] = acc1[0][3];
                 }
-            };
-            auto load_ds = [&](int blk, float2& xd0, float2& xd1) {
-                xd0 = (off_0 >= 0) ? inter_ds[off_0 + blk] : make_float2(0.0f, 0.0f);
-                xd1 = (off_1 >= 0) ? inter_ds[off_1 + blk] : make_float2(0.0f, 0.0f);
-            };
-
-            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll 1
-            for (int sb = 0; sb < n_sb; ++sb) {
-                s8tc_mma_tile_sb<k_fmt, false, E>(
-                    w_strip + static_cast<std::size_t>(sb) * k_tile_bytes, sb, lane, gid, load_b,
-                    load_ds, acc);
+            } else {
+                moe_down_run_sb<k_fmt, 1, E>(w_strip, inter_qs, inter_ds, start + chunk, m_chunk,
+                                             n_sb, n_blks, lane, gid, gth, acc);
             }
 
             const int r0 = row_base + gid;
             const int r1 = r0 + 8;
-            if (t0 < m_chunk) {
-                const std::size_t base = static_cast<std::size_t>(s_slot[t0]) * hidden;
-                const float tw = s_tw[t0];
-                part_f32[base + r0] = __fmul_rn(tw, round_bf16(acc[0]));
-                part_f32[base + r1] = __fmul_rn(tw, round_bf16(acc[2]));
-            }
-            if (t1 < m_chunk) {
-                const std::size_t base = static_cast<std::size_t>(s_slot[t1]) * hidden;
-                const float tw = s_tw[t1];
-                part_f32[base + r0] = __fmul_rn(tw, round_bf16(acc[1]));
-                part_f32[base + r1] = __fmul_rn(tw, round_bf16(acc[3]));
+#pragma unroll
+            for (int bt = 0; bt < MaxBT; ++bt) {
+                if constexpr (MaxBT > 1) {
+                    if (bt > 0 && !has_bt1) break;
+                }
+                const int m_base = bt * 8;
+                if (m_base + t0 < m_chunk) {
+                    const std::size_t base = static_cast<std::size_t>(s_slot[m_base + t0]) * hidden;
+                    const float tw = s_tw[m_base + t0];
+                    part_f32[base + r0] = __fmul_rn(tw, round_bf16(acc[bt][0]));
+                    part_f32[base + r1] = __fmul_rn(tw, round_bf16(acc[bt][2]));
+                }
+                if (m_base + t1 < m_chunk) {
+                    const std::size_t base = static_cast<std::size_t>(s_slot[m_base + t1]) * hidden;
+                    const float tw = s_tw[m_base + t1];
+                    part_f32[base + r0] = __fmul_rn(tw, round_bf16(acc[bt][1]));
+                    part_f32[base + r1] = __fmul_rn(tw, round_bf16(acc[bt][3]));
+                }
             }
         }
-        if (chunk + 8 < cnt) __syncthreads();
+        if (chunk + MaxBT * 8 < cnt) __syncthreads();
     }
     pdl_trigger();
 }
@@ -304,13 +380,21 @@ void launch_down_s8tc_slots_fmt(const S8tcScratch& s, int m, const float* wts, c
                                 const LaunchPolicy& policy, const Shape& shape,
                                 cudaStream_t stream) {
     const int max_active = std::min(m * shape.top_k, shape.experts);
-    const int n_tile64 = (shape.hidden + 63) >> 6;
-    const dim3 grid(static_cast<unsigned>(n_tile64), static_cast<unsigned>(max_active));
+    constexpr int k_warps = 4;
+    constexpr int k_rows_per_cta = k_warps * 16;
+    const int n_tiles = (shape.hidden + k_rows_per_cta - 1) / k_rows_per_cta;
+    const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(max_active));
     dispatch_evict(policy.l2_evict_first, [&](auto evict_c) {
         constexpr l2::Evict k_ev = std::decay_t<decltype(evict_c)>::value;
-        CUDA_CHECK(pdl_launch(moe_down_s8tc_persistent_kernel<k_fmt, k_ev>, grid, dim3(128), 0,
-                              stream, policy.pdl, s.wl, s.inter_qs, s.inter_ds, wts, w,
-                              shape.hidden, shape.inter, s.part_f32));
+        if (m > 8) {
+            CUDA_CHECK(pdl_launch(moe_down_s8tc_persistent_kernel<k_fmt, 2, k_warps, k_ev>, grid,
+                                  dim3(k_warps * 32), 0, stream, policy.pdl, s.wl, s.inter_qs,
+                                  s.inter_ds, wts, w, shape.hidden, shape.inter, s.part_f32));
+        } else {
+            CUDA_CHECK(pdl_launch(moe_down_s8tc_persistent_kernel<k_fmt, 1, k_warps, k_ev>, grid,
+                                  dim3(k_warps * 32), 0, stream, policy.pdl, s.wl, s.inter_qs,
+                                  s.inter_ds, wts, w, shape.hidden, shape.inter, s.part_f32));
+        }
     });
 }
 

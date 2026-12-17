@@ -293,19 +293,80 @@ s8tc_build_worklist_wide_kernel(const int32_t* __restrict__ idx, int nslots, int
     pdl_trigger();
 }
 
+template <ExpertFormat k_fmt, int BT, bool k_precompute_off, l2::Evict E>
+__device__ __forceinline__ void moe_up_run_sb(const uint8_t* __restrict__ w_strip,
+                                              const uint32_t* __restrict__ x_qs,
+                                              const float2* __restrict__ x_ds, const int* s_tok,
+                                              int m_chunk, int n_x_blks, int sb_begin, int sb_end,
+                                              int lane, int gid, int gth, float (&acc)[BT][4]) {
+    constexpr std::size_t k_tile_bytes = moe_s8tc_tile_bytes(k_fmt);
+    const int t0 = 2 * gth;
+    const int n_x_q = n_x_blks * 8;
+    if constexpr (k_precompute_off) {
+        static_assert(BT == 1);
+        const int off_g0 = (gid < m_chunk) ? (s_tok[gid] * n_x_q + gth) : -1;
+        const int off_00 = (t0 < m_chunk) ? (s_tok[t0] * n_x_blks) : -1;
+        const int off_10 = (t0 + 1 < m_chunk) ? (s_tok[t0 + 1] * n_x_blks) : -1;
+        auto load_b = [&](int, int xb, uint32_t& b0, uint32_t& b1) {
+            if (off_g0 >= 0) {
+                const int idx_q = off_g0 + xb * 8;
+                b0 = x_qs[idx_q];
+                b1 = x_qs[idx_q + 4];
+            }
+        };
+        auto load_ds = [&](int, int xb, float2& xd0, float2& xd1) {
+            xd0 = (off_00 >= 0) ? x_ds[off_00 + xb] : make_float2(0.0f, 0.0f);
+            xd1 = (off_10 >= 0) ? x_ds[off_10 + xb] : make_float2(0.0f, 0.0f);
+        };
+#pragma unroll 1
+        for (int sb = sb_begin; sb < sb_end; ++sb) {
+            s8tc_mma_tile_sb_bt<k_fmt, false, 1, E>(
+                w_strip + static_cast<std::size_t>(sb) * k_tile_bytes, sb, lane, gid, load_b,
+                load_ds, acc);
+        }
+    } else {
+        auto load_b = [&](int bt, int xb, uint32_t& b0, uint32_t& b1) {
+            const int mi = bt * 8 + gid;
+            if (mi < m_chunk) {
+                const int idx_q = s_tok[mi] * n_x_q + xb * 8 + gth;
+                b0 = x_qs[idx_q];
+                b1 = x_qs[idx_q + 4];
+            }
+        };
+        auto load_ds = [&](int bt, int xb, float2& xd0, float2& xd1) {
+            const int m0 = bt * 8 + t0;
+            xd0 = (m0 < m_chunk) ? x_ds[s_tok[m0] * n_x_blks + xb] : make_float2(0.0f, 0.0f);
+            xd1 =
+                (m0 + 1 < m_chunk) ? x_ds[s_tok[m0 + 1] * n_x_blks + xb] : make_float2(0.0f, 0.0f);
+        };
+#pragma unroll 1
+        for (int sb = sb_begin; sb < sb_end; ++sb) {
+            s8tc_mma_tile_sb_bt<k_fmt, false, BT, E>(
+                w_strip + static_cast<std::size_t>(sb) * k_tile_bytes, sb, lane, gid, load_b,
+                load_ds, acc);
+        }
+    }
+}
+
 template <ExpertFormat k_fmt, bool k_split, bool k_softcap, bool k_emit_q8, bool k_fuse_wl,
-          l2::Evict E>
+          int MaxBT, l2::Evict E>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+__global__ void __launch_bounds__(256, (MaxBT == 2) ? 2 : 3)
+#else
 __global__ void __launch_bounds__(256, 3)
+#endif
 moe_up_s8tc_persistent_kernel(S8tcWorklist* __restrict__ wl, const int32_t* __restrict__ idx,
                               int nslots, int top_k, const uint32_t* __restrict__ x_qs,
                               const float2* __restrict__ x_ds, const uint8_t* __restrict__ w,
                               int hidden, int inter, uint16_t* __restrict__ out_bf16,
                               uint32_t* __restrict__ inter_qs, float2* __restrict__ inter_ds,
                               const float2* __restrict__ delta_gu, float swiglu_limit) {
+    static_assert(MaxBT == 1 || MaxBT == 2);
+    static_assert(!k_fuse_wl || MaxBT == 1);
     constexpr std::size_t k_tile_bytes = moe_s8tc_tile_bytes(k_fmt);
 
-    __shared__ int s_tok[8];
-    __shared__ int s_slot[8];
+    __shared__ int s_tok[MaxBT * 8];
+    __shared__ int s_slot[MaxBT * 8];
     __shared__ float s_g[2][8][32];
     __shared__ float s_u[2][8][32];
 
@@ -386,8 +447,9 @@ moe_up_s8tc_persistent_kernel(S8tcWorklist* __restrict__ wl, const int32_t* __re
         k_emit_q8 || (blk * 32 + (k_split ? wid_r * 16 : wid_r * 8) < inter);
 
 #pragma unroll 1
-    for (int chunk = 0; chunk < cnt; chunk += 8) {
-        const int m_chunk = min(8, cnt - chunk);
+    for (int chunk = 0; chunk < cnt; chunk += MaxBT * 8) {
+        const int m_chunk = min(MaxBT * 8, cnt - chunk);
+        const bool has_bt1 = (MaxBT == 2) && (m_chunk > 8);
         if constexpr (!k_fuse_wl) {
             if (tid < m_chunk) {
                 const int pos = start + chunk + tid;
@@ -410,108 +472,120 @@ moe_up_s8tc_persistent_kernel(S8tcWorklist* __restrict__ wl, const int32_t* __re
         }
         __syncthreads();
 
-        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        if (warp_valid) {
-            const int t0 = 2 * gth;
-            const int off_g = (gid < m_chunk) ? (s_tok[gid] * n_x_blks * 8 + gth) : -1;
-            const int off_0 = (t0 < m_chunk) ? (s_tok[t0] * n_x_blks) : -1;
-            const int off_1 = (t0 + 1 < m_chunk) ? (s_tok[t0 + 1] * n_x_blks) : -1;
-
-            auto load_b = [&](int xb, uint32_t& b0, uint32_t& b1) {
-                if (off_g >= 0) {
-                    const int idx_q = off_g + xb * 8;
-                    b0 = x_qs[idx_q];
-                    b1 = x_qs[idx_q + 4];
-                }
-            };
-            auto load_ds = [&](int xb, float2& xd0, float2& xd1) {
-                xd0 = (off_0 >= 0) ? x_ds[off_0 + xb] : make_float2(0.0f, 0.0f);
-                xd1 = (off_1 >= 0) ? x_ds[off_1 + xb] : make_float2(0.0f, 0.0f);
-            };
-
-#pragma unroll 1
-            for (int sb = sb_begin; sb < sb_end; ++sb) {
-                s8tc_mma_tile_sb<k_fmt, false, E>(
-                    w_strip + static_cast<std::size_t>(sb) * k_tile_bytes, sb, lane, gid, load_b,
-                    load_ds, acc);
-            }
+        float acc[MaxBT][4];
+#pragma unroll
+        for (int bt = 0; bt < MaxBT; ++bt) {
+            acc[bt][0] = 0.0f;
+            acc[bt][1] = 0.0f;
+            acc[bt][2] = 0.0f;
+            acc[bt][3] = 0.0f;
         }
-
-        {
-            const int t0 = 2 * gth;
-            const int t1 = t0 + 1;
-            if constexpr (k_split) {
-                float (*dst_sm)[32] = wid_gu ? s_u[wid_k] : s_g[wid_k];
-                const int lr0 = wid_r * 16 + gid;
-                const int lr1 = lr0 + 8;
-                if (t0 < m_chunk) {
-                    dst_sm[t0][lr0] = acc[0];
-                    dst_sm[t0][lr1] = acc[2];
-                }
-                if (t1 < m_chunk) {
-                    dst_sm[t1][lr0] = acc[1];
-                    dst_sm[t1][lr1] = acc[3];
+        if (warp_valid) {
+            if constexpr (MaxBT == 2) {
+                if (has_bt1) {
+                    moe_up_run_sb<k_fmt, 2, false, E>(w_strip, x_qs, x_ds, s_tok, m_chunk, n_x_blks,
+                                                      sb_begin, sb_end, lane, gid, gth, acc);
+                } else {
+                    float acc1[1][4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+                    moe_up_run_sb<k_fmt, 1, false, E>(w_strip, x_qs, x_ds, s_tok, m_chunk, n_x_blks,
+                                                      sb_begin, sb_end, lane, gid, gth, acc1);
+                    acc[0][0] = acc1[0][0];
+                    acc[0][1] = acc1[0][1];
+                    acc[0][2] = acc1[0][2];
+                    acc[0][3] = acc1[0][3];
                 }
             } else {
-                float (*dst_sm)[32] = ((gid & 1) != 0) ? s_u[wid_k] : s_g[wid_k];
-                const int lr0 = wid_r * 8 + (gid >> 1);
-                const int lr1 = lr0 + 4;
-                if (t0 < m_chunk) {
-                    dst_sm[t0][lr0] = acc[0];
-                    dst_sm[t0][lr1] = acc[2];
-                }
-                if (t1 < m_chunk) {
-                    dst_sm[t1][lr0] = acc[1];
-                    dst_sm[t1][lr1] = acc[3];
-                }
+                moe_up_run_sb<k_fmt, 1, true, E>(w_strip, x_qs, x_ds, s_tok, m_chunk, n_x_blks,
+                                                 sb_begin, sb_end, lane, gid, gth, acc);
             }
         }
-        __syncthreads();
 
         const int col = blk * 32 + lane;
-        if (wid < m_chunk && (k_emit_q8 || col < inter)) {
-            float g_val = s_g[0][wid][lane] + s_g[1][wid][lane];
-            float u_val = s_u[0][wid][lane] + s_u[1][wid][lane];
-            if (delta_gu != nullptr) {
-                const std::size_t oi = static_cast<std::size_t>(s_slot[wid]) * inter + col;
-                const float2 dg = delta_gu[oi];
-                g_val += dg.x;
-                u_val += dg.y;
-            }
-            const float v = round_bf16(swiglu_act<k_softcap>(g_val, u_val, swiglu_limit));
-            if constexpr (k_emit_q8) {
-                (void)out_bf16;
-                const float amax = warp_reduce_max(fabsf(v));
-                const float d = amax * (1.0f / 127.0f);
-                const float inv_d = (amax > 0.0f) ? (127.0f * __frcp_rn(amax)) : 0.0f;
-                const int q =
-                    (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * inv_d))) : 0;
-                const uint32_t b0 = static_cast<uint32_t>(q) & 0xFFu;
-                const uint32_t b1 = __shfl_xor_sync(0xFFFFFFFFu, b0, 1);
-                const uint32_t b2 = __shfl_xor_sync(0xFFFFFFFFu, b0, 2);
-                const uint32_t b3 = __shfl_xor_sync(0xFFFFFFFFu, b1, 2);
-                const std::size_t pos_blk =
-                    static_cast<std::size_t>(start + chunk + wid) * (inter >> 5) + blk;
-                if ((lane & 3) == 0) {
-                    inter_qs[pos_blk * 8u + (lane >> 2)] =
-                        b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-                }
-                int sum_q = q;
 #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) {
-                    sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+        for (int bt = 0; bt < MaxBT; ++bt) {
+            if constexpr (MaxBT > 1) {
+                if (bt > 0 && !has_bt1) break;
+                if (bt > 0) __syncthreads();
+            }
+            const int m_base = bt * 8;
+            const int m_bt = min(8, m_chunk - m_base);
+            {
+                const int t0 = 2 * gth;
+                const int t1 = t0 + 1;
+                if constexpr (k_split) {
+                    float (*dst_sm)[32] = wid_gu ? s_u[wid_k] : s_g[wid_k];
+                    const int lr0 = wid_r * 16 + gid;
+                    const int lr1 = lr0 + 8;
+                    if (t0 < m_bt) {
+                        dst_sm[t0][lr0] = acc[bt][0];
+                        dst_sm[t0][lr1] = acc[bt][2];
+                    }
+                    if (t1 < m_bt) {
+                        dst_sm[t1][lr0] = acc[bt][1];
+                        dst_sm[t1][lr1] = acc[bt][3];
+                    }
+                } else {
+                    float (*dst_sm)[32] = ((gid & 1) != 0) ? s_u[wid_k] : s_g[wid_k];
+                    const int lr0 = wid_r * 8 + (gid >> 1);
+                    const int lr1 = lr0 + 4;
+                    if (t0 < m_bt) {
+                        dst_sm[t0][lr0] = acc[bt][0];
+                        dst_sm[t0][lr1] = acc[bt][2];
+                    }
+                    if (t1 < m_bt) {
+                        dst_sm[t1][lr0] = acc[bt][1];
+                        dst_sm[t1][lr1] = acc[bt][3];
+                    }
                 }
-                if (lane == 0) {
-                    inter_ds[pos_blk] = make_float2(d, d * static_cast<float>(sum_q));
+            }
+            __syncthreads();
+
+            if (wid < m_bt && (k_emit_q8 || col < inter)) {
+                float g_val = s_g[0][wid][lane] + s_g[1][wid][lane];
+                float u_val = s_u[0][wid][lane] + s_u[1][wid][lane];
+                if (delta_gu != nullptr) {
+                    const std::size_t oi =
+                        static_cast<std::size_t>(s_slot[m_base + wid]) * inter + col;
+                    const float2 dg = delta_gu[oi];
+                    g_val += dg.x;
+                    u_val += dg.y;
                 }
-            } else {
-                (void)inter_qs;
-                (void)inter_ds;
-                const std::size_t oi = static_cast<std::size_t>(s_slot[wid]) * inter + col;
-                out_bf16[oi] = f32_to_bf16_bits(v);
+                const float v = round_bf16(swiglu_act<k_softcap>(g_val, u_val, swiglu_limit));
+                if constexpr (k_emit_q8) {
+                    (void)out_bf16;
+                    const float amax = warp_reduce_max(fabsf(v));
+                    const float d = amax * (1.0f / 127.0f);
+                    const float inv_d = (amax > 0.0f) ? (127.0f * __frcp_rn(amax)) : 0.0f;
+                    const int q =
+                        (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * inv_d))) : 0;
+                    const uint32_t b0 = static_cast<uint32_t>(q) & 0xFFu;
+                    const uint32_t b1 = __shfl_xor_sync(0xFFFFFFFFu, b0, 1);
+                    const uint32_t b2 = __shfl_xor_sync(0xFFFFFFFFu, b0, 2);
+                    const uint32_t b3 = __shfl_xor_sync(0xFFFFFFFFu, b1, 2);
+                    const std::size_t pos_blk =
+                        static_cast<std::size_t>(start + chunk + m_base + wid) * (inter >> 5) + blk;
+                    if ((lane & 3) == 0) {
+                        inter_qs[pos_blk * 8u + (lane >> 2)] =
+                            b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                    }
+                    int sum_q = q;
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+                    }
+                    if (lane == 0) {
+                        inter_ds[pos_blk] = make_float2(d, d * static_cast<float>(sum_q));
+                    }
+                } else {
+                    (void)inter_qs;
+                    (void)inter_ds;
+                    const std::size_t oi =
+                        static_cast<std::size_t>(s_slot[m_base + wid]) * inter + col;
+                    out_bf16[oi] = f32_to_bf16_bits(v);
+                }
             }
         }
-        if (chunk + 8 < cnt) __syncthreads();
+        if (chunk + MaxBT * 8 < cnt) __syncthreads();
     }
     pdl_trigger();
 }
@@ -530,13 +604,12 @@ void launch_prep_up(const uint16_t* x_bf16, const int32_t* idx, int m, int hidde
     }
 }
 
-template <ExpertFormat k_fmt, bool k_emit_q8, bool k_fuse_wl>
-void launch_up_s8tc_persistent_fmt(const S8tcScratch& s, const int32_t* idx, const uint32_t* x_qs,
-                                   const float2* x_ds, int m, const uint8_t* w, bool split,
-                                   bool softcap, bool evict_first, bool enable_pdl, int sms,
-                                   const Shape& shape, uint16_t* out_bf16, const float2* delta_gu,
-                                   cudaStream_t stream) {
-    (void)sms;
+template <ExpertFormat k_fmt, bool k_emit_q8, bool k_fuse_wl, int MaxBT>
+void launch_up_s8tc_persistent_bt(const S8tcScratch& s, const int32_t* idx, const uint32_t* x_qs,
+                                  const float2* x_ds, int m, const uint8_t* w, bool split,
+                                  bool softcap, bool evict_first, bool enable_pdl,
+                                  const Shape& shape, uint16_t* out_bf16, const float2* delta_gu,
+                                  cudaStream_t stream) {
     const int nslots = m * shape.top_k;
     const int max_active = std::min(nslots, shape.experts);
     const unsigned n_blk = static_cast<unsigned>((shape.inter + 31) >> 5);
@@ -548,12 +621,32 @@ void launch_up_s8tc_persistent_fmt(const S8tcScratch& s, const int32_t* idx, con
             constexpr l2::Evict k_ev =
                 std::decay_t<decltype(evict_c)>::value ? l2::Evict::first : l2::Evict::none;
             constexpr auto k_fn =
-                moe_up_s8tc_persistent_kernel<k_fmt, k_sp, k_sc, k_emit_q8, k_fuse_wl, k_ev>;
+                moe_up_s8tc_persistent_kernel<k_fmt, k_sp, k_sc, k_emit_q8, k_fuse_wl, MaxBT, k_ev>;
             CUDA_CHECK(pdl_launch(k_fn, grid, dim3(256), 0, stream, enable_pdl, s.wl, idx, nslots,
                                   shape.top_k, x_qs, x_ds, w, shape.hidden, shape.inter, out_bf16,
                                   s.inter_qs, s.inter_ds, delta_gu, shape.swiglu_limit));
         },
         split, softcap, evict_first);
+}
+
+template <ExpertFormat k_fmt, bool k_emit_q8, bool k_fuse_wl>
+void launch_up_s8tc_persistent_fmt(const S8tcScratch& s, const int32_t* idx, const uint32_t* x_qs,
+                                   const float2* x_ds, int m, const uint8_t* w, bool split,
+                                   bool softcap, bool evict_first, bool enable_pdl, int sms,
+                                   const Shape& shape, uint16_t* out_bf16, const float2* delta_gu,
+                                   cudaStream_t stream) {
+    (void)sms;
+    if constexpr (!k_fuse_wl) {
+        if (m > 8) {
+            launch_up_s8tc_persistent_bt<k_fmt, k_emit_q8, false, 2>(
+                s, idx, x_qs, x_ds, m, w, split, softcap, evict_first, enable_pdl, shape, out_bf16,
+                delta_gu, stream);
+            return;
+        }
+    }
+    launch_up_s8tc_persistent_bt<k_fmt, k_emit_q8, k_fuse_wl, 1>(
+        s, idx, x_qs, x_ds, m, w, split, softcap, evict_first, enable_pdl, shape, out_bf16,
+        delta_gu, stream);
 }
 
 template <ExpertFormat k_fmt>
