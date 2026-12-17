@@ -5,6 +5,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -136,13 +137,13 @@ struct AttnSealPackSmem {
 };
 
 template <int B>
-__device__ __forceinline__ void attn_encode_seal_block(char* __restrict__ smc,
-                                                       char* __restrict__ blk_dst,
+__device__ __forceinline__ void attn_encode_seal_block(char* smc, char* __restrict__ blk_dst,
                                                        char* __restrict__ aux_dst, int kv,
                                                        int warp, int lane) {
     using S = AttnSealPackSmem<B>;
     auto* const s_rows = reinterpret_cast<uint16_t*>(smc + S::k_rows_off);
-    auto* const s_mu = reinterpret_cast<float*>(smc + S::k_mu_off);
+    // volatile + non-restrict smc prevents nvcc from hoisting warps 1..3 s_mu loads above __syncthreads().
+    auto* const s_mu = reinterpret_cast<volatile float*>(smc + S::k_mu_off);
 
     if (warp == 0) {
         float mu[4], mu_hat[4];
@@ -334,8 +335,11 @@ seal_step_slots_kernel(SealStepSlots args, int kv_base, uint32_t zero_opaque) {
         pdl_launch_dependents();
         return;
     }
-    const int old_b = kv::seal_boundary(s.seq_tokens) >> 4;
-    const int new_b = kv::seal_boundary(s.seq_tokens + acc) >> 4;
+    constexpr int k_sink_blocks = k_seal_sink >> 4;
+    const int raw_old_b = kv::seal_boundary(s.seq_tokens) >> 4;
+    const int raw_new_b = kv::seal_boundary(s.seq_tokens + acc) >> 4;
+    const int old_b = raw_old_b > k_sink_blocks ? raw_old_b : k_sink_blocks;
+    const int new_b = raw_new_b > k_sink_blocks ? raw_new_b : k_sink_blocks;
     if (new_b <= old_b) {
         pdl_launch_dependents();
         return;
@@ -420,8 +424,11 @@ void pack_kv_paged_impl(const PackKvPaged& args, Stream stream) {
                  "attn::pack_kv_paged: sealed requires aux/sink/win");
     const int64_t as = args.aux_page_stride_bytes > 0 ? args.aux_page_stride_bytes
                                                       : pack_default_aux_stride(args.format);
-    const int64_t old_b = kv::seal_boundary(static_cast<int>(args.pos0)) >> 4;
-    const int64_t new_b = kv::seal_boundary(static_cast<int>(args.pos0 + args.tokens)) >> 4;
+    constexpr int64_t k_sink_blocks = k_seal_sink >> 4;
+    const int64_t old_b =
+        std::max<int64_t>(k_sink_blocks, kv::seal_boundary(static_cast<int>(args.pos0)) >> 4);
+    const int64_t new_b = std::max<int64_t>(
+        k_sink_blocks, kv::seal_boundary(static_cast<int>(args.pos0 + args.tokens)) >> 4);
     const int n_blocks = new_b > old_b ? static_cast<int>(new_b - old_b) : 0;
     if (n_blocks > 0) {
         const int kb = (args.format == kv::Format::seal4 || args.format == kv::Format::seal42)

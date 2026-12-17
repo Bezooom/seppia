@@ -1,15 +1,20 @@
 #include "models/common/dflash2.h"
+#include "models/common/spec_helpers.h"
 #ifdef SEPPIA_HAS_CUDA
 #include "kernels/dense/dense.h"
 #endif
 #include "seppia/draft.h"
 #include "test_support.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace {
 
@@ -484,6 +489,58 @@ void test_nn_ctx_measure_sizing() {
 }
 #endif
 
+void test_shared_weights_vocab_and_anchor_validation() {
+    const Config cfg = parse_config_json(k_qwen4_dflash2_json);
+    alignas(16) std::byte dummy_buf[16]{};
+
+    draft::SharedWeights sw{};
+    sw.embed = weights::Dense{dummy_buf, nullptr, nullptr, nullptr, cfg.vocab_size, cfg.hidden_size,
+                              0, weights::DenseFormat::bf16};
+    sw.unembed = weights::Dense{dummy_buf, nullptr, nullptr, nullptr, cfg.vocab_size,
+                                cfg.hidden_size, 0, weights::DenseFormat::bf16};
+    validate_shared_weights(cfg, sw);
+
+    draft::SharedWeights smaller_unembed = sw;
+    smaller_unembed.unembed.rows = cfg.vocab_size - 128;
+    validate_shared_weights(cfg, smaller_unembed);
+
+    draft::SharedWeights oversized_unembed = sw;
+    oversized_unembed.unembed.rows = cfg.vocab_size + 1;
+    SEPPIA_TEST_THROWS(validate_shared_weights(cfg, oversized_unembed), std::runtime_error);
+
+    draft::SharedWeights tiny_embed = sw;
+    tiny_embed.embed.rows = cfg.mask_token_id;
+    SEPPIA_TEST_THROWS(validate_shared_weights(cfg, tiny_embed), std::runtime_error);
+
+    draft::SharedWeights wrong_hidden = sw;
+    wrong_hidden.unembed.cols = cfg.hidden_size / 2;
+    SEPPIA_TEST_THROWS(validate_shared_weights(cfg, wrong_hidden), std::runtime_error);
+
+    draft::SharedWeights null_embed = sw;
+    null_embed.embed.data = nullptr;
+    SEPPIA_TEST_THROWS(validate_shared_weights(cfg, null_embed), std::runtime_error);
+
+    constexpr int k_vocab = 248320;
+    for (int32_t valid_tok : {0, 1, k_vocab / 2, k_vocab - 1}) {
+        models::validate_sampled_token(valid_tok, k_vocab);
+    }
+    const std::array<int32_t, 5> bad_toks{
+        -1, std::numeric_limits<int32_t>::min(), k_vocab, k_vocab + 1,
+        std::numeric_limits<int32_t>::max()};
+    for (int32_t bad_tok : bad_toks) {
+        bool caught = false;
+        try {
+            models::validate_sampled_token(bad_tok, k_vocab);
+        } catch (const std::runtime_error& e) {
+            caught = (std::string_view(e.what()) == "invalid_logits");
+        }
+        SEPPIA_TEST_CHECK(caught);
+
+        const std::array<int32_t, 3> seq{42, bad_tok, 7};
+        SEPPIA_TEST_THROWS(models::validate_sampled_tokens(seq, k_vocab), std::runtime_error);
+    }
+}
+
 }
 
 int main() {
@@ -493,6 +550,7 @@ int main() {
         test_codebook_layout_and_vram_policy();
         test_dflash2_discovery_and_suffix_policy();
         test_shortlist_tier_plan_and_compact_q4_policy();
+        test_shared_weights_vocab_and_anchor_validation();
 #ifdef SEPPIA_HAS_CUDA
         test_nn_ctx_measure_sizing();
 #endif

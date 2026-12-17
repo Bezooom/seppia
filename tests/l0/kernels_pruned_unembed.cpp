@@ -498,6 +498,33 @@ void run_synthetic_q6k_2048_suite(const GpuContext& ctx) {
     }
     std::printf(
         "PASS synthetic s8tc_16x32 q6_k cols=2048 (pruned + s8tc_q6k_topk k=1,20,64 M=1,2,7,8,32,128 + M=8/1 row-invariance)\n");
+
+    for (uint16_t bad_bf16 : {uint16_t{0x7FC0u}, uint16_t{0xFF80u}, uint16_t{0x7F80u}}) {
+        for (int m : {1, 8}) {
+            std::vector<uint16_t> bad_x(sz(m, cols), bad_bf16);
+            DeviceArray<uint16_t> bad_x_dev(bad_x);
+            for (int top_k : {1, 20, 64}) {
+                const std::size_t s8_ws_b = dense::s8tc_q6k_topk_scratch_bytes(m, cols, rows, top_k);
+                DeviceArray<uint8_t> s8_ws(s8_ws_b);
+                DeviceArray<int32_t> out_ids(sz(m, top_k));
+                DeviceArray<float> out_vals(sz(m, top_k));
+                dense::s8tc_q6k_topk(bad_x_dev.get(), m, w_s8.desc, rows, top_k, out_ids.get(),
+                                     (top_k == 1) ? nullptr : out_vals.get(), s8_ws.get(), s8_ws_b,
+                                     ctx.facts, ctx.paths, ctx.stream.get());
+                ctx.sync();
+                const auto ids_h = out_ids.download();
+                for (int32_t id : ids_h) {
+                    SEPPIA_TEST_CHECK(id != 0x7FFFFFFF);
+                    if (bad_bf16 == 0x7FC0u) {
+                        SEPPIA_TEST_EQ(id, -1);
+                    } else {
+                        SEPPIA_TEST_CHECK(id == -1 || (id >= 0 && id < rows));
+                    }
+                }
+            }
+        }
+    }
+    std::printf("PASS adversarial NaN/Inf s8tc_q6k_topk sentinel (-1, never INT_MAX)\n");
 }
 
 void verify_pruned_exactness(const GpuContext& ctx, Rng& rng, const weights::Dense& desc,

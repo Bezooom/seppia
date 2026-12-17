@@ -70,6 +70,7 @@ struct RuntimeConfig {
     gpu::Profile profile{};
     weights::Policy policy{};
     gpu::MemoryPlan memory_plan{};
+    std::size_t vram_floor_bytes = 0;
     int max_ctx_tokens = 65536;
     int cap_ctx_tokens = 65536;
     bool use_cuda_graphs = true;

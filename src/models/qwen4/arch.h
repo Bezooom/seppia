@@ -188,4 +188,19 @@ constexpr Fp8BlockExpertPlanes fp8_block_expert_planes(int num_experts, int inte
     return p;
 }
 
+constexpr bool moe_cache_fits_decode(bool cache_active, int live_slots, int fetch_scratch_slots,
+                                     int experts, int tokens, int top_k) noexcept {
+    if (!cache_active || live_slots >= experts) return true;
+    return static_cast<int64_t>(tokens) * top_k <=
+           static_cast<int64_t>(live_slots) + fetch_scratch_slots;
+}
+
+constexpr bool should_use_prefill_moe(bool is_prefill, int tokens, bool can_s8tc, bool can_nvfp4,
+                                      bool cache_active, int live_slots, int fetch_scratch_slots,
+                                      int experts, int top_k) noexcept {
+    const bool fits_cache =
+        moe_cache_fits_decode(cache_active, live_slots, fetch_scratch_slots, experts, tokens, top_k);
+    return is_prefill || !fits_cache || (tokens > k_max_decode_m && !can_s8tc && !can_nvfp4);
+}
+
 }  // namespace seppia::models::qwen4

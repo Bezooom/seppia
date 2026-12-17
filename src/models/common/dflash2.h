@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/check.h"
 #include "kernels/common/tree_spec.h"
 #include "seppia/draft.h"
 #include "seppia/gpu_facts.h"
@@ -208,6 +209,17 @@ struct Config {
     int effective_ring_slots(int max_ctx_tokens) const noexcept;
     void validate() const;
 };
+
+inline void validate_shared_weights(const Config& cfg, const draft::SharedWeights& shared) {
+    SEPPIA_CHECK(shared.embed.data != nullptr && shared.unembed.data != nullptr,
+                 "dflash2: missing shared target weights");
+    SEPPIA_CHECK(shared.embed.cols == cfg.hidden_size && shared.unembed.cols == cfg.hidden_size,
+                 "dflash2: shared target hidden_size mismatch");
+    SEPPIA_CHECK(cfg.mask_token_id < shared.embed.rows,
+                 "dflash2: mask_token_id exceeds target embedding rows");
+    SEPPIA_CHECK(shared.unembed.rows <= cfg.vocab_size,
+                 "dflash2: target unembed rows exceed drafter vocab_size");
+}
 
 inline constexpr std::size_t k_codebook_vram_headroom_bytes = std::size_t{512} << 20;
 

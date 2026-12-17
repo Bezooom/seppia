@@ -73,6 +73,25 @@ constexpr std::size_t budget_from_raw(std::size_t raw_bytes) noexcept {
     return sat_sub(raw_bytes, safety_bytes(raw_bytes));
 }
 
+constexpr std::size_t budget_floor_bytes(std::size_t initial_free_bytes,
+                                         std::size_t budget_bytes) noexcept {
+    if (budget_bytes == 0) return 0;
+    return sat_sub(initial_free_bytes, sat_sub(budget_bytes, k_ctx_overhead_bytes));
+}
+
+constexpr std::size_t effective_floor_bytes(std::size_t os_floor_bytes,
+                                            std::size_t initial_free_bytes,
+                                            std::size_t budget_bytes) noexcept {
+    return std::max(os_floor_bytes, budget_floor_bytes(initial_free_bytes, budget_bytes));
+}
+
+constexpr std::size_t usable_above_floor(std::size_t cuda_free_bytes, std::size_t nvml_free_bytes,
+                                         bool has_nvml_free, std::size_t floor_bytes) noexcept {
+    const std::size_t free_bytes =
+        has_nvml_free ? std::min(cuda_free_bytes, nvml_free_bytes) : cuda_free_bytes;
+    return sat_sub(free_bytes, std::max(safety_bytes(free_bytes), floor_bytes));
+}
+
 constexpr std::size_t usable_from_free(std::size_t cuda_free_bytes, std::size_t nvml_free_bytes,
                                        bool has_nvml_free, std::size_t owned_bytes,
                                        std::size_t cap_bytes,
@@ -141,5 +160,7 @@ constexpr std::size_t probe_host_budget(const HostMemInfo& mem, std::size_t pinn
 
 std::size_t usable_bytes(int device_id, std::size_t owned_bytes, std::size_t cap_bytes,
                          std::size_t fixed_bytes = 0);
+
+std::size_t usable_bytes_above_floor(int device_id, std::size_t floor_bytes);
 
 }  // namespace seppia::vram

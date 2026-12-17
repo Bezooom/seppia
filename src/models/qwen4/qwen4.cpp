@@ -909,7 +909,8 @@ void Qwen4Runtime::allocate_scratch() {
         CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
         const std::size_t avail_bytes = free_bytes + state_->prefill_scratch.capacity_bytes();
         const std::size_t reserve_bytes =
-            pruned_unembed_reserve_bytes() + k_prefill_vram_headroom_bytes;
+            pruned_unembed_reserve_bytes() +
+            std::max(k_prefill_vram_headroom_bytes, cfg_.vram_floor_bytes);
         const std::size_t budget_bytes =
             avail_bytes > reserve_bytes ? (avail_bytes - reserve_bytes) : 0;
         const int req_cap = cap;
@@ -971,7 +972,7 @@ void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
     }
     if (!is_initial && need_bytes > 0 && weights_->moe_cache_slot_bytes > 0 &&
         weights_->moe_cache_live_slots > weights_->moe_cache_floor_slots) {
-        std::size_t usable_vram = vram::usable_bytes(-1, 0, 0);
+        std::size_t usable_vram = vram::usable_bytes_above_floor(-1, cfg_.vram_floor_bytes);
         while (usable_vram < need_bytes + k_kv_grow_headroom_bytes &&
                weights_->moe_cache_live_slots > weights_->moe_cache_floor_slots) {
             const std::size_t deficit = (need_bytes + k_kv_grow_headroom_bytes) - usable_vram;
@@ -982,7 +983,8 @@ void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
             if (weights_->set_moe_cache_slots(next_slots, stream_.get(), &state_->kv_reservoir)) {
                 clear_all_graphs();
             }
-            usable_vram = vram::usable_bytes(-1, 0, 0) + state_->kv_reservoir.cached_bytes();
+            usable_vram = vram::usable_bytes_above_floor(-1, cfg_.vram_floor_bytes) +
+                          state_->kv_reservoir.cached_bytes();
         }
     }
     const KvLayoutBytes step =
@@ -1034,7 +1036,8 @@ void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
         return;
     }
     const std::size_t usable_vram =
-        vram::usable_bytes(-1, 0, 0) + state_->kv_reservoir.cached_bytes();
+        vram::usable_bytes_above_floor(-1, cfg_.vram_floor_bytes) +
+        state_->kv_reservoir.cached_bytes();
     const std::size_t avail =
         usable_vram > k_kv_grow_headroom_bytes ? usable_vram - k_kv_grow_headroom_bytes : 0;
     int next_slots = weights_->moe_cache_max_slots;
@@ -1108,7 +1111,8 @@ void Qwen4Runtime::init_pruned_unembed() {
     constexpr std::size_t k_pruned_headroom_bytes = std::size_t{256} << 20;
     state_->pruned_unembed.init(weights_->lm_head, model_.vocab_size, cfg_.facts, stream_.get(),
                                 k_pruned_headroom_bytes,
-                                "qwen4: insufficient free VRAM for pruned unembed index");
+                                "qwen4: insufficient free VRAM for pruned unembed index",
+                                cfg_.vram_floor_bytes);
 }
 
 void Qwen4Runtime::reset_state() {

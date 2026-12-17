@@ -443,6 +443,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             const int32_t post_tok =
                 sample_token_host(*state_, model_.vocab_size, stream_.get(), sampler, rng, hws,
                                   pr.last_logits_dev, modifier, constraint);
+            validate_sampled_token(post_tok, model_.vocab_size);
             constraint->accept(post_tok);
             constraint->commit();
             modifier.commit(std::span<const int32_t>(&post_tok, 1), stream_.get());
@@ -780,6 +781,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                     single_tok = sample_token_host(*state_, model_.vocab_size, stream_.get(),
                                                    sampler, rng, hws, logits, modifier, constraint);
                 }
+                validate_sampled_token(single_tok, model_.vocab_size);
                 if (constraint != nullptr) {
                     constraint->accept(single_tok);
                     constraint->commit();
@@ -983,6 +985,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
             committed[static_cast<std::size_t>(i)] = batch_tokens[static_cast<std::size_t>(i + 1)];
         }
         committed[static_cast<std::size_t>(accepted)] = next_tok;
+        validate_sampled_tokens(
+            std::span<const int32_t>(committed.data(), static_cast<std::size_t>(accepted + 1)),
+            model_.vocab_size);
 
         const int raw_round_len = accepted + 1;
         int round_len = raw_round_len;

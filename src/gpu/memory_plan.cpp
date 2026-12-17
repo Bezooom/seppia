@@ -103,17 +103,19 @@ CardBudget compute_card_budget(const DeviceSnapshot& snap, const HostSnapshot& h
     out.base_free_bytes = base_free;
     out.reclaim_bytes = reclaim_bytes;
     out.blas_delta_bytes = blas_delta;
+    std::size_t os_floor = 0;
     if (reserve_override.has_value()) {
-        out.floor_bytes = *reserve_override;
-        out.usable_bytes = vram::sat_sub(raw_pool, vram::sat_add(out.floor_bytes, blas_delta));
+        os_floor = *reserve_override;
+        out.usable_bytes = vram::sat_sub(raw_pool, vram::sat_add(os_floor, blas_delta));
     } else {
         const std::size_t safe = vram::safety_bytes(raw_pool);
-        out.floor_bytes = std::max(safe, os_tier_floor_bytes(snap, has_spilled_moe));
+        os_floor = std::max(safe, os_tier_floor_bytes(snap, has_spilled_moe));
         const std::size_t extra_fixed =
-            vram::sat_add(vram::sat_sub(out.floor_bytes, safe), blas_delta);
+            vram::sat_add(vram::sat_sub(os_floor, safe), blas_delta);
         out.usable_bytes =
             vram::usable_from_free(base_free, 0, false, reclaim_bytes, cap_bytes, extra_fixed);
     }
+    out.floor_bytes = vram::effective_floor_bytes(os_floor, hw_bytes, cap_bytes);
     return out;
 }
 

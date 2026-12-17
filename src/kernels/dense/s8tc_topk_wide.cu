@@ -470,7 +470,7 @@ s8tc_argmax_merge_kernel(const float* __restrict__ stage_vals,
             }
         }
         if (lane == 0) {
-            ids_out[m] = wi;
+            ids_out[m] = (wi == 0x7FFFFFFF) ? -1 : wi;
             if (vals_out != nullptr) vals_out[m] = wv;
         }
     }
@@ -542,7 +542,7 @@ s8tc_topk32_merge_bitonic_kernel(const float* __restrict__ stage_vals,
         const std::size_t dst =
             static_cast<std::size_t>(m) * static_cast<std::size_t>(top_k) +
             static_cast<std::size_t>(lane);
-        ids_out[dst] = cur_i;
+        ids_out[dst] = (cur_i == 0x7FFFFFFF) ? -1 : cur_i;
         vals_out[dst] = cur_v;
     }
 }
@@ -605,7 +605,8 @@ s8tc_topk64_merge_kernel(const float* __restrict__ stage_vals,
         const std::size_t dst =
             static_cast<std::size_t>(m) * static_cast<std::size_t>(top_k) +
             static_cast<std::size_t>(k);
-        ids_out[dst] = sm_ids[0][k];
+        const int32_t out_i = sm_ids[0][k];
+        ids_out[dst] = (out_i == 0x7FFFFFFF) ? -1 : out_i;
         vals_out[dst] = sm_vals[0][k];
     }
 }

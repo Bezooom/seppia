@@ -803,6 +803,68 @@ void test_dense_fp8_repack_planning() {
                    gpu::k_dense_fp8_repack_reserve_bytes);
 }
 
+void test_vram_budget_floor_and_hardware_tier_sweep() {
+    SEPPIA_TEST_EQ(vram::budget_floor_bytes(20 * k_gib, 0), std::size_t{0});
+    SEPPIA_TEST_EQ(vram::budget_floor_bytes(13500 * k_mib, 11 * k_gib),
+                   vram::sat_sub(13500 * k_mib, 11 * k_gib - vram::k_ctx_overhead_bytes));
+    SEPPIA_TEST_EQ(vram::budget_floor_bytes(8 * k_gib, 11 * k_gib), std::size_t{0});
+    SEPPIA_TEST_EQ(vram::budget_floor_bytes(10 * k_gib, 200 * k_mib), 10 * k_gib);
+    SEPPIA_TEST_EQ(vram::effective_floor_bytes(550 * k_mib, 13500 * k_mib, 11 * k_gib),
+                   vram::budget_floor_bytes(13500 * k_mib, 11 * k_gib));
+    SEPPIA_TEST_EQ(vram::effective_floor_bytes(4 * k_gib, 13500 * k_mib, 11 * k_gib), 4 * k_gib);
+    SEPPIA_TEST_EQ(vram::usable_above_floor(5 * k_gib, 4 * k_gib, true, 3 * k_gib), 1 * k_gib);
+    SEPPIA_TEST_EQ(vram::usable_above_floor(5 * k_gib, 5 * k_gib, false, 128 * k_mib),
+                   5 * k_gib - vram::safety_bytes(5 * k_gib));
+    SEPPIA_TEST_EQ(vram::usable_above_floor(2 * k_gib, 2 * k_gib, false, 3 * k_gib),
+                   std::size_t{0});
+
+    const gpu::ModelFootprint fp = make_moe_footprint(40, 256, 8, 2 * k_mib, 3 * k_gib, 512 * k_mib);
+    const auto host = make_host(64, 48, false);
+    struct TierCase {
+        std::size_t total_gib;
+        std::size_t free_mib;
+        std::size_t budget_gib;
+    };
+    const std::array<TierCase, 10> cases{{
+        {16, 15 * 1024, 0},
+        {16, 15 * 1024, 11},
+        {24, 13824, 11},
+        {24, 23 * 1024, 11},
+        {24, 23 * 1024, 16},
+        {24, 23 * 1024, 0},
+        {32, 31 * 1024, 16},
+        {32, 31 * 1024, 24},
+        {96, 94 * 1024, 32},
+        {96, 94 * 1024, 0},
+    }};
+    for (const TierCase& tc : cases) {
+        gpu::DeviceSnapshot dev = make_dev(0, tc.total_gib, tc.total_gib, false, false, true);
+        dev.cuda_free_bytes = tc.free_mib * k_mib;
+        dev.nvml_free_bytes = tc.free_mib * k_mib;
+        const std::array<gpu::DeviceSnapshot, 1> devs{dev};
+        gpu::PlanRequest req{};
+        req.kv_format = kv::Format::fp8;
+        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 8192};
+        req.max_batch_slots = 4;
+        req.max_decode_m = 8;
+        req.kv_grow = true;
+        if (tc.budget_gib > 0) req.vram_budget_bytes = tc.budget_gib * k_gib;
+
+        const auto plan = gpu::plan_memory(devs, host, fp, req);
+        assert_plan_conservation(plan, devs, fp);
+        if (tc.budget_gib > 0) {
+            const std::size_t budget = tc.budget_gib * k_gib;
+            const std::size_t expected_budget_floor =
+                vram::budget_floor_bytes(dev.cuda_free_bytes, budget);
+            SEPPIA_TEST_CHECK(plan.cards[0].vram_floor_bytes >= expected_budget_floor);
+            const std::size_t max_post_load_alloc =
+                vram::sat_sub(dev.cuda_free_bytes, plan.cards[0].vram_floor_bytes);
+            SEPPIA_TEST_CHECK(vram::sat_add(max_post_load_alloc, vram::k_ctx_overhead_bytes) <=
+                              budget);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -813,5 +875,6 @@ int main() {
         test_recommended_max_slots_oracle();
         test_probe_footprint_and_cli_plan();
         test_dense_fp8_repack_planning();
+        test_vram_budget_floor_and_hardware_tier_sweep();
     });
 }

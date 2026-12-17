@@ -99,6 +99,27 @@ std::size_t usable_bytes(int device_id, std::size_t owned_bytes, std::size_t cap
                             fixed_bytes);
 }
 
+std::size_t usable_bytes_above_floor(int device_id, std::size_t floor_bytes) {
+    if (!cuda::has_driver()) throw std::runtime_error("vram::usable_bytes_above_floor: no CUDA driver");
+    int count = 0;
+    CUDA_CHECK(cudaGetDeviceCount(&count));
+    int dev = device_id;
+    if (dev < 0) CUDA_CHECK(cudaGetDevice(&dev));
+    if (dev < 0 || dev >= count) {
+        throw std::invalid_argument("vram::usable_bytes_above_floor: device_id " +
+                                    std::to_string(dev) + " out of range [0, " +
+                                    std::to_string(count) + ")");
+    }
+    cuda::DeviceGuard guard(dev);
+    std::size_t free_bytes = 0;
+    std::size_t total_bytes = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+    std::size_t nvml_free_bytes = 0;
+    const bool has_nvml_free = query_nvml_free_bytes(dev, nvml_free_bytes);
+    if (has_nvml_free) nvml_free_bytes = std::min(nvml_free_bytes, total_bytes);
+    return usable_above_floor(free_bytes, nvml_free_bytes, has_nvml_free, floor_bytes);
+}
+
 }  // namespace vram
 
 namespace gpu {

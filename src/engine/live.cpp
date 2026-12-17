@@ -77,6 +77,8 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
     cfg.profile.vision_mode = memory_plan.vision_mode;
     cfg.policy = resolved.weight_policy;
     cfg.memory_plan = memory_plan;
+    cfg.vram_floor_bytes =
+        !memory_plan.cards.empty() ? memory_plan.cards[0].vram_floor_bytes : std::size_t{0};
     const int ctx_tokens =
         memory_plan.fitted_ctx_tokens > 0 ? memory_plan.fitted_ctx_tokens : resolved.profile.ctx.tokens;
     cfg.max_ctx_tokens = ctx_tokens;

@@ -1,6 +1,7 @@
 #include "engine/loop.h"
 #include "engine/plan.h"
 #include "models/common/head_policy.h"
+#include "seppia/vram.h"
 #include "tier/disk.h"
 #include "test_support.h"
 
@@ -2353,6 +2354,67 @@ void test_thinking_budget_single_step_close_no_slot_nuke() {
     }
 }
 
+void test_vram_budget_post_load_pool_cap_sweep() {
+    constexpr std::size_t k_mib = std::size_t{1} << 20;
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+    constexpr std::size_t k_os_floor = 550u * k_mib;
+    constexpr std::size_t k_finalize_reserve = 384u * k_mib;
+    constexpr int k_ctx = 65536;
+
+    const models::BatchSpec spec = make_qwen4_capability_spec();
+    const draft::SlotCaps draft_caps{8, 0, 10u * k_mib};
+
+    struct BudgetCase {
+        std::size_t initial_free_mib;
+        std::size_t weights_mib;
+        std::size_t budget_gib;
+    };
+    const std::array<BudgetCase, 5> cases{{
+        {13824, 9011, 11},
+        {23552, 9011, 11},
+        {23552, 12288, 16},
+        {31744, 18432, 24},
+        {96256, 20480, 32},
+    }};
+    for (const BudgetCase& c : cases) {
+        const std::size_t initial_free = c.initial_free_mib * k_mib;
+        const std::size_t weights = c.weights_mib * k_mib;
+        const std::size_t budget = c.budget_gib * k_gib;
+        const std::size_t effective_floor =
+            vram::effective_floor_bytes(k_os_floor, initial_free, budget);
+        const std::size_t free_before_pool = vram::sat_sub(initial_free, weights);
+
+        plan::PoolPlanInput in{};
+        in.spec = spec;
+        in.draft_caps = draft_caps;
+        in.requested_max_batch_slots = 0;
+        in.target_ctx_tokens = k_ctx;
+        in.free_vram_bytes = free_before_pool;
+        in.vram_reserve_bytes = vram::sat_add(effective_floor, k_finalize_reserve);
+        in.kv_grow = true;
+        in.use_multi_slot_spec = true;
+
+        const plan::PoolPlanResult res = plan::pool(in);
+        const std::size_t pool_kv =
+            static_cast<std::size_t>(res.pool.initial_kv_pages) * spec.kv_page_bytes;
+        const std::size_t pool_slots =
+            static_cast<std::size_t>(res.pool.max_slots - 1) * spec.slot_state_bytes;
+        const std::size_t pool_verify =
+            static_cast<std::size_t>(res.pool.max_spec_verify_rows) * spec.spec_verify_row_bytes;
+        const std::size_t pool_ckpt =
+            static_cast<std::size_t>(res.pool.checkpoint_slots) * spec.checkpoint_bytes;
+        const std::size_t pool_neural =
+            res.fitted_neural_slots > 1
+                ? static_cast<std::size_t>(res.fitted_neural_slots - 1) * draft_caps.neural_slot_bytes
+                : 0;
+        const std::size_t pool_total =
+            pool_kv + pool_slots + pool_verify + pool_ckpt + pool_neural;
+        const std::size_t total_process_vram =
+            weights + pool_total + k_finalize_reserve + vram::k_ctx_overhead_bytes;
+        SEPPIA_TEST_CHECK(total_process_vram <= budget);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2374,5 +2436,6 @@ int main() {
         test_packed_burst_midburst_cancel_and_kv_pressure();
         test_loop_constrained_slot_disables_batch_draft();
         test_thinking_budget_single_step_close_no_slot_nuke();
+        test_vram_budget_post_load_pool_cap_sweep();
     });
 }

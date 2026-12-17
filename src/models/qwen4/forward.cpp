@@ -2104,6 +2104,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
 
     auto tmp = c.scope();
 
+    const kernels::moe::cache::Table& cache = lw.moe.cache;
     const bool can_s8tc =
         !is_prefill && tokens <= kernels::moe::k_s8tc_max_decode_m &&
         kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, tokens, shape);
@@ -2111,7 +2112,9 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         !is_prefill && tokens <= kernels::moe::k_nvfp4_max_decode_m &&
         kernels::moe::supports_nvfp4_bf16tc_decode(lw.moe.experts, tokens, shape);
     const bool use_prefill_moe =
-        is_prefill || (tokens > kernels::dense::k_max_decode_m && !can_s8tc && !can_nvfp4);
+        should_use_prefill_moe(is_prefill, tokens, can_s8tc, can_nvfp4, cache.active(),
+                               cache.live_slots, cache.fetch_scratch_slots, shape.experts,
+                               shape.top_k);
     const bool piggyback_gate =
         !use_prefill_moe && lw.moe.shared_gate_inp.format == weights::DenseFormat::bf16 &&
         lw.moe.shared_gate_inp.rows == 1 && lw.moe.shared_gate_inp.cols == shape.hidden &&
@@ -2119,7 +2122,6 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
 
     auto shared_out = c.alloc<__nv_bfloat16>(tokens, lw.moe.shared_down.rows);
     auto shared_gate = c.alloc<__nv_bfloat16>(tokens, lw.moe.shared_gate_inp.rows);
-    const kernels::moe::cache::Table& cache = lw.moe.cache;
     const bool fused_s8tc = !use_prefill_moe && can_s8tc;
     const bool fused_nvfp4 = !use_prefill_moe && !fused_s8tc && can_nvfp4;
     const bool fused_nvfp4_combine = fused_nvfp4 && tokens <= kernels::dense::k_max_decode_m;
@@ -2219,6 +2221,16 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                            : nn::Workspace{};
         if (c.is_measuring()) {
             run_shared();
+            if (cache.is_backed() && weights_->moe_cache_floor_slots < shape.experts &&
+                !moe_cache_fits_decode(true, weights_->moe_cache_floor_slots,
+                                       cache.fetch_scratch_slots, shape.experts, tokens,
+                                       shape.top_k)) {
+                auto prefill_sc = c.scope();
+                auto moe_bf16 = c.alloc<__nv_bfloat16>(tokens, hidden);
+                const nn::MoE moe{lw.moe.experts, lw.moe.router_w, nullptr, &cfg_.facts,
+                                  &cfg_.profile.precision.paths, shape};
+                moe.prefill(c, x, nullptr, moe_bf16, {}, &cache, RouterScore::softmax);
+            }
             return;
         }
         constexpr std::size_t k_early_fork_min_l2_bytes = std::size_t{32} << 20;

@@ -52,7 +52,7 @@ struct PrunedHead {
     }
 
     bool init(const weights::Dense& w, int vocab_rows, const gpu::Facts& facts, Stream stream,
-              std::size_t headroom_bytes, const char* oom_msg) {
+              std::size_t headroom_bytes, const char* oom_msg, std::size_t vram_floor_bytes = 0) {
         if (ready || !supports(w)) return ready;
         const int rows = std::min(w.rows, vocab_rows);
         if (rows <= 0) return false;
@@ -60,7 +60,7 @@ struct PrunedHead {
             kernels::head::pruned::index_bytes(rows, w.cols).total_bytes;
         const std::size_t ws_bytes =
             kernels::head::pruned::workspace_bytes(kernels::head::pruned::k_max_rows, rows);
-        const std::size_t usable_vram = vram::usable_bytes(-1, 0, 0);
+        const std::size_t usable_vram = vram::usable_bytes_above_floor(-1, vram_floor_bytes);
         if (idx_bytes == 0 || ws_bytes == 0 ||
             usable_vram < idx_bytes + ws_bytes + headroom_bytes) {
             perf::state().note("pruned_unembed_oom", oom_msg);

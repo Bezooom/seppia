@@ -71,22 +71,26 @@ __device__ __forceinline__ void pairwise_mean_16_paged(const uint16_t* rows_16, 
 
 template <int B>
 struct GqaPagedSealSmem {
+    static constexpr int k_b2_smem_rows = 80;
+    static constexpr int k_b2_warp_bytes = seal_viterbi_b2_smem_bytes<k_b2_smem_rows>();
     static constexpr int k_rows_off = 0;
     static constexpr int k_mu_off = k_rows_off + k_seal_blk * 128 * 2;
     static constexpr int k_vit_off = k_mu_off + 128 * 4;
-    static constexpr int k_bytes = k_vit_off + k_paged_pack_nw * ViterbiWarpSmem<B>::k_bytes;
+    static constexpr int k_warp_bytes =
+        B == 2 ? k_b2_warp_bytes : ViterbiWarpSmem<B>::k_bytes;
+    static constexpr int k_bytes = k_vit_off + k_paged_pack_nw * k_warp_bytes;
 };
 
 template <int B>
 __device__ __forceinline__ void encode_seal_half_block(
-    char* __restrict__ smc, uint2 r0, uint2 r1, uint2 r2, uint2 r3, char* __restrict__ blk_dst,
-    char* __restrict__ aux_dst, int kv, int warp, int lane) {
+    char* smc, char* __restrict__ blk_dst, char* __restrict__ aux_dst, int kv, int warp,
+    int lane) {
     using S = GqaPagedSealSmem<B>;
-    constexpr int k_b2_smem_rows = 80;
-    constexpr int k_b2_warp_bytes = seal_viterbi_b2_smem_bytes<k_b2_smem_rows>();
+    constexpr int k_b2_smem_rows = S::k_b2_smem_rows;
 
     auto* const s_rows = reinterpret_cast<uint16_t*>(smc + S::k_rows_off);
-    auto* const s_mu = reinterpret_cast<float*>(smc + S::k_mu_off);
+    // volatile + non-restrict smc prevents nvcc from hoisting warps 1..3 s_mu loads above __syncthreads().
+    auto* const s_mu = reinterpret_cast<volatile float*>(smc + S::k_mu_off);
 
     if (warp == 0) {
         float mu[4], mu_hat[4];
@@ -104,19 +108,15 @@ __device__ __forceinline__ void encode_seal_half_block(
 #pragma unroll
     for (int e = 0; e < 4; ++e) mu_hat[e] = s_mu[4 * lane + e];
 
+    char* const vit_smem = smc + S::k_vit_off + warp * S::k_warp_bytes;
     if constexpr (B == 2) {
-        __syncthreads();
         float cb_f[32];
         seal_precompute_cb_f32_b2(cb_f, lane);
-        char* const vit_smem = smc + warp * k_b2_warp_bytes;
 #pragma unroll 1
         for (int si = 0; si < 4; ++si) {
-            const uint2 ru = (si == 0) ? r0 : ((si == 1) ? r1 : ((si == 2) ? r2 : r3));
             const int slot = warp + si * 4;
-            const float2 fa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ru.x));
-            const float2 fb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ru.y));
-            float x[4] = {fa.x, fa.y, fb.x, fb.y};
-            float z[4];
+            float x[4], z[4];
+            load_bf16x4(s_rows + slot * 128 + 4 * lane, x);
             uint16_t a_bf16 = 0u;
             prepare_residual(x, mu_hat, z, a_bf16);
             auto* const dst_words = reinterpret_cast<uint32_t*>(blk_dst + slot * B * 16);
@@ -124,11 +124,6 @@ __device__ __forceinline__ void encode_seal_half_block(
             if (lane == 0) reinterpret_cast<uint16_t*>(blk_dst + B * 256)[slot] = a_bf16;
         }
     } else {
-        (void)r0;
-        (void)r1;
-        (void)r2;
-        (void)r3;
-        char* const vit_smem = smc + S::k_vit_off + warp * ViterbiWarpSmem<B>::k_bytes;
         for (int slot = warp; slot < k_seal_blk; slot += k_paged_pack_nw) {
             float x[4], z[4];
             load_bf16x4(s_rows + slot * 128 + 4 * lane, x);
@@ -276,7 +271,7 @@ pack_gqa_paged_seal_blocks_kernel(const uint16_t* __restrict__ k_src,
     const int lane = static_cast<int>(threadIdx.x & 31);
     auto* const s_rows = reinterpret_cast<uint16_t*>(smc);
 
-    auto load_slot = [&](int slot) -> uint2 {
+    auto load_slot = [&](int slot) {
         const int64_t t = bi * k_seal_blk + slot;
         uint2 u;
         if (t < pos0) {
@@ -293,25 +288,16 @@ pack_gqa_paged_seal_blocks_kernel(const uint16_t* __restrict__ k_src,
             u = make_uint2(pack_bf16x2(x[0], x[1]), pack_bf16x2(x[2], x[3]));
         }
         *reinterpret_cast<uint2*>(s_rows + slot * 128 + 4 * lane) = u;
-        return u;
     };
 
-    uint2 r0{}, r1{}, r2{}, r3{};
-    if constexpr (B == 2) {
-        r0 = load_slot(warp + 0);
-        r1 = load_slot(warp + 4);
-        r2 = load_slot(warp + 8);
-        r3 = load_slot(warp + 12);
-    } else {
-        for (int slot = warp; slot < k_seal_blk; slot += k_paged_pack_nw) (void)load_slot(slot);
-    }
+    for (int slot = warp; slot < k_seal_blk; slot += k_paged_pack_nw) load_slot(slot);
     __syncthreads();
 
     const int64_t hb = static_cast<int64_t>(g) * k_gqa_halves + h;
     char* const blk_dst = cache + static_cast<int64_t>(phys_page) * page_stride + hb * k_blk_bytes;
     char* const aux_dst =
         aux_cache + static_cast<int64_t>(phys_page) * aux_page_stride + hb * k_seal_aux_bytes;
-    encode_seal_half_block<B>(smc, r0, r1, r2, r3, blk_dst, aux_dst, kv, warp, lane);
+    encode_seal_half_block<B>(smc, blk_dst, aux_dst, kv, warp, lane);
 }
 
 template <int Mode>
@@ -591,8 +577,11 @@ gqa_seal_step_slots_kernel(GqaSealStepSlots args, int kv_base, uint32_t zero_opa
         return;
     }
 
-    const int old_b = kv::seal_boundary(s.seq_tokens) >> 4;
-    const int new_b = kv::seal_boundary(s.seq_tokens + acc) >> 4;
+    constexpr int k_sink_blocks = k_seal_sink >> 4;
+    const int raw_old_b = kv::seal_boundary(s.seq_tokens) >> 4;
+    const int raw_new_b = kv::seal_boundary(s.seq_tokens + acc) >> 4;
+    const int old_b = raw_old_b > k_sink_blocks ? raw_old_b : k_sink_blocks;
+    const int new_b = raw_new_b > k_sink_blocks ? raw_new_b : k_sink_blocks;
     if (new_b <= old_b) {
         pdl_launch_dependents();
         return;
@@ -615,25 +604,16 @@ gqa_seal_step_slots_kernel(GqaSealStepSlots args, int kv_base, uint32_t zero_opa
         const int phys_page = bt[bi];
         if (phys_page < 0) continue;
 
-        auto load_slot = [&](int slot) -> uint2 {
+        auto load_slot = [&](int slot) {
             const int64_t t = static_cast<int64_t>(bi) * k_seal_blk + slot;
             const int rslot = static_cast<int>((t - k_seal_sink) & (k_seal_ring - 1));
             const uint2 u = *reinterpret_cast<const uint2*>(
                 win + (static_cast<int64_t>(g) * k_seal_ring + rslot) * k_gqa_d + h * 128 +
                 4 * lane);
             *reinterpret_cast<uint2*>(s_rows + slot * 128 + 4 * lane) = u;
-            return u;
         };
 
-        uint2 r0{}, r1{}, r2{}, r3{};
-        if constexpr (B == 2) {
-            r0 = load_slot(warp + 0);
-            r1 = load_slot(warp + 4);
-            r2 = load_slot(warp + 8);
-            r3 = load_slot(warp + 12);
-        } else {
-            for (int slot = warp; slot < k_seal_blk; slot += k_paged_pack_nw) (void)load_slot(slot);
-        }
+        for (int slot = warp; slot < k_seal_blk; slot += k_paged_pack_nw) load_slot(slot);
         __syncthreads();
 
         const int64_t hb = static_cast<int64_t>(g) * k_gqa_halves + h;
@@ -641,7 +621,7 @@ gqa_seal_step_slots_kernel(GqaSealStepSlots args, int kv_base, uint32_t zero_opa
             cache + static_cast<int64_t>(phys_page) * page_stride + hb * k_blk_bytes;
         char* const aux_dst = aux_cache + static_cast<int64_t>(phys_page) * args.aux_page_stride_bytes +
                               hb * k_seal_aux_bytes;
-        encode_seal_half_block<B>(smc, r0, r1, r2, r3, blk_dst, aux_dst, kv, warp, lane);
+        encode_seal_half_block<B>(smc, blk_dst, aux_dst, kv, warp, lane);
         __syncthreads();
     }
     pdl_launch_dependents();
@@ -700,8 +680,11 @@ void gqa_pack_kv_paged(const GqaPackKvPaged& args, Stream stream) {
     SEPPIA_CHECK(kv::is_sealed(args.format) && args.aux_cache && args.k_sink && args.v_sink &&
                      args.k_win && args.v_win,
                  "attn::gqa_pack_kv_paged: invalid sealed arguments");
-    const int64_t old_b = kv::seal_boundary(static_cast<int>(args.pos0)) >> 4;
-    const int64_t new_b = kv::seal_boundary(static_cast<int>(args.pos0 + args.tokens)) >> 4;
+    constexpr int64_t k_sink_blocks = k_seal_sink >> 4;
+    const int64_t old_b =
+        std::max<int64_t>(k_sink_blocks, kv::seal_boundary(static_cast<int>(args.pos0)) >> 4);
+    const int64_t new_b = std::max<int64_t>(
+        k_sink_blocks, kv::seal_boundary(static_cast<int>(args.pos0 + args.tokens)) >> 4);
     const int n_blocks = new_b > old_b ? static_cast<int>(new_b - old_b) : 0;
 
     if (n_blocks > 0) {
@@ -712,9 +695,7 @@ void gqa_pack_kv_paged(const GqaPackKvPaged& args, Stream stream) {
             const dim3 grid(static_cast<unsigned>(gx), static_cast<unsigned>(kv_count));
             auto run = [&](auto bits_c) {
                 constexpr int kB = decltype(bits_c)::value;
-                constexpr std::size_t smem =
-                    kB == 2 ? (k_paged_pack_nw * seal_viterbi_b2_smem_bytes<80>())
-                            : static_cast<std::size_t>(GqaPagedSealSmem<kB>::k_bytes);
+                constexpr std::size_t smem = static_cast<std::size_t>(GqaPagedSealSmem<kB>::k_bytes);
                 auto fn = pack_gqa_paged_seal_blocks_kernel<kB>;
                 set_dynamic_smem_once(fn, smem);
                 fn<<<grid, k_paged_pack_nt, smem, cu_stream>>>(
@@ -848,9 +829,7 @@ void gqa_seal_step_slots(const GqaSealStepSlots& args, Stream stream) {
                         static_cast<unsigned>(a.bucket_slots));
         auto run = [&](auto bits_c) {
             constexpr int kB = decltype(bits_c)::value;
-            constexpr std::size_t smem =
-                kB == 2 ? (k_paged_pack_nw * seal_viterbi_b2_smem_bytes<80>())
-                        : static_cast<std::size_t>(GqaPagedSealSmem<kB>::k_bytes);
+            constexpr std::size_t smem = static_cast<std::size_t>(GqaPagedSealSmem<kB>::k_bytes);
             auto fn = gqa_seal_step_slots_kernel<kB>;
             set_dynamic_smem_once(fn, smem);
             CUDA_CHECK(pdl_launch(fn, grid, dim3(k_paged_pack_nt), smem, cu_stream, use_pdl, a,

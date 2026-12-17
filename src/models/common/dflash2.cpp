@@ -1396,13 +1396,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                       ? std::clamp(settings.max_tokens, 1, cfg_.num_draft_tokens())
                       : cfg_.num_draft_tokens();
 
-    SEPPIA_CHECK(shared_weights.embed.data != nullptr && shared_weights.unembed.data != nullptr,
-                 "dflash2: missing shared target weights");
-    SEPPIA_CHECK(shared_weights.embed.cols == cfg_.hidden_size &&
-                     shared_weights.unembed.cols == cfg_.hidden_size,
-                 "dflash2: shared target hidden_size mismatch");
-    SEPPIA_CHECK(cfg_.mask_token_id < shared_weights.embed.rows,
-                 "dflash2: mask_token_id exceeds target embedding rows");
+    validate_shared_weights(cfg_, shared_weights);
 
     valid_vocab_ = shared_weights.unembed.rows;
     if (shared_weights.valid_vocab_size > 0) {
