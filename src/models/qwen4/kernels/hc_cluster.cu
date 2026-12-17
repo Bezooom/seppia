@@ -311,7 +311,7 @@ hc_norm_down_cluster_kernel(const __nv_bfloat16* __restrict__ hc_state, int toke
         if (t0 + Chunk < tokens) __syncthreads();
     }
 
-    asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+    asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
     asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
     seppia::kernels::pdl_launch_dependents();
     if (s != 0) return;

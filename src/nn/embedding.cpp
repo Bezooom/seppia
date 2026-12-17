@@ -25,7 +25,7 @@ void Embedding::forward(Ctx& c, const std::int32_t* token_ids, int tokens,
     weights::Dense gather = table;
     gather.rows = tokens;
     gather.row_map = token_ids;
-    kernels::dense::dequant_rows(gather, out.data, c.stream);
+    kernels::dense::dequant_rows(gather, out.data, c.stream, table.rows);
     if (has_norm()) {
         kernels::norm::rms_norm(out.data, norm_w, tokens, dim(), norm_eps, out.data, c.stream);
     }

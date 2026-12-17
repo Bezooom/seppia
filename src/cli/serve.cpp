@@ -339,6 +339,7 @@ int serve(int argc, char** argv) {
         srv_opts.thinking_loop_note = f.thinking_loop_note;
         srv_opts.api_key = api_key;
         srv_opts.admin_api_key = admin_api_key;
+        srv_opts.cache_isolation = base_options.cache_isolation;
         const std::string cors_trimmed(parse::trim_ascii(f.cors_origin));
         srv_opts.cors_origin =
             parse::ascii_lower(cors_trimmed) == "off" ? std::string{} : cors_trimmed;

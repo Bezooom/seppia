@@ -2415,6 +2415,95 @@ void test_vram_budget_post_load_pool_cap_sweep() {
     }
 }
 
+void test_loop_namespace_isolation_matrix() {
+    constexpr uint64_t k_ns_empty = 0ULL;
+    constexpr uint64_t k_ns_alpha = 0x1111222233334444ULL;
+    constexpr uint64_t k_ns_beta = 0x5555666677778888ULL;
+
+    std::vector<int32_t> base_prompt(48);
+    for (int i = 0; i < 48; ++i) base_prompt[static_cast<std::size_t>(i)] = 100 + i;
+    std::vector<int32_t> follow_prompt = base_prompt;
+    follow_prompt.push_back(999);
+    const auto sink = [](std::span<const int32_t>) { return true; };
+
+    for (tier::CacheIsolation mode :
+         {tier::CacheIsolation::global, tier::CacheIsolation::tenant, tier::CacheIsolation::off}) {
+        test::TempDir tmp(std::string("loop_ns_matrix_") + std::string(tier::name_of(mode)));
+        models::BatchSpec spec{};
+        spec.branch_mode = models::BranchMode::checkpointed;
+        spec.page_tokens = 16;
+        spec.min_prefix_align_tokens = 16;
+        spec.max_slots = 4;
+        spec.recommended_max_slots = 4;
+        spec.max_kv_pages = 64;
+        spec.checkpoint_slots = 2;
+
+        tier::Fingerprint fp{};
+        fp.model_hash = 0x12345678ULL;
+        fp.kv_format = kv::Format::fp8;
+        auto store = tier::disk::open(tmp.path(), std::size_t{4} << 20, fp);
+        FakeBatchRuntime runtime(spec);
+        runtime.init_batch_pool({4, 64, 64, 2, 0});
+        engine::LoopHostOps ops{};
+        ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
+                             std::optional<models::SlotRef>, uint64_t prot, uint64_t& id_out) {
+            std::vector<std::byte> blob(pids.size() * 64u, std::byte{0x2A});
+            const auto id = store->park_bytes(entry, blob, prot);
+            if (!id.has_value()) return false;
+            id_out = *id;
+            return true;
+        };
+        ops.restore_pages = [&](uint64_t id, std::span<const int32_t> pids,
+                                std::optional<models::SlotRef>) {
+            std::vector<std::byte> blob(pids.size() * 64u);
+            return store->restore_bytes(id, blob);
+        };
+
+        const engine::LoopConfig cfg{.prefill_chunk_tokens = 64,
+                                     .min_park_tokens = 32,
+                                     .cache_isolation = mode};
+        engine::Loop loop(runtime, nullptr, store.get(), cfg, ops);
+        const bool expect_reuse = (mode != tier::CacheIsolation::off);
+
+        const GenerateStats s_a1 = loop.generate(
+            Prompt{.ids = base_prompt, .tenant_ns = k_ns_alpha}, 2, Sampling{}, {}, sink);
+        SEPPIA_TEST_EQ(s_a1.reused_tokens, 0);
+
+        const GenerateStats s_b1 = loop.generate(
+            Prompt{.ids = follow_prompt, .tenant_ns = k_ns_beta}, 2, Sampling{}, {}, sink);
+        SEPPIA_TEST_EQ(s_b1.reused_tokens, 0);
+        SEPPIA_TEST_CHECK(s_b1.reuse == ReuseMode::none);
+
+        const GenerateStats s_g1 = loop.generate(
+            Prompt{.ids = follow_prompt, .tenant_ns = k_ns_empty}, 2, Sampling{}, {}, sink);
+        SEPPIA_TEST_EQ(s_g1.reused_tokens, 0);
+        SEPPIA_TEST_CHECK(s_g1.reuse == ReuseMode::none);
+
+        const GenerateStats s_a2 = loop.generate(
+            Prompt{.ids = follow_prompt, .tenant_ns = k_ns_alpha}, 2, Sampling{}, {}, sink);
+        const GenerateStats s_b2 = loop.generate(
+            Prompt{.ids = follow_prompt, .tenant_ns = k_ns_beta}, 2, Sampling{}, {}, sink);
+        const GenerateStats s_g2 = loop.generate(
+            Prompt{.ids = follow_prompt, .tenant_ns = k_ns_empty}, 2, Sampling{}, {}, sink);
+
+        if (expect_reuse) {
+            SEPPIA_TEST_CHECK(s_a2.reused_tokens >= 48);
+            SEPPIA_TEST_CHECK(s_a2.reuse != ReuseMode::none);
+            SEPPIA_TEST_CHECK(s_b2.reused_tokens >= 48);
+            SEPPIA_TEST_CHECK(s_b2.reuse != ReuseMode::none);
+            SEPPIA_TEST_CHECK(s_g2.reused_tokens >= 48);
+            SEPPIA_TEST_CHECK(s_g2.reuse != ReuseMode::none);
+        } else {
+            SEPPIA_TEST_EQ(s_a2.reused_tokens, 0);
+            SEPPIA_TEST_CHECK(s_a2.reuse == ReuseMode::none);
+            SEPPIA_TEST_EQ(s_b2.reused_tokens, 0);
+            SEPPIA_TEST_CHECK(s_b2.reuse == ReuseMode::none);
+            SEPPIA_TEST_EQ(s_g2.reused_tokens, 0);
+            SEPPIA_TEST_CHECK(s_g2.reuse == ReuseMode::none);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2437,5 +2526,6 @@ int main() {
         test_loop_constrained_slot_disables_batch_draft();
         test_thinking_budget_single_step_close_no_slot_nuke();
         test_vram_budget_post_load_pool_cap_sweep();
+        test_loop_namespace_isolation_matrix();
     });
 }

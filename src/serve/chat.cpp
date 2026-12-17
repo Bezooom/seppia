@@ -297,7 +297,7 @@ ChatService::ChatService(ModelRouter& router, Metrics& metrics, ServerOptions op
           thinking_loop_ngram_tokens_(options.thinking_loop_ngram_tokens),
           thinking_close_note_(std::move(options.thinking_close_note)),
           thinking_loop_note_(std::move(options.thinking_loop_note)), zdr_(options.zdr),
-          swap_pool_(std::make_unique<SwapPool>(4)) {
+          cache_isolation_(options.cache_isolation), swap_pool_(std::make_unique<SwapPool>(4)) {
     if (thinking_answer_reserve_tokens_ < 0) {
         throw std::invalid_argument("thinking_answer_reserve_tokens must be >= 0");
     }
@@ -666,8 +666,8 @@ void ChatService::execute_protocol(HttpRequest req, AsyncResponseHandle handle,
         return;
     }
 
-    const uint64_t tenant_ns =
-        derive_tenant_ns(req.header("X-Seppia-Cache-Namespace"), presented_api_key);
+    const uint64_t tenant_ns = derive_tenant_ns(req.header("X-Seppia-Cache-Namespace"),
+                                                presented_api_key, cache_isolation_);
     ChatRequest parsed;
     if (!parse_protocol_request(acq.lease, protocol, body, handle, base_headers, parsed)) return;
 

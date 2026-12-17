@@ -94,8 +94,7 @@ void Loop::park_evicted_checkpoint(const KvEvictedCheckpoint& evicted) {
 
     tier::Entry entry{};
     entry.tokens = evicted.tokens;
-    entry.tenant_ns =
-        cfg_.cache_isolation == tier::CacheIsolation::tenant ? evicted.tenant_ns : 0ULL;
+    entry.tenant_ns = tier::effective_tenant_ns(cfg_.cache_isolation, evicted.tenant_ns);
     entry.image_digests = evicted.image_digests;
     (void)park_snapshot_to_tier(
         std::move(entry), evicted.page_ids,
@@ -122,8 +121,7 @@ bool Loop::park_active_to_tier(const ActiveReq& ar, bool warmed_prefix) {
     entry.tokens.assign(ar.all_tokens.begin(),
                         ar.all_tokens.begin() + static_cast<std::ptrdiff_t>(aligned_tokens));
     entry.warmed_prefix = warmed_prefix;
-    entry.tenant_ns =
-        cfg_.cache_isolation == tier::CacheIsolation::tenant ? ar.req->tenant_ns : 0ULL;
+    entry.tenant_ns = tier::effective_tenant_ns(cfg_.cache_isolation, ar.req->tenant_ns);
     for (const tier::ImageDigest& img : ar.req->image_digests) {
         if (img.start_token < aligned_tokens) entry.image_digests.push_back(img);
     }
@@ -151,8 +149,7 @@ std::size_t Loop::run_force_park_on_worker() {
     for (const KvCachedBranch& br : branches) {
         tier::Entry entry{};
         entry.tokens = br.tokens;
-        entry.tenant_ns =
-            cfg_.cache_isolation == tier::CacheIsolation::tenant ? br.tenant_ns : 0ULL;
+        entry.tenant_ns = tier::effective_tenant_ns(cfg_.cache_isolation, br.tenant_ns);
         entry.image_digests = br.image_digests;
         const std::optional<models::SlotRef> state_slot =
             br.checkpoint_slot >= 0

@@ -275,9 +275,17 @@ void test_tenant_isolation_modes() {
         cfg.isolation = tier::CacheIsolation::global;
         KvPool pool(cfg);
 
-        insert_prompt(pool, 1, base, {}, 101u);
-        SEPPIA_TEST_EQ(pool.match_prefix(query, {}, 202u).reused_tokens, 64);
+        insert_prompt(pool, 1, base, {}, 0u);
         SEPPIA_TEST_EQ(pool.match_prefix(query, {}, 0u).reused_tokens, 64);
+        SEPPIA_TEST_EQ(pool.match_prefix(query, {}, 101u).reused_tokens, 0);
+
+        insert_prompt(pool, 2, base, {}, 101u);
+        const auto m0 = pool.match_prefix(query, {}, 0u);
+        const auto m1 = pool.match_prefix(query, {}, 101u);
+        SEPPIA_TEST_EQ(m0.reused_tokens, 64);
+        SEPPIA_TEST_EQ(m1.reused_tokens, 64);
+        SEPPIA_TEST_CHECK(m0.page_ids[0] != m1.page_ids[0]);
+        SEPPIA_TEST_EQ(pool.match_prefix(query, {}, 202u).reused_tokens, 0);
         pool.verify_invariants();
     }
 

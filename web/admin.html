@@ -65,6 +65,7 @@ th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);white-
 th{position:sticky;top:0;background:var(--surface);color:var(--text-muted);font-family:var(--font-mono);font-size:10.5px;text-transform:uppercase}
 .logs{max-height:260px;overflow:auto;font-size:11px;display:flex;flex-direction:column;gap:3px}
 .log-line{display:flex;gap:8px;border-bottom:1px solid var(--raised);padding:2px 0;word-break:break-word}
+.log-line>span:nth-child(-n+2){flex:none;white-space:nowrap}
 .lvl-warn{color:var(--warn)}.lvl-error{color:var(--err);font-weight:600}
 .field-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px}
 .field label{display:block;font-size:11px;color:var(--text-muted);margin-bottom:4px;font-family:var(--font-mono)}
@@ -352,9 +353,22 @@ th{position:sticky;top:0;background:var(--surface);color:var(--text-muted);font-
     setBar('b-cpu', 'v-cpu', sys.cpu_pct || 0, sys.cpu_pct != null ? `${Math.round(sys.cpu_pct)}%` : '—');
 
     const pg = s.perf_gates || {};
+    const gateParts = [
+      `decode_graph=${pg.decode_graph || 'N/A'}`,
+      `spec_graph=${pg.spec_graph || 'N/A'}`,
+    ];
+    if (pg.mega_graph) gateParts.push(`mega_graph=${pg.mega_graph}`);
+    if (pg.wide_suffix) gateParts.push(`wide_suffix=${pg.wide_suffix}`);
+    if (pg.batch_tree) gateParts.push(`batch_tree=${pg.batch_tree}`);
+    gateParts.push(
+      `l2=${pg.l2_hints || 'N/A'}`,
+      `gemm_pin=${pg.prefill_gemm_pin || 'N/A'}`,
+      `l2_split=${pg.sliding_l2_split || 'N/A'}`,
+      `moe_mma=${pg.moe_mma || 'N/A'}`,
+    );
     const notes = Array.isArray(pg.fallback_notes) ? pg.fallback_notes : [];
     const noteSummary = notes.length > 0 ? ` · warn(${notes.map((n) => `${n.tag}×${n.count}`).join(',')})` : '';
-    $('m-gates').textContent = `decode_graph=${pg.decode_graph || 'N/A'} · spec_graph=${pg.spec_graph || 'N/A'} · l2=${pg.l2_hints || 'N/A'} · gemm_pin=${pg.prefill_gemm_pin || 'N/A'} · l2_split=${pg.sliding_l2_split || 'N/A'} · moe_mma=${pg.moe_mma || 'N/A'}${noteSummary}`;
+    $('m-gates').textContent = `${gateParts.join(' · ')}${noteSummary}`;
     if (s.uptime_s != null) $('m-up').textContent = `up ${Math.round(s.uptime_s)}s`;
 
     tpsHist.push(tps); if (tpsHist.length > 120) tpsHist.shift();

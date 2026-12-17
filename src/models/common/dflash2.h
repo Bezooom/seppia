@@ -393,7 +393,7 @@ void set_params(DeviceParams* params_dev, int32_t anchor_token, const int32_t* a
                 int32_t mask_token_id, int block_size, int64_t prefix_len, float temperature,
                 Stream stream, int32_t top_k = 0, float top_p = 1.0f, uint64_t seed = 0ULL,
                 float tree_temp = 0.0f, float tree_depth_decay = 0.95f, int32_t tree_max_width = 4,
-                SuffixHint suffix_hint = {}, int64_t rope_pos_offset = 0);
+                SuffixHint suffix_hint = {}, int64_t rope_pos_offset = 0, int32_t vocab_size = 0);
 
 void set_commit_pos(DeviceParams* params_dev, int64_t commit_start_pos, Stream stream);
 
@@ -403,7 +403,8 @@ void set_advance_params(DeviceParams* params_dev, int32_t anchor_token,
                         Stream stream, int32_t top_k = 0, float top_p = 1.0f,
                         uint64_t seed = 0ULL, float tree_temp = 0.0f,
                         float tree_depth_decay = 0.95f, int32_t tree_max_width = 4,
-                        SuffixHint suffix_hint = {}, int64_t rope_pos_offset = 0);
+                        SuffixHint suffix_hint = {}, int64_t rope_pos_offset = 0,
+                        int32_t vocab_size = 0);
 
 bool supports_int4_gemv(const weights::Dense& w, int m) noexcept;
 

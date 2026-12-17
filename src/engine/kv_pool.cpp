@@ -82,7 +82,7 @@ KvPool::KvPool(const KvPoolConfig& config) : cfg_(config) {
 }
 
 uint64_t KvPool::effective_tenant(uint64_t tenant_ns) const noexcept {
-    return cfg_.isolation == tier::CacheIsolation::tenant ? tenant_ns : 0ULL;
+    return tier::effective_tenant_ns(cfg_.isolation, tenant_ns);
 }
 
 int32_t KvPool::align_down_tokens(int32_t tokens, int32_t align) const noexcept {

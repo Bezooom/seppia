@@ -2711,6 +2711,49 @@ int main() {
             }
         }
 
+        {
+            Rng adv_rng(20261217ULL);
+            constexpr int k_src_rows = 32;
+            constexpr int k_cols = 256;
+            const std::vector<int32_t> adv_map = {
+                0,
+                -1,
+                -100000,
+                std::numeric_limits<int32_t>::min(),
+                k_src_rows,
+                k_src_rows + 17,
+                std::numeric_limits<int32_t>::max(),
+                k_src_rows - 1,
+            };
+            const int n_out = static_cast<int>(adv_map.size());
+            DeviceArray<int32_t> d_map(adv_map);
+            for (F fmt : {F::fp8, F::int8, F::bf16, F::int4}) {
+                const DenseMat mat = make_dense(adv_rng, k_src_rows, k_cols, fmt, 0.2);
+                DeviceArray<uint16_t> d_ref(sz(k_src_rows, k_cols));
+                dense::dequant_rows(mat.desc(), d_ref.get(), ctx.stream.get(), k_src_rows);
+                weights::Dense gather = mat.desc();
+                gather.rows = n_out;
+                gather.row_map = d_map.get();
+                DeviceArray<uint16_t> d_out(sz(n_out, k_cols));
+                CUDA_CHECK(cudaMemsetAsync(d_out.get(), 0xA5, d_out.bytes(), ctx.stream.get()));
+                dense::dequant_rows(gather, d_out.get(), ctx.stream.get(), k_src_rows);
+                ctx.sync();
+                const auto h_ref = d_ref.download();
+                const auto h_out = d_out.download();
+                for (int r = 0; r < n_out; ++r) {
+                    const int32_t idx = adv_map[static_cast<std::size_t>(r)];
+                    const bool valid = idx >= 0 && idx < k_src_rows;
+                    for (int c = 0; c < k_cols; ++c) {
+                        const uint16_t got_u = h_out[sz(r, k_cols) + sz(c)];
+                        const uint16_t exp_u =
+                            valid ? h_ref[sz(idx, k_cols) + sz(c)] : static_cast<uint16_t>(0u);
+                        SEPPIA_TEST_EQ(got_u, exp_u);
+                    }
+                }
+            }
+            std::printf("PASS dequant_rows adversarial OOB/negative guard (fp8/int8/bf16/int4)\n");
+        }
+
         SEPPIA_TEST_CHECK(ok);
     });
 }

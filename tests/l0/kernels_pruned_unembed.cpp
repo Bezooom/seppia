@@ -1066,6 +1066,97 @@ void run_wide_batch_suite(const GpuContext& ctx) {
     vram.check_clean("pruned_wide_batch");
 }
 
+void run_adversarial_nonfinite_suite(const GpuContext& ctx) {
+    VramScope vram;
+    {
+        Rng rng(0x5E991A04ULL);
+        constexpr int rows = 512;
+        constexpr int cols = k_hidden;
+        constexpr int m = 8;
+        const std::vector<float> w_f32 = randn(rng, sz(rows, cols), 0.12);
+        const DeviceArray<uint16_t> w_bf16(to_bf16(w_f32));
+
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float pinf = std::numeric_limits<float>::infinity();
+        const float ninf = -std::numeric_limits<float>::infinity();
+        std::vector<float> x_f32 = randn(rng, sz(m, cols), 0.25);
+        for (int c = 0; c < cols; ++c) {
+            x_f32[sz(0, cols) + sz(c)] += 4.0f * w_f32[sz(37, cols) + sz(c)];
+            x_f32[sz(6, cols) + sz(c)] += 4.0f * w_f32[sz(411, cols) + sz(c)];
+        }
+        x_f32[sz(1, cols) + 5] = qnan;
+        for (int c = 0; c < cols; ++c) x_f32[sz(2, cols) + sz(c)] = qnan;
+        x_f32[sz(3, cols) + 17] = pinf;
+        x_f32[sz(4, cols) + 33] = ninf;
+        x_f32[sz(5, cols) + 0] = pinf;
+        x_f32[sz(5, cols) + 1] = ninf;
+        x_f32[sz(7, cols) + sz(cols - 1)] = qnan;
+
+        const std::vector<uint16_t> x_bf16 = to_bf16(x_f32);
+        const DeviceArray<uint16_t> x_dev(x_bf16);
+
+        for (weights::DenseFormat fmt :
+             {weights::DenseFormat::fp8, weights::DenseFormat::int8, weights::DenseFormat::bf16}) {
+            WeightBundle wb = make_native_weights(w_bf16, rows, cols, fmt, ctx.stream.get());
+            DeviceArray<uint16_t> w_dq_dev(sz(rows, cols));
+            dense::dequant_rows(wb.desc, w_dq_dev.get(), ctx.stream.get(), rows);
+            ctx.sync();
+            const std::vector<uint16_t> w_dq_h = w_dq_dev.download();
+            std::vector<int32_t> expected(m, -1);
+            for (int mi : {0, 6}) {
+                float best_v = -std::numeric_limits<float>::infinity();
+                int32_t best_r = 0;
+                for (int r = 0; r < rows; ++r) {
+                    double acc = 0.0;
+                    for (int c = 0; c < cols; ++c) {
+                        acc += static_cast<double>(bf16_to_f32(w_dq_h[sz(r, cols) + sz(c)])) *
+                               static_cast<double>(bf16_to_f32(x_bf16[sz(mi, cols) + sz(c)]));
+                    }
+                    const float v = static_cast<float>(acc);
+                    if (v > best_v || (v == best_v && r < best_r)) {
+                        best_v = v;
+                        best_r = r;
+                    }
+                }
+                expected[static_cast<std::size_t>(mi)] = best_r;
+            }
+
+            PrunedHarness h(rows, cols, false, m);
+            for (auto mode : {head::pruned::MmaMode::b1_xor, head::pruned::MmaMode::s8}) {
+                if (mode == head::pruned::MmaMode::b1_xor && ctx.facts.cc_major >= 10) continue;
+                auto idx = h.idx(0, mode);
+                head::pruned::build(wb.desc, idx, ctx.stream.get());
+                head::pruned::argmax(x_dev.get(), m, wb.desc, idx, h.got_out.get(), h.ws(),
+                                     ctx.stream.get(), h.stats_dev.get(), 0.0f);
+                weights::Dense gather = wb.desc;
+                gather.rows = m;
+                gather.row_map = h.got_out.get();
+                DeviceArray<uint16_t> embed_out(sz(m, cols));
+                CUDA_CHECK(cudaMemsetAsync(embed_out.get(), 0x5A, embed_out.bytes(),
+                                           ctx.stream.get()));
+                dense::dequant_rows(gather, embed_out.get(), ctx.stream.get(), rows);
+                ctx.sync();
+
+                const auto got = h.got_out.download();
+                const auto emb = embed_out.download();
+                for (int mi = 0; mi < m; ++mi) {
+                    const int32_t exp_tok = expected[static_cast<std::size_t>(mi)];
+                    SEPPIA_TEST_EQ(got[static_cast<std::size_t>(mi)], exp_tok);
+                    for (int c = 0; c < cols; ++c) {
+                        const uint16_t got_u = emb[sz(mi, cols) + sz(c)];
+                        const uint16_t exp_u =
+                            exp_tok >= 0 ? w_dq_h[sz(exp_tok, cols) + sz(c)]
+                                         : static_cast<uint16_t>(0u);
+                        SEPPIA_TEST_EQ(got_u, exp_u);
+                    }
+                }
+            }
+        }
+        std::printf("PASS adversarial non-finite pruned_unembed -> dequant_rows chain\n");
+    }
+    vram.check_clean("pruned_adversarial_nonfinite");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1082,6 +1173,7 @@ int main(int argc, char** argv) {
         run_synthetic_all_formats_suite(ctx);
         run_multi_width_suite(ctx);
         run_wide_batch_suite(ctx);
+        run_adversarial_nonfinite_suite(ctx);
         run_real_inkling_suite(ctx);
     });
 }

@@ -122,7 +122,7 @@ bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
         return false;
     }
     const uint64_t effective_tenant_ns =
-        cfg_.cache_isolation == tier::CacheIsolation::tenant ? req->tenant_ns : 0ULL;
+        tier::effective_tenant_ns(cfg_.cache_isolation, req->tenant_ns);
     const std::size_t cached_tokens = idle_slot0_.tokens.size();
     bool matches = (effective_tenant_ns == idle_slot0_.tenant_ns) &&
                    (full_tokens.size() > cached_tokens) &&

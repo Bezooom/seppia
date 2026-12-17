@@ -634,6 +634,68 @@ void run_cold_l2_bench(const GpuContext& ctx) {
     }
 }
 
+bool test_hc_cluster_nan_smem_poison_stress(const GpuContext& ctx, Rng& rng,
+                                          DeviceArray<uint8_t>& ws_buf) {
+    constexpr int k_h = q4::k_hidden;
+    constexpr int k_s = q4::k_hc_count;
+    constexpr int k_w = k_h * k_s;
+    constexpr int k_lo = q4::k_hc_lowrank;
+    constexpr float k_eps = 1e-6f;
+    constexpr uint16_t k_bf16_qnan = 0x7FC0u;
+
+    const auto hc_norm_h = randn(rng, sz(k_w), 0.5);
+    const DenseMat down_m = make_dense(rng, k_lo + k_s, k_w, weights::DenseFormat::fp8, 0.02);
+    DeviceArray<float> d_norm(hc_norm_h);
+    const weights::Dense down_d = down_m.desc();
+
+    for (int m : {1, 2, 4, 8, 16}) {
+        const auto hc_clean_h = randn_bf16(rng, sz(m, k_w), 1.0);
+        const std::vector<uint16_t> hc_nan_h(sz(m, k_w), k_bf16_qnan);
+        DeviceArray<uint16_t> d_hc_clean(to_bf16(hc_clean_h));
+        DeviceArray<uint16_t> d_hc_nan(hc_nan_h);
+        DeviceArray<uint16_t> d_xn(sz(m, k_w));
+        DeviceArray<uint16_t> d_lo(sz(m, k_lo));
+        DeviceArray<float> d_inj(sz(m, k_s));
+        DeviceArray<uint16_t> d_xn_p(sz(m, k_w));
+        DeviceArray<uint16_t> d_lo_p(sz(m, k_lo));
+        DeviceArray<float> d_inj_p(sz(m, k_s));
+        const auto ws = make_ws(ws_buf, down_d.rows, down_d.cols, m, ctx.facts);
+
+        std::vector<uint16_t> ref_lo;
+        std::vector<float> ref_inj;
+        for (int it = 0; it < 100; ++it) {
+            q4k::hc_norm_down_fp8(reinterpret_cast<const __nv_bfloat16*>(d_hc_nan.get()), m, k_h,
+                                  k_lo, d_norm.get(), down_d, nullptr, k_eps,
+                                  reinterpret_cast<__nv_bfloat16*>(d_xn_p.get()),
+                                  reinterpret_cast<__nv_bfloat16*>(d_lo_p.get()), d_inj_p.get(), ws,
+                                  ctx.facts, ctx.paths, ctx.stream.get());
+            q4k::hc_norm_down_fp8(reinterpret_cast<const __nv_bfloat16*>(d_hc_clean.get()), m, k_h,
+                                  k_lo, d_norm.get(), down_d, nullptr, k_eps,
+                                  reinterpret_cast<__nv_bfloat16*>(d_xn.get()),
+                                  reinterpret_cast<__nv_bfloat16*>(d_lo.get()), d_inj.get(), ws,
+                                  ctx.facts, ctx.paths, ctx.stream.get());
+            ctx.sync();
+            const auto lo_h = d_lo.download();
+            const auto inj_h = d_inj.download();
+            for (uint16_t bits : lo_h) {
+                SEPPIA_TEST_CHECK(std::isfinite(bf16_to_f32(bits)));
+            }
+            for (float v : inj_h) {
+                SEPPIA_TEST_CHECK(std::isfinite(v));
+            }
+            if (it == 0) {
+                ref_lo = lo_h;
+                ref_inj = inj_h;
+            } else {
+                SEPPIA_TEST_CHECK(lo_h == ref_lo);
+                SEPPIA_TEST_CHECK(inj_h == ref_inj);
+            }
+        }
+    }
+    std::printf("PASS hc_norm_down_fp8 NaN SMEM-poison stress (M=1,2,4,8,16 x 100 iters)\n");
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -655,6 +717,7 @@ int main(int argc, char** argv) {
         ok &= test_swiglu_and_silu_tail(ctx, rng, ws_buf);
         ok &= test_sigmoid_gate_gated_mix_and_residual(ctx, rng, ws_buf);
         ok &= test_qwen4_hc_cluster_and_adapters(ctx, rng, ws_buf);
+        ok &= test_hc_cluster_nan_smem_poison_stress(ctx, rng, ws_buf);
         SEPPIA_TEST_CHECK(ok);
     });
 }

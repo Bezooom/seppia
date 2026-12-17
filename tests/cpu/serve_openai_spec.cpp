@@ -1219,6 +1219,71 @@ void test_legacy_completions_and_openrouter_compliance() {
     }
 }
 
+void test_api_key_cache_isolation_modes() {
+    const text::ChatFormat fmt = make_qwen4_chat_format();
+    constexpr const char* k_key = "sk-test-warm-key";
+    const httplib::Headers auth_only{{"Authorization", std::string("Bearer ") + k_key}};
+    const httplib::Headers auth_ns_a{{"Authorization", std::string("Bearer ") + k_key},
+                                     {"X-Seppia-Cache-Namespace", "ns-alpha"}};
+    const httplib::Headers auth_ns_b{{"Authorization", std::string("Bearer ") + k_key},
+                                     {"X-Seppia-Cache-Namespace", "ns-beta"}};
+
+    {
+        serve::ServerOptions opts;
+        opts.model_id = "iso-global";
+        opts.api_key = k_key;
+        opts.cache_isolation = tier::CacheIsolation::global;
+        TestServer ts(make_reply_cfg("iso-global", fmt, "</think>ok<|im_end|>"), fmt, opts);
+        const std::string body = chat_req("iso-global", "hello").dump();
+
+        (void)post_raw(ts.cli, "/v1/chat/completions", body, 200, auth_only);
+        SEPPIA_TEST_EQ(ts.engine.calls().back().tenant_ns, uint64_t{0});
+
+        (void)post_raw(ts.cli, "/v1/chat/completions", body, 200, auth_ns_a);
+        const uint64_t ns_a = ts.engine.calls().back().tenant_ns;
+        SEPPIA_TEST_CHECK(ns_a != uint64_t{0});
+
+        (void)post_raw(ts.cli, "/v1/chat/completions", body, 200, auth_ns_b);
+        const uint64_t ns_b = ts.engine.calls().back().tenant_ns;
+        SEPPIA_TEST_CHECK(ns_b != uint64_t{0});
+        SEPPIA_TEST_CHECK(ns_a != ns_b);
+    }
+    {
+        serve::ServerOptions opts;
+        opts.model_id = "iso-tenant";
+        opts.api_key = k_key;
+        opts.cache_isolation = tier::CacheIsolation::tenant;
+        TestServer ts(make_reply_cfg("iso-tenant", fmt, "</think>ok<|im_end|>"), fmt, opts);
+        const std::string body = chat_req("iso-tenant", "hello").dump();
+
+        (void)post_raw(ts.cli, "/v1/chat/completions", body, 200, auth_only);
+        const uint64_t ns_key = ts.engine.calls().back().tenant_ns;
+        SEPPIA_TEST_CHECK(ns_key != uint64_t{0});
+
+        (void)post_raw(ts.cli, "/v1/chat/completions", body, 200, auth_ns_a);
+        const uint64_t ns_a = ts.engine.calls().back().tenant_ns;
+        SEPPIA_TEST_CHECK(ns_a != uint64_t{0});
+        SEPPIA_TEST_CHECK(ns_a != ns_key);
+
+        (void)post_raw(ts.cli, "/v1/chat/completions", body, 200, auth_ns_b);
+        const uint64_t ns_b = ts.engine.calls().back().tenant_ns;
+        SEPPIA_TEST_CHECK(ns_b != uint64_t{0});
+        SEPPIA_TEST_CHECK(ns_b != ns_key);
+        SEPPIA_TEST_CHECK(ns_a != ns_b);
+    }
+    {
+        serve::ServerOptions opts;
+        opts.model_id = "iso-off";
+        opts.api_key = k_key;
+        opts.cache_isolation = tier::CacheIsolation::off;
+        TestServer ts(make_reply_cfg("iso-off", fmt, "</think>ok<|im_end|>"), fmt, opts);
+        const std::string body = chat_req("iso-off", "hello").dump();
+
+        (void)post_raw(ts.cli, "/v1/chat/completions", body, 200, auth_ns_a);
+        SEPPIA_TEST_EQ(ts.engine.calls().back().tenant_ns, uint64_t{0});
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1234,5 +1299,6 @@ int main() {
         test_logprobs_suite();
         test_thinking_answer_reserve_and_loop_guard();
         test_legacy_completions_and_openrouter_compliance();
+        test_api_key_cache_isolation_modes();
     });
 }

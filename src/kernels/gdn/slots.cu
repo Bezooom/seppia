@@ -334,9 +334,9 @@ conv1d_silu_deferred_slots_kernel(const __nv_bfloat16* __restrict__ x, int x_row
     }
 
     if constexpr (k_deferred_commit) {
-        const int prev_acc = prev_slot_accepted[b];
+        const int prev_acc = prev_slot_accepted[s.slot_id];
         if (prev_acc > 0) {
-            const int prev_row0 = prev_slot_offsets[b];
+            const int prev_row0 = prev_slot_offsets[s.slot_id];
             float next_s[k_conv - 1];
 #pragma unroll
             for (int j = 0; j < k_conv - 1; ++j) {
@@ -683,7 +683,7 @@ recurrent_step_deferred_norm_gated_slots_128_v128_kernel(
     const int n_tok = 1 + s.draft_tokens;
     const int row0 = s.offset_rows;
     const bool use_smem_out = (n_tok <= k_v128_chunk);
-    const int prev_acc = k_deferred_commit ? deferred.prev_slot_accepted[b] : 0;
+    const int prev_acc = k_deferred_commit ? deferred.prev_slot_accepted[s.slot_id] : 0;
     const int64_t state_head_stride =
         static_cast<int64_t>(k_head_dim) * static_cast<int64_t>(k_head_dim);
     const int64_t head_base = static_cast<int64_t>(s.slot_id) * rec_slot_stride_elems +
@@ -711,7 +711,7 @@ recurrent_step_deferred_norm_gated_slots_128_v128_kernel(
 
         if constexpr (k_deferred_commit) {
             if (prev_acc > 0) {
-                const int prev_row0 = deferred.prev_slot_offsets[b];
+                const int prev_row0 = deferred.prev_slot_offsets[s.slot_id];
                 const int key_dim = k_heads * k_head_dim;
                 const __nv_bfloat16* const pk_base = deferred.prev_qkv + key_dim;
                 const __nv_bfloat16* const pv_base = deferred.prev_qkv + 2 * key_dim;

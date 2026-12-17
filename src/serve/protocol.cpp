@@ -353,8 +353,9 @@ uint64_t siphash24(uint64_t k0, uint64_t k1, std::span<const uint8_t> data) noex
     return v0 ^ v1 ^ v2 ^ v3;
 }
 
-uint64_t derive_tenant_ns(std::string_view cache_ns_header,
-                          std::string_view presented_api_key) noexcept {
+uint64_t derive_tenant_ns(std::string_view cache_ns_header, std::string_view presented_api_key,
+                          tier::CacheIsolation isolation) noexcept {
+    if (isolation == tier::CacheIsolation::off) return 0;
     std::string_view raw = parse::trim_ascii(cache_ns_header);
     if (raw.size() > k_max_cache_ns_bytes) raw = raw.substr(0, k_max_cache_ns_bytes);
     if (!raw.empty()) {
@@ -362,11 +363,13 @@ uint64_t derive_tenant_ns(std::string_view cache_ns_header,
             k_sip_k0, k_sip_k1,
             std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(raw.data()), raw.size()));
     }
-    const std::string_view key = parse::trim_ascii(presented_api_key);
-    if (!key.empty()) {
-        return siphash24(
-            k_sip_k1, k_sip_k0,
-            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(key.data()), key.size()));
+    if (isolation == tier::CacheIsolation::tenant) {
+        const std::string_view key = parse::trim_ascii(presented_api_key);
+        if (!key.empty()) {
+            return siphash24(
+                k_sip_k1, k_sip_k0,
+                std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(key.data()), key.size()));
+        }
     }
     return 0;
 }

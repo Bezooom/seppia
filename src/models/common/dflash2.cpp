@@ -2484,7 +2484,7 @@ void DFlash2::launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int 
     kernels::set_params(params_dev_, anchor_token, anchor_dev, cfg_.mask_token_id, cfg_.block_size,
                         static_cast<int64_t>(token_pos), eff_temp, stream, sampling_top_k_,
                         sampling_top_p_, seed, use_tree ? tree_temp_ : 0.0f, tree_depth_decay_,
-                        tree_max_width_, hint);
+                        tree_max_width_, hint, 0, cfg_.vocab_size);
     if (use_tree) {
         if (use_cuda_graphs_ && graph_ready_) {
             ensure_tree_graph(stream);
@@ -2640,7 +2640,7 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
                                         static_cast<int64_t>(next_pos), eff_temp, stream,
                                         sampling_top_k_, sampling_top_p_, seed,
                                         use_tree ? tree_temp_ : 0.0f, tree_depth_decay_,
-                                        tree_max_width_, hint);
+                                        tree_max_width_, hint, 0, cfg_.vocab_size);
         } else {
             const int32_t safe_anchor = draft::sanitize_token_id(verified_tokens.back(), cfg_.mask_token_id);
             SEPPIA_CHECK(safe_anchor >= 0 && safe_anchor < cfg_.vocab_size,

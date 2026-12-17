@@ -1968,6 +1968,7 @@ seed_exact_kernel(const __nv_bfloat16* __restrict__ x_bf16, weights::Dense w, in
             const int sr = sel_rows[s];
             if (sr >= 0 && sr < w.rows) {
                 const float raw_v = seed_raw[s];
+                if (!isfinite(raw_v)) continue;
                 const unsigned long long pk =
                     pack_argmax(apply_softcap(raw_v, softcap), static_cast<uint32_t>(sr));
                 if (pk > bp) {
@@ -2707,7 +2708,7 @@ verify_finalize_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_count, we
                 for (int j = 0; j < k_max_rows; ++j) {
                     if (j < nm) {
                         const float raw_v = group_reduce_sum<32>(parts[j]) * sc;
-                        if (lane == 0) {
+                        if (lane == 0 && isfinite(raw_v)) {
                             atomicMax(&cta_best[s_am[wid][j]],
                                       pack_argmax(apply_softcap(raw_v, softcap),
                                                   static_cast<uint32_t>(r)));
@@ -2718,9 +2719,11 @@ verify_finalize_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_count, we
                 exact_dot_warp_wide<Fmt, Layout>(w, r, x_bf16, s_am[wid], nm, lane, s_acc[wid]);
                 if (lane < nm) {
                     const float raw_v = s_acc[wid][lane] * sc;
-                    atomicMax(&cta_best[s_am[wid][lane]],
-                              pack_argmax(apply_softcap(raw_v, softcap),
-                                          static_cast<uint32_t>(r)));
+                    if (isfinite(raw_v)) {
+                        atomicMax(&cta_best[s_am[wid][lane]],
+                                  pack_argmax(apply_softcap(raw_v, softcap),
+                                              static_cast<uint32_t>(r)));
+                    }
                 }
             }
             continue;
@@ -2729,7 +2732,7 @@ verify_finalize_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_count, we
         const __nv_bfloat16* x_m = x_bf16 + static_cast<std::size_t>(m) * w.cols;
         const float part = exact_dot_partial<Fmt, Layout, 32>(w, r, x_m, lane);
         const float raw_v = group_reduce_sum<32>(part) * sc;
-        if (lane == 0) {
+        if (lane == 0 && isfinite(raw_v)) {
             atomicMax(&cta_best[m],
                       pack_argmax(apply_softcap(raw_v, softcap), static_cast<uint32_t>(r)));
         }
@@ -2751,7 +2754,10 @@ verify_finalize_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_count, we
 
     if (static_cast<int>(threadIdx.x) < m_count) {
         const int m = static_cast<int>(threadIdx.x);
-        out[m] = static_cast<int32_t>(unpack_argmax_index(hdr->best_packed[m]));
+        const unsigned long long bp = hdr->best_packed[m];
+        out[m] = (bp == 0ull || !isfinite(hdr->h_norm[m]))
+                     ? -1
+                     : static_cast<int32_t>(unpack_argmax_index(bp));
     }
     if (threadIdx.x == 0 && stats_dev != nullptr) {
         stats_dev->surv2_rows = (m_count == 1) ? hdr->surv2_count : static_cast<uint32_t>(w.rows);

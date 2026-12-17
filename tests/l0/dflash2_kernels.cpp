@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <numeric>
 #include <vector>
 
@@ -1570,6 +1571,109 @@ void test_selector_tree_meta_evict_and_rope_offset(GpuContext& ctx) {
     SEPPIA_TEST_CHECK(v_ref.download() == v_off.download());
 }
 
+void test_adversarial_sentinel_guards(const GpuContext& ctx) {
+    using namespace seppia::dflash2;
+    constexpr int k_vocab = 64;
+    constexpr int k_rank = 64;
+    constexpr int k_top_k = 8;
+    constexpr int k_slots = 7;
+    constexpr int32_t k_mask = 5;
+
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    DeviceArray<float> nan_logits(std::vector<float>(static_cast<std::size_t>(2 * k_vocab), qnan));
+    DeviceArray<float> stage_vals(static_cast<std::size_t>(2 * 64 * k_top_k));
+    DeviceArray<int32_t> stage_ids(static_cast<std::size_t>(2 * 64 * k_top_k));
+    DeviceArray<int32_t> out_ids(static_cast<std::size_t>(2 * k_top_k));
+    DeviceArray<float> out_vals(static_cast<std::size_t>(2 * k_top_k));
+    dflash2::kernels::topk_candidates(nan_logits.get(), 2, k_vocab, k_vocab, k_top_k, 1.0f, 0.0f,
+                                      stage_vals.get(), stage_ids.get(), out_ids.get(),
+                                      out_vals.get(), ctx.stream.get());
+    ctx.sync();
+    for (int32_t id : out_ids.download()) {
+        SEPPIA_TEST_CHECK(id >= 0 && id < k_vocab);
+    }
+
+    DeviceArray<DeviceParams> p_dev(1);
+    DeviceArray<int32_t> bad_neg(std::vector<int32_t>{-1});
+    DeviceArray<int32_t> bad_oob(std::vector<int32_t>{k_vocab + 7});
+    dflash2::kernels::set_params(p_dev.get(), -1, bad_neg.get(), k_mask, 8, 16, 0.0f,
+                                 ctx.stream.get(), 0, 1.0f, 0ULL, 0.0f, 0.95f, 4, {}, 0, k_vocab);
+    ctx.sync();
+    SEPPIA_TEST_EQ(p_dev.download()[0].block_ids[0], k_mask);
+
+    dflash2::kernels::set_advance_params(p_dev.get(), 0, bad_oob.get(), k_mask, 8, 0, 16, 0.0f,
+                                         ctx.stream.get(), 0, 1.0f, 0ULL, 0.0f, 0.95f, 4, {}, 0,
+                                         k_vocab);
+    ctx.sync();
+    SEPPIA_TEST_EQ(p_dev.download()[0].block_ids[0], k_mask);
+
+    Rng rng(0xD41A5421ULL);
+    const std::size_t cb_elems = static_cast<std::size_t>(k_vocab) * k_rank;
+    const std::vector<float> cb_f = randn(rng, cb_elems, 0.1);
+    const std::vector<uint16_t> cb_bf16 = to_bf16(cb_f);
+    DeviceArray<uint16_t> pred_bf(cb_bf16);
+    DeviceArray<uint16_t> succ_bf(cb_bf16);
+    DeviceArray<uint8_t> pred_i8(cb_elems);
+    DeviceArray<float> pred_i8_sc(static_cast<std::size_t>(k_vocab));
+    DeviceArray<uint8_t> succ_i8(cb_elems);
+    DeviceArray<float> succ_i8_sc(static_cast<std::size_t>(k_vocab));
+    seppia::kernels::dense::quantize_int8_rows(pred_bf.get(), k_vocab, k_rank, pred_i8.get(),
+                                               pred_i8_sc.get(), ctx.stream.get());
+    seppia::kernels::dense::quantize_int8_rows(succ_bf.get(), k_vocab, k_rank, succ_i8.get(),
+                                               succ_i8_sc.get(), ctx.stream.get());
+
+    std::vector<int32_t> bad_cands(static_cast<std::size_t>(k_slots * k_top_k), 0x7FFFFFFF);
+    for (int s = 0; s < k_slots; ++s) {
+        bad_cands[static_cast<std::size_t>(s * k_top_k + 0)] = -1;
+        bad_cands[static_cast<std::size_t>(s * k_top_k + 1)] = 0x7FFFFFFF;
+        bad_cands[static_cast<std::size_t>(s * k_top_k + 2)] = k_vocab + 1000;
+        bad_cands[static_cast<std::size_t>(s * k_top_k + 3)] = 3;
+    }
+    DeviceArray<int32_t> cand_dev(bad_cands);
+    DeviceArray<float> u_dev(std::vector<float>(static_cast<std::size_t>(k_slots * k_top_k), 0.5f));
+    DeviceArray<uint16_t> h_dev(
+        to_bf16(randn(rng, static_cast<std::size_t>(k_slots) * k_rank, 0.2)));
+    DeviceArray<int32_t> draft_toks(k_slots);
+    DeviceArray<int32_t> draft_cnt(1);
+    DeviceArray<float> draft_conf(k_slots);
+
+    BatchDeviceParams bp_h{};
+    bp_h.in.anchor_tokens[0] = -1;
+    bp_h.in.temperatures[0] = 0.0f;
+    DeviceArray<BatchDeviceParams> bp_dev(std::vector<BatchDeviceParams>{bp_h});
+
+    for (bool use_i8 : {false, true}) {
+        weights::Dense pred_w{};
+        pred_w.rows = k_vocab;
+        pred_w.cols = k_rank;
+        pred_w.format = use_i8 ? weights::DenseFormat::int8 : weights::DenseFormat::bf16;
+        pred_w.data = use_i8 ? static_cast<const void*>(pred_i8.get())
+                             : static_cast<const void*>(pred_bf.get());
+        pred_w.scales = use_i8 ? static_cast<const void*>(pred_i8_sc.get()) : nullptr;
+
+        weights::Dense succ_w = pred_w;
+        succ_w.data = use_i8 ? static_cast<const void*>(succ_i8.get())
+                             : static_cast<const void*>(succ_bf.get());
+        succ_w.scales = use_i8 ? static_cast<const void*>(succ_i8_sc.get()) : nullptr;
+
+        dflash2::kernels::selector_walk(cand_dev.get(), u_dev.get(), bf16_c(h_dev), pred_w, succ_w,
+                                        bad_neg.get(), -1, nullptr, 0.0f, k_slots, k_top_k, k_rank,
+                                        0.0f, draft_toks.get(), draft_cnt.get(), draft_conf.get(),
+                                        0.0f, ctx.stream.get());
+        dflash2::kernels::selector_tree(cand_dev.get(), u_dev.get(), bf16_c(h_dev), pred_w, succ_w,
+                                        p_dev.get(), k_slots, k_top_k, k_rank, 0.0f,
+                                        ctx.stream.get());
+        dflash2::kernels::selector_walk(cand_dev.get(), u_dev.get(), bf16_c(h_dev), pred_w, succ_w,
+                                        bp_dev.get(), 1, k_slots, k_top_k, k_rank, 0.0f,
+                                        ctx.stream.get());
+        dflash2::kernels::selector_tree_slots(cand_dev.get(), u_dev.get(), bf16_c(h_dev), pred_w,
+                                              succ_w, bp_dev.get(), 1, k_slots, k_top_k, k_rank,
+                                              0.0f, ctx.stream.get());
+        ctx.sync();
+    }
+    std::printf("PASS dflash2 adversarial -1/0x7FFFFFFF sentinel guards\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1598,5 +1702,6 @@ int main() {
         test_boot_graph_warm_budget_and_clean_state(ctx);
         test_selector_tree_meta_evict_and_rope_offset(ctx);
         test_fused_norm_rope_and_conv(ctx);
+        test_adversarial_sentinel_guards(ctx);
     });
 }

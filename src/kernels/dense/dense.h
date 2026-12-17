@@ -255,7 +255,7 @@ void gemv_topk(const void* x_bf16, int m, int k, const weights::Dense& w, int va
                float* stage_vals, int32_t* stage_ids, const gpu::Facts& facts,
                const gpu::Paths& paths, Stream stream);
 
-void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream);
+void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream, int max_source_rows = 0);
 
 void dequant_fp8_rows(const weights::Dense& w, void* out_fp8, float* out_scales, Stream stream);
 

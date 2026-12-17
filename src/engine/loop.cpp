@@ -447,8 +447,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
         tier_hit = tier::PrefixMatch{match.tier_store_id, match.reused_tokens, loc};
     } else if (store_ != nullptr && ops_.restore_pages != nullptr &&
                cfg_.cache_isolation != tier::CacheIsolation::off) {
-        const uint64_t eff_tenant =
-            cfg_.cache_isolation == tier::CacheIsolation::tenant ? req->tenant_ns : 0ULL;
+        const uint64_t eff_tenant = tier::effective_tenant_ns(cfg_.cache_isolation, req->tenant_ns);
         const int min_toks = std::max(cfg_.min_park_tokens, match.reused_tokens + 1);
         const auto fallback =
             store_->find_prefix(full_tokens, min_toks, eff_tenant, req->image_digests);
@@ -670,8 +669,7 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
             split.split_is_intermediate);
         if (ck.evicted.has_value()) {
             const uint64_t eff_tenant =
-                cfg_.cache_isolation == tier::CacheIsolation::tenant ? active_req.req->tenant_ns
-                                                                     : 0ULL;
+                tier::effective_tenant_ns(cfg_.cache_isolation, active_req.req->tenant_ns);
             const bool superseded_by_new =
                 ck.evicted->tenant_ns == eff_tenant &&
                 ck.evicted->tokens.size() <= split_prefix.size() &&
@@ -1094,7 +1092,7 @@ void Loop::finish_active(std::size_t idx, FinishReason reason, bool allow_seal) 
     if (keep_idle_slot0) {
         idle_slot0_.active = true;
         idle_slot0_.tenant_ns =
-            cfg_.cache_isolation == tier::CacheIsolation::tenant ? ar->req->tenant_ns : 0ULL;
+            tier::effective_tenant_ns(cfg_.cache_isolation, ar->req->tenant_ns);
         idle_slot0_.tokens.assign(ar->all_tokens.begin(), ar->all_tokens.begin() + kv_tokens);
         idle_slot0_.image_digests = ar->req->image_digests;
         idle_slot0_.drafter_synced =

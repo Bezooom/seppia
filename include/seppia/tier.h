@@ -56,6 +56,10 @@ constexpr std::optional<CacheIsolation> parse_cache_isolation(std::string_view t
     return lookup_value(k_cache_isolation_names, text);
 }
 
+constexpr uint64_t effective_tenant_ns(CacheIsolation mode, uint64_t tenant_ns) noexcept {
+    return mode == CacheIsolation::off ? 0ULL : tenant_ns;
+}
+
 enum class RecurrentStateDtype : uint8_t {
     fp32 = 0,
     fp16 = 1,

@@ -45,6 +45,7 @@ struct ServerOptions {
     std::string thinking_loop_note{text::k_default_thinking_loop_note};
     std::string api_key;
     std::string admin_api_key;
+    tier::CacheIsolation cache_isolation = tier::CacheIsolation::global;
     std::string cors_origin = "*";
     bool zdr = false;
     bool initially_ready = true;
@@ -64,8 +65,8 @@ int effective_thinking_budget(int max_new_tokens, std::optional<int> explicit_bu
                               int reserve_tokens) noexcept;
 
 uint64_t siphash24(uint64_t k0, uint64_t k1, std::span<const uint8_t> data) noexcept;
-uint64_t derive_tenant_ns(std::string_view cache_ns_header,
-                          std::string_view presented_api_key) noexcept;
+uint64_t derive_tenant_ns(std::string_view cache_ns_header, std::string_view presented_api_key,
+                          tier::CacheIsolation isolation = tier::CacheIsolation::tenant) noexcept;
 std::string compute_prefix_hash_hex(std::string_view model_id, uint64_t tenant_ns,
                                     std::span<const int32_t> prompt_ids);
 std::string resolve_request_id(std::string_view incoming, bool& invalid_crlf);
@@ -152,6 +153,7 @@ class ChatService {
     const std::string thinking_close_note_;
     const std::string thinking_loop_note_;
     const bool zdr_;
+    const tier::CacheIsolation cache_isolation_;
 
     std::atomic<int> active_requests_{0};
     mutable std::mutex drain_mu_;

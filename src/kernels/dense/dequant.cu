@@ -143,18 +143,25 @@ __global__ void __launch_bounds__(256) dequant_8bit_rows_kernel(const uint4* __r
                                                                 const float* __restrict__ scales,
                                                                 const int32_t* __restrict__ row_map,
                                                                 int cols, int64_t total16,
+                                                                int max_source_rows,
                                                                 __nv_bfloat16* __restrict__ out) {
     const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= total16) return;
     const int64_t row = (i * 16) / cols;
     const int64_t col16 = (i * 16) % cols;
     const int64_t phys_row = row_map ? static_cast<int64_t>(__ldg(row_map + row)) : row;
+    uint4* dst = reinterpret_cast<uint4*>(out + i * 16);
+    if (phys_row < 0 || (max_source_rows > 0 && phys_row >= max_source_rows)) {
+        const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+        dst[0] = zero;
+        dst[1] = zero;
+        return;
+    }
     const float s = __ldg(scales + phys_row) * (IsFp8 ? 1.0f : k_int8_sm_unit);
     const uint4 u = __ldg(q + phys_row * (cols / 16) + col16 / 16);
     float f[16];
     if constexpr (IsFp8) fp8x::unpack_e4m3x16(u, f);
     else unpack_i8_sm_x16(u, f);
-    uint4* dst = reinterpret_cast<uint4*>(out + i * 16);
     dst[0] = make_uint4(pack_bf16x2(f[0] * s, f[1] * s), pack_bf16x2(f[2] * s, f[3] * s),
                         pack_bf16x2(f[4] * s, f[5] * s), pack_bf16x2(f[6] * s, f[7] * s));
     dst[1] = make_uint4(pack_bf16x2(f[8] * s, f[9] * s), pack_bf16x2(f[10] * s, f[11] * s),
@@ -163,6 +170,7 @@ __global__ void __launch_bounds__(256) dequant_8bit_rows_kernel(const uint4* __r
 
 template <weights::DenseFormat Fmt>
 __global__ void __launch_bounds__(256) dequant_tile_rows_kernel(weights::Dense w, int64_t total8,
+                                                                int max_source_rows,
                                                                 uint4* __restrict__ out_u4) {
     using Tile = WeightTile<Fmt>;
     const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -171,6 +179,10 @@ __global__ void __launch_bounds__(256) dequant_tile_rows_kernel(weights::Dense w
     const int row = static_cast<int>(i / cols8);
     const int col = static_cast<int>((i % cols8) * 8);
     const int phys_row = w.row_map ? __ldg(w.row_map + row) : row;
+    if (phys_row < 0 || (max_source_rows > 0 && phys_row >= max_source_rows)) {
+        out_u4[i] = make_uint4(0u, 0u, 0u, 0u);
+        return;
+    }
     const typename Tile::BlockState st = Tile::load_block(w, phys_row, col / Tile::k_block_k);
     uint32_t bf[4];
     Tile::decode8(st, col % Tile::k_block_k, bf);
@@ -247,6 +259,12 @@ unpack_int8_mapped_kernel(const uint4* __restrict__ q, const int32_t* __restrict
         return;
     }
     const int64_t phys_row = static_cast<int64_t>(__ldg(row_map + row));
+    if (phys_row < 0) {
+        for (int c = static_cast<int>(threadIdx.x); c < cols16; c += 256) {
+            dst[c] = make_uint4(0u, 0u, 0u, 0u);
+        }
+        return;
+    }
     const uint4* src = q + phys_row * cols16;
     for (int c = static_cast<int>(threadIdx.x); c < cols16; c += 256) {
         dst[c] = unpack_int8_u4<ToFp8>(l2::ld_stream<l2::Evict::first>(src + c, pol));
@@ -265,6 +283,12 @@ dequant_tile_8bit_rows_kernel(weights::Dense w, uint8_t* __restrict__ out,
 
     const int cols8 = w.cols >> 3;
     const int phys_row = w.row_map ? __ldg(w.row_map + row) : row;
+    if (phys_row < 0) {
+        if (lane == 0) out_scales[row] = 0.0f;
+        auto* dst = reinterpret_cast<uint2*>(out + static_cast<std::size_t>(row) * w.cols);
+        for (int i8 = lane; i8 < cols8; i8 += 32) dst[i8] = make_uint2(0u, 0u);
+        return;
+    }
     float amax = 0.0f;
     for (int i8 = lane; i8 < cols8; i8 += 32) {
         const int col = i8 * 8;
@@ -298,7 +322,7 @@ dequant_tile_8bit_rows_kernel(weights::Dense w, uint8_t* __restrict__ out,
 
 }  // namespace
 
-void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream) {
+void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream, int max_source_rows) {
     SEPPIA_CHECK(w.rows >= 0 && w.cols > 0 && (w.cols % 8 == 0), "dense::dequant_rows: bad shape");
     if (w.rows == 0) return;
     SEPPIA_CHECK(w.data != nullptr && out_bf16 != nullptr, "dense::dequant_rows: null pointer");
@@ -320,7 +344,7 @@ void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream) {
                                                         : dequant_8bit_rows_kernel<false>;
         fn<<<static_cast<unsigned>((total16 + 255) / 256), 256, 0, stream>>>(
             static_cast<const uint4*>(w.data), static_cast<const float*>(w.scales), w.row_map,
-            w.cols, total16, static_cast<__nv_bfloat16*>(out_bf16));
+            w.cols, total16, max_source_rows, static_cast<__nv_bfloat16*>(out_bf16));
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -342,7 +366,7 @@ void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream) {
         } else if constexpr (Tile::k_block_k > 8) {
             SEPPIA_CHECK((w.cols % Tile::k_block_k) == 0, "dense::dequant_rows: bad cols alignment");
         }
-        dequant_tile_rows_kernel<k_fmt><<<grid, 256, 0, stream>>>(w, total8, dst);
+        dequant_tile_rows_kernel<k_fmt><<<grid, 256, 0, stream>>>(w, total8, max_source_rows, dst);
     };
 
     if (w.format == weights::DenseFormat::bf16) {
