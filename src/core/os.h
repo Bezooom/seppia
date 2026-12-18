@@ -3,6 +3,7 @@
 #include "seppia/types.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -60,6 +61,12 @@ struct NetEvent {
     NetEventMask mask = NetEventMask::none;
 };
 
+struct ResolvedAddr {
+    bool is_ipv6 = false;
+    std::array<uint8_t, 16> bytes{};
+    std::string literal;
+};
+
 SocketHandle listen_tcp(std::string_view host, int port, int backlog, int& bound_port_out);
 SocketHandle accept_nonblock(SocketHandle listen_fd);
 int64_t recv_nonblock(SocketHandle fd, std::span<std::byte> dst, bool& would_block);
@@ -67,7 +74,33 @@ int64_t send_nonblock(SocketHandle fd, std::span<const std::byte> src, bool& wou
 void close_socket(SocketHandle fd) noexcept;
 void set_tcp_options(SocketHandle fd, int keepalive_idle_s = 10, int keepalive_interval_s = 3,
                      int keepalive_probes = 3, int user_timeout_ms = 15000) noexcept;
+std::optional<ResolvedAddr> parse_ip_literal(std::string_view text) noexcept;
+std::vector<ResolvedAddr> resolve_host(std::string_view host, uint16_t port);
+bool wait_socket(SocketHandle fd, bool want_read, bool want_write, int timeout_ms) noexcept;
+SocketHandle connect_tcp_ip(std::string_view ip_literal, uint16_t port, int timeout_ms);
 int recommended_reactor_shards() noexcept;
+
+class TlsStream {
+  public:
+    TlsStream() noexcept;
+    ~TlsStream() noexcept;
+
+    TlsStream(const TlsStream&) = delete;
+    TlsStream& operator=(const TlsStream&) = delete;
+    TlsStream(TlsStream&& other) noexcept;
+    TlsStream& operator=(TlsStream&& other) noexcept;
+
+    static TlsStream connect(SocketHandle fd, std::string_view server_name, bool is_ip_host,
+                             int timeout_ms);
+
+    void write_all(std::span<const std::byte> data, int timeout_ms);
+    int64_t read_some(std::span<std::byte> dst, int timeout_ms);
+    void close() noexcept;
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 class NetReactor {
   public:

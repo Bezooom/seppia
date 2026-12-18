@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -31,6 +32,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -40,8 +42,6 @@
 #elif defined(__APPLE__) || defined(__FreeBSD__)
 #include <sys/event.h>
 #include <sys/time.h>
-#else
-#include <poll.h>
 #endif
 #endif
 
@@ -355,6 +355,197 @@ int recommended_reactor_shards() noexcept {
     if (cores <= 4) return 1;
     if (cores <= 12) return 2;
     return 4;
+}
+
+std::optional<ResolvedAddr> parse_ip_literal(std::string_view text) noexcept {
+    if (text.empty() || text.size() > 64) return std::nullopt;
+    if (text.find('\0') != std::string_view::npos || text.find('%') != std::string_view::npos) {
+        return std::nullopt;
+    }
+    char buf[65]{};
+    std::memcpy(buf, text.data(), text.size());
+    buf[text.size()] = '\0';
+
+    try {
+        in_addr in4{};
+        if (::inet_pton(AF_INET, buf, &in4) == 1) {
+            char out[INET_ADDRSTRLEN]{};
+            if (::inet_ntop(AF_INET, &in4, out, sizeof(out)) == nullptr) return std::nullopt;
+            ResolvedAddr addr{};
+            addr.is_ipv6 = false;
+            std::memcpy(addr.bytes.data(), &in4, 4);
+            addr.literal = out;
+            return addr;
+        }
+        in6_addr in6{};
+        if (::inet_pton(AF_INET6, buf, &in6) == 1) {
+            char out[INET6_ADDRSTRLEN]{};
+            if (::inet_ntop(AF_INET6, &in6, out, sizeof(out)) == nullptr) return std::nullopt;
+            ResolvedAddr addr{};
+            addr.is_ipv6 = true;
+            std::memcpy(addr.bytes.data(), &in6, 16);
+            addr.literal = out;
+            return addr;
+        }
+    } catch (...) {
+        return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+std::vector<ResolvedAddr> resolve_host(std::string_view host, uint16_t port) {
+    if (host.empty() || host.find('\0') != std::string_view::npos) {
+        throw std::runtime_error("os::resolve_host: invalid host");
+    }
+#ifdef _WIN32
+    ensure_wsa();
+#endif
+    const std::string host_str(host);
+    const std::string port_str = std::to_string(port);
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+
+    addrinfo* raw_res = nullptr;
+    if (::getaddrinfo(host_str.c_str(), port_str.c_str(), &hints, &raw_res) != 0 ||
+        raw_res == nullptr) {
+        throw std::runtime_error("os::resolve_host: DNS resolution failed");
+    }
+    std::unique_ptr<addrinfo, decltype(&::freeaddrinfo)> res(raw_res, &::freeaddrinfo);
+
+    std::vector<ResolvedAddr> out;
+    for (addrinfo* cur = res.get(); cur != nullptr; cur = cur->ai_next) {
+        ResolvedAddr addr{};
+        if (cur->ai_family == AF_INET) {
+            const auto* sin = reinterpret_cast<const sockaddr_in*>(cur->ai_addr);
+            char txt[INET_ADDRSTRLEN]{};
+            if (::inet_ntop(AF_INET, &sin->sin_addr, txt, sizeof(txt)) == nullptr) continue;
+            addr.is_ipv6 = false;
+            std::memcpy(addr.bytes.data(), &sin->sin_addr, 4);
+            addr.literal = txt;
+        } else if (cur->ai_family == AF_INET6) {
+            const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(cur->ai_addr);
+            char txt[INET6_ADDRSTRLEN]{};
+            if (::inet_ntop(AF_INET6, &sin6->sin6_addr, txt, sizeof(txt)) == nullptr) continue;
+            addr.is_ipv6 = true;
+            std::memcpy(addr.bytes.data(), &sin6->sin6_addr, 16);
+            addr.literal = txt;
+        } else {
+            continue;
+        }
+        const bool dup = std::any_of(out.begin(), out.end(), [&](const ResolvedAddr& existing) {
+            return existing.literal == addr.literal;
+        });
+        if (!dup) out.push_back(std::move(addr));
+    }
+    return out;
+}
+
+bool wait_socket(SocketHandle fd, bool want_read, bool want_write, int timeout_ms) noexcept {
+    if (fd == k_invalid_socket || timeout_ms < 0) return false;
+#ifdef _WIN32
+    WSAPOLLFD pfd{};
+    pfd.fd = to_native(fd);
+    if (want_read) pfd.events |= POLLRDNORM;
+    if (want_write) pfd.events |= POLLWRNORM;
+    return ::WSAPoll(&pfd, 1, timeout_ms) > 0;
+#else
+    pollfd pfd{};
+    pfd.fd = to_native(fd);
+    if (want_read) pfd.events |= POLLIN;
+    if (want_write) pfd.events |= POLLOUT;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        const auto now = std::chrono::steady_clock::now();
+        const int rem = now >= deadline
+                            ? 0
+                            : static_cast<int>(
+                                  std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+                                      .count());
+        const int rc = ::poll(&pfd, 1, rem);
+        if (rc < 0 && errno == EINTR) {
+            if (now >= deadline) return false;
+            continue;
+        }
+        return rc > 0;
+    }
+#endif
+}
+
+SocketHandle connect_tcp_ip(std::string_view ip_literal, uint16_t port, int timeout_ms) {
+    if (ip_literal.empty() || ip_literal.find('\0') != std::string_view::npos) {
+        throw std::runtime_error("os::connect_tcp_ip: invalid IP literal");
+    }
+    if (timeout_ms <= 0) throw std::runtime_error("os::connect_tcp_ip: timed out");
+#ifdef _WIN32
+    ensure_wsa();
+#endif
+    const std::string ip_str(ip_literal);
+    const std::string port_str = std::to_string(port);
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    hints.ai_flags = AI_NUMERICHOST;
+
+    addrinfo* raw_res = nullptr;
+    if (::getaddrinfo(ip_str.c_str(), port_str.c_str(), &hints, &raw_res) != 0 ||
+        raw_res == nullptr) {
+        throw std::runtime_error("os::connect_tcp_ip: invalid numeric IP");
+    }
+    std::unique_ptr<addrinfo, decltype(&::freeaddrinfo)> res(raw_res, &::freeaddrinfo);
+
+#ifdef _WIN32
+    const SocketHandle fd =
+        from_native(::socket(res->ai_family, res->ai_socktype, res->ai_protocol));
+#else
+    int type = res->ai_socktype;
+#if defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
+    type |= SOCK_NONBLOCK | SOCK_CLOEXEC;
+#endif
+    const SocketHandle fd = from_native(::socket(res->ai_family, type, res->ai_protocol));
+#endif
+    if (fd == k_invalid_socket) {
+        throw std::runtime_error("os::connect_tcp_ip: socket creation failed");
+    }
+    if (!set_nonblocking(fd)) {
+        close_socket(fd);
+        throw std::runtime_error("os::connect_tcp_ip: nonblocking setup failed");
+    }
+
+    const int rc = ::connect(to_native(fd), res->ai_addr, static_cast<int>(res->ai_addrlen));
+    if (rc != 0) {
+#ifdef _WIN32
+        const int err = WSAGetLastError();
+        const bool in_progress = (err == WSAEWOULDBLOCK || err == WSAEINPROGRESS);
+#else
+        const bool in_progress = (errno == EINPROGRESS);
+#endif
+        if (!in_progress) {
+            close_socket(fd);
+            throw std::runtime_error("os::connect_tcp_ip: connect failed");
+        }
+        if (!wait_socket(fd, false, true, timeout_ms)) {
+            close_socket(fd);
+            throw std::runtime_error("os::connect_tcp_ip: connect timed out");
+        }
+        int so_err = 0;
+        socklen_t so_len = sizeof(so_err);
+#ifdef _WIN32
+        const int opt_rc = ::getsockopt(to_native(fd), SOL_SOCKET, SO_ERROR,
+                                        reinterpret_cast<char*>(&so_err), &so_len);
+#else
+        const int opt_rc = ::getsockopt(to_native(fd), SOL_SOCKET, SO_ERROR, &so_err, &so_len);
+#endif
+        if (opt_rc != 0 || so_err != 0) {
+            close_socket(fd);
+            throw std::runtime_error("os::connect_tcp_ip: peer connect failed");
+        }
+    }
+
+    set_tcp_options(fd);
+    return fd;
 }
 
 #if defined(__linux__)

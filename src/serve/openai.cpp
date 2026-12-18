@@ -1,6 +1,8 @@
 #include "serve/openai.h"
 
 #include "core/log.h"
+#include "core/parse.h"
+#include "core/url.h"
 #include "seppia/draft.h"
 #include "seppia/edit.h"
 #include "seppia/kv.h"
@@ -123,7 +125,9 @@ std::vector<ImagePart> collect_images(const Json& messages) {
                 }
             }
             if (!found.uri && !found.base64) {
-                throw BadRequest(found.where + ": an image part needs a base64 data: URI (image_url.url)", "messages");
+                throw BadRequest(
+                    found.where + ": an image part needs a data: URI or https:// URL (image_url.url)",
+                    "messages");
             }
             parts.push_back(std::move(found));
         }
@@ -147,7 +151,22 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
     for (const ImagePart& part : parts) {
         try {
             if (part.uri) {
-                decoded.push_back(image::decode_data_uri(*part.uri, options.limits));
+                if (parse::starts_with_icase(*part.uri, "data:")) {
+                    decoded.push_back(image::decode_data_uri(*part.uri, options.limits));
+                } else if (parse::starts_with_icase(*part.uri, "https://")) {
+                    url::FetchResult fetched;
+                    try {
+                        fetched = url::fetch(*part.uri);
+                    } catch (const std::exception& e) {
+                        log::warn("serve: image URL fetch rejected (" + part.where + "): " + e.what());
+                        throw BadRequest(part.where + ": failed to fetch image URL", "messages");
+                    }
+                    const std::span<const uint8_t> view(fetched.body.data(), fetched.body.size());
+                    decoded.push_back(image::decode(view, options.limits));
+                } else {
+                    throw BadRequest(part.where + ": image URL must be a data: URI or https:// URL",
+                                     "messages");
+                }
             } else {
                 const std::string raw = image::decode_base64(*part.base64);
                 const std::span<const uint8_t> view(reinterpret_cast<const uint8_t*>(raw.data()), raw.size());

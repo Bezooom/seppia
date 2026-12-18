@@ -190,9 +190,11 @@ seppia_static_library(seppia_core_host
   src/core/os/net.cpp
   src/core/os/proc.cpp
   src/core/os/term.cpp
+  src/core/os/tls.cpp
   src/core/pack_v3.cpp
   src/core/perf.cpp
   src/core/safetensors.cpp
+  src/core/url.cpp
 )
 seppia_link(seppia_core_host PUBLIC Threads::Threads)
 seppia_link(seppia_core_host PRIVATE spdlog::spdlog nlohmann_json::nlohmann_json)
@@ -200,7 +202,7 @@ if(UNIX AND NOT APPLE)
   seppia_link(seppia_core_host PRIVATE ${CMAKE_DL_LIBS})
 endif()
 if(WIN32)
-  seppia_link(seppia_core_host PRIVATE ws2_32)
+  seppia_link(seppia_core_host PRIVATE ws2_32 secur32 crypt32)
 endif()
 
 seppia_static_library(seppia_edit_host
@@ -811,6 +813,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu core_layout_pack tests/cpu/core_layout_pack.cpp seppia_core_host)
   seppia_add_test(cpu core_os_memory tests/cpu/core_os_memory.cpp seppia_core_host)
   seppia_add_test(cpu core_os_net tests/cpu/core_os_net.cpp seppia_core_host)
+  seppia_add_test(cpu core_url tests/cpu/core_url.cpp seppia_serve seppia_models_common_host httplib::httplib nlohmann_json::nlohmann_json)
   seppia_add_test(cpu weights_policy tests/cpu/weights_policy.cpp seppia_weights)
   seppia_add_test(cpu gpu_profile tests/cpu/gpu_profile.cpp seppia_gpu_host)
   seppia_add_test(cpu gpu_memory_plan tests/cpu/gpu_memory_plan.cpp seppia_gpu_host seppia_engine_host seppia_models_common_host seppia_model_qwen4_host seppia_model_inkling2_host seppia_text nlohmann_json::nlohmann_json)
@@ -890,6 +893,7 @@ if(SEPPIA_BUILD_TESTS)
 
   set_tests_properties(
     core_os_net
+    core_url
     core_log_json
     concurrency
     quant_concurrency
