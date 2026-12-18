@@ -26,6 +26,7 @@ struct FootprintProbeInput {
     std::filesystem::path model_path;
     std::optional<std::filesystem::path> vision_path;
     std::optional<std::filesystem::path> ple_path;
+    std::optional<std::filesystem::path> drafter_path;
     std::vector<std::pair<std::filesystem::path, float>> loras;
     ModelConfig config{};
     gpu::Profile profile{};

@@ -171,8 +171,10 @@ void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) 
 
 gpu::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
     const ModelConfig cfg = in.config.hidden > 0 ? in.config : default_config();
-    gpu::ModelFootprint fp = probe_standard_footprint(in.model_path, cfg, in.profile, in.loras,
-                                                      in.vision_path, in.ple_path);
+    gpu::ModelFootprint fp =
+        probe_standard_footprint(in.model_path, cfg, in.profile, in.loras, in.vision_path,
+                                 in.ple_path, in.drafter_path, in.has_drafter);
+    fp.supports_nvme_experts = false;
     fill_gqa_kv_footprints(cfg, fp, kv::Format::k8v4, true);
     fp.has_slot_checkpoints = true;
     fp.bytes_per_checkpoint = std::size_t{32} << 20;

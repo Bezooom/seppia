@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/common/registry.h"
 #include "seppia/engine.h"
 #include "seppia/memory_plan.h"
 
@@ -39,6 +40,9 @@ std::pair<int, int> parse_control_layer_range(std::string_view key, std::string_
 Options options_from_env(Options base = {});
 void validate_options(const Options& options);
 ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts);
+models::FootprintProbeInput build_footprint_probe_input(const ResolvedOptions& resolved,
+                                                        const models::DetectedModel& detected,
+                                                        bool has_drafter);
 gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_drafter);
 
 }  // namespace seppia

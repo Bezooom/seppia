@@ -301,25 +301,6 @@ struct LiveStats {
     GenerateStats last_request{};
 };
 
-enum class PleIoPreference : uint8_t {
-    auto_pick,
-    direct,
-    mmap,
-    ram,
-};
-
-inline constexpr auto k_ple_io_names =
-    std::to_array<std::pair<std::string_view, PleIoPreference>>({
-        {"auto", PleIoPreference::auto_pick},
-        {"direct", PleIoPreference::direct},
-        {"mmap", PleIoPreference::mmap},
-        {"ram", PleIoPreference::ram},
-    });
-
-constexpr std::string_view name_of(PleIoPreference p) noexcept {
-    return lookup_name(k_ple_io_names, p);
-}
-
 struct Options {
     std::filesystem::path model_path;
     std::optional<std::filesystem::path> vision_path;

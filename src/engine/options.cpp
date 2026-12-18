@@ -2,6 +2,7 @@
 
 #include "core/os.h"
 #include "core/parse.h"
+#include "models/common/dflash2.h"
 
 #include <nlohmann/json.hpp>
 
@@ -796,6 +797,34 @@ ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts)
     return ResolvedOptions{options, profile, policy};
 }
 
+models::FootprintProbeInput build_footprint_probe_input(const ResolvedOptions& resolved,
+                                                        const models::DetectedModel& detected,
+                                                        bool has_drafter) {
+    const Options& options = resolved.options;
+    std::optional<std::filesystem::path> drafter_path = options.drafter.weights_path;
+    if (has_drafter && !drafter_path.has_value() &&
+        (!options.overrides.drafter.has_value() ||
+         *options.overrides.drafter == draft::Kind::dflash2 ||
+         *options.overrides.drafter == draft::Kind::hybrid)) {
+        drafter_path = dflash2::discover_checkpoint(options.model_path);
+    }
+    std::vector<std::pair<std::filesystem::path, float>> probe_loras;
+    probe_loras.reserve(options.loras.size());
+    for (const LoraAdapterSpec& lora : options.loras) {
+        probe_loras.emplace_back(lora.path, lora.strength);
+    }
+    return models::FootprintProbeInput{
+        .model_path = options.model_path,
+        .vision_path = options.vision_path,
+        .ple_path = options.ple_path,
+        .drafter_path = std::move(drafter_path),
+        .loras = std::move(probe_loras),
+        .config = detected.config,
+        .profile = resolved.profile,
+        .has_drafter = has_drafter,
+    };
+}
+
 gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_drafter) {
     gpu::PlanRequest req{};
     req.ctx = resolved.profile.ctx;
@@ -818,6 +847,8 @@ gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_dr
     req.vision_mode = resolved.profile.vision_mode;
     req.has_drafter = has_drafter;
     req.dense_repack = resolved.options.overrides.dense_repack;
+    req.ple_io = resolved.options.ple_io;
+    req.ple_cache_bytes = resolved.options.ple_cache_bytes;
     req.peer_gpu_ids = resolved.options.peer_gpu_ids;
     req.reclaim_bytes = resolved.options.plan_reclaim_bytes;
     return req;

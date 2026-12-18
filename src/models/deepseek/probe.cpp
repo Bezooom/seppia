@@ -480,8 +480,10 @@ int Schedule::kv_bytes_per_token(bool fp16) const noexcept {
 }
 
 gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
-    gpu::ModelFootprint fp = probe_standard_footprint(
-        in.model_path, in.config, in.profile, in.loras, in.vision_path, in.ple_path);
+    gpu::ModelFootprint fp = probe_standard_footprint(in.model_path, in.config, in.profile,
+                                                      in.loras, in.vision_path, in.ple_path,
+                                                      in.drafter_path, in.has_drafter);
+    fp.supports_nvme_experts = true;
     if (!in.model_path.empty()) {
         std::vector<std::filesystem::path> extras;
         if (in.ple_path.has_value() && !in.ple_path->empty()) extras.push_back(*in.ple_path);

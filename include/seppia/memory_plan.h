@@ -82,6 +82,7 @@ struct ModelFootprint {
     bool has_lowbit_gguf_dense = false;
     bool has_gguf_quant_dense = false;
     std::size_t dense_fp8_repack_delta_bytes = 0;
+    bool supports_nvme_experts = false;
 };
 
 struct PlanRequest {
@@ -102,6 +103,8 @@ struct PlanRequest {
     VisionMode vision_mode = VisionMode::off;
     bool has_drafter = false;
     DenseRepackMode dense_repack = DenseRepackMode::auto_pick;
+    PleIoPreference ple_io = PleIoPreference::auto_pick;
+    std::optional<std::size_t> ple_cache_bytes;
     std::vector<int> peer_gpu_ids;
     std::vector<std::pair<int, std::size_t>> reclaim_bytes;
 };
@@ -140,6 +143,8 @@ struct MemoryPlan {
     std::vector<CardAllocation> cards;
     std::vector<LayerExpertPlan> expert_layers;
     std::size_t expert_ram_bytes = 0;
+    PleIoPreference resolved_ple_io = PleIoPreference::auto_pick;
+    std::size_t ple_host_ram_bytes = 0;
     int kv_reserved_pages = 0;
     int kv_initial_mapped_pages = 0;
     int kv_floor_pages = 0;

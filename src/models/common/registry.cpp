@@ -201,7 +201,8 @@ gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const Footpri
         return fam->probe_footprint(eff);
     }
     return probe_standard_footprint(eff.model_path, eff.config, eff.profile, eff.loras,
-                                    eff.vision_path, eff.ple_path);
+                                    eff.vision_path, eff.ple_path, eff.drafter_path,
+                                    eff.has_drafter);
 }
 
 text::ChatFormat load_chat_format(const std::filesystem::path& model_path) {

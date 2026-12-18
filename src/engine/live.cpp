@@ -128,21 +128,8 @@ gpu::MemoryPlan plan_engine_memory(const Options& options, bool enable_spec,
     register_builtin_models();
     const models::DetectedModel detected = models::detect_model(options.model_path);
     const bool wants_drafter = enable_spec && resolved.profile.drafter != draft::Kind::none;
-
-    std::vector<std::pair<std::filesystem::path, float>> probe_loras;
-    probe_loras.reserve(options.loras.size());
-    for (const LoraAdapterSpec& lora : options.loras) {
-        probe_loras.emplace_back(lora.path, lora.strength);
-    }
-    const models::FootprintProbeInput probe_in{
-        .model_path = options.model_path,
-        .vision_path = options.vision_path,
-        .ple_path = options.ple_path,
-        .loras = std::move(probe_loras),
-        .config = detected.config,
-        .profile = resolved.profile,
-        .has_drafter = wants_drafter,
-    };
+    const models::FootprintProbeInput probe_in =
+        build_footprint_probe_input(resolved, detected, wants_drafter);
     const gpu::ModelFootprint footprint = models::probe_footprint(detected, probe_in);
     gpu::PlanRequest req = build_plan_request(resolved, wants_drafter);
     if (req.kv_grow && !cuda::vmm_supported(options.device_index)) req.kv_grow = false;

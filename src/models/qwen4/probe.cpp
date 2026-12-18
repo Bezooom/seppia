@@ -94,8 +94,10 @@ void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) 
 
 gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     const ModelConfig cfg = in.config.hidden > 0 ? in.config : default_config();
-    gpu::ModelFootprint fp = probe_standard_footprint(in.model_path, cfg, in.profile, in.loras,
-                                                      in.vision_path, in.ple_path);
+    gpu::ModelFootprint fp =
+        probe_standard_footprint(in.model_path, cfg, in.profile, in.loras, in.vision_path,
+                                 in.ple_path, in.drafter_path, in.has_drafter);
+    fp.supports_nvme_experts = false;
     const weights::DenseFormat dense_fmt = in.profile.precision.dense;
     if (!in.model_path.empty() &&
         (dense_fmt == weights::DenseFormat::fp8 || dense_fmt == weights::DenseFormat::mxfp8 ||
