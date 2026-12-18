@@ -101,8 +101,9 @@ inline std::size_t storage_tensor_bytes(const checkpoint::TensorInfo& ti,
     const bool is_float =
         ti.storage == weights::Storage::bf16 || ti.storage == weights::Storage::f16 ||
         ti.storage == weights::Storage::f32;
-    if (is_float &&
-        (dense_fmt == weights::DenseFormat::int8 || dense_fmt == weights::DenseFormat::fp8)) {
+    if (is_float && (dense_fmt == weights::DenseFormat::int8 ||
+                     dense_fmt == weights::DenseFormat::fp8 ||
+                     dense_fmt == weights::DenseFormat::mxfp8)) {
         b /= 2;
     } else if (is_float && dense_fmt == weights::DenseFormat::int4) {
         b /= 4;
