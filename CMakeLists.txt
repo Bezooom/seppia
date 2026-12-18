@@ -753,6 +753,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/nemochonk/state.cpp
     src/models/nemochonk/vision.cpp
     src/models/nemochonk/kernels/gdp.cu
+    src/models/nemochonk/kernels/gdp_wy.cu
     src/models/nemochonk/kernels/vision.cu
     src/models/nemochonk/kernels/wide_residual.cu
   )

@@ -3,7 +3,9 @@
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
+#include "kernels/dense/dense.h"
 #include "kernels/gdn/gdn.h"
+#include "kernels/norm/norm.h"
 #include "l0_common.h"
 #include "models/nemochonk/kernels.h"
 
@@ -156,7 +158,7 @@ void test_gdp_decode_prefill_and_commit(bool fast_mode, Stream stream) {
         .rms_eps = 1e-5f,
         .decay_min = 0.0f,
     };
-    const int tokens = fast_mode ? 10 : 18;
+    const int tokens = fast_mode ? 41 : 73;
     const int ch = sh.channels();
     const int out_dim = sh.out_dim();
 
@@ -189,6 +191,10 @@ void test_gdp_decode_prefill_and_commit(bool fast_mode, Stream stream) {
     cuda::DeviceBuffer d_out_dec(static_cast<std::size_t>(tokens) * out_dim * sizeof(uint16_t));
     cuda::DeviceBuffer d_out_wy(static_cast<std::size_t>(tokens) * out_dim * sizeof(uint16_t));
 
+    const std::size_t wy_ws_b =
+        knc::gdp_prefill_wy_scratch_bytes(std::min(tokens, knc::k_wy_strip_tokens), sh);
+    cuda::DeviceBuffer d_wy_ws(std::max<std::size_t>(wy_ws_b, 256u));
+
     knc::gdp_decode(d_qkv.data(), d_a.data(), d_b.data(),
                     static_cast<const float*>(d_neg_a.data()),
                     static_cast<const float*>(d_dt.data()), static_cast<float*>(d_st_dec.data()),
@@ -196,7 +202,7 @@ void test_gdp_decode_prefill_and_commit(bool fast_mode, Stream stream) {
     knc::gdp_prefill_wy(d_qkv.data(), d_a.data(), d_b.data(),
                         static_cast<const float*>(d_neg_a.data()),
                         static_cast<const float*>(d_dt.data()), static_cast<float*>(d_st_wy.data()),
-                        d_out_wy.data(), tokens, sh, stream);
+                        d_out_wy.data(), tokens, sh, d_wy_ws.data(), d_wy_ws.bytes(), stream);
     CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
 
     const auto out_dec =
@@ -535,6 +541,205 @@ void test_nemochonk_dsa_indexer_2048(GpuContext& gpu, uint64_t seed) {
     }
 }
 
+void test_pass2_fused_wide_res_gdp_and_q8(Stream stream) {
+    Rng rng(505);
+    const int dim = 256;
+    const int tokens = 3;
+    std::vector<float> emb_f(static_cast<std::size_t>(tokens) * dim);
+    std::vector<float> upd_f(static_cast<std::size_t>(tokens) * dim);
+    std::vector<float> ext_f(static_cast<std::size_t>(tokens) * dim);
+    std::vector<float> norm0_w(static_cast<std::size_t>(dim));
+    std::vector<float> norm1_w(static_cast<std::size_t>(dim));
+    for (float& v : emb_f) v = static_cast<float>(rng.normal());
+    for (float& v : upd_f) v = static_cast<float>(0.4 * rng.normal());
+    for (float& v : ext_f) v = static_cast<float>(0.2 * rng.normal());
+    for (float& v : norm0_w) v = 0.8f + static_cast<float>(0.2 * rng.normal());
+    for (float& v : norm1_w) v = 1.1f + static_cast<float>(0.2 * rng.normal());
+
+    const std::vector<float> mix_w{0.9f, 0.85f, 1.05f};
+    const std::vector<float> write_w{0.4f, -0.25f, 0.6f};
+    const std::vector<float> read0_w{0.5f, 0.3f, 0.2f};
+    const std::vector<float> read1_w{0.1f, 0.7f, 0.2f};
+
+    auto d_emb = upload(to_bf16_vec(emb_f));
+    auto d_upd = upload(to_bf16_vec(upd_f));
+    auto d_ext = upload(to_bf16_vec(ext_f));
+    auto d_mw = upload(mix_w);
+    auto d_ww = upload(write_w);
+    auto d_r0 = upload(read0_w);
+    auto d_r1 = upload(read1_w);
+    auto d_n0 = upload(norm0_w);
+    auto d_n1 = upload(norm1_w);
+
+    const std::size_t st_bytes = static_cast<std::size_t>(tokens) * 3u * dim * sizeof(float);
+    cuda::DeviceBuffer d_st_ref(st_bytes);
+    cuda::DeviceBuffer d_st_fus(st_bytes);
+    cuda::DeviceBuffer d_o0_ref(static_cast<std::size_t>(tokens) * dim * sizeof(uint16_t));
+    cuda::DeviceBuffer d_o1_ref(static_cast<std::size_t>(tokens) * dim * sizeof(uint16_t));
+    cuda::DeviceBuffer d_o0_fus(static_cast<std::size_t>(tokens) * dim * sizeof(uint16_t));
+    cuda::DeviceBuffer d_o1_fus(static_cast<std::size_t>(tokens) * dim * sizeof(uint16_t));
+
+    knc::wide_res_init(d_emb.data(), static_cast<float*>(d_st_ref.data()), tokens, dim, stream);
+    knc::wide_res_init(d_emb.data(), static_cast<float*>(d_st_fus.data()), tokens, dim, stream);
+
+    knc::wide_res_write_mix(static_cast<float*>(d_st_ref.data()), static_cast<const float*>(d_mw.data()),
+                            static_cast<const float*>(d_ww.data()), d_upd.data(), d_ext.data(),
+                            tokens, dim, stream);
+    knc::wide_res_read_norm(static_cast<const float*>(d_st_ref.data()),
+                            static_cast<const float*>(d_r0.data()),
+                            static_cast<const float*>(d_n0.data()), d_o0_ref.data(), tokens, dim,
+                            1e-5f, stream);
+    knc::wide_res_read_norm(static_cast<const float*>(d_st_ref.data()),
+                            static_cast<const float*>(d_r1.data()),
+                            static_cast<const float*>(d_n1.data()), d_o1_ref.data(), tokens, dim,
+                            1e-5f, stream);
+
+    const std::size_t q8_b = kernels::dense::q8_1_scratch_bytes(tokens, dim);
+    cuda::DeviceBuffer d_q8_fus(q8_b);
+    const kernels::dense::Q8Scratch q8_fus =
+        kernels::dense::bind_q8_1_scratch(d_q8_fus.data(), q8_b, tokens, dim);
+    const knc::WideResOutSpec o0{
+        .read_w3 = static_cast<const float*>(d_r0.data()),
+        .norm_w = static_cast<const float*>(d_n0.data()),
+        .out_bf16 = d_o0_fus.data(),
+        .q8_qs = q8_fus.qs,
+        .q8_ds = q8_fus.ds,
+        .q8_needs_sum = true,
+    };
+    const knc::WideResOutSpec o1{
+        .read_w3 = static_cast<const float*>(d_r1.data()),
+        .norm_w = static_cast<const float*>(d_n1.data()),
+        .out_bf16 = d_o1_fus.data(),
+    };
+    knc::wide_res_write_mix_read_norm(
+        static_cast<float*>(d_st_fus.data()), static_cast<const float*>(d_mw.data()),
+        static_cast<const float*>(d_ww.data()), d_upd.data(), d_ext.data(), nullptr, o0, &o1,
+        tokens, dim, 1e-5f, stream);
+
+    kernels::dense::prepare_q8_1(d_o0_ref.data(), tokens, dim, true, stream, 0);
+    const kernels::dense::Q8Scratch q8_ref = kernels::dense::q8_1_scratch(0);
+    CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+
+    const auto o0_ref_h = download<uint16_t>(d_o0_ref, static_cast<std::size_t>(tokens) * dim);
+    const auto o0_fus_h = download<uint16_t>(d_o0_fus, static_cast<std::size_t>(tokens) * dim);
+    const auto o1_ref_h = download<uint16_t>(d_o1_ref, static_cast<std::size_t>(tokens) * dim);
+    const auto o1_fus_h = download<uint16_t>(d_o1_fus, static_cast<std::size_t>(tokens) * dim);
+    for (std::size_t i = 0; i < o0_ref_h.size(); ++i) {
+        SEPPIA_TEST_EQ(o0_fus_h[i], o0_ref_h[i]);
+        SEPPIA_TEST_EQ(o1_fus_h[i], o1_ref_h[i]);
+    }
+    const std::size_t nblks = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(dim >> 5);
+    std::vector<int32_t> ref_qs(nblks * 8u);
+    std::vector<int32_t> fus_qs(nblks * 8u);
+    std::vector<float> ref_ds(nblks * 2u);
+    std::vector<float> fus_ds(nblks * 2u);
+    CUDA_CHECK(cudaMemcpy(ref_qs.data(), q8_ref.qs, ref_qs.size() * sizeof(int32_t),
+                          cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(fus_qs.data(), q8_fus.qs, fus_qs.size() * sizeof(int32_t),
+                          cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(ref_ds.data(), q8_ref.ds, ref_ds.size() * sizeof(float),
+                          cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(fus_ds.data(), q8_fus.ds, fus_ds.size() * sizeof(float),
+                          cudaMemcpyDeviceToHost));
+    for (std::size_t i = 0; i < ref_qs.size(); ++i) SEPPIA_TEST_EQ(fus_qs[i], ref_qs[i]);
+    for (std::size_t i = 0; i < ref_ds.size(); ++i) SEPPIA_TEST_NEAR(fus_ds[i], ref_ds[i], 1e-6f);
+
+    const knc::GdpShape sh{.heads = 4, .qk_dim = 128, .v_dim = 64, .num_updates = 3, .conv_k = 4};
+    const int ch = sh.channels();
+    const int odim = sh.out_dim();
+    std::vector<float> qkv_f(static_cast<std::size_t>(ch));
+    std::vector<float> a_f(static_cast<std::size_t>(sh.heads));
+    std::vector<float> b_f(static_cast<std::size_t>(sh.num_updates * sh.heads));
+    std::vector<float> neg_a(static_cast<std::size_t>(sh.heads), -0.4f);
+    std::vector<float> dt_b(static_cast<std::size_t>(sh.heads), 0.1f);
+    std::vector<float> z_f(static_cast<std::size_t>(odim));
+    std::vector<float> on_f(static_cast<std::size_t>(odim), 1.0f);
+    std::vector<float> cw_f(static_cast<std::size_t>(ch) * 4u);
+    std::vector<float> cstate_f(static_cast<std::size_t>(3) * ch);
+    std::vector<float> rstate_f(static_cast<std::size_t>(sh.heads) * 64u * 128u);
+    for (float& v : qkv_f) v = static_cast<float>(0.3 * rng.normal());
+    for (float& v : a_f) v = static_cast<float>(0.5 * rng.normal());
+    for (float& v : b_f) v = static_cast<float>(0.5 * rng.normal());
+    for (float& v : z_f) v = static_cast<float>(0.5 * rng.normal());
+    for (float& v : cw_f) v = static_cast<float>(0.25 * rng.normal());
+    for (float& v : cstate_f) v = static_cast<float>(0.3 * rng.normal());
+    for (float& v : rstate_f) v = static_cast<float>(0.1 * rng.normal());
+
+    auto d_qkv = upload(to_bf16_vec(qkv_f));
+    auto d_a = upload(to_bf16_vec(a_f));
+    auto d_b = upload(to_bf16_vec(b_f));
+    auto d_na = upload(neg_a);
+    auto d_dt = upload(dt_b);
+    auto d_z = upload(to_bf16_vec(z_f));
+    auto d_on = upload(on_f);
+    auto d_cw = upload(cw_f);
+    auto d_cs_ref = upload(cstate_f);
+    auto d_cs_fus = upload(cstate_f);
+    auto d_rs_ref = upload(rstate_f);
+    auto d_rs_fus = upload(rstate_f);
+    cuda::DeviceBuffer d_qkv_conv(static_cast<std::size_t>(ch) * sizeof(uint16_t));
+    cuda::DeviceBuffer d_o_ref(static_cast<std::size_t>(odim) * sizeof(uint16_t));
+    cuda::DeviceBuffer d_g_ref(static_cast<std::size_t>(odim) * sizeof(uint16_t));
+    cuda::DeviceBuffer d_g_fus(static_cast<std::size_t>(odim) * sizeof(uint16_t));
+    const std::size_t gq8_b = kernels::dense::q8_1_scratch_bytes(1, odim);
+    cuda::DeviceBuffer d_gq8_fus(gq8_b);
+    const kernels::dense::Q8Scratch gq8_fus =
+        kernels::dense::bind_q8_1_scratch(d_gq8_fus.data(), gq8_b, 1, odim);
+
+    kernels::gdn::conv1d_silu(static_cast<const __nv_bfloat16*>(d_qkv.data()),
+                              static_cast<const float*>(d_cw.data()),
+                              static_cast<const float*>(d_cs_ref.data()),
+                              static_cast<float*>(d_cs_ref.data()),
+                              static_cast<__nv_bfloat16*>(d_qkv_conv.data()), 1, ch, 4,
+                              static_cast<cudaStream_t>(stream));
+    knc::gdp_decode(d_qkv_conv.data(), d_a.data(), d_b.data(),
+                    static_cast<const float*>(d_na.data()), static_cast<const float*>(d_dt.data()),
+                    static_cast<float*>(d_rs_ref.data()), d_o_ref.data(), 1, sh, true, nullptr,
+                    stream);
+    knc::gdp_mamba2_norm_gate(d_o_ref.data(), d_z.data(), static_cast<const float*>(d_on.data()),
+                              d_g_ref.data(), 1, sh.heads, sh.v_dim, sh.rms_eps, stream);
+
+    const knc::GdpFusedDecodeArgs fargs{
+        .z_bf16 = d_z.data(),
+        .o_norm = static_cast<const float*>(d_on.data()),
+        .conv_w = static_cast<const float*>(d_cw.data()),
+        .conv_state = static_cast<float*>(d_cs_fus.data()),
+        .q8_qs = gq8_fus.qs,
+        .q8_ds = gq8_fus.ds,
+        .q8_needs_sum = true,
+    };
+    knc::gdp_decode(d_qkv.data(), d_a.data(), d_b.data(), static_cast<const float*>(d_na.data()),
+                    static_cast<const float*>(d_dt.data()), static_cast<float*>(d_rs_fus.data()),
+                    d_g_fus.data(), 1, sh, true, nullptr, stream, &fargs);
+    CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+
+    const auto g_ref_h = from_bf16_vec(download<uint16_t>(d_g_ref, static_cast<std::size_t>(odim)));
+    const auto g_fus_h = from_bf16_vec(download<uint16_t>(d_g_fus, static_cast<std::size_t>(odim)));
+    const auto cs_ref_h = download<float>(d_cs_ref, cstate_f.size());
+    const auto cs_fus_h = download<float>(d_cs_fus, cstate_f.size());
+    const auto rs_ref_h = download<float>(d_rs_ref, rstate_f.size());
+    const auto rs_fus_h = download<float>(d_rs_fus, rstate_f.size());
+    for (std::size_t i = 0; i < g_ref_h.size(); ++i) SEPPIA_TEST_NEAR(g_fus_h[i], g_ref_h[i], 2e-2f);
+    for (std::size_t i = 0; i < cs_ref_h.size(); ++i) SEPPIA_TEST_NEAR(cs_fus_h[i], cs_ref_h[i], 1e-5f);
+    for (std::size_t i = 0; i < rs_ref_h.size(); ++i) SEPPIA_TEST_NEAR(rs_fus_h[i], rs_ref_h[i], 1e-3f);
+
+    auto d_act_ref = upload(to_bf16_vec(emb_f));
+    auto d_act_fus = upload(to_bf16_vec(emb_f));
+    kernels::norm::squared_relu_tanh(static_cast<__nv_bfloat16*>(d_act_ref.data()),
+                                     static_cast<std::size_t>(tokens) * dim, 10.0f,
+                                     static_cast<cudaStream_t>(stream));
+    kernels::dense::prepare_q8_1(d_act_ref.data(), tokens, dim, true, stream, 0);
+    kernels::norm::squared_relu_tanh_to_q8_1(
+        static_cast<__nv_bfloat16*>(d_act_fus.data()), tokens, dim, 10.0f, q8_fus.qs, q8_fus.ds,
+        true, static_cast<cudaStream_t>(stream));
+    CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+    CUDA_CHECK(cudaMemcpy(ref_qs.data(), q8_ref.qs, ref_qs.size() * sizeof(int32_t),
+                          cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(fus_qs.data(), q8_fus.qs, fus_qs.size() * sizeof(int32_t),
+                          cudaMemcpyDeviceToHost));
+    for (std::size_t i = 0; i < ref_qs.size(); ++i) SEPPIA_TEST_EQ(fus_qs[i], ref_qs[i]);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -549,5 +754,6 @@ int main(int argc, char** argv) {
         test_gdp_decode_prefill_and_commit(fast_mode, gpu.stream.get());
         test_aux_kernels(gpu.stream.get());
         test_nemochonk_dsa_indexer_2048(gpu, 447);
+        test_pass2_fused_wide_res_gdp_and_q8(gpu.stream.get());
     });
 }

@@ -2,6 +2,9 @@
 
 #include "core/check.h"
 #include "core/cuda_check.h"
+#include "kernels/common/l2.cuh"
+#include "kernels/common/pdl.cuh"
+#include "kernels/common/q8_quant.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -15,19 +18,10 @@ namespace {
 constexpr int k_gdp_dk = 128;
 constexpr int k_gdp_dv = 64;
 constexpr int k_gdp_r = 3;
-constexpr int k_gdp_dv_tile = 8;
-constexpr int k_gdp_v_tiles = k_gdp_dv / k_gdp_dv_tile;
-constexpr int k_gdp_dec_nt = k_gdp_dk;
-constexpr int k_gdp_dec_nw = k_gdp_dec_nt / 32;
 constexpr float k_gdp_l2_eps = 1e-6f;
 constexpr float k_gdp_q_scale = 0.08838834764831844f;
 
-constexpr int k_wy_nt = 256;
-constexpr int k_wy_nw = k_wy_nt / 32;
-constexpr int k_wy_chunk = 8;
-constexpr int k_wy_steps = k_wy_chunk * k_gdp_r;
-
-__device__ __forceinline__ float warp_sum_f(float x) {
+__device__ __forceinline__ float gdp_warp_sum(float x) {
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         x += __shfl_xor_sync(0xFFFFFFFFu, x, off);
@@ -56,26 +50,36 @@ __device__ __forceinline__ float gdp_silu_bf16(float x) {
     return __bfloat162float(__float2bfloat16_rn(x / (1.0f + expf(-x))));
 }
 
-__device__ __forceinline__ float reduce_128_smem(float x, float* s_w4, int warp, int lane) {
-    x = warp_sum_f(x);
-    if (lane == 0) s_w4[warp] = x;
-    __syncthreads();
-    const float sum = s_w4[0] + s_w4[1] + s_w4[2] + s_w4[3];
-    __syncthreads();
-    return sum;
+__device__ __forceinline__ float gdp_load_bf16(const __nv_bfloat16* ptr) {
+    const uint16_t bits = kernels::pdl_load_gpu_relaxed_u16(reinterpret_cast<const uint16_t*>(ptr));
+    return __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&bits));
 }
 
-__device__ __forceinline__ void gdp_step_128x8(
-    float (&s)[k_gdp_dv_tile], const __nv_bfloat16* __restrict__ qkv_row,
+__device__ __forceinline__ float4 gdp_load_bf16x4(const __nv_bfloat16* ptr) {
+    const uint2 raw = kernels::pdl_load_gpu_relaxed_u2(ptr);
+    const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+    const float2 hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+    return make_float4(lo.x, lo.y, hi.x, hi.y);
+}
+
+__device__ __forceinline__ float dot4(float4 a, float4 b) {
+    return fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, a.w * b.w)));
+}
+
+template <int RowsPerWarp>
+__device__ __forceinline__ void gdp_step_warp32(
+    float4 (&s)[RowsPerWarp], const __nv_bfloat16* __restrict__ qkv_row,
     const __nv_bfloat16* __restrict__ a_row, const __nv_bfloat16* __restrict__ b_row, int hi,
-    int heads, int v0, float neg_exp_a_val, float dt_bias_val, float decay_min,
-    __nv_bfloat16* __restrict__ out_row, float (&s_wred8)[k_gdp_dv_tile][k_gdp_dec_nw],
-    float (&s_v8)[k_gdp_dv_tile], float (&s_w4)[k_gdp_dec_nw], int dk, int warp, int lane) {
-    const float a_raw = __bfloat162float(__ldg(a_row + hi));
+    int heads, int v_base, float neg_exp_a_val, float dt_bias_val, float decay_min,
+    __nv_bfloat16* __restrict__ out_row, int lane) {
+    const float a_raw = gdp_load_bf16(a_row + hi);
     const float decay = expf(gdp_compute_decay(a_raw, neg_exp_a_val, dt_bias_val, decay_min));
 #pragma unroll
-    for (int r = 0; r < k_gdp_dv_tile; ++r) {
-        s[r] *= decay;
+    for (int r = 0; r < RowsPerWarp; ++r) {
+        s[r].x *= decay;
+        s[r].y *= decay;
+        s[r].z *= decay;
+        s[r].w *= decay;
     }
 
     const std::size_t k_off_base = static_cast<std::size_t>(heads) * k_gdp_dk;
@@ -83,153 +87,302 @@ __device__ __forceinline__ void gdp_step_128x8(
 
 #pragma unroll
     for (int j = 0; j < k_gdp_r; ++j) {
-        const __nv_bfloat16* const k_ptr =
-            qkv_row + k_off_base + static_cast<std::size_t>(j * heads + hi) * k_gdp_dk;
-        const float k_raw = __bfloat162float(__ldg(k_ptr + dk));
-        const float k_norm_sq = reduce_128_smem(k_raw * k_raw, s_w4, warp, lane);
-        const float k_hat = k_raw * rsqrtf(k_norm_sq + k_gdp_l2_eps);
+        const __nv_bfloat16* const kp =
+            qkv_row + k_off_base + static_cast<std::size_t>(j * heads + hi) * k_gdp_dk + 4 * lane;
+        const float4 k_raw = gdp_load_bf16x4(kp);
+        const float nsq = gdp_warp_sum(dot4(k_raw, k_raw));
+        const float inv = rsqrtf(nsq + k_gdp_l2_eps);
+        const float4 kh = make_float4(k_raw.x * inv, k_raw.y * inv, k_raw.z * inv, k_raw.w * inv);
 
-        const float beta = gdp_sigmoid(__bfloat162float(__ldg(b_row + j * heads + hi)));
-
-        if (dk < k_gdp_dv_tile) {
-            const __nv_bfloat16* const v_ptr =
-                qkv_row + v_off_base + static_cast<std::size_t>(j * heads + hi) * k_gdp_dv;
-            s_v8[dk] = __bfloat162float(__ldg(v_ptr + v0 + dk));
-        }
+        const float beta = gdp_sigmoid(gdp_load_bf16(b_row + j * heads + hi));
+        const __nv_bfloat16* const vp =
+            qkv_row + v_off_base + static_cast<std::size_t>(j * heads + hi) * k_gdp_dv + v_base;
 
 #pragma unroll
-        for (int r = 0; r < k_gdp_dv_tile; ++r) {
-            const float pr = warp_sum_f(s[r] * k_hat);
-            if (lane == 0) s_wred8[r][warp] = pr;
+        for (int r = 0; r < RowsPerWarp; ++r) {
+            const float p = gdp_warp_sum(dot4(s[r], kh));
+            const float vv = gdp_load_bf16(vp + r);
+            const float delta = beta * (vv - p);
+            s[r].x = fmaf(delta, kh.x, s[r].x);
+            s[r].y = fmaf(delta, kh.y, s[r].y);
+            s[r].z = fmaf(delta, kh.z, s[r].z);
+            s[r].w = fmaf(delta, kh.w, s[r].w);
         }
-        __syncthreads();
-
-#pragma unroll
-        for (int r = 0; r < k_gdp_dv_tile; ++r) {
-            const float p =
-                s_wred8[r][0] + s_wred8[r][1] + s_wred8[r][2] + s_wred8[r][3];
-            const float delta = beta * (s_v8[r] - p);
-            s[r] = fmaf(delta, k_hat, s[r]);
-        }
-        __syncthreads();
     }
 
     if (out_row != nullptr) {
-        const __nv_bfloat16* const q_ptr = qkv_row + static_cast<std::size_t>(hi) * k_gdp_dk;
-        const float q_raw = __bfloat162float(__ldg(q_ptr + dk));
-        const float q_norm_sq = reduce_128_smem(q_raw * q_raw, s_w4, warp, lane);
-        const float q_hat = q_raw * rsqrtf(q_norm_sq + k_gdp_l2_eps) * k_gdp_q_scale;
-
+        const __nv_bfloat16* const qp =
+            qkv_row + static_cast<std::size_t>(hi) * k_gdp_dk + 4 * lane;
+        const float4 q_raw = gdp_load_bf16x4(qp);
+        const float nsq = gdp_warp_sum(dot4(q_raw, q_raw));
+        const float inv = rsqrtf(nsq + k_gdp_l2_eps) * k_gdp_q_scale;
+        const float4 qh = make_float4(q_raw.x * inv, q_raw.y * inv, q_raw.z * inv, q_raw.w * inv);
 #pragma unroll
-        for (int r = 0; r < k_gdp_dv_tile; ++r) {
-            const float orow = warp_sum_f(s[r] * q_hat);
-            if (lane == 0) s_wred8[r][warp] = orow;
+        for (int r = 0; r < RowsPerWarp; ++r) {
+            const float o = gdp_warp_sum(dot4(s[r], qh));
+            if (lane == 0) {
+                out_row[hi * k_gdp_dv + v_base + r] = __float2bfloat16(o);
+            }
         }
-        __syncthreads();
-
-        if (dk < k_gdp_dv_tile) {
-            const float o =
-                s_wred8[dk][0] + s_wred8[dk][1] + s_wred8[dk][2] + s_wred8[dk][3];
-            out_row[hi * k_gdp_dv + v0 + dk] = __float2bfloat16(o);
-        }
-        __syncthreads();
     }
 }
 
-__global__ void __launch_bounds__(k_gdp_dec_nt, 4)
+template <bool FusedNormGate, int RowsPerWarp, bool InlineConv, bool EmitQ8, bool NeedsSum>
+__global__ void __launch_bounds__(FusedNormGate ? 512 : 64, FusedNormGate ? 2 : 16)
 gdp_decode_kernel(const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat16* __restrict__ a,
                   const __nv_bfloat16* __restrict__ b, const float* __restrict__ neg_exp_a,
                   const float* __restrict__ dt_bias, float* __restrict__ rec_state,
                   __nv_bfloat16* __restrict__ out, int tokens, int heads, int channels,
-                  float decay_min, bool update_state, const uint8_t* __restrict__ tree_parent) {
-    __shared__ float s_wred8[k_gdp_dv_tile][k_gdp_dec_nw];
-    __shared__ float s_v8[k_gdp_dv_tile];
-    __shared__ float s_w4[k_gdp_dec_nw];
-    __shared__ int s_chain[16];
-    __shared__ int s_depth;
+                  float decay_min, float rms_eps, bool update_state,
+                  const uint8_t* __restrict__ tree_parent, const __nv_bfloat16* __restrict__ z,
+                  const float* __restrict__ o_norm, const float* __restrict__ conv_w,
+                  float* __restrict__ conv_state, int32_t* __restrict__ q8_qs,
+                  float2* __restrict__ q8_ds) {
+    kernels::pdl_wait();
 
     const int hi = static_cast<int>(blockIdx.x);
-    const int tile = static_cast<int>(blockIdx.y);
-    const int v0 = tile * k_gdp_dv_tile;
-    const int dk = static_cast<int>(threadIdx.x);
-    const int warp = dk >> 5;
-    const int lane = dk & 31;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
 
-    const float neg_exp_a_val = __ldg(neg_exp_a + hi);
-    const float dt_bias_val = __ldg(dt_bias + hi);
+    const float neg_exp_a_val = kernels::ld_ro_weight_f32(neg_exp_a + hi);
+    const float dt_bias_val = kernels::ld_ro_weight_f32(dt_bias + hi);
     const int a_stride = heads;
     const int b_stride = k_gdp_r * heads;
     const int out_stride = heads * k_gdp_dv;
 
-    float* const st_head =
-        rec_state + (static_cast<std::size_t>(hi) * k_gdp_dv + static_cast<std::size_t>(v0)) *
-                        k_gdp_dk;
+    if constexpr (FusedNormGate) {
+        __shared__ float s_q[k_gdp_dk];
+        __shared__ float s_k[k_gdp_r][k_gdp_dk];
+        __shared__ float s_v[k_gdp_r][k_gdp_dv];
+        __shared__ float s_o[k_gdp_dv];
+        __shared__ float s_wsq[4][4];
+        __shared__ float s_beta[k_gdp_r];
+        __shared__ float s_decay;
 
-    auto load_state = [&](float (&dst)[k_gdp_dv_tile]) {
+        const std::size_t k_off_base = static_cast<std::size_t>(heads) * k_gdp_dk;
+        const std::size_t v_off_base = static_cast<std::size_t>(1 + k_gdp_r) * heads * k_gdp_dk;
+
+        const int grp = tid >> 7;
+        const int d = tid & 127;
+        const std::size_t qk_ch =
+            (grp == 0) ? (static_cast<std::size_t>(hi) * k_gdp_dk + d)
+                       : (k_off_base + static_cast<std::size_t>((grp - 1) * heads + hi) * k_gdp_dk +
+                          d);
+
+        float qk_val = gdp_load_bf16(qkv + qk_ch);
+        if constexpr (InlineConv) {
+            const float c0 = conv_state[qk_ch];
+            const float c1 = conv_state[static_cast<std::size_t>(channels) + qk_ch];
+            const float c2 = conv_state[2u * static_cast<std::size_t>(channels) + qk_ch];
+            const float4 cw =
+                kernels::ld_ro_weight_f32x4(reinterpret_cast<const float4*>(conv_w + qk_ch * 4u));
+            const float x_raw = qk_val;
+            const float acc = fmaf(cw.w, x_raw, fmaf(cw.z, c2, fmaf(cw.y, c1, cw.x * c0)));
+            qk_val = gdp_silu_bf16(acc);
+            conv_state[qk_ch] = c1;
+            conv_state[static_cast<std::size_t>(channels) + qk_ch] = c2;
+            conv_state[2u * static_cast<std::size_t>(channels) + qk_ch] = x_raw;
+        }
+
+        const float sq = gdp_warp_sum(qk_val * qk_val);
+        if (lane == 0) s_wsq[grp][warp & 3] = sq;
+
+        if (tid < k_gdp_r * k_gdp_dv) {
+            const int j = tid >> 6;
+            const int vc = tid & 63;
+            const std::size_t v_ch =
+                v_off_base + static_cast<std::size_t>(j * heads + hi) * k_gdp_dv + vc;
+            float vv = gdp_load_bf16(qkv + v_ch);
+            if constexpr (InlineConv) {
+                const float c0 = conv_state[v_ch];
+                const float c1 = conv_state[static_cast<std::size_t>(channels) + v_ch];
+                const float c2 = conv_state[2u * static_cast<std::size_t>(channels) + v_ch];
+                const float4 cw =
+                    kernels::ld_ro_weight_f32x4(reinterpret_cast<const float4*>(conv_w + v_ch * 4u));
+                const float x_raw = vv;
+                const float acc = fmaf(cw.w, x_raw, fmaf(cw.z, c2, fmaf(cw.y, c1, cw.x * c0)));
+                vv = gdp_silu_bf16(acc);
+                conv_state[v_ch] = c1;
+                conv_state[static_cast<std::size_t>(channels) + v_ch] = c2;
+                conv_state[2u * static_cast<std::size_t>(channels) + v_ch] = x_raw;
+            }
+            s_v[j][vc] = vv;
+        }
+
+        if (tid == 0) {
+            const float a_raw = gdp_load_bf16(a + hi);
+            s_decay = expf(gdp_compute_decay(a_raw, neg_exp_a_val, dt_bias_val, decay_min));
 #pragma unroll
-        for (int r = 0; r < k_gdp_dv_tile; ++r) {
-            dst[r] = st_head[static_cast<std::size_t>(r) * k_gdp_dk + dk];
+            for (int j = 0; j < k_gdp_r; ++j) {
+                s_beta[j] = gdp_sigmoid(gdp_load_bf16(b + j * heads + hi));
+            }
+        }
+        __syncthreads();
+
+        const float tot_sq = s_wsq[grp][0] + s_wsq[grp][1] + s_wsq[grp][2] + s_wsq[grp][3];
+        const float inv =
+            rsqrtf(tot_sq + k_gdp_l2_eps) * ((grp == 0) ? k_gdp_q_scale : 1.0f);
+        if (grp == 0) {
+            s_q[d] = qk_val * inv;
+        } else {
+            s_k[grp - 1][d] = qk_val * inv;
+        }
+        __syncthreads();
+
+        const int v_base = warp * RowsPerWarp;
+        float* const st_head =
+            rec_state + (static_cast<std::size_t>(hi) * k_gdp_dv + v_base) * k_gdp_dk;
+        float4 s[RowsPerWarp];
+        const float dec = s_decay;
+#pragma unroll
+        for (int r = 0; r < RowsPerWarp; ++r) {
+            float4 sv = *reinterpret_cast<const float4*>(st_head + static_cast<std::size_t>(r) *
+                                                                       k_gdp_dk +
+                                                         4 * lane);
+            sv.x *= dec;
+            sv.y *= dec;
+            sv.z *= dec;
+            sv.w *= dec;
+            s[r] = sv;
+        }
+
+#pragma unroll
+        for (int j = 0; j < k_gdp_r; ++j) {
+            const float4 kh = *reinterpret_cast<const float4*>(&s_k[j][4 * lane]);
+            const float beta = s_beta[j];
+#pragma unroll
+            for (int r = 0; r < RowsPerWarp; ++r) {
+                const float p = gdp_warp_sum(dot4(s[r], kh));
+                const float delta = beta * (s_v[j][v_base + r] - p);
+                s[r].x = fmaf(delta, kh.x, s[r].x);
+                s[r].y = fmaf(delta, kh.y, s[r].y);
+                s[r].z = fmaf(delta, kh.z, s[r].z);
+                s[r].w = fmaf(delta, kh.w, s[r].w);
+            }
+        }
+
+        if (update_state) {
+#pragma unroll
+            for (int r = 0; r < RowsPerWarp; ++r) {
+                *reinterpret_cast<float4*>(st_head + static_cast<std::size_t>(r) * k_gdp_dk +
+                                           4 * lane) = s[r];
+            }
+        }
+
+        const float4 qh = *reinterpret_cast<const float4*>(&s_q[4 * lane]);
+#pragma unroll
+        for (int r = 0; r < RowsPerWarp; ++r) {
+            const float o = gdp_warp_sum(dot4(s[r], qh));
+            if (lane == 0) s_o[v_base + r] = o;
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            const std::size_t base = static_cast<std::size_t>(hi) * k_gdp_dv;
+            const int i0 = lane;
+            const int i1 = lane + 32;
+            const float z0 = gdp_load_bf16(z + base + i0);
+            const float z1 = gdp_load_bf16(z + base + i1);
+            const float u0 = s_o[i0] * (z0 / (1.0f + expf(-z0)));
+            const float u1 = s_o[i1] * (z1 / (1.0f + expf(-z1)));
+            const float ss = gdp_warp_sum(fmaf(u0, u0, u1 * u1));
+            const float inv_rms = rsqrtf(ss * (1.0f / static_cast<float>(k_gdp_dv)) + rms_eps);
+            const float w0 = kernels::ld_ro_weight_f32(o_norm + base + i0);
+            const float w1 = kernels::ld_ro_weight_f32(o_norm + base + i1);
+            const __nv_bfloat16 y0 = __float2bfloat16_rn(u0 * inv_rms * w0);
+            const __nv_bfloat16 y1 = __float2bfloat16_rn(u1 * inv_rms * w1);
+            out[base + i0] = y0;
+            out[base + i1] = y1;
+            if constexpr (EmitQ8) {
+                const std::size_t blk0 = static_cast<std::size_t>(hi) * 2u;
+                float d0 = 0.0f;
+                float sm0 = 0.0f;
+                kernels::q8::quantize_f32_warp32<NeedsSum>(__bfloat162float(y0),
+                                                           q8_qs + blk0 * 8u, d0, &sm0, lane);
+                if (lane == 0) q8_ds[blk0] = make_float2(d0, sm0);
+
+                const std::size_t blk1 = blk0 + 1u;
+                float d1 = 0.0f;
+                float sm1 = 0.0f;
+                kernels::q8::quantize_f32_warp32<NeedsSum>(__bfloat162float(y1),
+                                                           q8_qs + blk1 * 8u, d1, &sm1, lane);
+                if (lane == 0) q8_ds[blk1] = make_float2(d1, sm1);
+            }
+        }
+        kernels::pdl_trigger();
+        return;
+    }
+
+    const int tile = static_cast<int>(blockIdx.y);
+    const int v_base = tile * (2 * RowsPerWarp) + warp * RowsPerWarp;
+    float* const st_head =
+        rec_state + (static_cast<std::size_t>(hi) * k_gdp_dv + v_base) * k_gdp_dk;
+
+    auto load_s = [&](float4 (&dst)[RowsPerWarp]) {
+#pragma unroll
+        for (int r = 0; r < RowsPerWarp; ++r) {
+            dst[r] = *reinterpret_cast<const float4*>(
+                st_head + static_cast<std::size_t>(r) * k_gdp_dk + 4 * lane);
         }
     };
 
-    float s[k_gdp_dv_tile];
-    load_state(s);
+    float4 s[RowsPerWarp];
+    load_s(s);
 
     if (tree_parent == nullptr) {
         for (int t = 0; t < tokens; ++t) {
-            gdp_step_128x8(s, qkv + static_cast<std::size_t>(t) * channels,
-                           a + static_cast<std::size_t>(t) * a_stride,
-                           b + static_cast<std::size_t>(t) * b_stride, hi, heads, v0,
-                           neg_exp_a_val, dt_bias_val, decay_min,
-                           out != nullptr ? (out + static_cast<std::size_t>(t) * out_stride)
-                                          : nullptr,
-                           s_wred8, s_v8, s_w4, dk, warp, lane);
+            gdp_step_warp32<RowsPerWarp>(
+                s, qkv + static_cast<std::size_t>(t) * channels,
+                a + static_cast<std::size_t>(t) * a_stride,
+                b + static_cast<std::size_t>(t) * b_stride, hi, heads, v_base, neg_exp_a_val,
+                dt_bias_val, decay_min,
+                out != nullptr ? (out + static_cast<std::size_t>(t) * out_stride) : nullptr, lane);
         }
         if (update_state) {
 #pragma unroll
-            for (int r = 0; r < k_gdp_dv_tile; ++r) {
-                st_head[static_cast<std::size_t>(r) * k_gdp_dk + dk] = s[r];
+            for (int r = 0; r < RowsPerWarp; ++r) {
+                *reinterpret_cast<float4*>(st_head + static_cast<std::size_t>(r) * k_gdp_dk +
+                                           4 * lane) = s[r];
             }
         }
+        kernels::pdl_trigger();
         return;
     }
 
     for (int t = 0; t < tokens; ++t) {
-        const uint8_t par = tree_parent[t];
+        const uint8_t par = kernels::pdl_load_gpu_relaxed_u8(tree_parent + t);
         if (t > 0 && static_cast<int>(par) != t - 1) {
-            load_state(s);
-            if (dk == 0) {
-                int depth = 0;
-                int cur = static_cast<int>(par);
-                while (cur >= 0 && cur < t && depth < 16) {
-                    s_chain[depth++] = cur;
-                    const uint8_t p = tree_parent[cur];
-                    if (static_cast<int>(p) >= cur) break;
-                    cur = static_cast<int>(p);
-                }
-                s_depth = depth;
+            load_s(s);
+            int chain_lane = 0;
+            int depth = 0;
+            int cur = static_cast<int>(par);
+            while (cur >= 0 && cur < t && depth < 16) {
+                if (lane == depth) chain_lane = cur;
+                ++depth;
+                const uint8_t p = kernels::pdl_load_gpu_relaxed_u8(tree_parent + cur);
+                if (static_cast<int>(p) >= cur) break;
+                cur = static_cast<int>(p);
             }
-            __syncthreads();
-            const int depth = s_depth;
             for (int k = depth - 1; k >= 0; --k) {
-                const int anc = s_chain[k];
-                gdp_step_128x8(s, qkv + static_cast<std::size_t>(anc) * channels,
-                               a + static_cast<std::size_t>(anc) * a_stride,
-                               b + static_cast<std::size_t>(anc) * b_stride, hi, heads, v0,
-                               neg_exp_a_val, dt_bias_val, decay_min, nullptr, s_wred8, s_v8, s_w4,
-                               dk, warp, lane);
+                const int anc = __shfl_sync(0xFFFFFFFFu, chain_lane, k);
+                gdp_step_warp32<RowsPerWarp>(
+                    s, qkv + static_cast<std::size_t>(anc) * channels,
+                    a + static_cast<std::size_t>(anc) * a_stride,
+                    b + static_cast<std::size_t>(anc) * b_stride, hi, heads, v_base, neg_exp_a_val,
+                    dt_bias_val, decay_min, nullptr, lane);
             }
         }
-        gdp_step_128x8(s, qkv + static_cast<std::size_t>(t) * channels,
-                       a + static_cast<std::size_t>(t) * a_stride,
-                       b + static_cast<std::size_t>(t) * b_stride, hi, heads, v0, neg_exp_a_val,
-                       dt_bias_val, decay_min,
-                       out != nullptr ? (out + static_cast<std::size_t>(t) * out_stride) : nullptr,
-                       s_wred8, s_v8, s_w4, dk, warp, lane);
+        gdp_step_warp32<RowsPerWarp>(
+            s, qkv + static_cast<std::size_t>(t) * channels,
+            a + static_cast<std::size_t>(t) * a_stride, b + static_cast<std::size_t>(t) * b_stride,
+            hi, heads, v_base, neg_exp_a_val, dt_bias_val, decay_min,
+            out != nullptr ? (out + static_cast<std::size_t>(t) * out_stride) : nullptr, lane);
     }
+    kernels::pdl_trigger();
 }
 
-__global__ void __launch_bounds__(k_gdp_dec_nt, 4)
+__global__ void __launch_bounds__(64, 16)
 gdp_decode_slots_kernel(const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat16* __restrict__ a,
                         const __nv_bfloat16* __restrict__ b, const float* __restrict__ neg_exp_a,
                         const float* __restrict__ dt_bias, float* __restrict__ rec_state_base,
@@ -237,9 +390,7 @@ gdp_decode_slots_kernel(const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat
                         const kernels::SlotInput* __restrict__ slots_dev,
                         __nv_bfloat16* __restrict__ out, int heads, int channels, float decay_min,
                         bool update_state) {
-    __shared__ float s_wred8[k_gdp_dv_tile][k_gdp_dec_nw];
-    __shared__ float s_v8[k_gdp_dv_tile];
-    __shared__ float s_w4[k_gdp_dec_nw];
+    kernels::pdl_wait();
 
     const int hi = static_cast<int>(blockIdx.x);
     const int tile = static_cast<int>(blockIdx.y);
@@ -247,45 +398,41 @@ gdp_decode_slots_kernel(const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat
     const kernels::SlotInput slot = slots_dev[b_slot];
     if (slot.slot_id < 0) return;
 
-    const int v0 = tile * k_gdp_dv_tile;
-    const int dk = static_cast<int>(threadIdx.x);
-    const int warp = dk >> 5;
-    const int lane = dk & 31;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int v_base = tile * 4 + warp * 2;
 
-    const float neg_exp_a_val = __ldg(neg_exp_a + hi);
-    const float dt_bias_val = __ldg(dt_bias + hi);
+    const float neg_exp_a_val = kernels::ld_ro_weight_f32(neg_exp_a + hi);
+    const float dt_bias_val = kernels::ld_ro_weight_f32(dt_bias + hi);
     const int a_stride = heads;
     const int b_stride = k_gdp_r * heads;
     const int out_stride = heads * k_gdp_dv;
 
     float* const st_head =
         rec_state_base + static_cast<int64_t>(slot.slot_id) * rec_slot_stride_elems +
-        (static_cast<int64_t>(hi) * k_gdp_dv + static_cast<int64_t>(v0)) * k_gdp_dk;
+        (static_cast<int64_t>(hi) * k_gdp_dv + static_cast<int64_t>(v_base)) * k_gdp_dk;
 
-    float s[k_gdp_dv_tile];
-#pragma unroll
-    for (int r = 0; r < k_gdp_dv_tile; ++r) {
-        s[r] = st_head[static_cast<std::size_t>(r) * k_gdp_dk + dk];
-    }
+    float4 s[2];
+    s[0] = *reinterpret_cast<const float4*>(st_head + 4 * lane);
+    s[1] = *reinterpret_cast<const float4*>(st_head + k_gdp_dk + 4 * lane);
 
     const int n_tok = 1 + slot.draft_tokens;
     for (int dt = 0; dt < n_tok; ++dt) {
         const int row = slot.offset_rows + dt;
-        gdp_step_128x8(s, qkv + static_cast<std::size_t>(row) * channels,
-                       a + static_cast<std::size_t>(row) * a_stride,
-                       b + static_cast<std::size_t>(row) * b_stride, hi, heads, v0, neg_exp_a_val,
-                       dt_bias_val, decay_min,
-                       out != nullptr ? (out + static_cast<std::size_t>(row) * out_stride)
-                                      : nullptr,
-                       s_wred8, s_v8, s_w4, dk, warp, lane);
+        gdp_step_warp32<2>(
+            s, qkv + static_cast<std::size_t>(row) * channels,
+            a + static_cast<std::size_t>(row) * a_stride,
+            b + static_cast<std::size_t>(row) * b_stride, hi, heads, v_base, neg_exp_a_val,
+            dt_bias_val, decay_min,
+            out != nullptr ? (out + static_cast<std::size_t>(row) * out_stride) : nullptr, lane);
     }
 
     if (update_state) {
-#pragma unroll
-        for (int r = 0; r < k_gdp_dv_tile; ++r) {
-            st_head[static_cast<std::size_t>(r) * k_gdp_dk + dk] = s[r];
-        }
+        *reinterpret_cast<float4*>(st_head + 4 * lane) = s[0];
+        *reinterpret_cast<float4*>(st_head + k_gdp_dk + 4 * lane) = s[1];
     }
+    kernels::pdl_trigger();
 }
 
 __global__ void __launch_bounds__(256, 2)
@@ -317,153 +464,171 @@ gdp_commit_conv_inplace_kernel(const GdpCommitLayerDesc* __restrict__ descs, int
     d.conv_state[2u * static_cast<std::size_t>(channels) + c] = r2;
 }
 
-__device__ __forceinline__ void gdp_commit_step_reconstruct(
-    float (&s)[k_gdp_dv_tile], float (&kh)[k_gdp_r][3],
-    float (&s_vh)[k_gdp_r][k_gdp_dv_tile][3], const __nv_bfloat16* __restrict__ conv_in_row,
-    const float* __restrict__ conv_w, const __nv_bfloat16* __restrict__ a_row,
-    const __nv_bfloat16* __restrict__ b_row, int hi, int heads, int v0, float neg_exp_a_val,
-    float dt_bias_val, float decay_min, float (&s_wred8)[k_gdp_dv_tile][k_gdp_dec_nw],
-    float (&s_v8)[k_gdp_dv_tile], float (&s_w4)[k_gdp_dec_nw], int dk, int warp, int lane,
-    bool do_conv) {
-    const float a_raw = __bfloat162float(__ldg(a_row + hi));
+__device__ __forceinline__ void gdp_commit_step_warp32(
+    float4 (&s)[2], float (&s_kh)[k_gdp_r][3][k_gdp_dk], float (&s_vh)[k_gdp_r][4][3],
+    float (&s_k)[k_gdp_r][k_gdp_dk], float (&s_v)[k_gdp_r][4],
+    const __nv_bfloat16* __restrict__ conv_in_row, const float* __restrict__ conv_w,
+    const __nv_bfloat16* __restrict__ a_row, const __nv_bfloat16* __restrict__ b_row, int hi,
+    int heads, int tile_v0, float neg_exp_a_val, float dt_bias_val, float decay_min, int tid,
+    int warp, int lane, bool do_conv) {
+    const float a_raw = gdp_load_bf16(a_row + hi);
     const float decay = expf(gdp_compute_decay(a_raw, neg_exp_a_val, dt_bias_val, decay_min));
-#pragma unroll
-    for (int r = 0; r < k_gdp_dv_tile; ++r) {
-        s[r] *= decay;
-    }
+    s[0].x *= decay;
+    s[0].y *= decay;
+    s[0].z *= decay;
+    s[0].w *= decay;
+    s[1].x *= decay;
+    s[1].y *= decay;
+    s[1].z *= decay;
+    s[1].w *= decay;
 
     const std::size_t k_off_base = static_cast<std::size_t>(heads) * k_gdp_dk;
     const std::size_t v_off_base = static_cast<std::size_t>(1 + k_gdp_r) * heads * k_gdp_dk;
 
-#pragma unroll
     for (int j = 0; j < k_gdp_r; ++j) {
-        const std::size_t k_ch =
-            k_off_base + static_cast<std::size_t>(j * heads + hi) * k_gdp_dk + dk;
-        const float x_k = __bfloat162float(__ldg(conv_in_row + k_ch));
-        float k_raw = x_k;
-        if (do_conv) {
-            const float4 kw = __ldg(reinterpret_cast<const float4*>(conv_w + k_ch * 4u));
-            const float acc =
-                fmaf(kw.w, x_k, fmaf(kw.z, kh[j][2], fmaf(kw.y, kh[j][1], kw.x * kh[j][0])));
-            k_raw = gdp_silu_bf16(acc);
-            kh[j][0] = kh[j][1];
-            kh[j][1] = kh[j][2];
-            kh[j][2] = x_k;
-        }
-
-        const float k_norm_sq = reduce_128_smem(k_raw * k_raw, s_w4, warp, lane);
-        const float k_hat = k_raw * rsqrtf(k_norm_sq + k_gdp_l2_eps);
-        const float beta = gdp_sigmoid(__bfloat162float(__ldg(b_row + j * heads + hi)));
-
-        if (dk < k_gdp_dv_tile) {
-            const std::size_t v_ch =
-                v_off_base + static_cast<std::size_t>(j * heads + hi) * k_gdp_dv + v0 + dk;
-            const float x_v = __bfloat162float(__ldg(conv_in_row + v_ch));
-            float v_val = x_v;
+        if (warp == 0) {
+            const std::size_t k_row_base =
+                k_off_base + static_cast<std::size_t>(j * heads + hi) * k_gdp_dk + 4 * lane;
+            float4 k_raw = gdp_load_bf16x4(conv_in_row + k_row_base);
             if (do_conv) {
-                const float4 vw = __ldg(reinterpret_cast<const float4*>(conv_w + v_ch * 4u));
+                float kv[4] = {k_raw.x, k_raw.y, k_raw.z, k_raw.w};
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int d = 4 * lane + e;
+                    const float x_k = kv[e];
+                    const float4 kw = kernels::ld_ro_weight_f32x4(
+                        reinterpret_cast<const float4*>(conv_w + (k_row_base + e) * 4u));
+                    const float acc = fmaf(
+                        kw.w, x_k,
+                        fmaf(kw.z, s_kh[j][2][d], fmaf(kw.y, s_kh[j][1][d], kw.x * s_kh[j][0][d])));
+                    kv[e] = gdp_silu_bf16(acc);
+                    s_kh[j][0][d] = s_kh[j][1][d];
+                    s_kh[j][1][d] = s_kh[j][2][d];
+                    s_kh[j][2][d] = x_k;
+                }
+                k_raw = make_float4(kv[0], kv[1], kv[2], kv[3]);
+            }
+            const float nsq = gdp_warp_sum(dot4(k_raw, k_raw));
+            const float inv = rsqrtf(nsq + k_gdp_l2_eps);
+            *reinterpret_cast<float4*>(&s_k[j][4 * lane]) =
+                make_float4(k_raw.x * inv, k_raw.y * inv, k_raw.z * inv, k_raw.w * inv);
+        }
+        if (tid < 4) {
+            const std::size_t v_ch =
+                v_off_base + static_cast<std::size_t>(j * heads + hi) * k_gdp_dv + tile_v0 + tid;
+            float vv = gdp_load_bf16(conv_in_row + v_ch);
+            if (do_conv) {
+                const float x_v = vv;
+                const float4 vw =
+                    kernels::ld_ro_weight_f32x4(reinterpret_cast<const float4*>(conv_w + v_ch * 4u));
                 const float acc = fmaf(
                     vw.w, x_v,
-                    fmaf(vw.z, s_vh[j][dk][2],
-                         fmaf(vw.y, s_vh[j][dk][1], vw.x * s_vh[j][dk][0])));
-                v_val = gdp_silu_bf16(acc);
-                s_vh[j][dk][0] = s_vh[j][dk][1];
-                s_vh[j][dk][1] = s_vh[j][dk][2];
-                s_vh[j][dk][2] = x_v;
+                    fmaf(vw.z, s_vh[j][tid][2],
+                         fmaf(vw.y, s_vh[j][tid][1], vw.x * s_vh[j][tid][0])));
+                vv = gdp_silu_bf16(acc);
+                s_vh[j][tid][0] = s_vh[j][tid][1];
+                s_vh[j][tid][1] = s_vh[j][tid][2];
+                s_vh[j][tid][2] = x_v;
             }
-            s_v8[dk] = v_val;
+            s_v[j][tid] = vv;
         }
-
-#pragma unroll
-        for (int r = 0; r < k_gdp_dv_tile; ++r) {
-            const float pr = warp_sum_f(s[r] * k_hat);
-            if (lane == 0) s_wred8[r][warp] = pr;
-        }
-        __syncthreads();
-
-#pragma unroll
-        for (int r = 0; r < k_gdp_dv_tile; ++r) {
-            const float p =
-                s_wred8[r][0] + s_wred8[r][1] + s_wred8[r][2] + s_wred8[r][3];
-            const float delta = beta * (s_v8[r] - p);
-            s[r] = fmaf(delta, k_hat, s[r]);
-        }
-        __syncthreads();
     }
+    __syncthreads();
+
+    for (int j = 0; j < k_gdp_r; ++j) {
+        const float4 kh = *reinterpret_cast<const float4*>(&s_k[j][4 * lane]);
+        const float beta = gdp_sigmoid(gdp_load_bf16(b_row + j * heads + hi));
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const float p = gdp_warp_sum(dot4(s[r], kh));
+            const float delta = beta * (s_v[j][warp * 2 + r] - p);
+            s[r].x = fmaf(delta, kh.x, s[r].x);
+            s[r].y = fmaf(delta, kh.y, s[r].y);
+            s[r].z = fmaf(delta, kh.z, s[r].z);
+            s[r].w = fmaf(delta, kh.w, s[r].w);
+        }
+    }
+    __syncthreads();
 }
 
-__global__ void __launch_bounds__(k_gdp_dec_nt, 4)
+__global__ void __launch_bounds__(64, 16)
 gdp_commit_rec_kernel(const GdpCommitLayerDesc* __restrict__ descs, int num_layers,
                       const kernels::TreeCommit* __restrict__ commit_dev, int heads, int channels,
                       float decay_min) {
-    __shared__ float s_wred8[k_gdp_dv_tile][k_gdp_dec_nw];
-    __shared__ float s_v8[k_gdp_dv_tile];
-    __shared__ float s_w4[k_gdp_dec_nw];
-    __shared__ float s_vh[k_gdp_r][k_gdp_dv_tile][3];
+    __shared__ float s_kh[k_gdp_r][3][k_gdp_dk];
+    __shared__ float s_vh[k_gdp_r][4][3];
+    __shared__ float s_k[k_gdp_r][k_gdp_dk];
+    __shared__ float s_v[k_gdp_r][4];
 
+    const int hi = static_cast<int>(blockIdx.x);
+    const int tile = static_cast<int>(blockIdx.y);
     const int layer = static_cast<int>(blockIdx.z);
     if (layer >= num_layers) return;
+
     const int acc = commit_dev->count;
     if (acc <= 0) return;
 
     const GdpCommitLayerDesc d = descs[layer];
-    const int hi = static_cast<int>(blockIdx.x);
-    const int tile = static_cast<int>(blockIdx.y);
-    const int v0 = tile * k_gdp_dv_tile;
-    const int dk = static_cast<int>(threadIdx.x);
-    const int warp = dk >> 5;
-    const int lane = dk & 31;
-
-    const float neg_exp_a_val = __ldg(d.neg_exp_a + hi);
-    const float dt_bias_val = __ldg(d.dt_bias + hi);
-    float* const st_head =
-        d.rec_state +
-        (static_cast<std::size_t>(hi) * k_gdp_dv + static_cast<std::size_t>(v0)) * k_gdp_dk;
-
-    float s[k_gdp_dv_tile];
-#pragma unroll
-    for (int r = 0; r < k_gdp_dv_tile; ++r) {
-        s[r] = st_head[static_cast<std::size_t>(r) * k_gdp_dk + dk];
+    if (d.rec_state == nullptr || d.conv_in_stash == nullptr || d.a_stash == nullptr ||
+        d.b_stash == nullptr) {
+        return;
     }
 
-    const bool do_conv = (d.conv_state != nullptr && d.conv_w != nullptr);
-    const std::size_t k_off_base = static_cast<std::size_t>(heads) * k_gdp_dk;
-    const std::size_t v_off_base = static_cast<std::size_t>(1 + k_gdp_r) * heads * k_gdp_dk;
-    float kh[k_gdp_r][3];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int tile_v0 = tile * 4;
+    const int v_base = tile_v0 + warp * 2;
+    const bool do_conv = (d.conv_w != nullptr && d.conv_state != nullptr);
+
     if (do_conv) {
+        const std::size_t k_off_base = static_cast<std::size_t>(heads) * k_gdp_dk;
+        const std::size_t v_off_base = static_cast<std::size_t>(1 + k_gdp_r) * heads * k_gdp_dk;
 #pragma unroll
         for (int j = 0; j < k_gdp_r; ++j) {
-            const std::size_t k_ch =
-                k_off_base + static_cast<std::size_t>(j * heads + hi) * k_gdp_dk + dk;
-            kh[j][0] = d.conv_state[k_ch];
-            kh[j][1] = d.conv_state[static_cast<std::size_t>(channels) + k_ch];
-            kh[j][2] = d.conv_state[2u * static_cast<std::size_t>(channels) + k_ch];
-            if (dk < k_gdp_dv_tile) {
+            const std::size_t k_base =
+                k_off_base + static_cast<std::size_t>(j * heads + hi) * k_gdp_dk;
+            for (int dc = tid; dc < k_gdp_dk; dc += 64) {
+                s_kh[j][0][dc] = d.conv_state[k_base + dc];
+                s_kh[j][1][dc] = d.conv_state[static_cast<std::size_t>(channels) + k_base + dc];
+                s_kh[j][2][dc] =
+                    d.conv_state[2u * static_cast<std::size_t>(channels) + k_base + dc];
+            }
+            if (tid < 4) {
                 const std::size_t v_ch =
-                    v_off_base + static_cast<std::size_t>(j * heads + hi) * k_gdp_dv + v0 + dk;
-                s_vh[j][dk][0] = d.conv_state[v_ch];
-                s_vh[j][dk][1] = d.conv_state[static_cast<std::size_t>(channels) + v_ch];
-                s_vh[j][dk][2] = d.conv_state[2u * static_cast<std::size_t>(channels) + v_ch];
+                    v_off_base + static_cast<std::size_t>(j * heads + hi) * k_gdp_dv + tile_v0 +
+                    tid;
+                s_vh[j][tid][0] = d.conv_state[v_ch];
+                s_vh[j][tid][1] = d.conv_state[static_cast<std::size_t>(channels) + v_ch];
+                s_vh[j][tid][2] = d.conv_state[2u * static_cast<std::size_t>(channels) + v_ch];
             }
         }
     }
+    __syncthreads();
 
-    const auto* const conv_in = static_cast<const __nv_bfloat16*>(d.conv_in_stash);
-    const auto* const a = static_cast<const __nv_bfloat16*>(d.a_stash);
-    const auto* const b = static_cast<const __nv_bfloat16*>(d.b_stash);
+    const float neg_exp_a_val = kernels::ld_ro_weight_f32(d.neg_exp_a + hi);
+    const float dt_bias_val = kernels::ld_ro_weight_f32(d.dt_bias + hi);
+    float* const st_head =
+        d.rec_state + (static_cast<std::size_t>(hi) * k_gdp_dv + v_base) * k_gdp_dk;
+    float4 s[2];
+    s[0] = *reinterpret_cast<const float4*>(st_head + 4 * lane);
+    s[1] = *reinterpret_cast<const float4*>(st_head + k_gdp_dk + 4 * lane);
+
+    const auto* const cin_st = static_cast<const __nv_bfloat16*>(d.conv_in_stash);
+    const auto* const a_st = static_cast<const __nv_bfloat16*>(d.a_stash);
+    const auto* const b_st = static_cast<const __nv_bfloat16*>(d.b_stash);
+
     for (int step = 0; step < acc; ++step) {
         const int row = static_cast<int>(commit_dev->path[step]);
-        gdp_commit_step_reconstruct(s, kh, s_vh, conv_in + static_cast<std::size_t>(row) * channels,
-                                    d.conv_w, a + static_cast<std::size_t>(row) * d.a_stride,
-                                    b + static_cast<std::size_t>(row) * d.b_stride, hi, heads, v0,
-                                    neg_exp_a_val, dt_bias_val, decay_min, s_wred8, s_v8, s_w4, dk,
-                                    warp, lane, do_conv);
+        gdp_commit_step_warp32(
+            s, s_kh, s_vh, s_k, s_v, cin_st + static_cast<std::size_t>(row) * channels, d.conv_w,
+            a_st + static_cast<std::size_t>(row) * d.a_stride,
+            b_st + static_cast<std::size_t>(row) * d.b_stride, hi, heads, tile_v0, neg_exp_a_val,
+            dt_bias_val, decay_min, tid, warp, lane, do_conv);
     }
 
-#pragma unroll
-    for (int r = 0; r < k_gdp_dv_tile; ++r) {
-        st_head[static_cast<std::size_t>(r) * k_gdp_dk + dk] = s[r];
-    }
+    *reinterpret_cast<float4*>(st_head + 4 * lane) = s[0];
+    *reinterpret_cast<float4*>(st_head + k_gdp_dk + 4 * lane) = s[1];
 }
 
 __global__ void __launch_bounds__(256, 2)
@@ -472,339 +637,142 @@ gdp_commit_conv_slots_inplace_kernel(const GdpCommitLayerDesc* __restrict__ desc
                                      const int32_t* __restrict__ slot_accepted_dev,
                                      const kernels::SlotTreeCommit* __restrict__ slot_commits_dev,
                                      int bucket_slots, int channels, int conv_k) {
-    const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     const int layer = static_cast<int>(blockIdx.y);
     const int b_slot = static_cast<int>(blockIdx.z);
+    const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     if (layer >= num_layers || b_slot >= bucket_slots || c >= channels) return;
+
     const kernels::SlotInput slot = slots_dev[b_slot];
     if (slot.slot_id < 0) return;
-    const int acc = slot_accepted_dev != nullptr ? slot_accepted_dev[b_slot] : 1;
+
+    const int acc =
+        (slot_commits_dev != nullptr) ? slot_commits_dev[b_slot].count : slot_accepted_dev[b_slot];
     if (acc <= 0) return;
 
     const GdpCommitLayerDesc d = descs[layer];
     if (d.conv_state == nullptr || d.conv_in_stash == nullptr) return;
     (void)conv_k;
+
+    float* const dst = d.conv_state + static_cast<int64_t>(slot.slot_id) * d.conv_slot_stride_elems;
     const auto* const stash = static_cast<const __nv_bfloat16*>(d.conv_in_stash);
-    float* const st =
-        d.conv_state + static_cast<int64_t>(slot.slot_id) * d.conv_slot_stride_elems;
-    float r0 = st[c];
-    float r1 = st[static_cast<std::size_t>(channels) + c];
-    float r2 = st[2u * static_cast<std::size_t>(channels) + c];
+    float r0 = dst[c];
+    float r1 = dst[static_cast<std::size_t>(channels) + c];
+    float r2 = dst[2u * static_cast<std::size_t>(channels) + c];
     for (int step = 0; step < acc; ++step) {
-        const int off =
-            slot_commits_dev != nullptr ? static_cast<int>(slot_commits_dev[b_slot].path[step])
-                                        : step;
-        const int row = slot.offset_rows + off;
+        const int row = (slot_commits_dev != nullptr)
+                            ? (slot.offset_rows + static_cast<int>(slot_commits_dev[b_slot].path[step]))
+                            : (slot.offset_rows + step);
         const float v = __bfloat162float(stash[static_cast<std::size_t>(row) * channels + c]);
         r0 = r1;
         r1 = r2;
         r2 = v;
     }
-    st[c] = r0;
-    st[static_cast<std::size_t>(channels) + c] = r1;
-    st[2u * static_cast<std::size_t>(channels) + c] = r2;
+    dst[c] = r0;
+    dst[static_cast<std::size_t>(channels) + c] = r1;
+    dst[2u * static_cast<std::size_t>(channels) + c] = r2;
 }
 
-__global__ void __launch_bounds__(k_gdp_dec_nt, 4)
+__global__ void __launch_bounds__(64, 16)
 gdp_commit_rec_slots_kernel(const GdpCommitLayerDesc* __restrict__ descs, int num_layers,
                             const kernels::SlotInput* __restrict__ slots_dev,
                             const int32_t* __restrict__ slot_accepted_dev,
                             const kernels::SlotTreeCommit* __restrict__ slot_commits_dev,
                             int bucket_slots, int heads, int channels, float decay_min) {
-    __shared__ float s_wred8[k_gdp_dv_tile][k_gdp_dec_nw];
-    __shared__ float s_v8[k_gdp_dv_tile];
-    __shared__ float s_w4[k_gdp_dec_nw];
-    __shared__ float s_vh[k_gdp_r][k_gdp_dv_tile][3];
+    __shared__ float s_kh[k_gdp_r][3][k_gdp_dk];
+    __shared__ float s_vh[k_gdp_r][4][3];
+    __shared__ float s_k[k_gdp_r][k_gdp_dk];
+    __shared__ float s_v[k_gdp_r][4];
 
     const int hi = static_cast<int>(blockIdx.x);
     const int tile = static_cast<int>(blockIdx.y);
     const int lb = static_cast<int>(blockIdx.z);
     const int layer = lb / bucket_slots;
-    const int b_slot = lb % bucket_slots;
+    const int b_slot = lb - layer * bucket_slots;
     if (layer >= num_layers) return;
+
     const kernels::SlotInput slot = slots_dev[b_slot];
     if (slot.slot_id < 0) return;
-    const int acc = slot_accepted_dev != nullptr ? slot_accepted_dev[b_slot] : 1;
+
+    const int acc =
+        (slot_commits_dev != nullptr) ? slot_commits_dev[b_slot].count : slot_accepted_dev[b_slot];
     if (acc <= 0) return;
 
     const GdpCommitLayerDesc d = descs[layer];
-    const int v0 = tile * k_gdp_dv_tile;
-    const int dk = static_cast<int>(threadIdx.x);
-    const int warp = dk >> 5;
-    const int lane = dk & 31;
-
-    const float neg_exp_a_val = __ldg(d.neg_exp_a + hi);
-    const float dt_bias_val = __ldg(d.dt_bias + hi);
-    float* const st_head =
-        d.rec_state + static_cast<int64_t>(slot.slot_id) * d.rec_slot_stride_elems +
-        (static_cast<int64_t>(hi) * k_gdp_dv + static_cast<int64_t>(v0)) * k_gdp_dk;
-
-    float s[k_gdp_dv_tile];
-#pragma unroll
-    for (int r = 0; r < k_gdp_dv_tile; ++r) {
-        s[r] = st_head[static_cast<std::size_t>(r) * k_gdp_dk + dk];
+    if (d.rec_state == nullptr || d.conv_in_stash == nullptr || d.a_stash == nullptr ||
+        d.b_stash == nullptr) {
+        return;
     }
 
-    const bool do_conv = (d.conv_state != nullptr && d.conv_w != nullptr);
-    const float* const conv_st =
-        do_conv ? (d.conv_state + static_cast<int64_t>(slot.slot_id) * d.conv_slot_stride_elems)
-                : nullptr;
-    const std::size_t k_off_base = static_cast<std::size_t>(heads) * k_gdp_dk;
-    const std::size_t v_off_base = static_cast<std::size_t>(1 + k_gdp_r) * heads * k_gdp_dk;
-    float kh[k_gdp_r][3];
-    if (do_conv) {
-#pragma unroll
-        for (int j = 0; j < k_gdp_r; ++j) {
-            const std::size_t k_ch =
-                k_off_base + static_cast<std::size_t>(j * heads + hi) * k_gdp_dk + dk;
-            kh[j][0] = conv_st[k_ch];
-            kh[j][1] = conv_st[static_cast<std::size_t>(channels) + k_ch];
-            kh[j][2] = conv_st[2u * static_cast<std::size_t>(channels) + k_ch];
-            if (dk < k_gdp_dv_tile) {
-                const std::size_t v_ch =
-                    v_off_base + static_cast<std::size_t>(j * heads + hi) * k_gdp_dv + v0 + dk;
-                s_vh[j][dk][0] = conv_st[v_ch];
-                s_vh[j][dk][1] = conv_st[static_cast<std::size_t>(channels) + v_ch];
-                s_vh[j][dk][2] = conv_st[2u * static_cast<std::size_t>(channels) + v_ch];
-            }
-        }
-    }
-
-    const auto* const conv_in = static_cast<const __nv_bfloat16*>(d.conv_in_stash);
-    const auto* const a = static_cast<const __nv_bfloat16*>(d.a_stash);
-    const auto* const b = static_cast<const __nv_bfloat16*>(d.b_stash);
-    for (int step = 0; step < acc; ++step) {
-        const int off =
-            slot_commits_dev != nullptr ? static_cast<int>(slot_commits_dev[b_slot].path[step])
-                                        : step;
-        const int row = slot.offset_rows + off;
-        gdp_commit_step_reconstruct(s, kh, s_vh, conv_in + static_cast<std::size_t>(row) * channels,
-                                    d.conv_w, a + static_cast<std::size_t>(row) * d.a_stride,
-                                    b + static_cast<std::size_t>(row) * d.b_stride, hi, heads, v0,
-                                    neg_exp_a_val, dt_bias_val, decay_min, s_wred8, s_v8, s_w4, dk,
-                                    warp, lane, do_conv);
-    }
-
-#pragma unroll
-    for (int r = 0; r < k_gdp_dv_tile; ++r) {
-        st_head[static_cast<std::size_t>(r) * k_gdp_dk + dk] = s[r];
-    }
-}
-
-__global__ void __launch_bounds__(k_wy_nt, 2)
-gdp_prefill_wy_kernel(const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat16* __restrict__ a,
-                      const __nv_bfloat16* __restrict__ b, const float* __restrict__ neg_exp_a,
-                      const float* __restrict__ dt_bias, float* __restrict__ rec_state,
-                      __nv_bfloat16* __restrict__ out, int tokens, int heads, int channels,
-                      float decay_min) {
-    __shared__ float s_K[k_wy_steps][k_gdp_dk];
-    __shared__ float s_U[k_wy_steps][k_gdp_dv];
-    __shared__ float s_Q[k_wy_chunk][k_gdp_dk];
-    __shared__ float s_A[k_wy_steps][k_wy_steps];
-    __shared__ float s_QK[k_wy_chunk][k_wy_steps];
-    __shared__ float s_G[k_wy_steps];
-    __shared__ float s_beta[k_wy_steps];
-
-    const int hi = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
+    const int tile_v0 = tile * 4;
+    const int v_base = tile_v0 + warp * 2;
+    const bool do_conv = (d.conv_w != nullptr && d.conv_state != nullptr);
 
-    const float neg_exp_a_val = __ldg(neg_exp_a + hi);
-    const float dt_bias_val = __ldg(dt_bias + hi);
-    const std::size_t k_off_base = static_cast<std::size_t>(heads) * k_gdp_dk;
-    const std::size_t v_off_base = static_cast<std::size_t>(1 + k_gdp_r) * heads * k_gdp_dk;
-    const int a_stride = heads;
-    const int b_stride = k_gdp_r * heads;
-    const int out_stride = heads * k_gdp_dv;
-
-    float* const st_head = rec_state + static_cast<std::size_t>(hi) * k_gdp_dv * k_gdp_dk;
-    float4 st[8];
+    if (do_conv) {
+        const float* const cstate =
+            d.conv_state + static_cast<int64_t>(slot.slot_id) * d.conv_slot_stride_elems;
+        const std::size_t k_off_base = static_cast<std::size_t>(heads) * k_gdp_dk;
+        const std::size_t v_off_base = static_cast<std::size_t>(1 + k_gdp_r) * heads * k_gdp_dk;
 #pragma unroll
-    for (int r = 0; r < 8; ++r) {
-        const int v = warp * 8 + r;
-        st[r] = *reinterpret_cast<const float4*>(st_head + static_cast<std::size_t>(v) * k_gdp_dk +
-                                                 4 * lane);
+        for (int j = 0; j < k_gdp_r; ++j) {
+            const std::size_t k_base =
+                k_off_base + static_cast<std::size_t>(j * heads + hi) * k_gdp_dk;
+            for (int dc = tid; dc < k_gdp_dk; dc += 64) {
+                s_kh[j][0][dc] = cstate[k_base + dc];
+                s_kh[j][1][dc] = cstate[static_cast<std::size_t>(channels) + k_base + dc];
+                s_kh[j][2][dc] = cstate[2u * static_cast<std::size_t>(channels) + k_base + dc];
+            }
+            if (tid < 4) {
+                const std::size_t v_ch =
+                    v_off_base + static_cast<std::size_t>(j * heads + hi) * k_gdp_dv + tile_v0 +
+                    tid;
+                s_vh[j][tid][0] = cstate[v_ch];
+                s_vh[j][tid][1] = cstate[static_cast<std::size_t>(channels) + v_ch];
+                s_vh[j][tid][2] = cstate[2u * static_cast<std::size_t>(channels) + v_ch];
+            }
+        }
+    }
+    __syncthreads();
+
+    const float neg_exp_a_val = kernels::ld_ro_weight_f32(d.neg_exp_a + hi);
+    const float dt_bias_val = kernels::ld_ro_weight_f32(d.dt_bias + hi);
+    float* const st_head =
+        d.rec_state + static_cast<int64_t>(slot.slot_id) * d.rec_slot_stride_elems +
+        (static_cast<int64_t>(hi) * k_gdp_dv + static_cast<int64_t>(v_base)) * k_gdp_dk;
+    float4 s[2];
+    s[0] = *reinterpret_cast<const float4*>(st_head + 4 * lane);
+    s[1] = *reinterpret_cast<const float4*>(st_head + k_gdp_dk + 4 * lane);
+
+    const auto* const cin_st = static_cast<const __nv_bfloat16*>(d.conv_in_stash);
+    const auto* const a_st = static_cast<const __nv_bfloat16*>(d.a_stash);
+    const auto* const b_st = static_cast<const __nv_bfloat16*>(d.b_stash);
+
+    for (int step = 0; step < acc; ++step) {
+        const int row = (slot_commits_dev != nullptr)
+                            ? (slot.offset_rows + static_cast<int>(slot_commits_dev[b_slot].path[step]))
+                            : (slot.offset_rows + step);
+        gdp_commit_step_warp32(
+            s, s_kh, s_vh, s_k, s_v, cin_st + static_cast<std::size_t>(row) * channels, d.conv_w,
+            a_st + static_cast<std::size_t>(row) * d.a_stride,
+            b_st + static_cast<std::size_t>(row) * d.b_stride, hi, heads, tile_v0, neg_exp_a_val,
+            dt_bias_val, decay_min, tid, warp, lane, do_conv);
     }
 
-    for (int t0 = 0; t0 < tokens; t0 += k_wy_chunk) {
-        const int C = (tokens - t0 < k_wy_chunk) ? (tokens - t0) : k_wy_chunk;
-        const int L = C * k_gdp_r;
-
-        if (tid == 0) {
-            float g_acc = 0.0f;
-            for (int ct = 0; ct < C; ++ct) {
-                const int tok = t0 + ct;
-                const float a_raw =
-                    __bfloat162float(__ldg(a + static_cast<std::size_t>(tok) * a_stride + hi));
-                g_acc += gdp_compute_decay(a_raw, neg_exp_a_val, dt_bias_val, decay_min);
-                for (int j = 0; j < k_gdp_r; ++j) {
-                    const int u = ct * k_gdp_r + j;
-                    s_G[u] = g_acc;
-                    const float b_raw = __bfloat162float(
-                        __ldg(b + static_cast<std::size_t>(tok) * b_stride + j * heads + hi));
-                    s_beta[u] = gdp_sigmoid(b_raw);
-                }
-            }
-        }
-
-        for (int u = warp; u < L; u += k_wy_nw) {
-            const int ct = u / k_gdp_r;
-            const int j = u - ct * k_gdp_r;
-            const __nv_bfloat16* const row =
-                qkv + static_cast<std::size_t>(t0 + ct) * channels;
-            const __nv_bfloat16* const k_ptr =
-                row + k_off_base + static_cast<std::size_t>(j * heads + hi) * k_gdp_dk;
-            float kv[4];
-            float nsq = 0.0f;
-#pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                kv[e] = __bfloat162float(__ldg(k_ptr + 4 * lane + e));
-                nsq = fmaf(kv[e], kv[e], nsq);
-            }
-            const float inv = rsqrtf(warp_sum_f(nsq) + k_gdp_l2_eps);
-            *reinterpret_cast<float4*>(&s_K[u][4 * lane]) =
-                make_float4(kv[0] * inv, kv[1] * inv, kv[2] * inv, kv[3] * inv);
-
-            const __nv_bfloat16* const v_ptr =
-                row + v_off_base + static_cast<std::size_t>(j * heads + hi) * k_gdp_dv;
-            s_U[u][2 * lane] = __bfloat162float(__ldg(v_ptr + 2 * lane));
-            s_U[u][2 * lane + 1] = __bfloat162float(__ldg(v_ptr + 2 * lane + 1));
-        }
-
-        if (warp < C) {
-            const __nv_bfloat16* const q_ptr =
-                qkv + static_cast<std::size_t>(t0 + warp) * channels +
-                static_cast<std::size_t>(hi) * k_gdp_dk;
-            float qv[4];
-            float nsq = 0.0f;
-#pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                qv[e] = __bfloat162float(__ldg(q_ptr + 4 * lane + e));
-                nsq = fmaf(qv[e], qv[e], nsq);
-            }
-            const float inv = rsqrtf(warp_sum_f(nsq) + k_gdp_l2_eps) * k_gdp_q_scale;
-            *reinterpret_cast<float4*>(&s_Q[warp][4 * lane]) =
-                make_float4(qv[0] * inv, qv[1] * inv, qv[2] * inv, qv[3] * inv);
-        }
-        __syncthreads();
-
-        for (int idx = warp; idx < L * L; idx += k_wy_nw) {
-            const int i = idx / L;
-            const int j = idx - i * L;
-            if (j < i) {
-                const float4 ki = *reinterpret_cast<const float4*>(&s_K[i][4 * lane]);
-                const float4 kj = *reinterpret_cast<const float4*>(&s_K[j][4 * lane]);
-                const float d = warp_sum_f(
-                    fmaf(ki.x, kj.x, fmaf(ki.y, kj.y, fmaf(ki.z, kj.z, ki.w * kj.w))));
-                if (lane == 0) {
-                    s_A[i][j] = s_beta[i] * expf(s_G[i] - s_G[j]) * d;
-                }
-            }
-        }
-
-        for (int idx = warp; idx < C * L; idx += k_wy_nw) {
-            const int ct = idx / L;
-            const int j = idx - ct * L;
-            const int i_read = ct * k_gdp_r + (k_gdp_r - 1);
-            if (j <= i_read) {
-                const float4 qt = *reinterpret_cast<const float4*>(&s_Q[ct][4 * lane]);
-                const float4 kj = *reinterpret_cast<const float4*>(&s_K[j][4 * lane]);
-                const float d = warp_sum_f(
-                    fmaf(qt.x, kj.x, fmaf(qt.y, kj.y, fmaf(qt.z, kj.z, qt.w * kj.w))));
-                if (lane == 0) {
-                    s_QK[ct][j] = expf(s_G[i_read] - s_G[j]) * d;
-                }
-            }
-        }
-
-        for (int u = 0; u < L; ++u) {
-            const float4 ku = *reinterpret_cast<const float4*>(&s_K[u][4 * lane]);
-            const float eg = expf(s_G[u]);
-            const float bu = s_beta[u];
-#pragma unroll
-            for (int r = 0; r < 8; ++r) {
-                const float d = warp_sum_f(fmaf(st[r].x, ku.x,
-                                                fmaf(st[r].y, ku.y,
-                                                     fmaf(st[r].z, ku.z, st[r].w * ku.w))));
-                if (lane == 0) {
-                    const int v = warp * 8 + r;
-                    s_U[u][v] = bu * (s_U[u][v] - eg * d);
-                }
-            }
-        }
-        __syncthreads();
-
-        if (tid < k_gdp_dv) {
-            const int v = tid;
-            for (int i = 1; i < L; ++i) {
-                float acc = s_U[i][v];
-                for (int j = 0; j < i; ++j) {
-                    acc = fmaf(-s_A[i][j], s_U[j][v], acc);
-                }
-                s_U[i][v] = acc;
-            }
-        }
-        __syncthreads();
-
-        for (int ct = 0; ct < C; ++ct) {
-            const int i_read = ct * k_gdp_r + (k_gdp_r - 1);
-            const float4 qt = *reinterpret_cast<const float4*>(&s_Q[ct][4 * lane]);
-            const float eg = expf(s_G[i_read]);
-#pragma unroll
-            for (int r = 0; r < 8; ++r) {
-                const float d0 = warp_sum_f(fmaf(st[r].x, qt.x,
-                                                 fmaf(st[r].y, qt.y,
-                                                      fmaf(st[r].z, qt.z, st[r].w * qt.w))));
-                if (lane == 0) {
-                    const int v = warp * 8 + r;
-                    float o = eg * d0;
-                    for (int j = 0; j <= i_read; ++j) {
-                        o = fmaf(s_QK[ct][j], s_U[j][v], o);
-                    }
-                    out[static_cast<std::size_t>(t0 + ct) * out_stride + hi * k_gdp_dv + v] =
-                        __float2bfloat16(o);
-                }
-            }
-        }
-
-        const float g_end = s_G[L - 1];
-        const float dec_end = expf(g_end);
-#pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            st[r].x *= dec_end;
-            st[r].y *= dec_end;
-            st[r].z *= dec_end;
-            st[r].w *= dec_end;
-        }
-        for (int j = 0; j < L; ++j) {
-            const float4 kj = *reinterpret_cast<const float4*>(&s_K[j][4 * lane]);
-            const float w_dec = expf(g_end - s_G[j]);
-#pragma unroll
-            for (int r = 0; r < 8; ++r) {
-                const float u_val = w_dec * s_U[j][warp * 8 + r];
-                st[r].x = fmaf(u_val, kj.x, st[r].x);
-                st[r].y = fmaf(u_val, kj.y, st[r].y);
-                st[r].z = fmaf(u_val, kj.z, st[r].z);
-                st[r].w = fmaf(u_val, kj.w, st[r].w);
-            }
-        }
-        __syncthreads();
-    }
-
-#pragma unroll
-    for (int r = 0; r < 8; ++r) {
-        const int v = warp * 8 + r;
-        *reinterpret_cast<float4*>(st_head + static_cast<std::size_t>(v) * k_gdp_dk + 4 * lane) =
-            st[r];
-    }
+    *reinterpret_cast<float4*>(st_head + 4 * lane) = s[0];
+    *reinterpret_cast<float4*>(st_head + k_gdp_dk + 4 * lane) = s[1];
 }
 
+template <bool EmitQ8, bool NeedsSum>
 __global__ void __launch_bounds__(128, 4)
 gdp_mamba2_norm_gate_kernel(const __nv_bfloat16* __restrict__ o,
                             const __nv_bfloat16* __restrict__ z,
                             const float* __restrict__ norm_w, __nv_bfloat16* __restrict__ out,
-                            int heads, int v_dim, float eps) {
+                            int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds, int heads,
+                            int v_dim, float eps) {
+    kernels::pdl_wait();
+
     const int tok = static_cast<int>(blockIdx.x);
     const int warp = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
@@ -817,20 +785,41 @@ gdp_mamba2_norm_gate_kernel(const __nv_bfloat16* __restrict__ o,
 
     const int i0 = lane;
     const int i1 = lane + 32;
-    const float o0 = __bfloat162float(__ldg(o + base + i0));
-    const float o1 = __bfloat162float(__ldg(o + base + i1));
-    const float z0 = __bfloat162float(__ldg(z + base + i0));
-    const float z1 = __bfloat162float(__ldg(z + base + i1));
+    const float o0 = gdp_load_bf16(o + base + i0);
+    const float o1 = gdp_load_bf16(o + base + i1);
+    const float z0 = gdp_load_bf16(z + base + i0);
+    const float z1 = gdp_load_bf16(z + base + i1);
     const float u0 = o0 * (z0 / (1.0f + expf(-z0)));
     const float u1 = o1 * (z1 / (1.0f + expf(-z1)));
 
-    const float ss = warp_sum_f(fmaf(u0, u0, u1 * u1));
+    const float ss = gdp_warp_sum(fmaf(u0, u0, u1 * u1));
     const float inv = rsqrtf(ss * (1.0f / static_cast<float>(k_gdp_dv)) + eps);
-    const float w0 = __ldg(norm_w + w_base + i0);
-    const float w1 = __ldg(norm_w + w_base + i1);
+    const float w0 = kernels::ld_ro_weight_f32(norm_w + w_base + i0);
+    const float w1 = kernels::ld_ro_weight_f32(norm_w + w_base + i1);
 
-    out[base + i0] = __float2bfloat16(u0 * inv * w0);
-    out[base + i1] = __float2bfloat16(u1 * inv * w1);
+    const __nv_bfloat16 y0 = __float2bfloat16_rn(u0 * inv * w0);
+    const __nv_bfloat16 y1 = __float2bfloat16_rn(u1 * inv * w1);
+    out[base + i0] = y0;
+    out[base + i1] = y1;
+
+    if constexpr (EmitQ8) {
+        const std::size_t blk0 =
+            (static_cast<std::size_t>(tok) * static_cast<std::size_t>(heads) + head) * 2u;
+        float d0 = 0.0f;
+        float s0 = 0.0f;
+        kernels::q8::quantize_f32_warp32<NeedsSum>(__bfloat162float(y0), q8_qs + blk0 * 8u, d0,
+                                                   &s0, lane);
+        if (lane == 0) q8_ds[blk0] = make_float2(d0, s0);
+
+        const std::size_t blk1 = blk0 + 1u;
+        float d1 = 0.0f;
+        float s1 = 0.0f;
+        kernels::q8::quantize_f32_warp32<NeedsSum>(__bfloat162float(y1), q8_qs + blk1 * 8u, d1,
+                                                   &s1, lane);
+        if (lane == 0) q8_ds[blk1] = make_float2(d1, s1);
+    }
+
+    kernels::pdl_trigger();
 }
 
 __global__ void __launch_bounds__(256, 4)
@@ -843,7 +832,9 @@ strided_slice_rows_bf16_kernel(const uint16_t* __restrict__ src, int src_stride_
     if (idx >= total) return;
     const int r = static_cast<int>(idx / static_cast<std::size_t>(copy_cols));
     const int c = static_cast<int>(idx - static_cast<std::size_t>(r) * copy_cols);
-    dst[idx] = __ldg(src + static_cast<std::size_t>(r) * src_stride_cols + col_offset + c);
+    dst[idx] =
+        kernels::pdl_load_gpu_relaxed_u16(src + static_cast<std::size_t>(r) * src_stride_cols +
+                                          col_offset + c);
 }
 
 __global__ void __launch_bounds__(256, 4)
@@ -861,7 +852,23 @@ reorder_updates_rows_bf16_kernel(const uint16_t* __restrict__ src, uint16_t* __r
     const int h = rem2 / head_dim;
     const int d = rem2 - h * head_dim;
     const std::size_t src_col = static_cast<std::size_t>((h * updates + u) * head_dim + d);
-    dst[idx] = __ldg(src + static_cast<std::size_t>(r) * row_elems + src_col);
+    dst[idx] =
+        kernels::pdl_load_gpu_relaxed_u16(src + static_cast<std::size_t>(r) * row_elems + src_col);
+}
+
+template <bool InlineConv, bool EmitQ8, bool NeedsSum>
+void dispatch_gdp_fused_one(dim3 grid, dim3 block, cudaStream_t s, bool enable_pdl,
+                            const __nv_bfloat16* qkv_p, const __nv_bfloat16* a_p,
+                            const __nv_bfloat16* b_p, const float* neg_exp_a, const float* dt_bias,
+                            float* rec_state_f32, __nv_bfloat16* out_p, int tokens,
+                            const GdpShape& shape, bool update_state,
+                            const uint8_t* tree_parent_dev, const GdpFusedDecodeArgs* fused) {
+    CUDA_CHECK(kernels::pdl_launch(
+        gdp_decode_kernel<true, 4, InlineConv, EmitQ8, NeedsSum>, grid, block, 0, s, enable_pdl,
+        qkv_p, a_p, b_p, neg_exp_a, dt_bias, rec_state_f32, out_p, tokens, shape.heads,
+        shape.channels(), shape.decay_min, shape.rms_eps, update_state, tree_parent_dev,
+        static_cast<const __nv_bfloat16*>(fused->z_bf16), fused->o_norm, fused->conv_w,
+        fused->conv_state, fused->q8_qs, reinterpret_cast<float2*>(fused->q8_ds)));
 }
 
 }  // namespace
@@ -869,27 +876,79 @@ reorder_updates_rows_bf16_kernel(const uint16_t* __restrict__ src, uint16_t* __r
 void gdp_decode(const void* qkv_bf16, const void* a_bf16, const void* b_bf16,
                 const float* neg_exp_a, const float* dt_bias, float* rec_state_f32, void* out_bf16,
                 int tokens, const GdpShape& shape, bool update_state,
-                const uint8_t* tree_parent_dev, Stream stream) {
+                const uint8_t* tree_parent_dev, Stream stream, const GdpFusedDecodeArgs* fused) {
     if (tokens <= 0) return;
     SEPPIA_CHECK(shape.heads > 0 && shape.qk_dim == k_gdp_dk && shape.v_dim == k_gdp_dv &&
                      shape.num_updates == k_gdp_r,
                  "gdp_decode: unsupported GDP shape");
     SEPPIA_CHECK(qkv_bf16 && a_bf16 && b_bf16 && neg_exp_a && dt_bias && rec_state_f32,
                  "gdp_decode: null pointer");
-    const dim3 grid(static_cast<unsigned>(shape.heads), static_cast<unsigned>(k_gdp_v_tiles));
-    gdp_decode_kernel<<<grid, k_gdp_dec_nt, 0, static_cast<cudaStream_t>(stream)>>>(
+    auto s = static_cast<cudaStream_t>(stream);
+    const bool enable_pdl = (fused != nullptr) ? fused->enable_pdl : false;
+    const bool use_fused = (fused != nullptr && fused->z_bf16 != nullptr &&
+                            fused->o_norm != nullptr && out_bf16 != nullptr && tokens == 1 &&
+                            tree_parent_dev == nullptr);
+    if (use_fused) {
+        const bool inline_conv = (fused->conv_w != nullptr && fused->conv_state != nullptr &&
+                                  update_state);
+        const bool emit_q8 = (fused->q8_qs != nullptr && fused->q8_ds != nullptr);
+        const bool needs_sum = emit_q8 && fused->q8_needs_sum;
+        const dim3 grid(static_cast<unsigned>(shape.heads));
+        const dim3 block(512u);
+        auto* const qkv_p = static_cast<const __nv_bfloat16*>(qkv_bf16);
+        auto* const a_p = static_cast<const __nv_bfloat16*>(a_bf16);
+        auto* const b_p = static_cast<const __nv_bfloat16*>(b_bf16);
+        auto* const out_p = static_cast<__nv_bfloat16*>(out_bf16);
+        if (inline_conv) {
+            if (!emit_q8) {
+                dispatch_gdp_fused_one<true, false, false>(
+                    grid, block, s, enable_pdl, qkv_p, a_p, b_p, neg_exp_a, dt_bias, rec_state_f32,
+                    out_p, tokens, shape, update_state, tree_parent_dev, fused);
+            } else if (needs_sum) {
+                dispatch_gdp_fused_one<true, true, true>(
+                    grid, block, s, enable_pdl, qkv_p, a_p, b_p, neg_exp_a, dt_bias, rec_state_f32,
+                    out_p, tokens, shape, update_state, tree_parent_dev, fused);
+            } else {
+                dispatch_gdp_fused_one<true, true, false>(
+                    grid, block, s, enable_pdl, qkv_p, a_p, b_p, neg_exp_a, dt_bias, rec_state_f32,
+                    out_p, tokens, shape, update_state, tree_parent_dev, fused);
+            }
+        } else {
+            if (!emit_q8) {
+                dispatch_gdp_fused_one<false, false, false>(
+                    grid, block, s, enable_pdl, qkv_p, a_p, b_p, neg_exp_a, dt_bias, rec_state_f32,
+                    out_p, tokens, shape, update_state, tree_parent_dev, fused);
+            } else if (needs_sum) {
+                dispatch_gdp_fused_one<false, true, true>(
+                    grid, block, s, enable_pdl, qkv_p, a_p, b_p, neg_exp_a, dt_bias, rec_state_f32,
+                    out_p, tokens, shape, update_state, tree_parent_dev, fused);
+            } else {
+                dispatch_gdp_fused_one<false, true, false>(
+                    grid, block, s, enable_pdl, qkv_p, a_p, b_p, neg_exp_a, dt_bias, rec_state_f32,
+                    out_p, tokens, shape, update_state, tree_parent_dev, fused);
+            }
+        }
+        return;
+    }
+
+    const dim3 grid(static_cast<unsigned>(shape.heads), 16u);
+    const dim3 block(64u);
+    CUDA_CHECK(kernels::pdl_launch(
+        gdp_decode_kernel<false, 2, false, false, false>, grid, block, 0, s, enable_pdl,
         static_cast<const __nv_bfloat16*>(qkv_bf16), static_cast<const __nv_bfloat16*>(a_bf16),
         static_cast<const __nv_bfloat16*>(b_bf16), neg_exp_a, dt_bias, rec_state_f32,
         static_cast<__nv_bfloat16*>(out_bf16), tokens, shape.heads, shape.channels(),
-        shape.decay_min, update_state, tree_parent_dev);
-    CUDA_CHECK(cudaGetLastError());
+        shape.decay_min, shape.rms_eps, update_state, tree_parent_dev,
+        static_cast<const __nv_bfloat16*>(nullptr), static_cast<const float*>(nullptr),
+        static_cast<const float*>(nullptr), static_cast<float*>(nullptr),
+        static_cast<int32_t*>(nullptr), static_cast<float2*>(nullptr)));
 }
 
 void gdp_decode_slots(const void* qkv_bf16, const void* a_bf16, const void* b_bf16,
                       const float* neg_exp_a, const float* dt_bias, float* rec_state_base,
                       int64_t rec_slot_stride_elems, const kernels::SlotInput* slots_dev,
                       int bucket_slots, void* out_bf16, const GdpShape& shape, bool update_state,
-                      Stream stream) {
+                      Stream stream, bool enable_pdl) {
     if (bucket_slots <= 0) return;
     SEPPIA_CHECK(shape.heads > 0 && shape.qk_dim == k_gdp_dk && shape.v_dim == k_gdp_dv &&
                      shape.num_updates == k_gdp_r,
@@ -897,14 +956,13 @@ void gdp_decode_slots(const void* qkv_bf16, const void* a_bf16, const void* b_bf
     SEPPIA_CHECK(qkv_bf16 && a_bf16 && b_bf16 && neg_exp_a && dt_bias && rec_state_base &&
                      slots_dev,
                  "gdp_decode_slots: null pointer");
-    const dim3 grid(static_cast<unsigned>(shape.heads), static_cast<unsigned>(k_gdp_v_tiles),
-                    static_cast<unsigned>(bucket_slots));
-    gdp_decode_slots_kernel<<<grid, k_gdp_dec_nt, 0, static_cast<cudaStream_t>(stream)>>>(
+    const dim3 grid(static_cast<unsigned>(shape.heads), 16u, static_cast<unsigned>(bucket_slots));
+    CUDA_CHECK(kernels::pdl_launch(
+        gdp_decode_slots_kernel, grid, dim3(64u), 0, static_cast<cudaStream_t>(stream), enable_pdl,
         static_cast<const __nv_bfloat16*>(qkv_bf16), static_cast<const __nv_bfloat16*>(a_bf16),
         static_cast<const __nv_bfloat16*>(b_bf16), neg_exp_a, dt_bias, rec_state_base,
         rec_slot_stride_elems, slots_dev, static_cast<__nv_bfloat16*>(out_bf16), shape.heads,
-        shape.channels(), shape.decay_min, update_state);
-    CUDA_CHECK(cudaGetLastError());
+        shape.channels(), shape.decay_min, update_state));
 }
 
 void gdp_commit_all_layers(const GdpCommitLayerDesc* descs_dev, int num_layers,
@@ -916,10 +974,9 @@ void gdp_commit_all_layers(const GdpCommitLayerDesc* descs_dev, int num_layers,
     auto s = static_cast<cudaStream_t>(stream);
     const int channels = shape.channels();
 
-    const dim3 rgrid(static_cast<unsigned>(shape.heads), static_cast<unsigned>(k_gdp_v_tiles),
-                     static_cast<unsigned>(num_layers));
-    gdp_commit_rec_kernel<<<rgrid, k_gdp_dec_nt, 0, s>>>(descs_dev, num_layers, commit_dev,
-                                                         shape.heads, channels, shape.decay_min);
+    const dim3 rgrid(static_cast<unsigned>(shape.heads), 16u, static_cast<unsigned>(num_layers));
+    gdp_commit_rec_kernel<<<rgrid, 64, 0, s>>>(descs_dev, num_layers, commit_dev, shape.heads,
+                                               channels, shape.decay_min);
     CUDA_CHECK(cudaGetLastError());
 
     const dim3 cgrid(static_cast<unsigned>((channels + 255) / 256),
@@ -940,11 +997,12 @@ void gdp_commit_slots_all_layers(const GdpCommitLayerDesc* descs_dev, int num_la
     auto s = static_cast<cudaStream_t>(stream);
     const int channels = shape.channels();
 
-    const dim3 rgrid(static_cast<unsigned>(shape.heads), static_cast<unsigned>(k_gdp_v_tiles),
+    const dim3 rgrid(static_cast<unsigned>(shape.heads), 16u,
                      static_cast<unsigned>(num_layers * bucket_slots));
-    gdp_commit_rec_slots_kernel<<<rgrid, k_gdp_dec_nt, 0, s>>>(
-        descs_dev, num_layers, slots_dev, slot_accepted_dev, slot_commits_dev, bucket_slots,
-        shape.heads, channels, shape.decay_min);
+    gdp_commit_rec_slots_kernel<<<rgrid, 64, 0, s>>>(descs_dev, num_layers, slots_dev,
+                                                     slot_accepted_dev, slot_commits_dev,
+                                                     bucket_slots, shape.heads, channels,
+                                                     shape.decay_min);
     CUDA_CHECK(cudaGetLastError());
 
     const dim3 cgrid(static_cast<unsigned>((channels + 255) / 256),
@@ -955,40 +1013,34 @@ void gdp_commit_slots_all_layers(const GdpCommitLayerDesc* descs_dev, int num_la
     CUDA_CHECK(cudaGetLastError());
 }
 
-void gdp_prefill_wy(const void* qkv_bf16, const void* a_bf16, const void* b_bf16,
-                    const float* neg_exp_a, const float* dt_bias, float* rec_state_f32,
-                    void* out_bf16, int tokens, const GdpShape& shape, Stream stream) {
-    if (tokens <= 0) return;
-    if (tokens <= 32) {
-        gdp_decode(qkv_bf16, a_bf16, b_bf16, neg_exp_a, dt_bias, rec_state_f32, out_bf16, tokens,
-                   shape, true, nullptr, stream);
-        return;
-    }
-    SEPPIA_CHECK(shape.heads > 0 && shape.qk_dim == k_gdp_dk && shape.v_dim == k_gdp_dv &&
-                     shape.num_updates == k_gdp_r,
-                 "gdp_prefill_wy: unsupported GDP shape");
-    SEPPIA_CHECK(qkv_bf16 && a_bf16 && b_bf16 && neg_exp_a && dt_bias && rec_state_f32 && out_bf16,
-                 "gdp_prefill_wy: null pointer");
-    gdp_prefill_wy_kernel<<<static_cast<unsigned>(shape.heads), k_wy_nt, 0,
-                            static_cast<cudaStream_t>(stream)>>>(
-        static_cast<const __nv_bfloat16*>(qkv_bf16), static_cast<const __nv_bfloat16*>(a_bf16),
-        static_cast<const __nv_bfloat16*>(b_bf16), neg_exp_a, dt_bias, rec_state_f32,
-        static_cast<__nv_bfloat16*>(out_bf16), tokens, shape.heads, shape.channels(),
-        shape.decay_min);
-    CUDA_CHECK(cudaGetLastError());
-}
-
 void gdp_mamba2_norm_gate(const void* o_bf16, const void* z_bf16, const float* norm_w,
                           void* out_bf16, int tokens, int heads, int v_dim, float eps,
-                          Stream stream) {
+                          Stream stream, int32_t* q8_qs, float* q8_ds, bool q8_needs_sum,
+                          bool enable_pdl) {
     if (tokens <= 0 || heads <= 0) return;
     SEPPIA_CHECK(v_dim == k_gdp_dv, "gdp_mamba2_norm_gate: v_dim must be 64");
     SEPPIA_CHECK(o_bf16 && z_bf16 && norm_w && out_bf16, "gdp_mamba2_norm_gate: null pointer");
     const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>((heads + 3) / 4));
-    gdp_mamba2_norm_gate_kernel<<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
-        static_cast<const __nv_bfloat16*>(o_bf16), static_cast<const __nv_bfloat16*>(z_bf16),
-        norm_w, static_cast<__nv_bfloat16*>(out_bf16), heads, v_dim, eps);
-    CUDA_CHECK(cudaGetLastError());
+    const dim3 block(128u);
+    auto s = static_cast<cudaStream_t>(stream);
+    const bool emit_q8 = (q8_qs != nullptr && q8_ds != nullptr);
+    auto* const op = static_cast<const __nv_bfloat16*>(o_bf16);
+    auto* const zp = static_cast<const __nv_bfloat16*>(z_bf16);
+    auto* const outp = static_cast<__nv_bfloat16*>(out_bf16);
+    auto* const ds2 = reinterpret_cast<float2*>(q8_ds);
+    if (!emit_q8) {
+        CUDA_CHECK(kernels::pdl_launch(gdp_mamba2_norm_gate_kernel<false, false>, grid, block, 0, s,
+                                       enable_pdl, op, zp, norm_w, outp, q8_qs, ds2, heads, v_dim,
+                                       eps));
+    } else if (q8_needs_sum) {
+        CUDA_CHECK(kernels::pdl_launch(gdp_mamba2_norm_gate_kernel<true, true>, grid, block, 0, s,
+                                       enable_pdl, op, zp, norm_w, outp, q8_qs, ds2, heads, v_dim,
+                                       eps));
+    } else {
+        CUDA_CHECK(kernels::pdl_launch(gdp_mamba2_norm_gate_kernel<true, false>, grid, block, 0, s,
+                                       enable_pdl, op, zp, norm_w, outp, q8_qs, ds2, heads, v_dim,
+                                       eps));
+    }
 }
 
 void strided_slice_rows_bf16(const void* src_bf16, int src_stride_cols, void* dst_bf16,
@@ -1017,6 +1069,21 @@ void reorder_updates_rows_bf16(const void* src_bf16, void* dst_bf16, int rows, i
         static_cast<const uint16_t*>(src_bf16), static_cast<uint16_t*>(dst_bf16), rows, heads,
         updates, head_dim);
     CUDA_CHECK(cudaGetLastError());
+}
+
+template <bool InlineConv, bool EmitQ8, bool NeedsSum>
+void dispatch_gdp_fused_one(dim3 grid, dim3 block, cudaStream_t s, bool enable_pdl,
+                            const __nv_bfloat16* qkv_p, const __nv_bfloat16* a_p,
+                            const __nv_bfloat16* b_p, const float* neg_exp_a, const float* dt_bias,
+                            float* rec_state_f32, __nv_bfloat16* out_p, int tokens,
+                            const GdpShape& shape, bool update_state,
+                            const uint8_t* tree_parent_dev, const GdpFusedDecodeArgs* fused) {
+    CUDA_CHECK(kernels::pdl_launch(
+        gdp_decode_kernel<true, 4, InlineConv, EmitQ8, NeedsSum>, grid, block, 0, s, enable_pdl,
+        qkv_p, a_p, b_p, neg_exp_a, dt_bias, rec_state_f32, out_p, tokens, shape.heads,
+        shape.channels(), shape.decay_min, shape.rms_eps, update_state, tree_parent_dev,
+        static_cast<const __nv_bfloat16*>(fused->z_bf16), fused->o_norm, fused->conv_w,
+        fused->conv_state, fused->q8_qs, reinterpret_cast<float2*>(fused->q8_ds)));
 }
 
 }  // namespace seppia::models::nemochonk::kernels_nc

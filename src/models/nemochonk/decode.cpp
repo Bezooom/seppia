@@ -72,6 +72,54 @@ bool can_use_cached_decode(const LatentMoeWeights& moe_w, int rows, int top_k) n
            rows * top_k <= moe_w.cache.live_slots + moe_w.cache.fetch_scratch_slots;
 }
 
+const StackedProjGroup& mixer_in_proj_of(const LayerWeights& lw) noexcept {
+    return (lw.mixer == MixerKind::gdp) ? lw.gdp.in_proj : lw.dsa.in_proj;
+}
+
+void run_sqrelu_mlp(nn::Ctx& c, const weights::Dense& w1, const weights::Dense& w2, float act_clamp,
+                    nn::Tensor<const __nv_bfloat16> x, const kernels::dense::Q8Scratch* x_q8,
+                    nn::Tensor<__nv_bfloat16> out, const gpu::Facts& facts,
+                    const gpu::Paths& paths) {
+    const int rows = x.rows;
+    const int hidden = w1.rows;
+    if (x_q8 != nullptr && x_q8->qs != nullptr && x_q8->ds != nullptr &&
+        rows <= k_max_decode_m && kernels::dense::can_prepare_q8_1(w1, rows)) {
+        auto sc = c.scope();
+        auto h = c.alloc<__nv_bfloat16>(rows, hidden);
+        if (!c.is_measuring()) {
+            kernels::dense::gemv_bf16_prepared(x.data, rows, x.cols, w1, h.data, *x_q8, facts,
+                                               paths, c.stream);
+        }
+        if ((hidden & 31) == 0 && kernels::dense::can_prepare_q8_1(w2, rows)) {
+            auto q8_ws = c.alloc_ws(kernels::dense::q8_1_scratch_bytes(rows, hidden));
+            if (!c.is_measuring()) {
+                const kernels::dense::Q8Scratch act_q8 =
+                    kernels::dense::bind_q8_1_scratch(q8_ws.data, q8_ws.bytes, rows, hidden);
+                const bool needs_sum = kernels::dense::q8_1_needs_sum(w2.format);
+                kernels::norm::squared_relu_tanh_to_q8_1(h.data, rows, hidden, act_clamp,
+                                                         act_q8.qs, act_q8.ds, needs_sum, c.stream);
+                kernels::dense::gemv_bf16_prepared(h.data, rows, hidden, w2, out.data, act_q8,
+                                                   facts, paths, c.stream);
+            }
+            return;
+        }
+        if (!c.is_measuring()) {
+            kernels::norm::squared_relu_tanh(h.data, h.numel(), act_clamp, c.stream);
+        }
+        nn::Linear{w2, nullptr, &facts, &paths}.forward(c, h, out);
+        return;
+    }
+    nn::Mlp mlp{
+        .fc1 = nn::Linear{w1, nullptr, &facts, &paths},
+        .up = {},
+        .fc2 = nn::Linear{w2, nullptr, &facts, &paths},
+        .act = nn::Activation::squared_relu_tanh,
+        .chunk_rows = 4096,
+        .act_clamp = act_clamp,
+    };
+    mlp.forward(c, x, out);
+}
+
 }  // namespace
 
 void NemochonkRuntime::stage_step_in(Stream s) {
@@ -109,7 +157,8 @@ void NemochonkRuntime::run_gdp_block(nn::Ctx& c, const LayerWeights& lw,
                                      nn::Tensor<const __nv_bfloat16> x,
                                      nn::Tensor<__nv_bfloat16> out, int rows, bool is_prefill,
                                      bool defer_gdp, const kernels::SlotInput* slots_dev,
-                                     int bucket_slots, int slot_id) {
+                                     int bucket_slots, int slot_id,
+                                     const kernels::dense::Q8Scratch* x_q8) {
     auto sc = c.scope();
     const ArchConfig& arch = weights_->arch;
     const kernels_nc::GdpShape gshape = make_gdp_shape(model_, arch);
@@ -118,7 +167,7 @@ void NemochonkRuntime::run_gdp_block(nn::Ctx& c, const LayerWeights& lw,
     const auto gi = static_cast<std::size_t>(lw.gdp_index);
 
     std::array<__nv_bfloat16*, 6> sl{};
-    lw.gdp.in_proj.forward(c, x, facts(), paths(), sl, 3);
+    lw.gdp.in_proj.forward(c, x, facts(), paths(), sl, 3, x_q8);
     __nv_bfloat16* const qkv_raw = sl[0];
     const __nv_bfloat16* const z = sl[3];
     const __nv_bfloat16* const a = sl[4];
@@ -148,9 +197,30 @@ void NemochonkRuntime::run_gdp_block(nn::Ctx& c, const LayerWeights& lw,
         }
     }
 
-    auto qkv_conv = c.alloc<__nv_bfloat16>(rows, ch);
-    auto gdp_out = c.alloc<__nv_bfloat16>(rows, out_dim);
+    const bool enable_pdl = !is_prefill && (paths().pdl == gpu::PdlMode::on);
+    const bool use_fused_solo =
+        !is_prefill && slots_dev == nullptr && !defer_gdp && rows == 1;
+    const bool use_wo_q8 = !is_prefill && rows <= k_max_decode_m && (out_dim & 31) == 0 &&
+                           kernels::dense::can_prepare_q8_1(lw.gdp.wo, rows);
+
+    nn::Tensor<__nv_bfloat16> qkv_conv{};
+    nn::Tensor<__nv_bfloat16> gdp_out{};
+    if (!use_fused_solo) {
+        qkv_conv = c.alloc<__nv_bfloat16>(rows, ch);
+        gdp_out = c.alloc<__nv_bfloat16>(rows, out_dim);
+    }
     auto gated = c.alloc<__nv_bfloat16>(rows, out_dim);
+    const std::size_t wy_ws_bytes =
+        is_prefill ? kernels_nc::gdp_prefill_wy_scratch_bytes(
+                         std::min(rows, kernels_nc::k_wy_strip_tokens), gshape)
+                   : 0u;
+    auto wy_ws = wy_ws_bytes > 0 ? c.alloc_ws(wy_ws_bytes) : nn::Workspace{};
+    auto wo_q8_ws =
+        use_wo_q8 ? c.alloc_ws(kernels::dense::q8_1_scratch_bytes(rows, out_dim)) : nn::Workspace{};
+    const kernels::dense::Q8Scratch wo_q8 =
+        use_wo_q8 ? kernels::dense::bind_q8_1_scratch(wo_q8_ws.data, wo_q8_ws.bytes, rows, out_dim)
+                  : kernels::dense::Q8Scratch{};
+    const bool wo_needs_sum = use_wo_q8 && kernels::dense::q8_1_needs_sum(lw.gdp.wo.format);
 
     if (!c.is_measuring()) {
         const int64_t conv_off = static_cast<int64_t>(slot_id) * state_->gdp_conv_slot_stride;
@@ -162,7 +232,25 @@ void NemochonkRuntime::run_gdp_block(nn::Ctx& c, const LayerWeights& lw,
             kernels::gdn::conv1d_silu(qkv_raw, lw.gdp.conv_w, cstate, cstate, qkv_conv.data, rows,
                                       ch, gshape.conv_k, c.stream);
             kernels_nc::gdp_prefill_wy(qkv_conv.data, a, b, lw.gdp.neg_exp_a, lw.gdp.dt_bias,
-                                       rstate, gdp_out.data, rows, gshape, c.stream);
+                                       rstate, gdp_out.data, rows, gshape, wy_ws.data, wy_ws.bytes,
+                                       c.stream);
+            kernels_nc::gdp_mamba2_norm_gate(gdp_out.data, z, lw.gdp.o_norm, gated.data, rows,
+                                             gshape.heads, gshape.v_dim, gshape.rms_eps, c.stream);
+        } else if (use_fused_solo) {
+            float* const cstate = state_->gdp_conv[gi] + conv_off;
+            float* const rstate = state_->gdp_rec[gi] + rec_off;
+            const kernels_nc::GdpFusedDecodeArgs fused{
+                .z_bf16 = z,
+                .o_norm = lw.gdp.o_norm,
+                .conv_w = lw.gdp.conv_w,
+                .conv_state = cstate,
+                .q8_qs = wo_q8.qs,
+                .q8_ds = wo_q8.ds,
+                .q8_needs_sum = wo_needs_sum,
+                .enable_pdl = enable_pdl,
+            };
+            kernels_nc::gdp_decode(qkv_raw, a, b, lw.gdp.neg_exp_a, lw.gdp.dt_bias, rstate,
+                                   gated.data, 1, gshape, true, nullptr, c.stream, &fused);
         } else if (slots_dev != nullptr) {
             if (defer_gdp) {
                 __nv_bfloat16* const cin_st = state_->gdp_conv_in_stash[gi];
@@ -183,7 +271,7 @@ void NemochonkRuntime::run_gdp_block(nn::Ctx& c, const LayerWeights& lw,
                 kernels_nc::gdp_decode_slots(qkv_conv.data, a, b, lw.gdp.neg_exp_a, lw.gdp.dt_bias,
                                              state_->gdp_rec[gi], state_->gdp_rec_slot_stride,
                                              slots_dev, bucket_slots, gdp_out.data, gshape, false,
-                                             c.stream);
+                                             c.stream, enable_pdl);
             } else {
                 kernels::gdn::conv1d_silu_slots(qkv_raw, ch, lw.gdp.conv_w, state_->gdp_conv[gi],
                                                 state_->gdp_conv_slot_stride, qkv_conv.data,
@@ -192,11 +280,15 @@ void NemochonkRuntime::run_gdp_block(nn::Ctx& c, const LayerWeights& lw,
                 kernels_nc::gdp_decode_slots(qkv_conv.data, a, b, lw.gdp.neg_exp_a, lw.gdp.dt_bias,
                                              state_->gdp_rec[gi], state_->gdp_rec_slot_stride,
                                              slots_dev, bucket_slots, gdp_out.data, gshape, true,
-                                             c.stream);
+                                             c.stream, enable_pdl);
             }
+            kernels_nc::gdp_mamba2_norm_gate(gdp_out.data, z, lw.gdp.o_norm, gated.data, rows,
+                                             gshape.heads, gshape.v_dim, gshape.rms_eps, c.stream,
+                                             wo_q8.qs, wo_q8.ds, wo_needs_sum, enable_pdl);
         } else {
             float* const cstate = state_->gdp_conv[gi] + conv_off;
             float* const rstate = state_->gdp_rec[gi] + rec_off;
+            const kernels_nc::GdpFusedDecodeArgs pdl_only{.enable_pdl = enable_pdl};
             if (defer_gdp) {
                 __nv_bfloat16* const cin_st = state_->gdp_conv_in_stash[gi];
                 kernels::gdn::conv1d_silu_deferred(qkv_raw, ch, lw.gdp.conv_w, cstate,
@@ -215,19 +307,27 @@ void NemochonkRuntime::run_gdp_block(nn::Ctx& c, const LayerWeights& lw,
                     cudaMemcpyDeviceToDevice, c.stream));
                 kernels_nc::gdp_decode(qkv_conv.data, a, b, lw.gdp.neg_exp_a, lw.gdp.dt_bias,
                                        rstate, gdp_out.data, rows, gshape, false, nullptr,
-                                       c.stream);
+                                       c.stream, &pdl_only);
             } else {
                 kernels::gdn::conv1d_silu(qkv_raw, lw.gdp.conv_w, cstate, cstate, qkv_conv.data,
                                           rows, ch, gshape.conv_k, c.stream);
                 kernels_nc::gdp_decode(qkv_conv.data, a, b, lw.gdp.neg_exp_a, lw.gdp.dt_bias,
-                                       rstate, gdp_out.data, rows, gshape, true, nullptr, c.stream);
+                                       rstate, gdp_out.data, rows, gshape, true, nullptr, c.stream,
+                                       &pdl_only);
             }
+            kernels_nc::gdp_mamba2_norm_gate(gdp_out.data, z, lw.gdp.o_norm, gated.data, rows,
+                                             gshape.heads, gshape.v_dim, gshape.rms_eps, c.stream,
+                                             wo_q8.qs, wo_q8.ds, wo_needs_sum, enable_pdl);
         }
-
-        kernels_nc::gdp_mamba2_norm_gate(gdp_out.data, z, lw.gdp.o_norm, gated.data, rows,
-                                         gshape.heads, gshape.v_dim, gshape.rms_eps, c.stream);
     }
 
+    if (use_wo_q8) {
+        if (!c.is_measuring()) {
+            kernels::dense::gemv_bf16_prepared(gated.data, rows, out_dim, lw.gdp.wo, out.data,
+                                               wo_q8, facts(), paths(), c.stream);
+        }
+        return;
+    }
     nn::Linear wo{lw.gdp.wo, nullptr, &facts(), &paths()};
     wo.forward(c, gated, out);
 }
@@ -238,7 +338,7 @@ void NemochonkRuntime::run_dsa_block(nn::Ctx& c, const LayerWeights& lw,
                                      const int64_t* pos_dev, bool is_prefill, bool sparse_dsa,
                                      const int32_t* block_table, int max_pages,
                                      const kernels::SlotInput* slots_dev, int bucket_slots,
-                                     int slot_id) {
+                                     int slot_id, const kernels::dense::Q8Scratch* x_q8) {
     auto sc = c.scope();
     const ArchConfig& arch = weights_->arch;
     const auto fi = static_cast<std::size_t>(lw.dsa_index);
@@ -249,7 +349,7 @@ void NemochonkRuntime::run_dsa_block(nn::Ctx& c, const LayerWeights& lw,
                          static_cast<float>(model_.indexer_q_heads));
 
     std::array<__nv_bfloat16*, 5> sl{};
-    lw.dsa.in_proj.forward(c, x, facts(), paths(), sl, 0);
+    lw.dsa.in_proj.forward(c, x, facts(), paths(), sl, 0, x_q8);
     const __nv_bfloat16* const q = sl[0];
     const __nv_bfloat16* const k = sl[1];
     const __nv_bfloat16* const v = sl[2];
@@ -641,19 +741,13 @@ void NemochonkRuntime::run_latent_moe_exec(nn::Ctx& c, const LatentMoeWeights& m
                                            nn::Tensor<__nv_bfloat16> routed_out, int rows,
                                            bool is_prefill, const int32_t* pre_idx_remapped,
                                            const float* pre_wts,
-                                           PrefetchJoinGuard* prefetch_guard) {
+                                           PrefetchJoinGuard* prefetch_guard,
+                                           const kernels::dense::Q8Scratch* x_shared_q8) {
     auto sc = c.scope();
     const ArchConfig& arch = weights_->arch;
 
-    nn::Mlp shared_mlp{
-        .fc1 = nn::Linear{moe_w.shared_w1, nullptr, &facts(), &paths()},
-        .up = {},
-        .fc2 = nn::Linear{moe_w.shared_w2, nullptr, &facts(), &paths()},
-        .act = nn::Activation::squared_relu_tanh,
-        .chunk_rows = 4096,
-        .act_clamp = arch.act_clamp,
-    };
-    shared_mlp.forward(c, x_shared, shared_out);
+    run_sqrelu_mlp(c, moe_w.shared_w1, moe_w.shared_w2, arch.act_clamp, x_shared, x_shared_q8,
+                   shared_out, facts(), paths());
 
     auto x_lat = c.alloc<__nv_bfloat16>(rows, arch.moe_latent_dim);
     nn::Linear{moe_w.latent_down, nullptr, &facts(), &paths()}.forward(c, x_routed, x_lat);
@@ -774,20 +868,41 @@ void NemochonkRuntime::emit_transformer_block(
     nn::Tensor<__nv_bfloat16> x_moe_pre, nn::Tensor<__nv_bfloat16> ffn_out,
     nn::Tensor<__nv_bfloat16> moe_routed_out, int rows, int pos0, const int64_t* pos_dev,
     bool is_prefill, bool defer_gdp, bool sparse_dsa, const int32_t* block_table, int max_pages,
-    const kernels::SlotInput* slots_dev, int bucket_slots, int slot_id) {
+    const kernels::SlotInput* slots_dev, int bucket_slots, int slot_id, bool pre_loaded_x,
+    const kernels::dense::Q8Scratch* x_q8_buf, const LayerWeights* next_lw,
+    nn::Tensor<__nv_bfloat16> final_y_out) {
     auto bsc = c.scope();
     const ArchConfig& arch = weights_->arch;
     const int dim = model_.hidden;
     const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(block_idx)];
     const bool pre_moe_shortcut = (lw.ffn == FfnKind::moe && arch.shortcut_moe_pos1);
+    const bool enable_pdl = !is_prefill && (paths().pdl == gpu::PdlMode::on);
 
-    if (!c.is_measuring()) {
-        kernels_nc::wide_res_read_norm(streams.data, lw.hc_attn.read, lw.attn_norm, x_mixer.data,
-                                       rows, dim, model_.rms_norm_eps, c.stream);
+    const StackedProjGroup& in_proj = mixer_in_proj_of(lw);
+    const bool mixer_uses_q8 = (x_q8_buf != nullptr && x_q8_buf->qs != nullptr &&
+                                !is_prefill && in_proj.any_run_uses_q8(rows));
+
+    if (!pre_loaded_x && !c.is_measuring()) {
+        kernels_nc::WideResOutSpec o0{
+            .read_w3 = lw.hc_attn.read,
+            .norm_w = lw.attn_norm,
+            .out_bf16 = x_mixer.data,
+            .q8_qs = mixer_uses_q8 ? x_q8_buf->qs : nullptr,
+            .q8_ds = mixer_uses_q8 ? x_q8_buf->ds : nullptr,
+            .q8_needs_sum = mixer_uses_q8 && in_proj.any_run_needs_sum(rows),
+        };
         if (pre_moe_shortcut) {
-            kernels_nc::wide_res_read_norm(streams.data, lw.hc_moe_read, lw.ffn_pre_exp_norm,
-                                           x_moe_pre.data, rows, dim, model_.rms_norm_eps,
-                                           c.stream);
+            kernels_nc::WideResOutSpec o1{
+                .read_w3 = lw.hc_moe_read,
+                .norm_w = lw.ffn_pre_exp_norm,
+                .out_bf16 = x_moe_pre.data,
+            };
+            kernels_nc::wide_res_read_norm_dual(streams.data, o0, o1, rows, dim,
+                                                model_.rms_norm_eps, c.stream, enable_pdl);
+        } else {
+            kernels_nc::wide_res_read_norm(streams.data, o0.read_w3, o0.norm_w, o0.out_bf16, rows,
+                                           dim, model_.rms_norm_eps, c.stream, o0.q8_qs, o0.q8_ds,
+                                           o0.q8_needs_sum, enable_pdl);
         }
     }
 
@@ -836,53 +951,107 @@ void NemochonkRuntime::emit_transformer_block(
         }
     }
 
+    const kernels::dense::Q8Scratch* const mixer_q8 = mixer_uses_q8 ? x_q8_buf : nullptr;
     if (lw.mixer == MixerKind::gdp) {
         run_gdp_block(c, lw, x_mixer, mixer_out, rows, is_prefill, defer_gdp, slots_dev,
-                      bucket_slots, slot_id);
+                      bucket_slots, slot_id, mixer_q8);
     } else {
         run_dsa_block(c, lw, x_mixer, mixer_out, rows, pos0, pos_dev, is_prefill, sparse_dsa,
-                      block_table, max_pages, slots_dev, bucket_slots, slot_id);
+                      block_table, max_pages, slots_dev, bucket_slots, slot_id, mixer_q8);
     }
 
+    auto emit_post_block_write = [&](const void* upd, const void* extra_upd,
+                                     const float* steer_f32) {
+        if (next_lw != nullptr) {
+            const StackedProjGroup& next_in = mixer_in_proj_of(*next_lw);
+            const bool next_q8 = (x_q8_buf != nullptr && x_q8_buf->qs != nullptr &&
+                                  !is_prefill && next_in.any_run_uses_q8(rows));
+            const kernels_nc::WideResOutSpec o0{
+                .read_w3 = next_lw->hc_attn.read,
+                .norm_w = next_lw->attn_norm,
+                .out_bf16 = x_mixer.data,
+                .q8_qs = next_q8 ? x_q8_buf->qs : nullptr,
+                .q8_ds = next_q8 ? x_q8_buf->ds : nullptr,
+                .q8_needs_sum = next_q8 && next_in.any_run_needs_sum(rows),
+            };
+            const bool next_shortcut = (next_lw->ffn == FfnKind::moe && arch.shortcut_moe_pos1);
+            kernels_nc::WideResOutSpec o1{
+                .read_w3 = next_lw->hc_moe_read,
+                .norm_w = next_lw->ffn_pre_exp_norm,
+                .out_bf16 = x_moe_pre.data,
+            };
+            kernels_nc::wide_res_write_mix_read_norm(
+                streams.data, (lw.ffn == FfnKind::none) ? lw.hc_attn.mix : lw.hc_ffn.mix,
+                (lw.ffn == FfnKind::none) ? lw.hc_attn.write : lw.hc_ffn.write, upd, extra_upd,
+                steer_f32, o0, next_shortcut ? &o1 : nullptr, rows, dim, model_.rms_norm_eps,
+                c.stream, enable_pdl);
+        } else if (final_y_out.data != nullptr) {
+            const kernels_nc::WideResOutSpec o0{
+                .read_w3 = weights_->hc_head_read,
+                .norm_w = weights_->output_norm,
+                .out_bf16 = final_y_out.data,
+            };
+            kernels_nc::wide_res_write_mix_read_norm(
+                streams.data, (lw.ffn == FfnKind::none) ? lw.hc_attn.mix : lw.hc_ffn.mix,
+                (lw.ffn == FfnKind::none) ? lw.hc_attn.write : lw.hc_ffn.write, upd, extra_upd,
+                steer_f32, o0, nullptr, rows, dim, model_.rms_norm_eps, c.stream, enable_pdl);
+        } else {
+            kernels_nc::wide_res_write_mix(
+                streams.data, (lw.ffn == FfnKind::none) ? lw.hc_attn.mix : lw.hc_ffn.mix,
+                (lw.ffn == FfnKind::none) ? lw.hc_attn.write : lw.hc_ffn.write, upd, extra_upd,
+                rows, dim, c.stream, steer_f32, enable_pdl);
+        }
+    };
+
+    if (lw.ffn == FfnKind::none) {
+        if (!c.is_measuring()) {
+            maybe_dump(block_idx, "mixer_out", mixer_out.data, mixer_out.numel() * sizeof(uint16_t),
+                       false, c.stream);
+            emit_post_block_write(mixer_out.data, nullptr, nullptr);
+            maybe_dump(block_idx, "streams", streams.data, streams.numel() * sizeof(float), true,
+                       c.stream);
+        }
+        return;
+    }
+
+    const weights::Dense& ffn_w1 =
+        (lw.ffn == FfnKind::dense) ? lw.dense_ffn.w1 : lw.moe.shared_w1;
+    const bool ffn_uses_q8 = (x_q8_buf != nullptr && x_q8_buf->qs != nullptr && !is_prefill &&
+                              rows <= k_max_decode_m &&
+                              kernels::dense::can_prepare_q8_1(ffn_w1, rows));
     if (!c.is_measuring()) {
         maybe_dump(block_idx, "mixer_out", mixer_out.data, mixer_out.numel() * sizeof(uint16_t),
                    false, c.stream);
-        kernels_nc::wide_res_write_mix(streams.data, lw.hc_attn.mix, lw.hc_attn.write,
-                                       mixer_out.data, nullptr, rows, dim, c.stream);
+        const kernels_nc::WideResOutSpec ffn_o0{
+            .read_w3 = lw.hc_ffn.read,
+            .norm_w = lw.ffn_norm,
+            .out_bf16 = x_ffn.data,
+            .q8_qs = ffn_uses_q8 ? x_q8_buf->qs : nullptr,
+            .q8_ds = ffn_uses_q8 ? x_q8_buf->ds : nullptr,
+            .q8_needs_sum = ffn_uses_q8 && kernels::dense::q8_1_needs_sum(ffn_w1.format),
+        };
+        kernels_nc::wide_res_write_mix_read_norm(
+            streams.data, lw.hc_attn.mix, lw.hc_attn.write, mixer_out.data, nullptr, nullptr,
+            ffn_o0, nullptr, rows, dim, model_.rms_norm_eps, c.stream, enable_pdl);
     }
 
+    const kernels::dense::Q8Scratch* const ffn_q8 = ffn_uses_q8 ? x_q8_buf : nullptr;
     if (lw.ffn == FfnKind::dense) {
-        if (!c.is_measuring()) {
-            kernels_nc::wide_res_read_norm(streams.data, lw.hc_ffn.read, lw.ffn_norm, x_ffn.data,
-                                           rows, dim, model_.rms_norm_eps, c.stream);
-        }
-        nn::Mlp dense_mlp{
-            .fc1 = nn::Linear{lw.dense_ffn.w1, nullptr, &facts(), &paths()},
-            .up = {},
-            .fc2 = nn::Linear{lw.dense_ffn.w2, nullptr, &facts(), &paths()},
-            .act = nn::Activation::squared_relu_tanh,
-            .chunk_rows = 4096,
-            .act_clamp = arch.act_clamp,
-        };
-        dense_mlp.forward(c, x_ffn, ffn_out);
+        run_sqrelu_mlp(c, lw.dense_ffn.w1, lw.dense_ffn.w2, arch.act_clamp, x_ffn, ffn_q8, ffn_out,
+                       facts(), paths());
         const edit::Visit mlp_edit = edit_plan_.mlp_at(block_idx);
         const float* steer_f32 = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
         if (!c.is_measuring()) {
             maybe_dump(block_idx, "ffn_out", ffn_out.data, ffn_out.numel() * sizeof(uint16_t),
                        false, c.stream);
-            kernels_nc::wide_res_write_mix(streams.data, lw.hc_ffn.mix, lw.hc_ffn.write,
-                                           ffn_out.data, nullptr, rows, dim, c.stream, steer_f32);
+            emit_post_block_write(ffn_out.data, nullptr, steer_f32);
         }
     } else if (lw.ffn == FfnKind::moe) {
-        if (!c.is_measuring()) {
-            kernels_nc::wide_res_read_norm(streams.data, lw.hc_ffn.read, lw.ffn_norm, x_ffn.data,
-                                           rows, dim, model_.rms_norm_eps, c.stream);
-        }
         nn::Tensor<const __nv_bfloat16> x_routed = pre_moe_shortcut ? x_moe_pre : x_ffn;
         run_latent_moe_exec(c, lw.moe, x_ffn, x_routed, ffn_out, moe_routed_out, rows, is_prefill,
                             overlap_prefetch ? pre_idx_remapped.data : nullptr,
                             overlap_prefetch ? pre_wts.data : nullptr,
-                            prefetch_guard.has_value() ? &*prefetch_guard : nullptr);
+                            prefetch_guard.has_value() ? &*prefetch_guard : nullptr, ffn_q8);
         const edit::Visit mlp_edit = edit_plan_.mlp_at(block_idx);
         const float* steer_f32 = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
         if (!c.is_measuring()) {
@@ -890,9 +1059,7 @@ void NemochonkRuntime::emit_transformer_block(
                        ffn_out.numel() * sizeof(uint16_t), false, c.stream);
             maybe_dump(block_idx, "moe_routed_out", moe_routed_out.data,
                        moe_routed_out.numel() * sizeof(uint16_t), false, c.stream);
-            kernels_nc::wide_res_write_mix(streams.data, lw.hc_ffn.mix, lw.hc_ffn.write,
-                                           ffn_out.data, moe_routed_out.data, rows, dim, c.stream,
-                                           steer_f32);
+            emit_post_block_write(ffn_out.data, moe_routed_out.data, steer_f32);
         }
     }
     if (!c.is_measuring()) {
@@ -941,13 +1108,26 @@ void NemochonkRuntime::emit_step_body(nn::Ctx& c, const StepGraphKey& key, int r
     auto x_moe_pre = c.alloc<__nv_bfloat16>(rows, dim);
     auto ffn_out = c.alloc<__nv_bfloat16>(rows, dim);
     auto moe_routed_out = c.alloc<__nv_bfloat16>(rows, dim);
+    nn::Tensor<__nv_bfloat16> y_final =
+        y_final_out != nullptr ? nn::Tensor<__nv_bfloat16>{y_final_out, rows, dim}
+                               : c.alloc<__nv_bfloat16>(rows, dim);
+
+    const bool alloc_x_q8 = !is_prefill && rows <= k_max_decode_m && (dim & 31) == 0;
+    auto x_q8_ws =
+        alloc_x_q8 ? c.alloc_ws(kernels::dense::q8_1_scratch_bytes(rows, dim)) : nn::Workspace{};
+    const kernels::dense::Q8Scratch x_q8_buf =
+        alloc_x_q8 ? kernels::dense::bind_q8_1_scratch(x_q8_ws.data, x_q8_ws.bytes, rows, dim)
+                   : kernels::dense::Q8Scratch{};
 
     const int n_blocks = static_cast<int>(weights_->layers.size());
     for (int b = 0; b < n_blocks; ++b) {
+        const LayerWeights* next_lw =
+            (b + 1 < n_blocks) ? &weights_->layers[static_cast<std::size_t>(b + 1)] : nullptr;
+        const nn::Tensor<__nv_bfloat16> tail_y = (b + 1 == n_blocks) ? y_final : nn::Tensor<__nv_bfloat16>{};
         emit_transformer_block(c, b, streams, x_mixer, mixer_out, x_ffn, x_moe_pre, ffn_out,
                                moe_routed_out, rows, pos0, pos_dev, is_prefill, defer_gdp,
-                               sparse_dsa, block_table, max_pages, slots_dev, bucket_slots,
-                               slot_id);
+                               sparse_dsa, block_table, max_pages, slots_dev, bucket_slots, slot_id,
+                               b > 0, alloc_x_q8 ? &x_q8_buf : nullptr, next_lw, tail_y);
     }
 
     if (!c.is_measuring() && kv::is_sealed(state_->kv_fmt) && !is_prefill && state_->num_dsa > 0) {
@@ -970,12 +1150,12 @@ void NemochonkRuntime::emit_step_body(nn::Ctx& c, const StepGraphKey& key, int r
         }
     }
 
-    nn::Tensor<__nv_bfloat16> y_final =
-        y_final_out != nullptr ? nn::Tensor<__nv_bfloat16>{y_final_out, rows, dim}
-                               : c.alloc<__nv_bfloat16>(rows, dim);
     if (!c.is_measuring()) {
-        kernels_nc::wide_res_read_norm(streams.data, weights_->hc_head_read, weights_->output_norm,
-                                       y_final.data, rows, dim, model_.rms_norm_eps, c.stream);
+        if (n_blocks == 0) {
+            kernels_nc::wide_res_read_norm(streams.data, weights_->hc_head_read,
+                                           weights_->output_norm, y_final.data, rows, dim,
+                                           model_.rms_norm_eps, c.stream);
+        }
         maybe_dump(n_blocks, "y_final", y_final.data, y_final.numel() * sizeof(uint16_t), false,
                    c.stream);
     }

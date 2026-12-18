@@ -210,9 +210,13 @@ struct StackedProjGroup {
 
     bool empty() const noexcept { return runs.empty(); }
 
+    bool any_run_uses_q8(int rows) const noexcept;
+    bool any_run_needs_sum(int rows) const noexcept;
+
     void forward(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x, const gpu::Facts& facts,
                  const gpu::Paths& paths, std::span<__nv_bfloat16*> out_slices,
-                 int contiguous_prefix_slices = 0) const;
+                 int contiguous_prefix_slices = 0,
+                 const kernels::dense::Q8Scratch* q8_in = nullptr) const;
 };
 
 struct WideResWeights {
@@ -607,7 +611,8 @@ class NemochonkRuntime final : public ModelRuntime {
                              nn::Tensor<__nv_bfloat16> routed_out, int rows, bool is_prefill,
                              const int32_t* pre_idx_remapped = nullptr,
                              const float* pre_wts = nullptr,
-                             PrefetchJoinGuard* prefetch_guard = nullptr);
+                             PrefetchJoinGuard* prefetch_guard = nullptr,
+                             const kernels::dense::Q8Scratch* x_shared_q8 = nullptr);
 
   private:
     void allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_kv_pages,
@@ -627,14 +632,20 @@ class NemochonkRuntime final : public ModelRuntime {
                                 nn::Tensor<__nv_bfloat16> moe_routed_out, int rows, int pos0,
                                 const int64_t* pos_dev, bool is_prefill, bool defer_gdp,
                                 bool sparse_dsa, const int32_t* block_table, int max_pages,
-                                const kernels::SlotInput* slots_dev, int bucket_slots, int slot_id);
+                                const kernels::SlotInput* slots_dev, int bucket_slots, int slot_id,
+                                bool pre_loaded_x = false,
+                                const kernels::dense::Q8Scratch* x_q8_buf = nullptr,
+                                const LayerWeights* next_lw = nullptr,
+                                nn::Tensor<__nv_bfloat16> final_y_out = {});
     void run_gdp_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                        nn::Tensor<__nv_bfloat16> out, int rows, bool is_prefill, bool defer_gdp,
-                       const kernels::SlotInput* slots_dev, int bucket_slots, int slot_id);
+                       const kernels::SlotInput* slots_dev, int bucket_slots, int slot_id,
+                       const kernels::dense::Q8Scratch* x_q8 = nullptr);
     void run_dsa_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                        nn::Tensor<__nv_bfloat16> out, int rows, int pos0, const int64_t* pos_dev,
                        bool is_prefill, bool sparse_dsa, const int32_t* block_table, int max_pages,
-                       const kernels::SlotInput* slots_dev, int bucket_slots, int slot_id);
+                       const kernels::SlotInput* slots_dev, int bucket_slots, int slot_id,
+                       const kernels::dense::Q8Scratch* x_q8 = nullptr);
     void maybe_dump(int block_idx, std::string_view tag, const void* dev_ptr, std::size_t bytes,
                     bool is_f32, Stream s) const;
 

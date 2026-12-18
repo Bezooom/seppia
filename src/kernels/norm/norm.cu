@@ -5,6 +5,7 @@
 #include "core/math.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/dispatch.cuh"
+#include "kernels/common/q8_quant.cuh"
 
 #include <cstdint>
 #include <limits>
@@ -163,6 +164,28 @@ squared_relu_tanh_kernel(T* __restrict__ x, std::size_t count, float clamp) {
     const float t = clamp > 0.0f ? (clamp * tanhf(v / clamp)) : v;
     const float r = t > 0.0f ? t : 0.0f;
     x[i] = from_f32<T>(isnan(v) ? v : (r * r));
+}
+
+template <bool NeedsSum>
+__global__ void __launch_bounds__(128)
+squared_relu_tanh_to_q8_1_kernel(__nv_bfloat16* __restrict__ x, int total_blocks, float clamp,
+                                 int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int blk = static_cast<int>(blockIdx.x) * 4 + warp;
+    if (blk >= total_blocks) return;
+
+    const std::size_t off = static_cast<std::size_t>(blk) * 32u + static_cast<std::size_t>(lane);
+    const float v = to_f32(x[off]);
+    const float t = clamp > 0.0f ? (clamp * tanhf(v / clamp)) : v;
+    const float r = t > 0.0f ? t : 0.0f;
+    const __nv_bfloat16 bf = __float2bfloat16_rn(isnan(v) ? v : (r * r));
+    x[off] = bf;
+    const float qv = __bfloat162float(bf);
+    float d = 0.0f;
+    float s = 0.0f;
+    q8::quantize_f32_warp32<NeedsSum>(qv, q8_qs + static_cast<std::size_t>(blk) * 8u, d, &s, lane);
+    if (lane == 0) q8_ds[blk] = make_float2(d, s);
 }
 
 template <bool CenterMean, class InT, class OutT, class WeightT>
@@ -324,6 +347,24 @@ void squared_relu_tanh(float* x, std::size_t count, float clamp, cudaStream_t st
     SEPPIA_CHECK(x != nullptr, "norm::squared_relu_tanh: null pointer");
     squared_relu_tanh_kernel<float>
         <<<blocks_for(count, k_block_threads), k_block_threads, 0, stream>>>(x, count, clamp);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void squared_relu_tanh_to_q8_1(__nv_bfloat16* x, int rows, int cols, float clamp, int32_t* q8_qs,
+                               float* q8_ds, bool needs_sum, cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0) return;
+    SEPPIA_CHECK(x != nullptr && q8_qs != nullptr && q8_ds != nullptr && (cols & 31) == 0,
+                 "norm::squared_relu_tanh_to_q8_1: invalid arguments");
+    const int total_blocks = rows * (cols >> 5);
+    const unsigned grid = static_cast<unsigned>((total_blocks + 3) / 4);
+    auto* const ds2 = reinterpret_cast<float2*>(q8_ds);
+    if (needs_sum) {
+        squared_relu_tanh_to_q8_1_kernel<true><<<grid, 128, 0, stream>>>(x, total_blocks, clamp,
+                                                                         q8_qs, ds2);
+    } else {
+        squared_relu_tanh_to_q8_1_kernel<false><<<grid, 128, 0, stream>>>(x, total_blocks, clamp,
+                                                                          q8_qs, ds2);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

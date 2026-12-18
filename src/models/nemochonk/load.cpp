@@ -612,19 +612,47 @@ StackedProjGroup build_stacked_proj_group(
     return grp;
 }
 
+bool StackedProjGroup::any_run_uses_q8(int rows) const noexcept {
+    if (rows <= 0 || rows > k_max_decode_m) return false;
+    for (const weights::Dense& w : runs) {
+        if (kernels::dense::can_prepare_q8_1(w, rows)) return true;
+    }
+    return false;
+}
+
+bool StackedProjGroup::any_run_needs_sum(int rows) const noexcept {
+    if (rows <= 0 || rows > k_max_decode_m) return false;
+    for (const weights::Dense& w : runs) {
+        if (kernels::dense::can_prepare_q8_1(w, rows) && kernels::dense::q8_1_needs_sum(w.format)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void StackedProjGroup::forward(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
                                const gpu::Facts& facts, const gpu::Paths& paths,
                                std::span<__nv_bfloat16*> out_slices,
-                               int contiguous_prefix_slices) const {
+                               int contiguous_prefix_slices,
+                               const kernels::dense::Q8Scratch* q8_in) const {
     SEPPIA_CHECK(out_slices.size() == slices.size(),
                  "StackedProjGroup::forward: out_slices size mismatch");
     const int rows = x.rows;
+    const bool have_q8 = (q8_in != nullptr && q8_in->qs != nullptr && q8_in->ds != nullptr &&
+                          rows <= k_max_decode_m);
     if (rows == 1) {
         auto all_buf = c.alloc<__nv_bfloat16>(1, total_rows);
         for (std::size_t r = 0; r < runs.size(); ++r) {
-            nn::Linear lin{runs[r], nullptr, &facts, &paths};
             nn::Tensor<__nv_bfloat16> dst{all_buf.data + run_global_row_offset[r], 1, runs[r].rows};
-            lin.forward(c, x, dst);
+            if (have_q8 && kernels::dense::can_prepare_q8_1(runs[r], 1)) {
+                if (!c.is_measuring()) {
+                    kernels::dense::gemv_bf16_prepared(x.data, 1, x.cols, runs[r], dst.data, *q8_in,
+                                                       facts, paths, c.stream);
+                }
+            } else {
+                nn::Linear lin{runs[r], nullptr, &facts, &paths};
+                lin.forward(c, x, dst);
+            }
         }
         for (std::size_t s = 0; s < slices.size(); ++s) {
             out_slices[s] = all_buf.data + slices[s].global_row_offset;
@@ -634,8 +662,16 @@ void StackedProjGroup::forward(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
 
     std::vector<nn::Tensor<__nv_bfloat16>> run_outs(runs.size());
     for (std::size_t r = 0; r < runs.size(); ++r) {
-        nn::Linear lin{runs[r], nullptr, &facts, &paths};
-        run_outs[r] = lin(c, x);
+        if (have_q8 && kernels::dense::can_prepare_q8_1(runs[r], rows)) {
+            run_outs[r] = c.alloc<__nv_bfloat16>(rows, runs[r].rows);
+            if (!c.is_measuring()) {
+                kernels::dense::gemv_bf16_prepared(x.data, rows, x.cols, runs[r], run_outs[r].data,
+                                                   *q8_in, facts, paths, c.stream);
+            }
+        } else {
+            nn::Linear lin{runs[r], nullptr, &facts, &paths};
+            run_outs[r] = lin(c, x);
+        }
     }
 
     int prefix_cols = 0;

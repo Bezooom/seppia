@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <cstdint>
 
 namespace seppia::kernels::norm {
 
@@ -50,6 +51,8 @@ void silu(__nv_bfloat16* x, std::size_t count, cudaStream_t stream);
 void silu(float* x, std::size_t count, cudaStream_t stream);
 void squared_relu_tanh(__nv_bfloat16* x, std::size_t count, float clamp, cudaStream_t stream);
 void squared_relu_tanh(float* x, std::size_t count, float clamp, cudaStream_t stream);
+void squared_relu_tanh_to_q8_1(__nv_bfloat16* x, int rows, int cols, float clamp, int32_t* q8_qs,
+                               float* q8_ds, bool needs_sum, cudaStream_t stream);
 void swiglu(const __nv_bfloat16* x, __nv_bfloat16* out, int rows, int cols, cudaStream_t stream);
 void swiglu(const float* x, float* out, int rows, int cols, cudaStream_t stream);
 void swiglu_split(const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat16* out, std::size_t count,
