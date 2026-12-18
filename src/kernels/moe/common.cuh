@@ -147,6 +147,13 @@ __device__ __forceinline__ uint64_t slot_mask(int e, int lo, int hi) {
     return static_cast<uint64_t>(m0) | (static_cast<uint64_t>(m1) << 32);
 }
 
+__device__ __forceinline__ float squared_relu_tanh_act(float x_f32, float clamp) {
+    const float x = round_bf16(x_f32);
+    const float t = clamp > 0.0f ? (clamp * tanhf(x / clamp)) : x;
+    const float r = t > 0.0f ? t : 0.0f;
+    return isnan(x_f32) ? x_f32 : (r * r);
+}
+
 template <bool k_softcap = true>
 __device__ __forceinline__ float swiglu_act(float gate_f32, float up_f32,
                                             float swiglu_limit = 0.0f) {
@@ -746,8 +753,9 @@ __device__ __forceinline__ void quantize_q8_1_coop(
         float amax = fmaxf(fm.x, fm.y);
         amax = fmaxf(amax, __shfl_xor_sync(gmask, amax, 2));
         amax = fmaxf(amax, __shfl_xor_sync(gmask, amax, 1));
-        const float d = amax * (1.0f / 127.0f);
-        const float inv_d = amax > 0.0f ? (127.0f * __frcp_rn(amax)) : 0.0f;
+        const bool nonzero = amax >= 1e-30f;
+        const float d = nonzero ? (amax * (1.0f / 127.0f)) : 0.0f;
+        const float inv_d = nonzero ? (127.0f * __frcp_rn(amax)) : 0.0f;
         const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
         const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
         const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
@@ -779,6 +787,67 @@ void down_s8tc(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
                const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
                float* conv_hist_f32, const uint8_t* tree_mask, const Workspace& ws,
                const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape);
+
+bool supports_mxfp4_up_decode(const Expert& expert, int m, const Shape& shape,
+                              const float2* delta_gu) noexcept;
+bool supports_mxfp4_down_decode(const Expert& expert, int m, const Shape& shape,
+                                const float* conv_w) noexcept;
+void up_mxfp4_decode(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
+                     uint16_t* out_bf16, const LaunchPolicy& policy, cudaStream_t stream,
+                     const Shape& shape);
+void down_mxfp4_decode(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
+                       const Expert& expert, float* out_f32, const Workspace& ws,
+                       const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape);
+
+bool supports_iq_dp4a_up_decode(const Expert& expert, int m, const Shape& shape,
+                                const float2* delta_gu, const Workspace* ws) noexcept;
+bool supports_iq_dp4a_down_decode(const Expert& expert, int m, const Shape& shape,
+                                  const float* conv_w, const Workspace& ws) noexcept;
+void up_iq_dp4a(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
+                uint16_t* out_bf16, const Workspace& ws, const LaunchPolicy& policy,
+                cudaStream_t stream, const Shape& shape);
+void down_iq_dp4a(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
+                  const Expert& expert, float* out_f32, const Workspace& ws,
+                  const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape);
+
+inline bool is_accelerated_decode_moe_fmt(ExpertFormat fmt) noexcept {
+    return fmt == ExpertFormat::mxfp4 || fmt == ExpertFormat::iq1_s || fmt == ExpertFormat::iq1_m ||
+           fmt == ExpertFormat::iq2_xxs || fmt == ExpertFormat::iq2_xs ||
+           fmt == ExpertFormat::iq2_s || fmt == ExpertFormat::iq3_xxs ||
+           fmt == ExpertFormat::iq3_s || fmt == ExpertFormat::q2_k;
+}
+
+template <class Fn>
+inline void dispatch_up_act_mode(UpActMode mode, Fn&& fn) {
+    switch (mode) {
+        case UpActMode::nongated_sqrelu_tanh:
+            fn(std::integral_constant<UpActMode, UpActMode::nongated_sqrelu_tanh>{});
+            return;
+        case UpActMode::gated_interleaved:
+            fn(std::integral_constant<UpActMode, UpActMode::gated_interleaved>{});
+            return;
+        case UpActMode::gated_interleaved_softcap:
+            fn(std::integral_constant<UpActMode, UpActMode::gated_interleaved_softcap>{});
+            return;
+        case UpActMode::gated_split:
+            fn(std::integral_constant<UpActMode, UpActMode::gated_split>{});
+            return;
+        case UpActMode::gated_split_softcap:
+            fn(std::integral_constant<UpActMode, UpActMode::gated_split_softcap>{});
+            return;
+    }
+    SEPPIA_UNREACHABLE();
+}
+
+template <class Fn>
+inline void dispatch_exl3_moe_bits(uint8_t bits, Fn&& fn) {
+    switch (bits) {
+        case 2: fn(std::integral_constant<int, 2>{}); return;
+        case 3: fn(std::integral_constant<int, 3>{}); return;
+        case 4: fn(std::integral_constant<int, 4>{}); return;
+        default: SEPPIA_CHECK(false, "moe::exl3: unsupported bitrate (expected 2, 3, or 4)");
+    }
+}
 
 void up_kquant(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
                uint16_t* out_bf16, const LaunchPolicy& policy, bool split, bool softcap,

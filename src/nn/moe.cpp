@@ -432,14 +432,29 @@ void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
     const bool wide_nvfp4 =
         conv_w == nullptr && tree_mask == nullptr && !has_lora_down &&
         kernels::moe::supports_nvfp4_bf16tc_decode(experts, x.rows, shape);
+    const bool use_exl3_v2 =
+        conv_w == nullptr && tree_mask == nullptr && !has_lora_up && !has_lora_down &&
+        kernels::moe::exl3_supports_v2(experts, x.rows, shape);
     const int max_decode_rows =
-        wide_nvfp4 ? kernels::moe::k_nvfp4_max_decode_m : kernels::dense::k_max_decode_m;
+        wide_nvfp4 ? kernels::moe::k_nvfp4_max_decode_m
+                   : (use_exl3_v2 ? 16 : kernels::dense::k_max_decode_m);
     if (x.rows > max_decode_rows || x.cols != shape.hidden) {
         throw std::invalid_argument("MoE::decode: shape mismatch");
     }
 
     const kernels::moe::LaunchPolicy pol =
         moe_policy(detail::resolve_facts(facts), detail::resolve_paths(paths));
+    if (use_exl3_v2) {
+        auto tmp = c.scope();
+        auto exl3_ws = c.alloc_ws(kernels::moe::exl3_v2_scratch_bytes(x.rows, shape));
+        if (c.is_measuring()) return;
+        const auto* x_u16 = reinterpret_cast<const std::uint16_t*>(x.data);
+        const float* slots = kernels::moe::exl3_up_down_slots(
+            x_u16, x.rows, idx, wts, experts, exl3_ws.data, exl3_ws.bytes, pol, c.stream, shape);
+        kernels::moe::exl3_reduce_slots_f32(slots, x.rows, shape.top_k, shape.hidden, out_f32,
+                                            c.stream);
+        return;
+    }
     const bool fused_s8tc =
         !has_lora_down && kernels::moe::supports_fused_s8tc_decode(experts, x.rows, shape);
 

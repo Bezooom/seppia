@@ -1,5 +1,6 @@
-#include "core/cuda_check.h"
 #include "core/check.h"
+#include "core/cuda_check.h"
+#include "core/perf.h"
 #include "kernels/moe/up_fast.cuh"
 
 #include <algorithm>
@@ -68,9 +69,14 @@ moe_up_generic_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
 }
 
 void validate_up_args(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
-                      const uint16_t* out_bf16, const Shape& shape) {
+                      const uint16_t* out_bf16, const Shape& shape, const float2* delta_gu) {
     SEPPIA_CHECK(shape.hidden > 0 && shape.inter > 0 && shape.experts > 0 && shape.top_k > 0,
                  "moe::up: invalid MoE shape");
+    SEPPIA_CHECK(is_supported_moe_act_layout(expert.gate_up, shape.act),
+                 "moe::up: unsupported gate_up layout / activation combination");
+    if (expert.gate_up == GateUpLayout::nongated) {
+        SEPPIA_CHECK(delta_gu == nullptr, "moe::up: nongated MoE does not support gate_up delta");
+    }
     const ExpertFormat fmt = expert.w13_format;
     const bool wide_nvfp4 = (fmt == ExpertFormat::nvfp4) &&
                             (static_cast<std::size_t>(m) * static_cast<std::size_t>(shape.top_k) <=
@@ -255,13 +261,18 @@ __global__ void dequant_chunk32_kernel(const uint8_t* __restrict__ codes,
     }
 }
 
-template <ExpertFormat k_fmt, bool k_split, bool k_softcap, bool k_s8tc = false>
+template <ExpertFormat k_fmt, UpActMode k_act, bool k_s8tc = false>
 __global__ void __launch_bounds__(256, 1)
 moe_up_runtime_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,
                       const uint8_t* __restrict__ w, const void* __restrict__ ws,
                       const float* __restrict__ wfactor, int hidden, int inter, int top_k,
                       uint16_t* __restrict__ out, const float2* __restrict__ delta_gu = nullptr,
-                      float swiglu_limit = 0.0f) {
+                      float swiglu_limit = 0.0f, float act_clamp = 0.0f) {
+    constexpr bool k_nongated = (k_act == UpActMode::nongated_sqrelu_tanh);
+    constexpr bool k_split =
+        (k_act == UpActMode::gated_split || k_act == UpActMode::gated_split_softcap);
+    constexpr bool k_softcap = (k_act == UpActMode::gated_interleaved_softcap ||
+                                k_act == UpActMode::gated_split_softcap);
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
     const int warp = tid >> 5;
@@ -273,9 +284,11 @@ moe_up_runtime_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
     const int tok = slot / top_k;
     const int e = pdl_load_dep_i32(idx + slot);
     const std::size_t rb = expert_row_bytes(k_fmt, hidden);
-    const int local_g = k_split ? col : (2 * col);
+    const int local_g = (k_nongated || k_split) ? col : (2 * col);
     const int local_u = k_split ? (inter + col) : (2 * col + 1);
-    const std::size_t ebase = static_cast<std::size_t>(e) * (2 * static_cast<std::size_t>(inter));
+    const std::size_t ebase =
+        static_cast<std::size_t>(e) *
+        (k_nongated ? static_cast<std::size_t>(inter) : (2u * static_cast<std::size_t>(inter)));
     const std::size_t row_g = ebase + static_cast<std::size_t>(local_g);
     const std::size_t row_u = ebase + static_cast<std::size_t>(local_u);
     const uint16_t* x_row = x + static_cast<std::size_t>(tok) * hidden;
@@ -290,42 +303,56 @@ moe_up_runtime_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
         if constexpr (k_s8tc) {
             decode_s8tc_row_chunk32<k_fmt>(w, e, local_g, 2 * inter, hidden, chunk, wv);
             acc_g += dot_bf16x2_16(wv, xv);
-            decode_s8tc_row_chunk32<k_fmt>(w, e, local_u, 2 * inter, hidden, chunk, wv);
-            acc_u += dot_bf16x2_16(wv, xv);
+            if constexpr (!k_nongated) {
+                decode_s8tc_row_chunk32<k_fmt>(w, e, local_u, 2 * inter, hidden, chunk, wv);
+                acc_u += dot_bf16x2_16(wv, xv);
+            }
         } else {
             decode_row_chunk32<k_fmt>(w + row_g * rb, ws, wfactor, e, row_g, hidden, chunk, wv);
             acc_g += dot_bf16x2_16(wv, xv);
-            decode_row_chunk32<k_fmt>(w + row_u * rb, ws, wfactor, e, row_u, hidden, chunk, wv);
-            acc_u += dot_bf16x2_16(wv, xv);
+            if constexpr (!k_nongated) {
+                decode_row_chunk32<k_fmt>(w + row_u * rb, ws, wfactor, e, row_u, hidden, chunk, wv);
+                acc_u += dot_bf16x2_16(wv, xv);
+            }
         }
     }
     float gate = warp_reduce_sum(acc_g);
-    float up = warp_reduce_sum(acc_u);
+    float up = 0.0f;
+    if constexpr (!k_nongated) up = warp_reduce_sum(acc_u);
     if (lane == 0) {
         const std::size_t oi = static_cast<std::size_t>(slot) * inter + col;
-        if (delta_gu != nullptr) {
-            const float2 dg = delta_gu[oi];
-            gate += dg.x;
-            up += dg.y;
+        if constexpr (k_nongated) {
+            (void)delta_gu;
+            (void)swiglu_limit;
+            out[oi] = f32_to_bf16_bits(squared_relu_tanh_act(gate, act_clamp));
+        } else {
+            (void)act_clamp;
+            if (delta_gu != nullptr) {
+                const float2 dg = delta_gu[oi];
+                gate += dg.x;
+                up += dg.y;
+            }
+            out[oi] = f32_to_bf16_bits(swiglu_act<k_softcap>(gate, up, swiglu_limit));
         }
-        out[oi] = f32_to_bf16_bits(swiglu_act<k_softcap>(gate, up, swiglu_limit));
     }
     pdl_trigger();
 }
 
 template <ExpertFormat k_f>
 void launch_up_runtime_s8tc(dim3 grid, const uint16_t* x_bf16, const int32_t* idx, const uint8_t* w,
-                            bool split, bool softcap, bool enable_pdl, const Shape& shape,
+                            UpActMode act_mode, bool enable_pdl, const Shape& shape,
                             uint16_t* out_bf16, const float2* delta_gu, cudaStream_t stream) {
-    for_bools(
-        [&](auto split_c, auto soft_c) {
+    dispatch_up_act_mode(act_mode, [&](auto act_c) {
+        constexpr UpActMode k_mode = std::decay_t<decltype(act_c)>::value;
+        if constexpr (k_mode != UpActMode::nongated_sqrelu_tanh) {
             CUDA_CHECK(pdl_launch(
-                moe_up_runtime_kernel<k_f, std::decay_t<decltype(split_c)>::value,
-                                      std::decay_t<decltype(soft_c)>::value, true>,
-                grid, dim3(256), 0, stream, enable_pdl, x_bf16, idx, w, nullptr, nullptr,
-                shape.hidden, shape.inter, shape.top_k, out_bf16, delta_gu, shape.swiglu_limit));
-        },
-        split, softcap);
+                moe_up_runtime_kernel<k_f, k_mode, true>, grid, dim3(256), 0, stream, enable_pdl,
+                x_bf16, idx, w, nullptr, nullptr, shape.hidden, shape.inter, shape.top_k, out_bf16,
+                delta_gu, shape.swiglu_limit, shape.act_clamp));
+        } else {
+            SEPPIA_UNREACHABLE();
+        }
+    });
 }
 
 void up_runtime(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
@@ -333,30 +360,60 @@ void up_runtime(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert&
                 cudaStream_t stream, const float2* delta_gu) {
     const ExpertFormat fmt = expert.w13_format;
     const auto* w = static_cast<const uint8_t*>(expert.w13);
-    const bool split = expert.gate_up == GateUpLayout::split;
+    const UpActMode act_mode = resolve_up_act_mode(expert.gate_up, shape);
     const dim3 grid(static_cast<unsigned>(math::ceil_div(shape.inter, 8)),
                     static_cast<unsigned>(m * shape.top_k));
     if (expert.w13_layout == ExpertLayout::s8tc_16x256) {
         dispatch_moe_s8tc_fmt(fmt, [&](auto fmt_tag) {
             launch_up_runtime_s8tc<std::decay_t<decltype(fmt_tag)>::value>(
-                grid, x_bf16, idx, w, split, shape.softcap_act, policy.pdl, shape, out_bf16,
-                delta_gu, stream);
+                grid, x_bf16, idx, w, act_mode, policy.pdl, shape, out_bf16, delta_gu, stream);
         });
         return;
     }
     dispatch_expert_format(fmt, [&](auto fmt_tag) {
-        dispatch_bool(split, [&](auto split_c) {
-            dispatch_bool(shape.softcap_act, [&](auto soft_c) {
-                CUDA_CHECK(pdl_launch(
-                    moe_up_runtime_kernel<std::decay_t<decltype(fmt_tag)>::value,
-                                          std::decay_t<decltype(split_c)>::value,
-                                          std::decay_t<decltype(soft_c)>::value, false>,
-                    grid, dim3(256), 0, stream, policy.pdl, x_bf16, idx, w, expert.w13_scale,
-                    expert.w13_factor, shape.hidden, shape.inter, shape.top_k, out_bf16, delta_gu,
-                    shape.swiglu_limit));
-            });
+        dispatch_up_act_mode(act_mode, [&](auto act_c) {
+            CUDA_CHECK(pdl_launch(
+                moe_up_runtime_kernel<std::decay_t<decltype(fmt_tag)>::value,
+                                      std::decay_t<decltype(act_c)>::value, false>,
+                grid, dim3(256), 0, stream, policy.pdl, x_bf16, idx, w, expert.w13_scale,
+                expert.w13_factor, shape.hidden, shape.inter, shape.top_k, out_bf16, delta_gu,
+                shape.swiglu_limit, shape.act_clamp));
         });
     });
+}
+
+enum class UpPath : std::uint8_t {
+    s8tc,
+    nvfp4_bf16tc,
+    mxfp4_decode,
+    iq_dp4a,
+    fast_tile,
+    runtime,
+};
+
+UpPath pick_up_path(const Expert& expert, int m, const Shape& shape, const float2* delta_gu,
+                    const Workspace* ws) noexcept {
+    const bool gated_swiglu =
+        (expert.gate_up != GateUpLayout::nongated && shape.act == MoeAct::swiglu);
+    if (expert.w13_layout == ExpertLayout::s8tc_16x256) {
+        return (gated_swiglu && shape.top_k <= 64) ? UpPath::s8tc : UpPath::runtime;
+    }
+    if (gated_swiglu && expert.w13_format == ExpertFormat::nvfp4 &&
+        static_cast<std::size_t>(m) * static_cast<std::size_t>(shape.top_k) <=
+            static_cast<std::size_t>(k_nvfp4_max_slots) &&
+        (shape.hidden % 32) == 0) {
+        return UpPath::nvfp4_bf16tc;
+    }
+    if (detail::supports_mxfp4_up_decode(expert, m, shape, delta_gu)) {
+        return UpPath::mxfp4_decode;
+    }
+    if (detail::supports_iq_dp4a_up_decode(expert, m, shape, delta_gu, ws)) {
+        return UpPath::iq_dp4a;
+    }
+    if (gated_swiglu && shape.has_fast_tile()) {
+        return UpPath::fast_tile;
+    }
+    return UpPath::runtime;
 }
 
 }  // namespace
@@ -364,33 +421,39 @@ void up_runtime(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert&
 void up(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
         uint16_t* out_bf16, const LaunchPolicy& policy, cudaStream_t stream,
         const Shape& shape, const float2* delta_gu, const Workspace* ws) {
-    validate_up_args(x_bf16, m, idx, expert, out_bf16, shape);
-    if (expert.w13_layout == ExpertLayout::s8tc_16x256) {
-        if (shape.top_k <= 64) {
+    validate_up_args(x_bf16, m, idx, expert, out_bf16, shape, delta_gu);
+    switch (pick_up_path(expert, m, shape, delta_gu, ws)) {
+        case UpPath::s8tc:
             detail::up_s8tc(x_bf16, m, idx, expert, out_bf16, policy, stream, shape, delta_gu, ws);
-        } else {
-            up_runtime(x_bf16, m, idx, expert, out_bf16, policy, shape, stream, delta_gu);
-        }
-        return;
-    }
-    if (expert.w13_format == ExpertFormat::nvfp4 &&
-        static_cast<std::size_t>(m) * static_cast<std::size_t>(shape.top_k) <=
-            static_cast<std::size_t>(k_nvfp4_max_slots) &&
-        (shape.hidden % 32) == 0) {
-        up_nvfp4_bf16tc(x_bf16, m, idx, expert, out_bf16, ws, policy, stream, shape, delta_gu);
-        return;
-    }
-    if (shape.has_fast_tile()) {
-        dispatch_tile_spec(shape, "moe::up: unsupported MoE shape", [&](auto dims) {
-            using D = decltype(dims);
-            dispatch_bool(shape.softcap_act, [&](auto soft_c) {
-                up_impl<D::k_h, D::k_i, D::k_experts, decltype(soft_c)::value>(
-                    x_bf16, m, idx, expert, out_bf16, policy, stream, delta_gu, shape.swiglu_limit);
+            return;
+        case UpPath::nvfp4_bf16tc:
+            up_nvfp4_bf16tc(x_bf16, m, idx, expert, out_bf16, ws, policy, stream, shape, delta_gu);
+            return;
+        case UpPath::mxfp4_decode:
+            detail::up_mxfp4_decode(x_bf16, m, idx, expert, out_bf16, policy, stream, shape);
+            return;
+        case UpPath::iq_dp4a:
+            detail::up_iq_dp4a(x_bf16, m, idx, expert, out_bf16, *ws, policy, stream, shape);
+            return;
+        case UpPath::fast_tile:
+            dispatch_tile_spec(shape, "moe::up: unsupported MoE shape", [&](auto dims) {
+                using D = decltype(dims);
+                dispatch_bool(shape.softcap_act, [&](auto soft_c) {
+                    up_impl<D::k_h, D::k_i, D::k_experts, decltype(soft_c)::value>(
+                        x_bf16, m, idx, expert, out_bf16, policy, stream, delta_gu,
+                        shape.swiglu_limit);
+                });
             });
-        });
-        return;
+            return;
+        case UpPath::runtime:
+            if (detail::is_accelerated_decode_moe_fmt(expert.w13_format) && delta_gu == nullptr) {
+                perf::state().note("moe_up_runtime_fallback",
+                                   "accelerated MoE format fell back to runtime decode kernel");
+            }
+            up_runtime(x_bf16, m, idx, expert, out_bf16, policy, shape, stream, delta_gu);
+            return;
     }
-    up_runtime(x_bf16, m, idx, expert, out_bf16, policy, shape, stream, delta_gu);
+    SEPPIA_UNREACHABLE();
 }
 
 void dequant_experts(const void* codes, const void* scales, const float* factor,

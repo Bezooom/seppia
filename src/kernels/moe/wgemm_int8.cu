@@ -592,7 +592,7 @@ void launch_quantize_8bit(bool is_fp8, const uint16_t* x_bf16, int rows, int col
 bool wgemm_int8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
                           const LaunchPolicy& policy, const Shape& shape) noexcept {
     if (policy.cc < 80) return false;
-    if (is_up && layout != GateUpLayout::interleaved) return false;
+    if (is_up && (layout != GateUpLayout::interleaved || shape.act != MoeAct::swiglu)) return false;
     if (format != ExpertFormat::nvfp4 && format != ExpertFormat::mxfp8) return false;
     const int k = is_up ? shape.hidden : shape.inter;
     const int n = is_up ? (2 * shape.inter) : shape.hidden;

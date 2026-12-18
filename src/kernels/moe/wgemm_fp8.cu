@@ -624,6 +624,7 @@ void run_wgemm_fp8(const void* codes, const void* scales, const float* factors,
 bool wgemm_fp8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
                          const LaunchPolicy& policy, const Shape& shape) noexcept {
     if (!policy.has_fp8) return false;
+    if (is_up && shape.act != MoeAct::swiglu) return false;
     if (format == ExpertFormat::fp8_block) {
         if (is_up && layout != GateUpLayout::split) return false;
         if (shape.hidden <= 0 || shape.inter <= 0 || (shape.hidden % 128) != 0 ||

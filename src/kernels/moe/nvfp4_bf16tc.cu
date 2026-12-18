@@ -96,6 +96,7 @@ void launch_nvfp4_build_worklist(const int32_t* idx, int m, int top_k, Nvfp4Work
 
 bool supports_nvfp4_bf16tc_decode(const Expert& expert, int m, const Shape& shape) noexcept {
     if (m < 1 || m > k_nvfp4_max_decode_m) return false;
+    if (expert.gate_up == GateUpLayout::nongated || shape.act != MoeAct::swiglu) return false;
     if (shape.hidden <= 0 || shape.inter <= 0 || shape.experts <= 0 || shape.top_k <= 0) {
         return false;
     }

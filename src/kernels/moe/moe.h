@@ -25,6 +25,24 @@ enum class TileSpec : uint8_t {
     h2048_i512_e256,
 };
 
+enum class MoeAct : uint8_t {
+    swiglu = 0,
+    squared_relu_tanh = 1,
+};
+
+enum class UpActMode : uint8_t {
+    nongated_sqrelu_tanh = 0,
+    gated_interleaved = 1,
+    gated_interleaved_softcap = 2,
+    gated_split = 3,
+    gated_split_softcap = 4,
+};
+
+constexpr bool is_supported_moe_act_layout(GateUpLayout layout, MoeAct act) noexcept {
+    return (layout == GateUpLayout::nongated && act == MoeAct::squared_relu_tanh) ||
+           (layout != GateUpLayout::nongated && act == MoeAct::swiglu);
+}
+
 struct LaunchPolicy {
     int cc = 0;
     int sms = 0;
@@ -45,12 +63,15 @@ struct Shape {
     int top_k = 8;
     bool softcap_act = true;
     float swiglu_limit = 0.0f;
+    MoeAct act = MoeAct::swiglu;
+    float act_clamp = 0.0f;
 
     constexpr bool matches(int h, int i, int e, int k = 8) const noexcept {
         return hidden == h && inter == i && experts == e && top_k == k;
     }
 
     constexpr TileSpec tile_spec() const noexcept {
+        if (act != MoeAct::swiglu) return TileSpec::generic;
         if (matches(2304, 1152, 128)) return TileSpec::h2304_i1152_e128;
         if (matches(2048, 512, 256)) return TileSpec::h2048_i512_e256;
         return TileSpec::generic;
@@ -60,6 +81,14 @@ struct Shape {
         return tile_spec() != TileSpec::generic;
     }
 };
+
+constexpr UpActMode resolve_up_act_mode(GateUpLayout layout, const Shape& shape) noexcept {
+    if (layout == GateUpLayout::nongated) return UpActMode::nongated_sqrelu_tanh;
+    if (layout == GateUpLayout::split) {
+        return shape.softcap_act ? UpActMode::gated_split_softcap : UpActMode::gated_split;
+    }
+    return shape.softcap_act ? UpActMode::gated_interleaved_softcap : UpActMode::gated_interleaved;
+}
 
 struct WorkspaceBytes {
     std::size_t scratch_bytes = 0;
@@ -168,7 +197,7 @@ constexpr std::size_t decode_counter_bytes(int max_m, const Shape& shape = {}) n
 }
 
 constexpr std::size_t decode_split_u_bytes(int hidden) noexcept {
-    return math::align_up(static_cast<std::size_t>(down_tiles(hidden)) * 2u *
+    return math::align_up(static_cast<std::size_t>(down_tiles(hidden)) * 4u *
                               static_cast<std::size_t>(k_max_decode_m) *
                               static_cast<std::size_t>(k_tile_rows_decode) * sizeof(float),
                           k_workspace_align_bytes);
@@ -222,7 +251,7 @@ constexpr WorkspaceBytes workspace_bytes(const LaunchPolicy& policy, int max_m,
         (policy.split_down_nvfp4 || policy.split_down_mxfp8 ||
          ((policy.sms >= 100 || policy.sms > down_tiles(shape.hidden)) && max_m > 1));
     const std::size_t q8_blks =
-        (m_clamped > 1 && shape.inter > 0 && shape.top_k > 0)
+        (m_clamped >= 1 && shape.inter > 0 && shape.top_k > 0)
             ? static_cast<std::size_t>(m_clamped) * static_cast<std::size_t>(shape.top_k) *
                   static_cast<std::size_t>(shape.inter / 32)
             : 0;
@@ -438,6 +467,9 @@ const float* exl3_up_down_slots(const uint16_t* x_bf16, int m, const int32_t* id
                                 const Expert& expert, void* ws, std::size_t ws_bytes,
                                 const LaunchPolicy& policy, cudaStream_t stream,
                                 const Shape& shape = {}, uint16_t* opt_act_bf16 = nullptr);
+
+void exl3_reduce_slots_f32(const float* slot_partials, int m, int top_k, int hidden, float* out_f32,
+                           cudaStream_t stream);
 
 bool exl3_prefill_v2_supported(const Expert& expert, const Shape& shape) noexcept;
 

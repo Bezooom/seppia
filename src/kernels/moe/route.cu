@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace seppia::kernels::moe {
 namespace {
@@ -502,19 +503,34 @@ void topk(const float* logits_f32, const float* bias_f32, int tokens, int32_t* i
         alt_bias_mask == nullptr) {
         topk_kernel<<<static_cast<unsigned>((tokens + 7) / 8), 256, 0, stream>>>(
             logits_f32, bias_f32, tokens, idx, wts, counts);
-    } else if (score == RouterScore::softmax) {
-        topk_generic_kernel<RouterScore::softmax><<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
-            logits_f32, nullptr, nullptr, nullptr, tokens, shape.experts, shape.top_k,
-            routed_scaling_factor, idx, wts, counts);
-    } else if (score == RouterScore::sigmoid) {
-        topk_generic_kernel<RouterScore::sigmoid><<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
-            logits_f32, bias_f32, bias_alt_f32, alt_bias_mask, tokens, shape.experts, shape.top_k,
-            routed_scaling_factor, idx, wts, counts);
     } else {
-        topk_generic_kernel<RouterScore::softplus_sqrt>
-            <<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
-                logits_f32, bias_f32, bias_alt_f32, alt_bias_mask, tokens, shape.experts,
+        auto launch_generic = [&](auto score_tag) {
+            constexpr RouterScore k_score = decltype(score_tag)::value;
+            topk_generic_kernel<k_score><<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
+                logits_f32, k_score == RouterScore::softmax ? nullptr : bias_f32,
+                k_score == RouterScore::softmax ? nullptr : bias_alt_f32,
+                k_score == RouterScore::softmax ? nullptr : alt_bias_mask, tokens, shape.experts,
                 shape.top_k, routed_scaling_factor, idx, wts, counts);
+        };
+        switch (score) {
+            case RouterScore::softmax:
+                launch_generic(std::integral_constant<RouterScore, RouterScore::softmax>{});
+                break;
+            case RouterScore::sigmoid:
+                launch_generic(std::integral_constant<RouterScore, RouterScore::sigmoid>{});
+                break;
+            case RouterScore::softplus_sqrt:
+                launch_generic(std::integral_constant<RouterScore, RouterScore::softplus_sqrt>{});
+                break;
+            case RouterScore::normalized_sigmoid_score_bias:
+                launch_generic(std::integral_constant<
+                               RouterScore, RouterScore::normalized_sigmoid_score_bias>{});
+                break;
+            case RouterScore::normalized_sigmoid_logit_bias:
+                launch_generic(std::integral_constant<
+                               RouterScore, RouterScore::normalized_sigmoid_logit_bias>{});
+                break;
+        }
     }
     CUDA_CHECK(cudaGetLastError());
 }

@@ -150,14 +150,14 @@ quantize_mxfp8_bf16_kernel(const uint16_t* __restrict__ x_bf16, int rows, int co
     }
 }
 
-template <WgemmMode k_mode, int k_tm, int k_mt, bool k_softcap>
+template <WgemmMode k_mode, int k_tm, int k_mt, bool k_softcap, bool k_nongated = false>
 __device__ __forceinline__ void store_wgemm_mx_epilogue(unsigned char* smem,
                                                         const float (&acc)[k_mt][4][4], int n,
                                                         int pb, int n0, int tid, int warp_m,
                                                         int warp_n, int lane,
                                                         const WgemmMxArgs& g) {
     constexpr bool k_is_up = (k_mode == WgemmMode::up);
-    constexpr int k_epi_stride = k_is_up ? 72 : 136;
+    constexpr int k_epi_stride = (k_is_up && !k_nongated) ? 72 : 136;
     constexpr int k_warp_m = k_tm / 2;
     auto* epi = reinterpret_cast<uint16_t*>(smem);
     const int g_id = lane >> 2;
@@ -176,7 +176,11 @@ __device__ __forceinline__ void store_wgemm_mx_epilogue(unsigned char* smem,
                 const int cl = n_base + nt * 8 + c * 2;
                 const float c0 = acc[mt][nt][2 * half];
                 const float c1 = acc[mt][nt][2 * half + 1];
-                if constexpr (k_is_up) {
+                if constexpr (k_is_up && k_nongated) {
+                    *reinterpret_cast<uint32_t*>(epi + row * k_epi_stride + cl) = pack_bf16x2(
+                        squared_relu_tanh_act(c0, g.w.shape.act_clamp),
+                        squared_relu_tanh_act(c1, g.w.shape.act_clamp));
+                } else if constexpr (k_is_up) {
                     epi[row * k_epi_stride + (cl >> 1)] =
                         f32_to_bf16_bits(swiglu_act<k_softcap>(c0, c1, g.w.shape.swiglu_limit));
                 } else {
@@ -186,8 +190,8 @@ __device__ __forceinline__ void store_wgemm_mx_epilogue(unsigned char* smem,
             }
         }
     }
-    flush_wgemm_smem_epilogue<k_mode>(epi, k_epi_stride, n, pb, n0, tid, g.hidden, g.inter, g.w,
-                                      g.out);
+    flush_wgemm_smem_epilogue<k_mode, k_nongated>(epi, k_epi_stride, n, pb, n0, tid, g.hidden,
+                                                  g.inter, g.w, g.out);
 }
 
 template <int k_tm>
@@ -247,14 +251,15 @@ __device__ __forceinline__ void mma_mxfp4_row_x4(float (&row_acc)[4][4], const u
 #endif
 }
 
-template <WgemmMode k_mode, bool k_split, int k_tm, bool k_softcap>
+template <WgemmMode k_mode, bool k_split, bool k_nongated, int k_tm, bool k_softcap>
 __global__ void __launch_bounds__(k_nt, WgemmMxfp4Cfg<k_tm>::k_min_blocks)
 wgemm_mxfp4_120a_kernel(const WgemmMxArgs g) {
+    static_assert(!(k_split && k_nongated));
     using C = WgemmMxfp4Cfg<k_tm>;
     constexpr bool k_is_up = (k_mode == WgemmMode::up);
     const int k_cols = g.k;
     const int n_ks = k_cols / C::k_bk;
-    const int ne = k_is_up ? (2 * g.inter) : g.hidden;
+    const int ne = k_is_up ? (k_nongated ? g.inter : (2 * g.inter)) : g.hidden;
     const int ntiles_n = ne / k_tn;
     const int a_code_rb = k_cols >> 1;
     const int a_sc_rb = k_cols >> 5;
@@ -439,8 +444,9 @@ wgemm_mxfp4_120a_kernel(const WgemmMxArgs g) {
 
     cp_async_wait<0>();
     __syncthreads();
-    store_wgemm_mx_epilogue<k_mode, k_tm, C::k_mt, k_softcap>(smem, acc, n, pb, n0, tid, warp_m,
-                                                              warp_n, lane, g);
+    store_wgemm_mx_epilogue<k_mode, k_tm, C::k_mt, k_softcap, k_nongated>(smem, acc, n, pb, n0,
+                                                                          tid, warp_m, warp_n,
+                                                                          lane, g);
 }
 
 template <int k_tm>
@@ -772,17 +778,27 @@ void run_wgemm_mxfp4(const void* codes, ExpertFormat fmt, GateUpLayout layout,
                  tag);
 
     int tr = 0;
-    const int grid = plan_wgemm_grid<k_mode, false>(tokens, work, tr, tag);
+    const int grid = plan_wgemm_grid<k_mode, false>(tokens, work, tr, tag, layout);
     const int k_val = k_is_up ? work.shape.hidden : work.shape.inter;
     const WgemmMxArgs g{static_cast<const uint8_t*>(codes), nullptr, a_codes, a_scales, work,
                         out_bf16, work.shape.hidden, work.shape.inter, k_val};
+    if constexpr (k_is_up) {
+        if (layout == GateUpLayout::nongated) {
+            dispatch_bool(tr == 32, [&](auto tr32_c) {
+                constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 128;
+                launch_dyn_smem(wgemm_mxfp4_120a_kernel<k_mode, false, true, k_tm, false>, grid,
+                                WgemmMxfp4Cfg<k_tm>::k_smem_bytes, stream, g);
+            });
+            return;
+        }
+    }
     const bool split = k_is_up && (layout == GateUpLayout::split);
     const bool soft = k_is_up && work.shape.softcap_act;
     for_bools(
         [&](auto sp_c, auto tr32_c, auto sf_c) {
             constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 128;
             launch_dyn_smem(
-                wgemm_mxfp4_120a_kernel<k_mode, std::decay_t<decltype(sp_c)>::value, k_tm,
+                wgemm_mxfp4_120a_kernel<k_mode, std::decay_t<decltype(sp_c)>::value, false, k_tm,
                                         std::decay_t<decltype(sf_c)>::value>,
                 grid, WgemmMxfp4Cfg<k_tm>::k_smem_bytes, stream, g);
         },
@@ -844,11 +860,12 @@ void run_wgemm_mxfp8(const void* codes, const void* scales, ExpertFormat fmt, Ga
 
 }  // namespace
 
-bool wgemm_mxfp4_supported(ExpertFormat format, GateUpLayout, bool is_up,
+bool wgemm_mxfp4_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
                            const LaunchPolicy& policy, const Shape& shape) noexcept {
     if (!policy.block_scaled_mma || format != ExpertFormat::mxfp4) return false;
+    if (is_up && !is_supported_moe_act_layout(layout, shape.act)) return false;
     const int k = is_up ? shape.hidden : shape.inter;
-    const int n = is_up ? (2 * shape.inter) : shape.hidden;
+    const int n = is_up ? w13_rows(layout, shape.inter) : shape.hidden;
     if (k <= 0 || n <= 0 || (k % 128) != 0 || (n % k_tn) != 0) return false;
     return fast_smem_fits(policy, WgemmMxfp4Cfg<128>::k_smem_bytes);
 }
@@ -888,6 +905,7 @@ void wgemm_down_mxfp4(const Expert& expert, const uint8_t* act_codes, const uint
 bool wgemm_mxfp8_120a_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
                                 const LaunchPolicy& policy, const Shape& shape) noexcept {
     if (!policy.block_scaled_mma) return false;
+    if (is_up && (layout == GateUpLayout::nongated || shape.act != MoeAct::swiglu)) return false;
     if (format != ExpertFormat::mxfp8 && format != ExpertFormat::mxfp8_block32 &&
         format != ExpertFormat::fp8_block) {
         return false;

@@ -625,9 +625,10 @@ void run_wgemm_q8(const void* codes, ExpertFormat fmt, GateUpLayout layout,
 
 }  // namespace
 
-bool wgemm_q8_supported(ExpertFormat format, GateUpLayout, bool is_up,
+bool wgemm_q8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
                         const LaunchPolicy& policy, const Shape& shape) noexcept {
     if (policy.cc < 80) return false;
+    if (is_up && (layout == GateUpLayout::nongated || shape.act != MoeAct::swiglu)) return false;
     if (format != ExpertFormat::iq4_xs && format != ExpertFormat::q4_k &&
         format != ExpertFormat::q5_k) {
         return false;

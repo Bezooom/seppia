@@ -895,4 +895,176 @@ __device__ __forceinline__ float2 dot_mxfp8_u4_bf16_2(uint4 q, uint8_t s8, const
     return make_float2(a * sc, b * sc);
 }
 
+__device__ __forceinline__ uint32_t pack_i8x2_bf16(uint32_t q4, int sh, float sc) {
+    return pack_bf16x2(static_cast<float>(static_cast<int8_t>((q4 >> sh) & 0xFFu)) * sc,
+                       static_cast<float>(static_cast<int8_t>((q4 >> (sh + 8)) & 0xFFu)) * sc);
+}
+
+__device__ __forceinline__ void decode_mxfp4_chunk32_lane4(const uint8_t* row_data, int chunk32,
+                                                           int c, uint32_t (&out_b)[4]) {
+    const uint8_t* blk = row_data + static_cast<std::size_t>(chunk32) * sizeof(BlockMXFP4);
+    const float sc = seppia::ue8m0_to_f32(__ldg(blk));
+    const uint8_t* qs = blk + 1;
+    const uint32_t b0 = static_cast<uint32_t>(__ldg(qs + 2 * c));
+    const uint32_t b1 = static_cast<uint32_t>(__ldg(qs + 2 * c + 1));
+    const uint32_t b2 = static_cast<uint32_t>(__ldg(qs + 8 + 2 * c));
+    const uint32_t b3 = static_cast<uint32_t>(__ldg(qs + 8 + 2 * c + 1));
+    const uint32_t w = ((b0 & 0x0Fu) | ((b1 & 0x0Fu) << 4)) |
+                       (((b2 & 0x0Fu) | ((b3 & 0x0Fu) << 4)) << 8) |
+                       (((b0 >> 4) | (b1 & 0xF0u)) << 16) |
+                       (((b2 >> 4) | (b3 & 0xF0u)) << 24);
+    uint32_t raw[4];
+    nvfp4::bf16x2_from_e2m1x4(w, raw);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        out_b[i] = pack_bf16x2(bf16_lo_to_f32(raw[i]) * sc, bf16_hi_to_f32(raw[i]) * sc);
+    }
+}
+
+template <ExpertFormat k_fmt>
+__device__ __forceinline__ void decode_iq_chunk32_lane4(const uint8_t* row_data, int chunk32,
+                                                        int c, uint32_t (&out_b)[4]) {
+    const int sb = chunk32 >> 3;
+    const int ib = chunk32 & 7;
+    const bool hi_half = (c >= 2);
+    const int sh = (c & 1) * 16;
+
+    if constexpr (k_fmt == ExpertFormat::iq1_s) {
+        const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * sizeof(BlockIQ1_S);
+        const float d = quant_f16_to_f32(ld16_b2(reinterpret_cast<const uint16_t*>(blk)));
+        const uint16_t qh = ld16_b2(reinterpret_cast<const uint16_t*>(blk + 34 + ib * 2));
+        const float dl = d * static_cast<float>(2u * ((qh >> 12) & 7u) + 1u);
+        const float bias = ((qh & 0x8000u) ? -0.125f : 0.125f) - 1.0f;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t qs_b = static_cast<uint32_t>(__ldg(blk + 2 + ib * 4 + l));
+            const uint32_t idx = qs_b | ((static_cast<uint32_t>(qh >> (3 * l)) & 7u) << 8);
+            const uint32_t g32 = __ldg(iq_dev::k_iq1s_grid + idx);
+            const uint32_t g = hi_half ? ((g32 >> 4) & 0x0F0F0F0Fu) : (g32 & 0x0F0F0F0Fu);
+            out_b[l] = pack_bf16x2(
+                dl * (static_cast<float>((g >> sh) & 0x0Fu) + bias),
+                dl * (static_cast<float>((g >> (sh + 8)) & 0x0Fu) + bias));
+        }
+    } else if constexpr (k_fmt == ExpertFormat::iq1_m) {
+        const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * sizeof(BlockIQ1_M);
+        const auto* sc16 = reinterpret_cast<const uint16_t*>(blk + 48);
+        const uint16_t s0 = ld16_b2(sc16 + 0);
+        const uint16_t s1 = ld16_b2(sc16 + 1);
+        const uint16_t s2 = ld16_b2(sc16 + 2);
+        const uint16_t s3 = ld16_b2(sc16 + 3);
+        const uint16_t d_bits = static_cast<uint16_t>(
+            (s0 >> 12) | ((s1 >> 8) & 0x00F0u) | ((s2 >> 4) & 0x0F00u) | (s3 & 0xF000u));
+        const float d = quant_f16_to_f32(d_bits);
+        const uint16_t sc_w = (ib < 2) ? s0 : (ib < 4) ? s1 : (ib < 6) ? s2 : s3;
+        const float dl0 = d * static_cast<float>(2u * ((sc_w >> (6 * (ib & 1))) & 7u) + 1u);
+        const float dl1 = d * static_cast<float>(2u * ((sc_w >> (6 * (ib & 1) + 3)) & 7u) + 1u);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint8_t qhb = __ldg(blk + 32 + 2 * ib + (l >> 1));
+            const uint32_t qhl = (l & 1) ? static_cast<uint32_t>(qhb >> 4)
+                                         : static_cast<uint32_t>(qhb & 0x0Fu);
+            const uint32_t idx =
+                static_cast<uint32_t>(__ldg(blk + ib * 4 + l)) | ((qhl & 7u) << 8);
+            const float dl = (l < 2) ? dl0 : dl1;
+            const float bias = ((qhl & 8u) ? -0.125f : 0.125f) - 1.0f;
+            const uint32_t g32 = __ldg(iq_dev::k_iq1s_grid + idx);
+            const uint32_t g = hi_half ? ((g32 >> 4) & 0x0F0F0F0Fu) : (g32 & 0x0F0F0F0Fu);
+            out_b[l] = pack_bf16x2(
+                dl * (static_cast<float>((g >> sh) & 0x0Fu) + bias),
+                dl * (static_cast<float>((g >> (sh + 8)) & 0x0Fu) + bias));
+        }
+    } else if constexpr (k_fmt == ExpertFormat::iq2_xxs) {
+        const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * sizeof(BlockIQ2_XXS);
+        const float d = quant_f16_to_f32(ld16_b2(reinterpret_cast<const uint16_t*>(blk)));
+        const uint32_t a0 = ld32_b2(reinterpret_cast<const uint16_t*>(blk + 2 + ib * 8));
+        const uint32_t a1 = ld32_b2(reinterpret_cast<const uint16_t*>(blk + 6 + ib * 8));
+        const float db = d * (0.5f + static_cast<float>(a1 >> 28)) * 0.25f;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t g64 = __ldg(iq_dev::k_iq2xxs_grid + ((a0 >> (8 * l)) & 0xFFu));
+            const uint32_t signs = unpack_iq_ksigns(a1 >> (7 * l));
+            const uint32_t q4 = hi_half
+                                    ? apply_sign_nib4(static_cast<uint32_t>(g64 >> 32),
+                                                      (signs >> 4) & 0x0Fu)
+                                    : apply_sign_nib4(static_cast<uint32_t>(g64),
+                                                      signs & 0x0Fu);
+            out_b[l] = pack_i8x2_bf16(q4, sh, db);
+        }
+    } else if constexpr (k_fmt == ExpertFormat::iq2_xs) {
+        const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * sizeof(BlockIQ2_XS);
+        const float d = quant_f16_to_f32(ld16_b2(reinterpret_cast<const uint16_t*>(blk)));
+        const uint8_t sc_b = __ldg(blk + 66 + ib);
+        const float db0 = d * (0.5f + static_cast<float>(sc_b & 0x0Fu)) * 0.25f;
+        const float db1 = d * (0.5f + static_cast<float>(sc_b >> 4)) * 0.25f;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint16_t q16 =
+                ld16_b2(reinterpret_cast<const uint16_t*>(blk + 2 + (ib * 4 + l) * 2));
+            const uint64_t g64 = __ldg(iq_dev::k_iq2xs_grid + (q16 & 511u));
+            const uint32_t signs = unpack_iq_ksigns(static_cast<uint32_t>(q16 >> 9));
+            const uint32_t q4 = hi_half
+                                    ? apply_sign_nib4(static_cast<uint32_t>(g64 >> 32),
+                                                      (signs >> 4) & 0x0Fu)
+                                    : apply_sign_nib4(static_cast<uint32_t>(g64),
+                                                      signs & 0x0Fu);
+            out_b[l] = pack_i8x2_bf16(q4, sh, l < 2 ? db0 : db1);
+        }
+    } else if constexpr (k_fmt == ExpertFormat::iq2_s) {
+        const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * sizeof(BlockIQ2_S);
+        const float d = quant_f16_to_f32(ld16_b2(reinterpret_cast<const uint16_t*>(blk)));
+        const uint32_t qh_b = static_cast<uint32_t>(__ldg(blk + 66 + ib));
+        const uint8_t sc_b = __ldg(blk + 74 + ib);
+        const float db0 = d * (0.5f + static_cast<float>(sc_b & 0x0Fu)) * 0.25f;
+        const float db1 = d * (0.5f + static_cast<float>(sc_b >> 4)) * 0.25f;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t qs_b = static_cast<uint32_t>(__ldg(blk + 2 + ib * 4 + l));
+            const uint32_t s_b = static_cast<uint32_t>(__ldg(blk + 34 + ib * 4 + l));
+            const uint32_t idx = qs_b | ((qh_b << (8 - 2 * l)) & 0x300u);
+            const uint64_t g64 = __ldg(iq_dev::k_iq2s_grid + idx);
+            const uint32_t q4 = hi_half
+                                    ? apply_sign_nib4(static_cast<uint32_t>(g64 >> 32),
+                                                      (s_b >> 4) & 0x0Fu)
+                                    : apply_sign_nib4(static_cast<uint32_t>(g64),
+                                                      s_b & 0x0Fu);
+            out_b[l] = pack_i8x2_bf16(q4, sh, l < 2 ? db0 : db1);
+        }
+    } else if constexpr (k_fmt == ExpertFormat::iq3_xxs) {
+        const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * sizeof(BlockIQ3_XXS);
+        const float d = quant_f16_to_f32(ld16_b2(reinterpret_cast<const uint16_t*>(blk)));
+        const uint32_t a = ld32_b2(reinterpret_cast<const uint16_t*>(blk + 66 + ib * 4));
+        const float db = d * (0.5f + static_cast<float>(a >> 28)) * 0.5f;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t q2 = static_cast<uint32_t>(
+                ld16_b2(reinterpret_cast<const uint16_t*>(blk + 2 + (ib * 4 + l) * 2)));
+            const uint32_t g = __ldg(iq_dev::k_iq3xxs_grid + (hi_half ? (q2 >> 8) : (q2 & 0xFFu)));
+            const uint32_t signs = unpack_iq_ksigns(a >> (7 * l));
+            const uint32_t q4 = apply_sign_nib4(g, hi_half ? ((signs >> 4) & 0x0Fu)
+                                                           : (signs & 0x0Fu));
+            out_b[l] = pack_i8x2_bf16(q4, sh, db);
+        }
+    } else if constexpr (k_fmt == ExpertFormat::iq3_s) {
+        const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * sizeof(BlockIQ3_S);
+        const float d = quant_f16_to_f32(ld16_b2(reinterpret_cast<const uint16_t*>(blk)));
+        const uint8_t sc_b = __ldg(blk + 106 + (ib >> 1));
+        const uint32_t ls = (ib & 1) ? static_cast<uint32_t>(sc_b >> 4)
+                                     : static_cast<uint32_t>(sc_b & 0x0Fu);
+        const float db = d * static_cast<float>(1u + 2u * ls);
+        const uint32_t qh_b = static_cast<uint32_t>(__ldg(blk + 66 + ib));
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t q2 = static_cast<uint32_t>(
+                ld16_b2(reinterpret_cast<const uint16_t*>(blk + 2 + (ib * 4 + l) * 2)));
+            const uint32_t idx = hi_half ? ((q2 >> 8) | ((qh_b << (7 - 2 * l)) & 0x100u))
+                                         : ((q2 & 0xFFu) | ((qh_b << (8 - 2 * l)) & 0x100u));
+            const uint32_t g = __ldg(iq_dev::k_iq3s_grid + idx);
+            const uint32_t s_b = static_cast<uint32_t>(__ldg(blk + 74 + ib * 4 + l));
+            const uint32_t q4 = apply_sign_nib4(g, hi_half ? ((s_b >> 4) & 0x0Fu)
+                                                           : (s_b & 0x0Fu));
+            out_b[l] = pack_i8x2_bf16(q4, sh, db);
+        }
+    }
+}
+
 }  // namespace seppia::kernels::moe::detail

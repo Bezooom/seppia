@@ -128,13 +128,24 @@ __device__ __forceinline__ void decode_kquant_chunk32_lane4(const uint8_t* row_d
     }
 }
 
+__host__ __device__ constexpr bool is_iq_lane4_format(ExpertFormat fmt) noexcept {
+    return fmt == ExpertFormat::iq1_s || fmt == ExpertFormat::iq1_m ||
+           fmt == ExpertFormat::iq2_xxs || fmt == ExpertFormat::iq2_xs ||
+           fmt == ExpertFormat::iq2_s || fmt == ExpertFormat::iq3_xxs ||
+           fmt == ExpertFormat::iq3_s;
+}
+
 template <int kH, int kI, ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, int k_k,
-          int k_tm, bool k_softcap, bool k_has_delta = false, bool k_s8tc = false>
+          int k_tm, bool k_softcap, bool k_has_delta = false, bool k_s8tc = false,
+          bool k_nongated = false>
 __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g,
                                                    const float2* __restrict__ delta_gu = nullptr) {
+    static_assert(!(k_split && k_nongated));
     const int k_cols = k_k > 0 ? k_k : g.k;
     const int n_ks = k_cols / k_bk;
-    const int ne = k_mode == WgemmMode::up ? 2 * (kI > 0 ? kI : g.inter) : (kH > 0 ? kH : g.hidden);
+    const int ne = k_mode == WgemmMode::up
+                       ? (k_nongated ? (kI > 0 ? kI : g.inter) : 2 * (kI > 0 ? kI : g.inter))
+                       : (kH > 0 ? kH : g.hidden);
     const int ntiles_n = kH > 0 ? (ne / k_tn) : ((ne + k_tn - 1) / k_tn);
     const std::size_t rb = expert_row_bytes(k_fmt, k_cols);
 
@@ -231,12 +242,19 @@ __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g,
             if constexpr (!k_s8tc &&
                           (k_fmt == ExpertFormat::q2_k || k_fmt == ExpertFormat::q3_k ||
                            k_fmt == ExpertFormat::q4_k || k_fmt == ExpertFormat::q5_k ||
-                           k_fmt == ExpertFormat::q6_k)) {
+                           k_fmt == ExpertFormat::q6_k || k_fmt == ExpertFormat::mxfp4 ||
+                           is_iq_lane4_format(k_fmt))) {
                 uint32_t b_lane[2][4];
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
-                    decode_kquant_chunk32_lane4<k_fmt>(g.codes + global_row[nt] * rb, chunk32, c,
-                                                       b_lane[nt]);
+                    const uint8_t* row_ptr = g.codes + global_row[nt] * rb;
+                    if constexpr (k_fmt == ExpertFormat::mxfp4) {
+                        decode_mxfp4_chunk32_lane4(row_ptr, chunk32, c, b_lane[nt]);
+                    } else if constexpr (is_iq_lane4_format(k_fmt)) {
+                        decode_iq_chunk32_lane4<k_fmt>(row_ptr, chunk32, c, b_lane[nt]);
+                    } else {
+                        decode_kquant_chunk32_lane4<k_fmt>(row_ptr, chunk32, c, b_lane[nt]);
+                    }
                 }
 #pragma unroll
                 for (int sk = 0; sk < 2; ++sk) {
@@ -315,7 +333,18 @@ __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g,
                     if (kH == 0 && n0 + cl >= ne) continue;
                     float c0 = acc[mt][nt][2 * half];
                     float c1 = acc[mt][nt][2 * half + 1];
-                    if constexpr (k_mode == WgemmMode::up) {
+                    if constexpr (k_mode == WgemmMode::up && k_nongated) {
+                        const int inter_ep = kI > 0 ? kI : g.inter;
+                        const std::size_t oi =
+                            static_cast<std::size_t>(pb + row) * inter_ep + n0 + cl;
+                        const float a0 = squared_relu_tanh_act(c0, g.w.shape.act_clamp);
+                        const float a1 = squared_relu_tanh_act(c1, g.w.shape.act_clamp);
+                        if (kH > 0 || n0 + cl + 1 < ne) {
+                            *reinterpret_cast<uint32_t*>(g.out + oi) = pack_bf16x2(a0, a1);
+                        } else {
+                            g.out[oi] = f32_to_bf16_bits(a0);
+                        }
+                    } else if constexpr (k_mode == WgemmMode::up) {
                         const int inter_ep = kI > 0 ? kI : g.inter;
                         const std::size_t oi =
                             static_cast<std::size_t>(pb + row) * inter_ep + (n0 + cl) / 2;
@@ -352,6 +381,11 @@ wgemm_generic_kernel(const WgemmArgs g) {
 template <ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, int k_tm, bool k_softcap>
 __global__ void __launch_bounds__(k_nt, 1) wgemm_generic_runtime_kernel(const WgemmArgs g) {
     wgemm_generic_body<0, 0, k_fmt, k_mode, k_split, 0, k_tm, k_softcap, false>(g);
+}
+
+template <ExpertFormat k_fmt, int k_tm>
+__global__ void __launch_bounds__(k_nt, 1) wgemm_generic_nongated_kernel(const WgemmArgs g) {
+    wgemm_generic_body<0, 0, k_fmt, WgemmMode::up, false, 0, k_tm, false, false, false, true>(g);
 }
 
 template <ExpertFormat k_fmt, bool k_split, int k_tm, bool k_softcap>
@@ -662,6 +696,12 @@ void run_wgemm_bf16(const void* codes, const void* scales, const float* factors,
                      (k_is_up ? work.pair_token != nullptr : work.pair_dst != nullptr),
                  tag);
     SEPPIA_CHECK(fmt != ExpertFormat::exl3, tag);
+    if constexpr (k_is_up) {
+        SEPPIA_CHECK(is_supported_moe_act_layout(layout, work.shape.act), tag);
+        if (layout == GateUpLayout::nongated) {
+            SEPPIA_CHECK(delta_gu == nullptr && exp_layout == ExpertLayout::row_major, tag);
+        }
+    }
     if (exp_layout == ExpertLayout::s8tc_16x256) {
         SEPPIA_CHECK(k_is_up ? supports_moe_s8tc_gate_up(fmt, layout, work.shape.inter,
                                                          work.shape.hidden)
@@ -688,8 +728,9 @@ void run_wgemm_bf16(const void* codes, const void* scales, const float* factors,
     SEPPIA_CHECK(k_val > 0 && (k_val % k_bk) == 0 && (k_val % expert_block_qk(fmt)) == 0, tag);
 
     int tr = 0;
-    const int grid = plan_wgemm_grid<k_mode, kH == 0>(tokens, work, tr, tag);
+    const int grid = plan_wgemm_grid<k_mode, kH == 0>(tokens, work, tr, tag, layout);
     const bool split = k_is_up && layout == GateUpLayout::split;
+    const bool nongated = k_is_up && layout == GateUpLayout::nongated;
     const WgemmArgs g{static_cast<const uint8_t*>(codes),
                       scales,
                       factors,
@@ -700,6 +741,20 @@ void run_wgemm_bf16(const void* codes, const void* scales, const float* factors,
                       work.shape.inter,
                       k_val};
 
+    if constexpr (k_is_up) {
+        if (nongated) {
+            dispatch_expert_format(fmt, [&](auto fmt_tag) {
+                dispatch_bool(tr == 32, [&](auto tr32_c) {
+                    constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 128;
+                    wgemm_generic_nongated_kernel<std::decay_t<decltype(fmt_tag)>::value, k_tm>
+                        <<<static_cast<unsigned>(grid), k_nt, 0, stream>>>(g);
+                    CUDA_CHECK(cudaGetLastError());
+                });
+            });
+            return;
+        }
+    }
+
     if (exp_layout == ExpertLayout::s8tc_16x256) {
         dispatch_moe_s8tc_fmt(fmt, [&](auto fmt_tag) {
             launch_wgemm_bf16_s8tc_fmt<std::decay_t<decltype(fmt_tag)>::value, k_mode, k_softcap>(
@@ -708,7 +763,7 @@ void run_wgemm_bf16(const void* codes, const void* scales, const float* factors,
         return;
     }
 
-    const int ne = k_is_up ? (2 * work.shape.inter) : work.shape.hidden;
+    const int ne = k_is_up ? w13_rows(layout, work.shape.inter) : work.shape.hidden;
     if (delta_gu == nullptr && fmt == ExpertFormat::q6_k && (ne % k_tn) == 0 &&
         (k_val % 256) == 0) {
         launch_wgemm_q6k_bf16<k_mode, k_softcap>(split, tr, grid, stream, g);

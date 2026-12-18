@@ -461,6 +461,7 @@ void launch_down_s8tc_fmt(const uint16_t* act_bf16, int m, const int32_t* idx, c
 
 bool supports_fused_s8tc_decode(const Expert& expert, int m, const Shape& shape) noexcept {
     if (m <= 1 || m > k_s8tc_max_decode_m) return false;
+    if (expert.gate_up == GateUpLayout::nongated || shape.act != MoeAct::swiglu) return false;
     if (shape.hidden <= 0 || shape.inter <= 0 || shape.experts <= 0 || shape.top_k <= 0) {
         return false;
     }

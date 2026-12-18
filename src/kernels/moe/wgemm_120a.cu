@@ -693,7 +693,7 @@ bool wgemm_nvfp4_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
                            const LaunchPolicy& policy, const Shape& shape) noexcept {
     if (!policy.block_scaled_mma) return false;
     if (format != ExpertFormat::nvfp4) return false;
-    if (is_up && layout != GateUpLayout::interleaved) return false;
+    if (is_up && (layout != GateUpLayout::interleaved || shape.act != MoeAct::swiglu)) return false;
     const int k = is_up ? shape.hidden : shape.inter;
     const int n = is_up ? (2 * shape.inter) : shape.hidden;
     if (k <= 0 || n <= 0 || (k % 128) != 0 || (n % k_tn) != 0) return false;
