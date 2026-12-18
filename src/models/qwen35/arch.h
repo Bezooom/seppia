@@ -17,28 +17,14 @@
 
 namespace seppia::models::qwen35 {
 
-inline constexpr int k_hidden = 2048;
-inline constexpr int k_layers = 40;
 inline constexpr int k_full_interval = 4;
-inline constexpr int k_full_layers = 10;
-inline constexpr int k_gdn_layers = 30;
-
-inline constexpr int k_q_heads = 16;
-inline constexpr int k_kv_heads = 2;
-inline constexpr int k_head_dim = 256;
-inline constexpr int k_rotary_dim = 64;
 
 inline constexpr int k_gdn_k_heads = 16;
 inline constexpr int k_gdn_v_heads = 32;
 inline constexpr int k_gdn_head_dim = 128;
 inline constexpr int k_gdn_conv_k = 4;
-inline constexpr int k_gdn_key_dim = k_gdn_k_heads * k_gdn_head_dim;
-inline constexpr int k_gdn_val_dim = k_gdn_v_heads * k_gdn_head_dim;
-inline constexpr int k_gdn_qkv_dim = 2 * k_gdn_key_dim + k_gdn_val_dim;
 
-inline constexpr int k_experts = 256;
 inline constexpr int k_top_k = 8;
-inline constexpr int k_moe_inter = 512;
 inline constexpr int k_shared_inter = 512;
 inline constexpr int k_max_decode_m = 8;
 
@@ -66,17 +52,12 @@ constexpr int gdn_layer_count(const ModelConfig& cfg) noexcept {
     return cfg.num_layers - full_layer_count(cfg);
 }
 
-constexpr std::optional<kv::Format> pick_kv_format(kv::Format requested) noexcept {
-    if (kernels::attn::gqa_supports_kv_format(requested)) return requested;
-    return std::nullopt;
-}
-
 constexpr bool supports_kv_format(kv::Format fmt) noexcept {
     return kernels::attn::gqa_supports_kv_format(fmt);
 }
 
 inline kv::Format require_kv_format(kv::Format requested) {
-    if (const auto ok = pick_kv_format(requested); ok.has_value()) return *ok;
+    if (supports_kv_format(requested)) return requested;
     throw std::invalid_argument(
         "qwen35: unsupported KV format '" + std::string(kv::name_of(requested)) +
         "' (supported: " + std::string(k_supported_kv_formats) + ")");

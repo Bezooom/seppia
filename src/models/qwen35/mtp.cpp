@@ -1,4 +1,5 @@
 #include "models/qwen35/mtp.h"
+#include "models/qwen35/prompt.h"
 
 #include "core/bump.h"
 #include "core/check.h"
@@ -91,7 +92,8 @@ MtpDrafter::~MtpDrafter() noexcept {
 }
 
 int32_t MtpDrafter::image_token_id() const noexcept {
-    return rt_.config().ple_image_token_id > 0 ? rt_.config().ple_image_token_id : 248056;
+    return rt_.config().ple_image_token_id > 0 ? rt_.config().ple_image_token_id
+                                               : k_image_placeholder_token_id;
 }
 
 void MtpDrafter::allocate_fixed_buffers() {
@@ -129,9 +131,7 @@ void MtpDrafter::allocate_fixed_buffers() {
     dev_sparse_probs_ = reinterpret_cast<float*>(fixed_arena_.at(o_sparse_probs));
     dev_step_stage_ = reinterpret_cast<MtpStepStage*>(fixed_arena_.at(o_stage));
 
-    constexpr std::size_t k_io_bytes = 5120;
-    constexpr std::size_t k_sparse_ids_off = 2560;
-    constexpr std::size_t k_sparse_probs_off = 3584;
+    constexpr std::size_t k_io_bytes = 2560;
     auto pinned = cuda::try_pin(k_io_bytes);
     if (!pinned) {
         perf::state().note("unpinned_host", "qwen35::mtp: IO staging buffer fell back to pageable");
@@ -142,8 +142,6 @@ void MtpDrafter::allocate_fixed_buffers() {
     host_step_stage_ = reinterpret_cast<MtpStepStage*>(p + 1024);
     host_override_stage_ = reinterpret_cast<int32_t*>(p + 1536);
     host_step_tok_ = reinterpret_cast<int32_t*>(p + 1792);
-    host_sparse_ids_stage_ = reinterpret_cast<int32_t*>(p + k_sparse_ids_off);
-    host_sparse_probs_stage_ = reinterpret_cast<float*>(p + k_sparse_probs_off);
 }
 
 void MtpDrafter::allocate_scratch() {
@@ -1119,8 +1117,8 @@ void MtpDrafter::observe_slots(std::span<const draft::ObserveSlot> slots,
     for (const auto& s : slots) {
         if (s.slot_id < 0 || s.slot_id >= slot_count_ || s.accepted_tokens <= 0) continue;
         const auto off = static_cast<std::size_t>(s.offset_rows);
-        const auto cnt = static_cast<std::size_t>(s.accepted_tokens);
-        if (off + cnt > accepted_token_ids.size()) continue;
+        const auto accepted_count = static_cast<std::size_t>(s.accepted_tokens);
+        if (off + accepted_count > accepted_token_ids.size()) continue;
         const uint16_t* taps_ptr =
             (taps_bf16_dev != nullptr && tap_row_stride_elems > 0)
                 ? (taps_bf16_dev + static_cast<int64_t>(s.offset_rows) * tap_row_stride_elems)
@@ -1135,8 +1133,8 @@ void MtpDrafter::observe_slots(std::span<const draft::ObserveSlot> slots,
             }
             graphs_enabled_ = false;
         }
-        finish_round(accepted_token_ids.subspan(off, cnt - 1), nullptr, taps_ptr, s.start_pos,
-                     stream);
+        finish_round(accepted_token_ids.subspan(off, accepted_count - 1), nullptr, taps_ptr,
+                     s.start_pos, stream);
         graphs_enabled_ = prev_graphs;
         bind_slot_bank(0);
     }
@@ -1200,7 +1198,7 @@ HybridMtpDrafter::HybridMtpDrafter(Qwen35Runtime& rt, const draft::Settings& set
                                    int max_ctx_tokens, draft::Kind kind)
     : SuffixHybridMixin("seppia.qwen35.hybrid_mtp.v1", settings, max_ctx_tokens,
                         rt.config().ple_image_token_id > 0 ? rt.config().ple_image_token_id
-                                                           : 248056,
+                                                           : k_image_placeholder_token_id,
                         rt, settings, max_ctx_tokens),
       kind_(kind),
       suffix_max_tokens_(settings.max_tokens_explicit

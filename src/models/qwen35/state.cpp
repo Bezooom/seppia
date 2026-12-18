@@ -366,10 +366,10 @@ void Qwen35Runtime::flush_pending_gdn_if_needed(Stream stream) {
         if (bank == 1) {
             const std::size_t conv_b = gdn_conv_elems(model_) * sizeof(float);
             for (int b = 0; b < pg.batch_bucket_slots; ++b) {
-                const int32_t sid = pg.batch_slots[static_cast<std::size_t>(b)].slot_id;
-                if (sid < 0) continue;
+                const int32_t slot_id = pg.batch_slots[static_cast<std::size_t>(b)].slot_id;
+                if (slot_id < 0) continue;
                 const std::size_t off =
-                    static_cast<std::size_t>(sid) *
+                    static_cast<std::size_t>(slot_id) *
                     static_cast<std::size_t>(state_->gdn_conv_slot_stride_elems);
                 for (int g = 0; g < state_->num_gdn; ++g) {
                     const auto gi = static_cast<std::size_t>(g);
@@ -416,7 +416,6 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
     state_->mapped_kv_pages = initial_pages;
     state_->max_pages_per_slot = reserved_pages;
     state_->max_ctx = max_ctx;
-    state_->kv_paged = true;
     state_->kv_vmm = cfg_.kv_grow && cuda::vmm_supported();
 
     const KvPlaneBytes page_b = layer_kv_bytes(state_->kv_fmt, page_tokens, model_);
@@ -598,10 +597,18 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
                     state_->l2_persist_spec = spec;
                     state_->l2_persist_window_bytes = win_bytes;
                     state_->l2_window_suspended = false;
+                    perf::state().l2_persist.hit(true);
                 } else {
                     state_->l2_persist_partition.reset();
+                    perf::state().l2_persist.hit(false, "apply_failed", true);
                 }
             }
+        } else if (cfg_.profile.precision.paths.l2_persist != gpu::L2PersistMode::active_state) {
+            perf::state().l2_persist.hit(false, "disabled by profile", false);
+        } else if (per_slot_gdn_bytes * 10u > cfg_.facts.l2_bytes * 9u) {
+            perf::state().l2_persist.hit(false, "state exceeds L2", false);
+        } else {
+            perf::state().l2_persist.hit(false, "unavailable", false);
         }
     }
 
@@ -678,7 +685,6 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
     state_->dev_step_in = reinterpret_cast<StepInDev*>(fbase + off_in);
     state_->dev_step_out = reinterpret_cast<StepOutDev*>(fbase + off_out);
     state_->dev_batch_logits = reinterpret_cast<float*>(fbase + off_logits);
-    state_->dev_logits = state_->dev_batch_logits;
     state_->dev_final_h = reinterpret_cast<__nv_bfloat16*>(fbase + off_final_h);
     state_->dev_embed_stage =
         emb_stage_bytes > 0 ? reinterpret_cast<__nv_bfloat16*>(fbase + off_emb_stage) : nullptr;

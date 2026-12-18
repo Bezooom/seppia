@@ -953,20 +953,20 @@ qsa_qkv_prep_slots_kernel(const __nv_bfloat16* qg, int qg_row_stride, const __nv
     if (tid == 0) {
         const int b = find_slot_row(slots_dev, bucket_slots, row_idx);
         if (b >= 0) {
-            const kernels::SlotInput si = slots_dev[b];
-            const int dt = row_idx - si.offset_rows;
+            const kernels::SlotInput slot = slots_dev[b];
+            const int dt = row_idx - slot.offset_rows;
             const int pos_off =
                 (slot_trees_dev != nullptr && dt >= 0 && dt < kernels::k_max_tree_nodes)
                     ? static_cast<int>(slot_trees_dev[b].depth[dt])
                     : dt;
-            s_pos = static_cast<int64_t>(si.seq_tokens) + pos_off;
+            s_pos = static_cast<int64_t>(slot.seq_tokens) + pos_off;
             if (direct_kv) {
-                const int64_t kv_pos = static_cast<int64_t>(si.seq_tokens) + dt;
+                const int64_t kv_pos = static_cast<int64_t>(slot.seq_tokens) + dt;
                 const int lp = static_cast<int>(kv_pos >> 4);
                 s_kv_sub = static_cast<int>(kv_pos & 15);
                 s_phys_page =
                     (lp >= 0 && lp < kv_store.max_pages_per_slot)
-                        ? kv_store.block_tables[static_cast<int64_t>(si.slot_id) *
+                        ? kv_store.block_tables[static_cast<int64_t>(slot.slot_id) *
                                                     kv_store.max_pages_per_slot +
                                                 lp]
                         : -1;

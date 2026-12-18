@@ -49,8 +49,6 @@
 
 namespace seppia::models::qwen35 {
 
-inline constexpr int k_kv_grow_init_tokens = 16384;
-inline constexpr int k_kv_grow_step_tokens = 8192;
 inline constexpr int k_max_checkpoint_slots = 32;
 inline constexpr int k_max_prefill_chunk_tokens = 16384;
 inline constexpr int k_max_step_rows = 64;
@@ -263,7 +261,6 @@ struct MoeWeights {
     weights::Dense shared_down{};
     weights::Dense shared_gate_inp{};
     kernels::moe::cache::Table cache{};
-    cuda::Arena cache_meta;
 };
 
 struct LayerWeights {
@@ -288,7 +285,6 @@ struct Weights {
     int moe_cache_floor_slots = 0;
     int moe_cache_live_slots = 0;
     int moe_host_layers = 0;
-    std::size_t moe_host_bytes = 0;
     weights::Dense embed{};
     const float* final_norm = nullptr;
     weights::Dense lm_head{};
@@ -332,7 +328,6 @@ struct State {
     int num_full = 0;
     int num_gdn = 0;
     bool kv_vmm = false;
-    bool kv_paged = false;
     bool batch_pool_initialized = false;
 
     int max_slots = 1;
@@ -386,7 +381,6 @@ struct State {
     cuda::Arena fixed_arena;
     StepInDev* dev_step_in = nullptr;
     StepOutDev* dev_step_out = nullptr;
-    float* dev_logits = nullptr;
     float* dev_batch_logits = nullptr;
     __nv_bfloat16* dev_final_h = nullptr;
     __nv_bfloat16* dev_embed_stage = nullptr;
@@ -639,7 +633,6 @@ class Qwen35Runtime final : public ModelRuntime {
     bool wants_final_h_ = false;
     bool graphs_enabled_ = true;
     int last_input_pos_ = 0;
-    int last_input_m_ = 1;
     std::array<int32_t, k_max_step_rows> last_input_tokens_{};
     draft::DraftPolicy solo_draft_policy_{};
     model::GraphCache<StepGraphKey, std::monostate, k_step_graph_cache_cap> step_graphs_;

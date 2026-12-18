@@ -1619,10 +1619,10 @@ class WeightLoader {
         gu_reads.reserve(static_cast<std::size_t>(chunk_experts) * 4u);
 
         for (int e0 = 0; e0 < num_experts; e0 += chunk_experts) {
-            const int cnt = std::min(chunk_experts, num_experts - e0);
-            const auto cnt_u = static_cast<std::size_t>(cnt);
-            const std::size_t gw_chunk = cnt_u * planes.gate_w_bytes;
-            const std::size_t gs_chunk = cnt_u * planes.gate_sc_bytes;
+            const int chunk_count = std::min(chunk_experts, num_experts - e0);
+            const auto chunk_count_u = static_cast<std::size_t>(chunk_count);
+            const std::size_t gw_chunk = chunk_count_u * planes.gate_w_bytes;
+            const std::size_t gs_chunk = chunk_count_u * planes.gate_sc_bytes;
             nvfp4_raw_.resize(2u * (gw_chunk + gs_chunk));
             std::byte* g_raw = nvfp4_raw_.data();
             std::byte* gs_raw = g_raw + gw_chunk;
@@ -1634,7 +1634,7 @@ class WeightLoader {
                 gu_reads.push_back(cuda::HostReadSlice{ti.mapped, ti.file_offset, ti.bytes, dst,
                                                        ti.mapped ? nullptr : ti.data});
             };
-            for (int k = 0; k < cnt; ++k) {
+            for (int k = 0; k < chunk_count; ++k) {
                 const auto ei = static_cast<std::size_t>(e0 + k);
                 const auto ku = static_cast<std::size_t>(k);
                 push_read(*tg_list[ei], g_raw + ku * planes.gate_w_bytes);
@@ -1660,9 +1660,10 @@ class WeightLoader {
             }
             model::pack_modelopt_nvfp4_gate_up_batch(
                 reinterpret_cast<const uint8_t*>(g_raw), reinterpret_cast<const uint8_t*>(gs_raw),
-                gate_s2.subspan(e0_u, cnt_u), reinterpret_cast<const uint8_t*>(u_raw),
-                reinterpret_cast<const uint8_t*>(us_raw), up_s2.subspan(e0_u, cnt_u), cnt, inter,
-                hidden, pack_codes, pack_scales, std::span<float>(w13_factors.data() + e0_u, cnt_u));
+                gate_s2.subspan(e0_u, chunk_count_u), reinterpret_cast<const uint8_t*>(u_raw),
+                reinterpret_cast<const uint8_t*>(us_raw), up_s2.subspan(e0_u, chunk_count_u),
+                chunk_count, inter, hidden, pack_codes, pack_scales,
+                std::span<float>(w13_factors.data() + e0_u, chunk_count_u));
             if (!on_host) {
                 const std::array<cuda::UploadSlice, 2> up_slices{{
                     {nullptr, 0, 2u * gw_chunk, w13_dst + out_w_off,
@@ -1977,7 +1978,6 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         }
     }
     w->moe_host_layers = spilled_layers;
-    w->moe_host_bytes = cfg.memory_plan.expert_ram_bytes;
     if (spilled_layers > 0) w->moe_pinned.reserve(static_cast<std::size_t>(spilled_layers) * 6u);
 
     struct RepackJob {

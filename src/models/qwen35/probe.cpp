@@ -11,7 +11,8 @@ namespace seppia::models::qwen35 {
 namespace {
 
 bool matches_arch(std::string_view lower_arch) noexcept {
-    return lower_arch.find("qwen3_5_moe") != std::string_view::npos ||
+    return lower_arch == "qwen35" ||
+           lower_arch.find("qwen3_5_moe") != std::string_view::npos ||
            lower_arch.find("qwen3_5moe") != std::string_view::npos ||
            lower_arch.find("qwen35moe") != std::string_view::npos ||
            lower_arch.find("qwen35_moe") != std::string_view::npos ||
@@ -94,8 +95,9 @@ void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) 
 
 gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
     const ModelConfig cfg = in.config.hidden > 0 ? in.config : default_config();
-    gpu::ModelFootprint fp = probe_standard_footprint(in.model_path, cfg, in.profile, in.loras,
-                                                      in.vision_path, std::nullopt);
+    gpu::ModelFootprint fp = probe_standard_footprint(
+        in.model_path, cfg, in.profile, in.loras, in.vision_path, std::nullopt, in.drafter_path,
+        in.has_drafter, in.use_pruned_unembed);
     fp.default_kv_format = kv::Format::int8;
     fp.prefer_default_kv_format = true;
     const std::size_t full_layers = static_cast<std::size_t>(full_layer_count(cfg));

@@ -893,7 +893,7 @@ if(SEPPIA_BUILD_TESTS)
                   seppia_engine_host seppia_text seppia_model_qwen4_host nlohmann_json::nlohmann_json)
   seppia_add_test(cpu models_kv_pool tests/cpu/models_kv_pool.cpp seppia_engine_host)
   seppia_add_test(cpu spec_policy tests/cpu/spec_policy.cpp seppia_models_common_host)
-  seppia_add_test(cpu fastpath_contracts tests/cpu/fastpath_contracts.cpp seppia_engine_host seppia_serve seppia_models_common_host seppia_model_inkling2_host seppia_model_qwen4_host seppia_model_deepseek_host seppia_text httplib::httplib nlohmann_json::nlohmann_json)
+  seppia_add_test(cpu fastpath_contracts tests/cpu/fastpath_contracts.cpp seppia_engine_host seppia_serve seppia_models_common_host seppia_model_inkling2_host seppia_model_qwen35_host seppia_model_qwen4_host seppia_model_deepseek_host seppia_text httplib::httplib nlohmann_json::nlohmann_json)
   target_sources(test_fastpath_contracts PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/args.cpp"
                  "${PROJECT_SOURCE_DIR}/src/cli/serve_args.cpp")
   seppia_add_test(cpu core_log_json tests/cpu/core_log_json.cpp seppia_core_host nlohmann_json::nlohmann_json)

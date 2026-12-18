@@ -369,17 +369,17 @@ BatchResult Qwen35Runtime::step_batch(const BatchRequest& req) {
     if (state_->pending_gdn.batch_active) {
         bool can_fold = !(state_->pending_gdn.batch_has_trees && !use_batch_tree);
         for (int pi = 0; can_fold && pi < state_->pending_gdn.batch_bucket_slots; ++pi) {
-            const int32_t sid =
+            const int32_t slot_id =
                 state_->pending_gdn.batch_slots[static_cast<std::size_t>(pi)].slot_id;
             const int32_t acc = state_->pending_gdn.batch_accepted[static_cast<std::size_t>(pi)];
-            if (sid < 0 || acc <= 0) continue;
+            if (slot_id < 0 || acc <= 0) continue;
             if (use_batch_tree && acc > kernels::k_max_tree_nodes) {
                 can_fold = false;
                 break;
             }
             bool found = false;
             for (int bi = 0; bi < req.active_slots; ++bi) {
-                if (req.slots[static_cast<std::size_t>(bi)].slot_id == sid) {
+                if (req.slots[static_cast<std::size_t>(bi)].slot_id == slot_id) {
                     found = true;
                     break;
                 }
@@ -388,12 +388,12 @@ BatchResult Qwen35Runtime::step_batch(const BatchRequest& req) {
         }
         if (can_fold && state_->pending_gdn.cur_bank == 1) {
             for (int bi = 0; can_fold && bi < req.active_slots; ++bi) {
-                const int32_t sid = req.slots[static_cast<std::size_t>(bi)].slot_id;
-                if (sid < 0) continue;
+                const int32_t slot_id = req.slots[static_cast<std::size_t>(bi)].slot_id;
+                if (slot_id < 0) continue;
                 bool was_present = false;
                 for (int pi = 0; pi < state_->pending_gdn.batch_bucket_slots; ++pi) {
                     if (state_->pending_gdn.batch_slots[static_cast<std::size_t>(pi)].slot_id ==
-                        sid) {
+                        slot_id) {
                         was_present = true;
                         break;
                     }
@@ -408,17 +408,17 @@ BatchResult Qwen35Runtime::step_batch(const BatchRequest& req) {
     wait_step_in_consumed();
 
     for (int i = 0; i < req.active_slots; ++i) {
-        const SlotInput& si = req.slots[static_cast<std::size_t>(i)];
-        if (si.slot_id >= 0 && si.slot_id < state_->max_slots && si.new_page_id >= 0 &&
-            si.new_logical_page >= 0 && si.new_logical_page < state_->max_pages_per_slot) {
-            state_->host_block_tables[static_cast<std::size_t>(si.slot_id)]
-                                     [static_cast<std::size_t>(si.new_logical_page)] =
-                si.new_page_id;
-            state_->host_page_updates[i] = si.new_page_id;
+        const SlotInput& slot = req.slots[static_cast<std::size_t>(i)];
+        if (slot.slot_id >= 0 && slot.slot_id < state_->max_slots && slot.new_page_id >= 0 &&
+            slot.new_logical_page >= 0 && slot.new_logical_page < state_->max_pages_per_slot) {
+            state_->host_block_tables[static_cast<std::size_t>(slot.slot_id)]
+                                     [static_cast<std::size_t>(slot.new_logical_page)] =
+                slot.new_page_id;
+            state_->host_page_updates[i] = slot.new_page_id;
             CUDA_CHECK(cudaMemcpyAsync(
                 state_->dev_block_tables +
-                    static_cast<std::size_t>(si.slot_id) * state_->max_pages_per_slot +
-                    si.new_logical_page,
+                    static_cast<std::size_t>(slot.slot_id) * state_->max_pages_per_slot +
+                    slot.new_logical_page,
                 state_->host_page_updates + i, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         }
     }
@@ -467,20 +467,20 @@ BatchResult Qwen35Runtime::step_batch(const BatchRequest& req) {
     }
 
     for (int slot_idx = 0; slot_idx < req.active_slots; ++slot_idx) {
-        const SlotInput& si = req.slots[static_cast<std::size_t>(slot_idx)];
-        if (si.slot_id < 0 || si.offset_rows < 0 || si.offset_rows >= exec_rows) continue;
-        in.tokens[si.offset_rows] = si.token_id;
-        const int draft_base = si.offset_rows - slot_idx;
+        const SlotInput& slot = req.slots[static_cast<std::size_t>(slot_idx)];
+        if (slot.slot_id < 0 || slot.offset_rows < 0 || slot.offset_rows >= exec_rows) continue;
+        in.tokens[slot.offset_rows] = slot.token_id;
+        const int draft_base = slot.offset_rows - slot_idx;
         if (use_batch_tree && slot_idx < static_cast<int>(req.slot_trees.size())) {
             const kernels::TreeSpec& ts = req.slot_trees[static_cast<std::size_t>(slot_idx)];
-            const int n_nodes = std::min(ts.num_nodes, 1 + si.draft_tokens);
-            for (int j = 1; j < n_nodes && si.offset_rows + j < exec_rows; ++j) {
-                in.tokens[si.offset_rows + j] = ts.tokens[j];
+            const int n_nodes = std::min(ts.num_nodes, 1 + slot.draft_tokens);
+            for (int j = 1; j < n_nodes && slot.offset_rows + j < exec_rows; ++j) {
+                in.tokens[slot.offset_rows + j] = ts.tokens[j];
             }
         } else if (!req.draft_token_ids.empty()) {
-            for (int j = 0; j < si.draft_tokens && si.offset_rows + 1 + j < exec_rows; ++j) {
+            for (int j = 0; j < slot.draft_tokens && slot.offset_rows + 1 + j < exec_rows; ++j) {
                 if (draft_base + j < static_cast<int>(req.draft_token_ids.size())) {
-                    in.tokens[si.offset_rows + 1 + j] =
+                    in.tokens[slot.offset_rows + 1 + j] =
                         req.draft_token_ids[static_cast<std::size_t>(draft_base + j)];
                 }
             }
@@ -505,11 +505,11 @@ BatchResult Qwen35Runtime::step_batch(const BatchRequest& req) {
                 ts.tokens[0] = req.slots[static_cast<std::size_t>(s)].token_id;
                 state_->host_batch_trees[s] = ts;
             } else if (s < req.active_slots) {
-                const SlotInput& si = req.slots[static_cast<std::size_t>(s)];
+                const SlotInput& slot = req.slots[static_cast<std::size_t>(s)];
                 kernels::TreeSpec ts = kernels::make_linear_tree_spec(
-                    std::min(1 + std::max(0, si.draft_tokens), kernels::k_max_tree_nodes));
-                ts.tokens[0] = si.token_id;
-                const int draft_base = si.offset_rows - s;
+                    std::min(1 + std::max(0, slot.draft_tokens), kernels::k_max_tree_nodes));
+                ts.tokens[0] = slot.token_id;
+                const int draft_base = slot.offset_rows - s;
                 for (int j = 1; j < ts.num_nodes; ++j) {
                     if (draft_base + j - 1 < static_cast<int>(req.draft_token_ids.size())) {
                         ts.tokens[j] =
@@ -612,10 +612,10 @@ BatchResult Qwen35Runtime::step_batch(const BatchRequest& req) {
             if (next_gdn_bank == 1) {
                 const std::size_t conv_b = gdn_conv_elems(model_) * sizeof(float);
                 for (int b = 0; b < req.active_slots; ++b) {
-                    const int32_t sid = req.slots[static_cast<std::size_t>(b)].slot_id;
-                    if (sid < 0) continue;
+                    const int32_t slot_id = req.slots[static_cast<std::size_t>(b)].slot_id;
+                    if (slot_id < 0) continue;
                     const std::size_t off =
-                        static_cast<std::size_t>(sid) *
+                        static_cast<std::size_t>(slot_id) *
                         static_cast<std::size_t>(state_->gdn_conv_slot_stride_elems);
                     for (int g = 0; g < state_->num_gdn; ++g) {
                         const auto gi = static_cast<std::size_t>(g);
@@ -1268,7 +1268,7 @@ SpecStats Qwen35Runtime::run_spec_decode(
                 state_->pending_gdn.head_map = gdn_hm;
                 used_solo_deferred = true;
             } else {
-                const SlotInput si{
+                const SlotInput slot{
                     .slot_id = 0,
                     .token_id = anchor,
                     .seq_tokens = pos,
@@ -1284,7 +1284,7 @@ SpecStats Qwen35Runtime::run_spec_decode(
                     .verify_bucket_rows = k_draft > 0 ? static_cast<int>(step_row_bucket_for(m)) : 0,
                     .active_slots = 1,
                     .total_rows = m,
-                    .slots = std::span<const SlotInput>(&si, 1),
+                    .slots = std::span<const SlotInput>(&slot, 1),
                     .sampling = std::span<const SlotSampling>(&ss, 1),
                     .draft_token_ids = draft_span,
                     .bitmasks_host = masked ? state_->host_spec_bitmask.data() : nullptr,

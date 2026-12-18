@@ -1,6 +1,7 @@
 #include "models/qwen35/qwen35.h"
 #include "models/qwen35/internal.h"
 #include "models/qwen35/mtp.h"
+#include "models/qwen35/prompt.h"
 
 #include "core/bump.h"
 #include "core/check.h"
@@ -460,7 +461,6 @@ void Qwen35Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
     SEPPIA_CHECK(position >= 0 && position + m <= state_->max_ctx,
                  "qwen35::set_inputs: position exceeds max_ctx_tokens");
     last_input_pos_ = position;
-    last_input_m_ = m;
     for (int i = 0; i < m; ++i) last_input_tokens_[static_cast<std::size_t>(i)] = tokens[i];
 }
 
@@ -560,7 +560,8 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
                         static_cast<std::size_t>(slot_id) * state_->max_pages_per_slot;
     const bool has_images = !req.images.empty();
     const int full_len = req.start_pos + total;
-    const int32_t img_pad_id = model_.ple_image_token_id > 0 ? model_.ple_image_token_id : 248056;
+    const int32_t img_pad_id = model_.ple_image_token_id > 0 ? model_.ple_image_token_id
+                                                             : k_image_placeholder_token_id;
 
     std::vector<int32_t> mrope_thw;
     std::vector<EncodedImage> encoded_imgs;
@@ -655,12 +656,12 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
                     const int lo = std::max(pos0, ei.begin);
                     const int hi = std::min(pos0 + n, ei.end);
                     if (lo >= hi) continue;
-                    const std::size_t cnt = static_cast<std::size_t>(hi - lo);
+                    const std::size_t copy_rows = static_cast<std::size_t>(hi - lo);
                     const auto* src = reinterpret_cast<const uint16_t*>(ei.emb.data()) +
                                       static_cast<std::size_t>(lo - ei.begin) * hidden;
-                    CUDA_CHECK(cudaMemcpyAsync(dst + out_idx * hidden, src, cnt * row_b,
+                    CUDA_CHECK(cudaMemcpyAsync(dst + out_idx * hidden, src, copy_rows * row_b,
                                                cudaMemcpyDeviceToDevice, stream));
-                    out_idx += cnt;
+                    out_idx += copy_rows;
                 }
                 vis_emb_dev = dst;
             }

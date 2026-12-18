@@ -209,8 +209,6 @@ class MtpDrafter final : public draft::Drafter {
     MtpStepStage* host_step_stage_ = nullptr;
     int32_t* host_override_stage_ = nullptr;
     int32_t* host_step_tok_ = nullptr;
-    int32_t* host_sparse_ids_stage_ = nullptr;
-    float* host_sparse_probs_stage_ = nullptr;
 
     model::GraphCache<MtpGraphKey, std::monostate, 32> draft_graphs_;
 
