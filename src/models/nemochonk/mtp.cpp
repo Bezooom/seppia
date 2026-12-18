@@ -55,13 +55,6 @@ const checkpoint::TensorInfo* find_any(const checkpoint::Bundle& b,
     return nullptr;
 }
 
-std::size_t tensor_numel(const checkpoint::TensorInfo& ti) noexcept {
-    if (ti.shape.empty()) return 0;
-    std::size_t n = 1;
-    for (int64_t d : ti.shape) n *= static_cast<std::size_t>(d);
-    return n;
-}
-
 std::vector<float> load_f32_vec(const checkpoint::Bundle& b, const checkpoint::TensorInfo& ti,
                                 std::size_t expected) {
     SEPPIA_CHECK(tensor_numel(ti) == expected, "nemochonk::mtp: numel mismatch for " + ti.name);
@@ -180,8 +173,10 @@ bool is_nemochonk_mtp_checkpoint(const std::filesystem::path& path) {
     try {
         checkpoint::Bundle bundle(path);
         for (std::string_view nm : bundle.names()) {
-            if (nm.starts_with("mtp.") || nm.starts_with("language_model.mtp.") ||
-                nm.starts_with("model.mtp.") || nm.find("eh_proj") != std::string_view::npos ||
+            if (nm.starts_with("mtp.") || nm.starts_with("mtp_") ||
+                nm.starts_with("language_model.mtp.") || nm.starts_with("model.mtp.") ||
+                nm.find(".nextn.") != std::string_view::npos ||
+                nm.find("eh_proj") != std::string_view::npos ||
                 nm.find("enorm") != std::string_view::npos) {
                 return true;
             }
@@ -248,17 +243,18 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const NemochonkRuntime& rt,
     const std::string ml = "mtp.layers.0.";
     const std::string lml = "language_model.mtp.layers.0.";
 
-    const auto* enorm_ti = find_canon_or(
-        "mtp.enorm.weight",
-        {mp + "enorm.weight", "language_model.mtp.enorm.weight",
-         ml + "enorm.weight", lml + "enorm.weight", bp + "enorm.weight"});
-    SEPPIA_CHECK(enorm_ti != nullptr, "nemochonk::mtp: missing enorm.weight");
-    w->enorm = upload_f32(w->heap, *bundle, *enorm_ti, static_cast<std::size_t>(m.hidden), stream);
-
     if (w->cfg.norm_strategy == MtpNormStrategy::megatron) {
+        const auto* enorm_ti = find_canon_or(
+            "mtp.enorm.weight",
+            {bp + "nextn.enorm.weight", mp + "enorm.weight", "language_model.mtp.enorm.weight",
+             ml + "enorm.weight", lml + "enorm.weight", bp + "enorm.weight"});
+        SEPPIA_CHECK(enorm_ti != nullptr, "nemochonk::mtp: missing enorm.weight for megatron mode");
+        w->enorm =
+            upload_f32(w->heap, *bundle, *enorm_ti, static_cast<std::size_t>(m.hidden), stream);
+
         const auto* hnorm_ti = find_canon_or(
             "mtp.hnorm.weight",
-            {mp + "hnorm.weight", "language_model.mtp.hnorm.weight",
+            {bp + "nextn.hnorm.weight", mp + "hnorm.weight", "language_model.mtp.hnorm.weight",
              ml + "hnorm.weight", lml + "hnorm.weight", bp + "hnorm.weight"});
         SEPPIA_CHECK(hnorm_ti != nullptr, "nemochonk::mtp: missing hnorm.weight for megatron mode");
         w->hnorm =
@@ -267,7 +263,7 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const NemochonkRuntime& rt,
 
     const auto* eh_ti = find_canon_or(
         "mtp.eh_proj.weight",
-        {mp + "eh_proj.weight", "language_model.mtp.eh_proj.weight",
+        {bp + "nextn.eh_proj.weight", mp + "eh_proj.weight", "language_model.mtp.eh_proj.weight",
          ml + "eh_proj.weight", lml + "eh_proj.weight", bp + "eh_proj.weight"});
     SEPPIA_CHECK(eh_ti != nullptr, "nemochonk::mtp: missing eh_proj.weight");
     w->eh_proj =
@@ -363,8 +359,7 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const NemochonkRuntime& rt,
     }
 
     dsa_scales.resize(dsa_projs.size());
-    std::size_t dummy_off = 0;
-    w->dsa.in_proj = build_stacked_proj_group(w->heap, dummy_off, dsa_projs, dsa_scales, stream);
+    w->dsa.in_proj = build_stacked_proj_group(w->heap, dsa_projs, dsa_scales, stream);
     w->dsa.wo = upload_dense_bf16_or_raw(w->heap, *bundle, *wo_ti, m.hidden,
                                          m.q_heads * m.head_dim, stream);
 
@@ -530,7 +525,7 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const NemochonkRuntime& rt,
 
     const auto* onorm_ti = find_canon_or(
         "mtp.shared_head_norm.weight",
-        {mp + "norm.weight", "language_model.mtp.norm.weight",
+        {bp + "nextn.shared_head_norm.weight", mp + "norm.weight", "language_model.mtp.norm.weight",
          ml + "norm.weight", lml + "norm.weight", bp + "output_norm.weight"});
     if (onorm_ti != nullptr) {
         w->out_norm =
@@ -553,6 +548,7 @@ MtpDrafter::MtpDrafter(NemochonkRuntime& rt, const draft::Settings& settings, in
             : (weights_->cfg.depth > 0 ? weights_->cfg.depth : k_mtp_default_depth);
     max_steps_ = std::clamp(req_depth, 1, k_max_decode_m - 1);
     active_steps_ = max_steps_;
+    max_tokens_explicit_ = settings.max_tokens_explicit;
     fingerprint_hash_ = math::hash_combine(weights_->hash, static_cast<uint64_t>(max_steps_));
     alloc_kv_and_buffers(std::max(max_ctx_tokens, 64), rt.stream());
 }
@@ -605,7 +601,6 @@ void MtpDrafter::alloc_kv_and_buffers(int max_ctx_tokens, Stream stream) {
     Bump ib;
     const std::size_t ptok_off = model::bump_offset(ib, k_max_decode_m * sizeof(int32_t));
     const std::size_t pcnt_off = model::bump_offset(ib, sizeof(int32_t));
-    const std::size_t pprob_off = model::bump_offset(ib, k_max_decode_m * sizeof(float));
     const std::size_t lh_off =
         model::bump_offset(ib, static_cast<std::size_t>(m.hidden) * sizeof(uint16_t));
     const std::size_t clh_off =
@@ -615,7 +610,7 @@ void MtpDrafter::alloc_kv_and_buffers(int max_ctx_tokens, Stream stream) {
     const std::size_t sh1_off =
         model::bump_offset(ib, static_cast<std::size_t>(m.hidden) * sizeof(uint16_t));
     const std::size_t stok_off = model::bump_offset(ib, k_max_decode_m * sizeof(int32_t));
-    const std::size_t spos_off = model::bump_offset(ib, 2 * sizeof(int64_t));
+    const std::size_t spos_off = model::bump_offset(ib, k_max_decode_m * 2u * sizeof(int64_t));
     const std::size_t slog_off =
         model::bump_offset(ib, static_cast<std::size_t>(m.vocab_size) * sizeof(float));
     io_arena_ = cuda::Arena(ib.offset);
@@ -623,7 +618,6 @@ void MtpDrafter::alloc_kv_and_buffers(int max_ctx_tokens, Stream stream) {
     auto* ibase = static_cast<std::byte*>(io_arena_.data());
     dev_prop_tokens_ = reinterpret_cast<int32_t*>(ibase + ptok_off);
     dev_prop_count_ = reinterpret_cast<int32_t*>(ibase + pcnt_off);
-    dev_prop_probs_ = reinterpret_cast<float*>(ibase + pprob_off);
     dev_last_h_ = reinterpret_cast<__nv_bfloat16*>(ibase + lh_off);
     dev_ckpt_last_h_ = reinterpret_cast<__nv_bfloat16*>(ibase + clh_off);
     dev_step_h_[0] = reinterpret_cast<__nv_bfloat16*>(ibase + sh0_off);
@@ -675,8 +669,13 @@ void MtpDrafter::emit_single_step(nn::Ctx& c, const int32_t* tok_dev,
             c, tok_dev, rows, emb);
     }
 
-    auto e_norm = c.alloc<__nv_bfloat16>(rows, dim);
-    nn::RmsNorm<__nv_bfloat16, float>{weights_->enorm, m.rms_norm_eps}.forward(c, emb, e_norm);
+    const __nv_bfloat16* e_cat = emb.data;
+    nn::Tensor<__nv_bfloat16> e_norm{};
+    if (weights_->cfg.norm_strategy == MtpNormStrategy::megatron && weights_->enorm != nullptr) {
+        e_norm = c.alloc<__nv_bfloat16>(rows, dim);
+        nn::RmsNorm<__nv_bfloat16, float>{weights_->enorm, m.rms_norm_eps}.forward(c, emb, e_norm);
+        e_cat = e_norm.data;
+    }
 
     const __nv_bfloat16* h_cat = h_in_dev;
     nn::Tensor<__nv_bfloat16> h_norm{};
@@ -689,7 +688,7 @@ void MtpDrafter::emit_single_step(nn::Ctx& c, const int32_t* tok_dev,
 
     auto eh_cat = c.alloc<__nv_bfloat16>(rows, 2 * dim);
     if (!c.is_measuring()) {
-        kernels_nc::concat_bf16_rows(e_norm.data, h_cat, eh_cat.data, rows, dim, c.stream);
+        kernels_nc::concat_bf16_rows(e_cat, h_cat, eh_cat.data, rows, dim, c.stream);
     }
 
     auto x = c.alloc<__nv_bfloat16>(rows, dim);
@@ -1115,9 +1114,13 @@ void MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int st
     const bool sparse = weights_->has_indexer && (base_kv_pos + steps > m.indexer_budget);
 
     if (use_graph) {
-        const std::array<int64_t, 2> pos_arr{static_cast<int64_t>(base_kv_pos),
-                                             static_cast<int64_t>(base_kv_pos)};
-        CUDA_CHECK(cudaMemcpyAsync(dev_step_pos_, pos_arr.data(), 2 * sizeof(int64_t),
+        std::array<int64_t, k_max_decode_m * 2> pos_arr{};
+        for (int d = 0; d < steps; ++d) {
+            pos_arr[static_cast<std::size_t>(2 * d)] = static_cast<int64_t>(base_kv_pos + d);
+            pos_arr[static_cast<std::size_t>(2 * d + 1)] = static_cast<int64_t>(base_kv_pos + d);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(dev_step_pos_, pos_arr.data(),
+                                   static_cast<std::size_t>(steps) * 2u * sizeof(int64_t),
                                    cudaMemcpyHostToDevice, stream));
         StepGraphKey key{};
         key.bucket_rows = 1;
@@ -1133,8 +1136,8 @@ void MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int st
                 const int32_t* tok_in = (d == 0) ? dev_step_tok_ : (dev_prop_tokens_ + d - 1);
                 __nv_bfloat16* h_in = dev_step_h_[d & 1];
                 __nv_bfloat16* h_out = dev_step_h_[(d + 1) & 1];
-                emit_single_step(c, tok_in, h_in, 1, base_kv_pos + d,
-                                 d == 0 ? dev_step_pos_ : nullptr, false, sparse, h_out,
+                emit_single_step(c, tok_in, h_in, 1, base_kv_pos + d, dev_step_pos_ + 2 * d, false,
+                                 sparse, h_out,
                                  rt_.state().pruned_unembed.ready ? nullptr : dev_logits_,
                                  dev_prop_tokens_ + d, rt_.state().pruned_unembed.ready);
             }

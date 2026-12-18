@@ -447,15 +447,11 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
 
         Bump fb;
         const std::size_t in_off = model::bump_offset(fb, sizeof(StepInDev));
-        const std::size_t out_off = model::bump_offset(fb, sizeof(StepOutDev));
         const std::size_t emb_off =
             model::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) * model_.hidden *
                                        sizeof(uint16_t));
         const std::size_t yf_off =
             model::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) * model_.hidden *
-                                       sizeof(uint16_t));
-        const std::size_t mtp_h_off =
-            model::bump_offset(fb, static_cast<std::size_t>(k_max_decode_m) * model_.hidden *
                                        sizeof(uint16_t));
         const std::size_t prev_h_off =
             model::bump_offset(fb, static_cast<std::size_t>(st.max_slots) * model_.hidden *
@@ -489,10 +485,8 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
         CUDA_CHECK(cudaMemsetAsync(st.fixed_io_arena.data(), 0, fb.offset, stream_.get()));
         auto* base = static_cast<std::byte*>(st.fixed_io_arena.data());
         st.step_in_dev = reinterpret_cast<StepInDev*>(base + in_off);
-        st.step_out_dev = reinterpret_cast<StepOutDev*>(base + out_off);
         st.dev_embed_stage = reinterpret_cast<__nv_bfloat16*>(base + emb_off);
         st.dev_y_final = reinterpret_cast<__nv_bfloat16*>(base + yf_off);
-        st.mtp_h_in = reinterpret_cast<__nv_bfloat16*>(base + mtp_h_off);
         st.prev_chunk_last_h = reinterpret_cast<__nv_bfloat16*>(base + prev_h_off);
         st.dev_logits = reinterpret_cast<float*>(base + log_off);
         st.dev_argmax = reinterpret_cast<int32_t*>(base + arg_off);

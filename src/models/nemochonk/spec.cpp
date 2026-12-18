@@ -146,7 +146,8 @@ SpecStats NemochonkRuntime::run_spec_decode(
         }
 
         if (mtp_drafter_ != nullptr) {
-            const int target_depth = adaptive_mtp_depth(mtp_drafter_->max_tokens(), pos, false);
+            const int target_depth = adaptive_mtp_depth(mtp_drafter_->max_tokens(), pos,
+                                                        mtp_drafter_->max_tokens_explicit());
             mtp_drafter_->set_active_steps(target_depth);
         }
 

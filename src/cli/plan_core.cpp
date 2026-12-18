@@ -29,8 +29,9 @@ int run_plan_options(const Options& options, bool as_json, const PlanHardwarePro
         const ResolvedOptions resolved = resolve_options(options, hw.devices[0].facts);
         const models::DetectedModel detected = models::detect_model(options.model_path);
         const bool has_drafter = resolved.profile.drafter != draft::Kind::none;
-        const models::FootprintProbeInput probe_in =
+        models::FootprintProbeInput probe_in =
             build_footprint_probe_input(resolved, detected, has_drafter);
+        probe_in.facts = hw.devices[0].facts;
         const gpu::ModelFootprint footprint = models::probe_footprint(detected, probe_in);
         const gpu::PlanRequest req = build_plan_request(resolved, has_drafter);
         const gpu::MemoryPlan plan = gpu::plan_memory(hw.devices, hw.host, footprint, req);

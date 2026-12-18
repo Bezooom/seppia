@@ -330,28 +330,4 @@ void apply_logit_softcap_f32(float* logits_f32, std::size_t elems, float cap, St
     CUDA_CHECK(cudaGetLastError());
 }
 
-__global__ void __launch_bounds__(k_wr_nt, 4)
-concat_bf16_rows_kernel(const uint2* __restrict__ a, const uint2* __restrict__ b,
-                        uint2* __restrict__ dst, int n_vec) {
-    const int row = static_cast<int>(blockIdx.x);
-    const int v = static_cast<int>(blockIdx.y) * k_wr_nt + static_cast<int>(threadIdx.x);
-    if (v >= n_vec) return;
-    const std::size_t src_off = static_cast<std::size_t>(row) * static_cast<std::size_t>(n_vec) +
-                                static_cast<std::size_t>(v);
-    const std::size_t dst_row = static_cast<std::size_t>(row) * 2u * static_cast<std::size_t>(n_vec);
-    dst[dst_row + static_cast<std::size_t>(v)] = __ldg(a + src_off);
-    dst[dst_row + static_cast<std::size_t>(n_vec) + static_cast<std::size_t>(v)] = __ldg(b + src_off);
-}
-
-__global__ void __launch_bounds__(k_wr_nt, 4)
-apply_logit_softcap_kernel(float* __restrict__ logits, std::size_t elems, float cap,
-                           float inv_cap) {
-    const std::size_t idx =
-        static_cast<std::size_t>(blockIdx.x) * k_wr_nt + static_cast<std::size_t>(threadIdx.x);
-    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * k_wr_nt;
-    for (std::size_t i = idx; i < elems; i += stride) {
-        logits[i] = cap * tanhf(logits[i] * inv_cap);
-    }
-}
-
 }  // namespace seppia::models::nemochonk::kernels_nc

@@ -34,7 +34,6 @@ std::string map_block_rest(int bid, std::string_view rest, bool is_mtp, bool& is
         is_scale = true;
         base.remove_suffix(std::string_view(".weight_scale").size());
     }
-    const std::string scale_sfx = is_scale ? ".qscale" : "";
 
     auto map_exact = [&](std::string_view src, std::string_view dst) -> std::optional<std::string> {
         if (rest == src) return pfx + std::string(dst);
