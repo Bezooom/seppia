@@ -69,6 +69,14 @@ bool prepare_shared_q8(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
     return true;
 }
 
+bool layer_wants_input_q8(const LayerWeights& lw, int tokens) noexcept {
+    if (lw.full_attn) {
+        return any_dp4a_weight(tokens, {&lw.attn.qkv, &lw.attn.q, &lw.attn.k, &lw.attn.v});
+    }
+    return any_dp4a_weight(tokens, {&lw.gdn.qkv_z, &lw.gdn.qkv, &lw.gdn.z, &lw.gdn.ba, &lw.gdn.b,
+                                    &lw.gdn.a});
+}
+
 }  // namespace
 
 void Qwen35Runtime::run_dense_proj(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
@@ -91,10 +99,8 @@ void Qwen35Runtime::run_linear_layer(nn::Ctx& c, const LayerWeights& lw, int gdn
                                      nn::Tensor<const __nv_bfloat16> x_norm,
                                      nn::Tensor<__nv_bfloat16> h,
                                      nn::Tensor<__nv_bfloat16> post_norm_out, bool is_prefill,
-                                     const BatchStepSlots* bs, const int32_t* active_rows_dev,
-                                     bool x_q8_ready, bool& post_q8_ready,
+                                     const BatchStepSlots* bs, bool x_q8_ready, bool& post_q8_ready,
                                      std::span<const PrefillSlotSlice> pf_slices) const {
-    (void)active_rows_dev;
     auto sc = c.scope();
     const int tokens = x_norm.rows;
     const int hidden = model_.hidden;
@@ -232,7 +238,7 @@ void Qwen35Runtime::run_linear_layer(nn::Ctx& c, const LayerWeights& lw, int gdn
             }
             kernels::gdn::rms_norm_gated_sigmoid_strided(
                 gdn_raw_out.data, z_ptr, z_stride, gw.norm_w, tokens, v_heads, head_dim,
-                model_.rms_norm_eps, gated_out.data, c.stream);
+                model_.rms_norm_eps, gated_out.data, c.stream, kernels::gdn::GateAct::silu);
         }
     } else if (bs != nullptr) {
         if (!c.is_measuring()) {
@@ -701,7 +707,8 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
                                   nn::Tensor<const __nv_bfloat16> x, nn::Tensor<__nv_bfloat16> h,
                                   const float* next_norm_w, nn::Tensor<__nv_bfloat16> next_norm_out,
                                   bool is_prefill, const int32_t* active_rows_dev,
-                                  bool& next_q8_ready, const float* cvec_dir) const {
+                                  bool want_next_q8, bool& next_q8_ready,
+                                  const float* cvec_dir) const {
     auto sc = c.scope();
     const int tokens = x.rows;
     const int hidden = model_.hidden;
@@ -822,7 +829,9 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
             run_shared(piggyback_gate);
         }
 
-        const auto next_q8 = q8_scratch_if(next_norm_w != nullptr && next_norm_out.data != nullptr);
+        const auto next_q8 = q8_scratch_if(want_next_q8 && next_norm_w != nullptr &&
+                                           next_norm_out.data != nullptr &&
+                                           tokens <= kernels::dense::k_max_batch_decode_m);
         next_q8_ready =
             moe_slots_f32 != nullptr
                 ? hybrid_ops::hc_post_combine_moe_slots(
@@ -892,7 +901,7 @@ void Qwen35Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, const Batc
 
     bool x_q8_ready = false;
     if (!c.is_measuring()) {
-        const auto q8 = q8_scratch_if(true);
+        const auto q8 = q8_scratch_if(layer_wants_input_q8(weights_->layers[0], tokens));
         x_q8_ready = hybrid_ops::grouped_rms_norm_bf16(
             h.data, weights_->layers[0].input_norm, x_norm.data, tokens, 1, hidden,
             model_.rms_norm_eps, c.stream, q8.qs, q8.ds);
@@ -904,6 +913,31 @@ void Qwen35Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, const Batc
 
     for (int il = 0; il < model_.num_layers; ++il) {
         const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(il)];
+
+        bool post_q8_ready = false;
+        if (lw.full_attn) {
+            run_full_attn_layer(c, lw, full_layer_slot(il, full_iv), x_norm, h, post_norm_buf,
+                                false, 0, state_->dev_step_in->pos, 0, state_->dev_block_tables,
+                                bs, nullptr, x_q8_ready, post_q8_ready);
+        } else {
+            run_linear_layer(c, lw, gdn_layer_slot(il, full_iv), x_norm, h, post_norm_buf, false,
+                             bs, x_q8_ready, post_q8_ready);
+        }
+
+        const bool has_next = (il + 1 < model_.num_layers);
+        const float* next_norm_w =
+            has_next ? weights_->layers[static_cast<std::size_t>(il + 1)].input_norm
+                     : weights_->final_norm;
+        const bool want_next_q8 =
+            has_next &&
+            layer_wants_input_q8(weights_->layers[static_cast<std::size_t>(il + 1)], tokens);
+        const float* cvec_dir =
+            (key.has_cvec_steer() && static_cast<std::size_t>(il) < state_->cvec_dirs.size())
+                ? state_->cvec_dirs[static_cast<std::size_t>(il)]
+                : nullptr;
+        run_moe_block(c, lw.moe, post_norm_buf, h, next_norm_w, x_norm, false, active_rows_dev,
+                      want_next_q8, x_q8_ready, cvec_dir);
+
         if (!c.is_measuring() && num_taps_ > 0 && state_->dev_taps != nullptr &&
             tap_slot_[static_cast<std::size_t>(il)] >= 0) {
             const int slot = tap_slot_[static_cast<std::size_t>(il)];
@@ -915,27 +949,6 @@ void Qwen35Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, const Batc
                 dst_stride, h.data, row_bytes, row_bytes, static_cast<std::size_t>(tokens),
                 cudaMemcpyDeviceToDevice, c.stream));
         }
-
-        bool post_q8_ready = false;
-        if (lw.full_attn) {
-            run_full_attn_layer(c, lw, full_layer_slot(il, full_iv), x_norm, h, post_norm_buf,
-                                false, 0, state_->dev_step_in->pos, 0, state_->dev_block_tables,
-                                bs, nullptr, x_q8_ready, post_q8_ready);
-        } else {
-            run_linear_layer(c, lw, gdn_layer_slot(il, full_iv), x_norm, h, post_norm_buf, false,
-                             bs, active_rows_dev, x_q8_ready, post_q8_ready);
-        }
-
-        const float* next_norm_w =
-            (il + 1 < model_.num_layers)
-                ? weights_->layers[static_cast<std::size_t>(il + 1)].input_norm
-                : weights_->final_norm;
-        const float* cvec_dir =
-            (key.has_cvec_steer() && static_cast<std::size_t>(il) < state_->cvec_dirs.size())
-                ? state_->cvec_dirs[static_cast<std::size_t>(il)]
-                : nullptr;
-        run_moe_block(c, lw.moe, post_norm_buf, h, next_norm_w, x_norm, false, active_rows_dev,
-                      x_q8_ready, cvec_dir);
     }
 
     if (!c.is_measuring() && state_->dev_final_h != nullptr) {
@@ -1000,6 +1013,37 @@ void Qwen35Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, const Batc
         const nn::LmHead head{weights_->lm_head, &cfg_.facts, &cfg_.profile.precision.paths};
         head.forward(c, x_norm,
                      nn::Tensor<float>{state_->dev_batch_logits, tokens, model_.vocab_size});
+    }
+
+    if (!c.is_measuring() && key.mode == StepKind::batch_verify &&
+        key.head_kind != StepHeadKind::prefill_last) {
+        BatchRequest eff_req{};
+        eff_req.bucket_slots = static_cast<int>(key.bucket_slots);
+        eff_req.verify_bucket_rows = tokens;
+        eff_req.active_slots = static_cast<int>(key.bucket_slots);
+        eff_req.total_rows = tokens;
+        const kernels::TreeSpec* trees_dev = (bs != nullptr) ? bs->slot_trees_dev : nullptr;
+        if (key.head_kind == StepHeadKind::pruned_argmax) {
+            state_->sampler.emit_sample_argmax(state_->dev_step_out->argmax_tokens, eff_req,
+                                               c.stream, trees_dev);
+        } else if (key.head_kind == StepHeadKind::pruned_topk) {
+            state_->sampler.emit_sample_topk(state_->dev_topk_ids, state_->dev_topk_vals,
+                                             k_graph_top_k, eff_req, c.stream, trees_dev);
+        } else {
+            static const uint32_t k_bitmask_sentinel = 0u;
+            if (key.has_bitmask()) {
+                eff_req.bitmasks_host = &k_bitmask_sentinel;
+                eff_req.bitmask_stride_words = state_->sampler.bitmask_stride_words();
+            }
+            state_->sampler.emit_apply_and_sample(state_->dev_batch_logits, model_.vocab_size,
+                                                  eff_req, c.stream, key.has_modifiers(),
+                                                  trees_dev);
+        }
+    }
+
+    if (!c.is_measuring() && state_->step_io.is_mapped && state_->dev_step_out != nullptr) {
+        CUDA_CHECK(cudaMemcpyAsync(state_->step_io.out_mapped_dev(), state_->dev_step_out,
+                                   sizeof(StepOutDev), cudaMemcpyDefault, c.stream));
     }
 }
 
@@ -1081,16 +1125,6 @@ void Qwen35Runtime::run_prefill_chunk(std::span<const int32_t> tokens,
 
     for (int il = 0; il < model_.num_layers; ++il) {
         const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(il)];
-        if (record_taps && num_taps_ > 0 && state_->dev_taps != nullptr &&
-            tap_slot_[static_cast<std::size_t>(il)] >= 0) {
-            const int slot = tap_slot_[static_cast<std::size_t>(il)];
-            const std::size_t row_b = static_cast<std::size_t>(hidden) * sizeof(uint16_t);
-            CUDA_CHECK(cudaMemcpy2DAsync(
-                reinterpret_cast<std::byte*>(state_->dev_taps) +
-                    static_cast<std::size_t>(slot) * row_b,
-                static_cast<std::size_t>(num_taps_) * row_b, h.data, row_b, row_b,
-                static_cast<std::size_t>(n_tok), cudaMemcpyDeviceToDevice, stream));
-        }
         bool post_q8_ready = false;
         if (lw.full_attn) {
             const int64_t p0 = slices.empty() ? 0 : slices[0].start_pos;
@@ -1100,7 +1134,7 @@ void Qwen35Runtime::run_prefill_chunk(std::span<const int32_t> tokens,
                                 post_q8_ready, slices);
         } else {
             run_linear_layer(c, lw, gdn_layer_slot(il, full_iv), x_norm, h, post_norm_buf, true,
-                             nullptr, nullptr, false, post_q8_ready, slices);
+                             nullptr, false, post_q8_ready, slices);
         }
         const float* next_norm_w =
             (il + 1 < model_.num_layers)
@@ -1111,8 +1145,18 @@ void Qwen35Runtime::run_prefill_chunk(std::span<const int32_t> tokens,
                 ? state_->cvec_dirs[static_cast<std::size_t>(il)]
                 : nullptr;
         bool next_q8 = false;
-        run_moe_block(c, lw.moe, post_norm_buf, h, next_norm_w, x_norm, true, nullptr, next_q8,
-                      cvec_dir);
+        run_moe_block(c, lw.moe, post_norm_buf, h, next_norm_w, x_norm, true, nullptr, false,
+                      next_q8, cvec_dir);
+        if (record_taps && num_taps_ > 0 && state_->dev_taps != nullptr &&
+            tap_slot_[static_cast<std::size_t>(il)] >= 0) {
+            const int slot = tap_slot_[static_cast<std::size_t>(il)];
+            const std::size_t row_b = static_cast<std::size_t>(hidden) * sizeof(uint16_t);
+            CUDA_CHECK(cudaMemcpy2DAsync(
+                reinterpret_cast<std::byte*>(state_->dev_taps) +
+                    static_cast<std::size_t>(slot) * row_b,
+                static_cast<std::size_t>(num_taps_) * row_b, h.data, row_b, row_b,
+                static_cast<std::size_t>(n_tok), cudaMemcpyDeviceToDevice, stream));
+        }
     }
 
     if (wants_final_h_ && state_->dev_final_h != nullptr) {
@@ -1220,9 +1264,9 @@ void Qwen35Runtime::ensure_prefill_scratch(int chunk_tokens, int max_kv_len) {
                                 0, nullptr, max_kv_len, nullptr, nullptr, nullptr, false, q8);
         } else {
             run_linear_layer(m, lw, gdn_layer_slot(il, full_iv), x_norm, h, post_norm_buf, true,
-                             nullptr, nullptr, false, q8);
+                             nullptr, false, q8);
         }
-        run_moe_block(m, lw.moe, post_norm_buf, h, nullptr, x_norm, true, nullptr, q8);
+        run_moe_block(m, lw.moe, post_norm_buf, h, nullptr, x_norm, true, nullptr, false, q8);
     }
     const int max_sl = std::max(1, state_->max_slots);
     auto last_x = m.alloc<__nv_bfloat16>(max_sl, hidden);
@@ -1235,6 +1279,14 @@ void Qwen35Runtime::ensure_prefill_scratch(int chunk_tokens, int max_kv_len) {
         state_->prefill_scratch = cuda::Arena(need);
         state_->prefill_scratch_cap_bytes = need;
     }
+}
+
+bool layer_wants_input_q8(const LayerWeights& lw, int tokens) noexcept {
+    if (lw.full_attn) {
+        return any_dp4a_weight(tokens, {&lw.attn.qkv, &lw.attn.q, &lw.attn.k, &lw.attn.v});
+    }
+    return any_dp4a_weight(tokens, {&lw.gdn.qkv_z, &lw.gdn.qkv, &lw.gdn.z, &lw.gdn.ba, &lw.gdn.b,
+                                    &lw.gdn.a});
 }
 
 }  // namespace seppia::models::qwen35

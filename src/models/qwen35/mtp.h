@@ -151,7 +151,7 @@ class MtpDrafter final : public draft::Drafter {
                          nn::Tensor<const __nv_bfloat16> h_in,
                          nn::Tensor<__nv_bfloat16> h_out) const;
     void emit_layer(nn::Ctx& c, nn::Tensor<__nv_bfloat16> h, int pos0, int rope_pos0,
-                    const int64_t* pos_dev, int kv_len, bool is_prefill) const;
+                    const int64_t* pos_dev) const;
     void emit_kv_only(nn::Ctx& c, int tokens, const int32_t* tok_dev,
                       std::span<const int32_t> host_tokens, nn::Tensor<const __nv_bfloat16> h_in,
                       int pos0, int rope_pos0, const int64_t* pos_dev = nullptr) const;

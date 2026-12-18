@@ -8,6 +8,7 @@
 #include "core/perf.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/gdn/gdn.h"
+#include "kernels/moe/nvfp4_decode.h"
 #include "models/common/weight_helpers.h"
 #include "nn/moe.h"
 
@@ -138,6 +139,28 @@ BatchSpec Qwen35Runtime::batch_spec() const noexcept {
     s.supports_batch_trees =
         s.supports_device_drafts && (state_->num_gdn == 0 || (gdn_hd == 128 && gdn_ck == 4));
     return s;
+}
+
+std::size_t Qwen35Runtime::finalize_reserve_bytes() const noexcept {
+    std::size_t total = 0;
+    if (cfg_.use_pruned_unembed && !state_->pruned_unembed.ready && weights_ != nullptr &&
+        kernels::head::pruned::supports_weights(weights_->lm_head)) {
+        total += state_->pruned_unembed.reserve_bytes(weights_->lm_head, model_.vocab_size);
+    }
+    if (!state_->batch_pool_initialized) {
+        const int hidden = std::max(1, model_.hidden);
+        const int min_chunk = std::min(prefill_chunk_cap(), 512);
+        const std::size_t decode_est = std::max<std::size_t>(
+            std::size_t{160} << 20, static_cast<std::size_t>(hidden) * 16384u);
+        const std::size_t prefill_est =
+            std::max<std::size_t>(std::size_t{192} << 20,
+                                  static_cast<std::size_t>(min_chunk) * static_cast<std::size_t>(hidden) * 64u);
+        const std::size_t vmm_round_est =
+            static_cast<std::size_t>(std::max(0, state_->num_full)) * 3u * (std::size_t{2} << 20);
+        const std::size_t fixed_misc = std::size_t{128} << 20;
+        total += decode_est + prefill_est + vmm_round_est + fixed_misc;
+    }
+    return total;
 }
 
 void Qwen35Runtime::allocate_gdn_stash(int max_rows) {
@@ -464,11 +487,16 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
     state_->batch_logits_rows = static_cast<int>(step_row_bucket_for(max_verify_rows));
 
     const int v_heads = model_.gdn_v_heads > 0 ? model_.gdn_v_heads : k_gdn_v_heads;
+    const kernels::moe::Shape mshape = nn::moe_shape(model_);
     const auto router_ws = kernels::dense::workspace_bytes(
-        cfg_.facts, cfg_.profile.precision.paths, state_->batch_logits_rows, model_.experts);
-    const auto moe_ws = kernels::moe::workspace_bytes(
-        nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths), state_->batch_logits_rows,
-        k_max_prefill_chunk_tokens, nn::moe_shape(model_));
+        cfg_.facts, cfg_.profile.precision.paths, kernels::dense::k_max_batch_decode_m,
+        mshape.experts);
+    kernels::moe::WorkspaceBytes moe_ws = kernels::moe::workspace_bytes(
+        nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths),
+        std::max(state_->batch_logits_rows, kernels::moe::k_s8tc_max_decode_m), 0, mshape);
+    moe_ws.scratch_bytes = std::max(
+        moe_ws.scratch_bytes,
+        kernels::moe::nvfp4_bf16tc_scratch_bytes(kernels::moe::k_nvfp4_max_decode_m, mshape));
     Bump fb = Bump::measure();
     const std::size_t off_in = model::bump_offset(fb, sizeof(StepInDev), k_align);
     const std::size_t off_out = model::bump_offset(fb, sizeof(StepOutDev), k_align);
@@ -480,10 +508,12 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
         model::bump_offset(fb, static_cast<std::size_t>(state_->batch_logits_rows) *
                                    static_cast<std::size_t>(model_.hidden) * sizeof(__nv_bfloat16),
                            k_align);
+    const std::size_t emb_stage_bytes =
+        weights_->embed_on_host ? (static_cast<std::size_t>(state_->batch_logits_rows) *
+                                   static_cast<std::size_t>(model_.hidden) * sizeof(__nv_bfloat16))
+                                : 0u;
     const std::size_t off_emb_stage =
-        model::bump_offset(fb, static_cast<std::size_t>(k_max_prefill_chunk_tokens) *
-                                   static_cast<std::size_t>(model_.hidden) * sizeof(__nv_bfloat16),
-                           k_align);
+        emb_stage_bytes > 0 ? model::bump_offset(fb, emb_stage_bytes, k_align) : 0u;
     const std::size_t off_bt = model::bump_offset(
         fb, static_cast<std::size_t>(state_->max_slots) *
                 static_cast<std::size_t>(state_->max_pages_per_slot) * sizeof(int32_t),
@@ -516,7 +546,8 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
     state_->dev_batch_logits = reinterpret_cast<float*>(fbase + off_logits);
     state_->dev_logits = state_->dev_batch_logits;
     state_->dev_final_h = reinterpret_cast<__nv_bfloat16*>(fbase + off_final_h);
-    state_->dev_embed_stage = reinterpret_cast<__nv_bfloat16*>(fbase + off_emb_stage);
+    state_->dev_embed_stage =
+        emb_stage_bytes > 0 ? reinterpret_cast<__nv_bfloat16*>(fbase + off_emb_stage) : nullptr;
     state_->dev_block_tables = reinterpret_cast<int32_t*>(fbase + off_bt);
     state_->dev_batch_slots = reinterpret_cast<kernels::SlotInput*>(fbase + off_slots);
     state_->dev_batch_trees = reinterpret_cast<kernels::TreeSpec*>(fbase + off_trees);
@@ -542,6 +573,8 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
         state_->prefill_tok_pinned = std::move(*p);
         state_->host_prefill_tokens = reinterpret_cast<int32_t*>(state_->prefill_tok_pinned.data());
         state_->prefill_tok_cap = tok_cap;
+    } else {
+        perf::state().note("unpinned_host", "qwen35: prefill token staging fell back to pageable");
     }
 
     const std::size_t spec_io_bytes =
@@ -583,6 +616,7 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
                          kernels::head::pruned::k_max_rows, k_graph_top_k);
 
     ensure_cvec_uploaded();
+    if (num_taps_ > 0) ensure_taps_capacity(state_->batch_logits_rows, num_taps_);
     state_->batch_pool_initialized = true;
     ensure_decode_scratch();
     cuda::sync_setup(stream);
@@ -954,25 +988,12 @@ void Qwen35Runtime::unpack_pages(std::span<const int32_t> page_ids,
     }
 }
 
-bool Qwen35Runtime::sleep_to_ram(std::size_t ram_floor_bytes) {
-    if (state_->sleeping || !state_->batch_pool_initialized) return false;
-    Stream stream = stream_.get();
-    flush_pending_gdn_if_needed(stream);
-    clear_all_graphs();
-    const std::size_t need = kv_memory_stats().committed_bytes;
-    if (!os::has_ram_headroom(need, ram_floor_bytes)) return false;
-    state_->sleeping = true;
-    state_->prefill_scratch = cuda::Arena{};
-    state_->prefill_scratch_cap_bytes = 0;
-    return true;
+bool Qwen35Runtime::sleep_to_ram(std::size_t) {
+    flush_pending_gdn_if_needed(stream_.get());
+    return false;
 }
 
-bool Qwen35Runtime::wake_from_ram() {
-    if (!state_->sleeping) return false;
-    state_->sleeping = false;
-    ensure_decode_scratch();
-    return true;
-}
+bool Qwen35Runtime::wake_from_ram() { return false; }
 
 KvMemoryStats Qwen35Runtime::kv_memory_stats() const noexcept {
     KvMemoryStats st{};

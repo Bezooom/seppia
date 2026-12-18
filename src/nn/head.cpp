@@ -131,10 +131,37 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
 
     auto tmp = c.scope();
     const bool need_dequant = (w.format != weights::DenseFormat::bf16 || w.row_map != nullptr);
-    auto w_dequant = need_dequant ? c.alloc<__nv_bfloat16>(vocab_size(), in_features())
+    constexpr int k_nvfp4_strip_rows = 16384;
+    const bool strip_nvfp4 = need_dequant && w.format == weights::DenseFormat::nvfp4 &&
+                             w.layout == weights::DenseLayout::row_major && w.row_map == nullptr &&
+                             w.scales != nullptr && (w.cols % 16 == 0) &&
+                             vocab_size() > k_nvfp4_strip_rows;
+    const int dequant_rows_n = strip_nvfp4 ? k_nvfp4_strip_rows : vocab_size();
+    auto w_dequant = need_dequant ? c.alloc<__nv_bfloat16>(dequant_rows_n, in_features())
                                   : Tensor<__nv_bfloat16>{};
     auto blas_ws = c.alloc_ws(blas_workspace_bytes);
     if (c.is_measuring()) return;
+
+    if (strip_nvfp4) {
+        perf::state().note("head_dequant_fallback", "nn::LmHead fell back to bf16 dequant");
+        const auto data_row_bytes = static_cast<std::size_t>(w.cols >> 1);
+        const auto scale_row_bytes = static_cast<std::size_t>(w.cols >> 4);
+        for (int off = 0; off < vocab_size(); off += k_nvfp4_strip_rows) {
+            const int chunk = std::min(k_nvfp4_strip_rows, vocab_size() - off);
+            weights::Dense sub = w;
+            sub.rows = chunk;
+            sub.data =
+                static_cast<const std::byte*>(w.data) + static_cast<std::size_t>(off) * data_row_bytes;
+            sub.scales = static_cast<const std::byte*>(w.scales) +
+                         static_cast<std::size_t>(off) * scale_row_bytes;
+            kernels::dense::dequant_rows(sub, w_dequant.data, c.stream);
+            kernels::blas::bf16_gemm(x.data, in_features(), w_dequant.data, in_features(),
+                                     logits.data + off, vocab_size(), true, x.rows, chunk,
+                                     in_features(), blas_ws.data, blas_ws.bytes, c.stream,
+                                     p.prefill_gemm, f.sms);
+        }
+        return;
+    }
 
     const void* w_bf16 = w.data;
     if (need_dequant) {

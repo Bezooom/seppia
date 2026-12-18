@@ -476,7 +476,7 @@ rms_norm_gated_slots_128_kernel(__nv_bfloat16* __restrict__ out, const __nv_bflo
                                 int z_stride, const float* __restrict__ norm_w,
                                 int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds,
                                 const SlotInput* __restrict__ slots, int v_heads, float eps,
-                                uint32_t zero_opaque) {
+                                bool gate_silu, uint32_t zero_opaque) {
     constexpr int k_head_dim = 128;
     const int h = static_cast<int>(blockIdx.x);
     const int b = static_cast<int>(blockIdx.y);
@@ -496,7 +496,8 @@ rms_norm_gated_slots_128_kernel(__nv_bfloat16* __restrict__ out, const __nv_bflo
         const int64_t z_off =
             static_cast<int64_t>(b) * z_stride + static_cast<int64_t>(h) * k_head_dim;
         detail::rms_norm_gated_128_warp<__nv_bfloat16, float, k_emit_q8, false>(
-            out + row_base, z + z_off, norm_w, row, eps, out + row_base, q8_qs, q8_ds, lane);
+            out + row_base, z + z_off, norm_w, row, eps, out + row_base, q8_qs, q8_ds, lane,
+            gate_silu);
     } else {
         const int n_tok = 1 + s_in.draft_tokens;
         const int row0 = s_in.offset_rows;
@@ -506,7 +507,8 @@ rms_norm_gated_slots_128_kernel(__nv_bfloat16* __restrict__ out, const __nv_bflo
             const int64_t row_base = static_cast<int64_t>(row) * k_head_dim;
             const int64_t z_off = t_row * z_stride + static_cast<int64_t>(h) * k_head_dim;
             detail::rms_norm_gated_128_warp<__nv_bfloat16, float, k_emit_q8, false>(
-                out + row_base, z + z_off, norm_w, row, eps, out + row_base, q8_qs, q8_ds, lane);
+                out + row_base, z + z_off, norm_w, row, eps, out + row_base, q8_qs, q8_ds, lane,
+                gate_silu);
         }
     }
     pdl_launch_dependents();
@@ -523,7 +525,7 @@ recurrent_step_fused_norm_gated_slots_128_g16_kernel(
     const __nv_bfloat16* __restrict__ z, int z_stride, const float* __restrict__ norm_w,
     __nv_bfloat16* __restrict__ out, int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds,
     int32_t* __restrict__ head_counters, const SlotInput* __restrict__ slots, int k_heads,
-    int v_heads, int v_per_k, float eps, uint32_t zero_opaque) {
+    int v_heads, int v_per_k, float eps, bool gate_silu, uint32_t zero_opaque) {
     using V = SlotVecTraits<128>;
     using Vec = typename V::Vec;
     constexpr int k_head_dim = 128;
@@ -617,7 +619,7 @@ recurrent_step_fused_norm_gated_slots_128_g16_kernel(
                     static_cast<int64_t>(b) * z_stride + static_cast<int64_t>(h) * k_head_dim;
                 detail::rms_norm_gated_128_warp<__nv_bfloat16, float, k_emit_q8, true>(
                     out + row_base, z + z_off, norm_w, row, eps, out + row_base, q8_qs, q8_ds,
-                    lane);
+                    lane, gate_silu);
             }
         }
     } else {
@@ -627,6 +629,7 @@ recurrent_step_fused_norm_gated_slots_128_g16_kernel(
         (void)q8_qs;
         (void)q8_ds;
         (void)head_counters;
+        (void)gate_silu;
         (void)s_is_last;
     }
     pdl_launch_dependents();
@@ -648,7 +651,7 @@ recurrent_step_deferred_norm_gated_slots_128_v128_kernel(
     int64_t rec_slot_stride_elems, const __nv_bfloat16* __restrict__ z, int z_stride,
     const float* __restrict__ norm_w, __nv_bfloat16* __restrict__ out, int32_t* __restrict__ q8_qs,
     float2* __restrict__ q8_ds, const SlotInput* __restrict__ slots, int k_heads, int v_heads,
-    int v_per_k, float eps, DeferredCommitInputs deferred, uint32_t zero_opaque) {
+    int v_per_k, float eps, DeferredCommitInputs deferred, bool gate_silu, uint32_t zero_opaque) {
     using V = SlotVecTraits<128>;
     using Vec = typename V::Vec;
     constexpr int k_head_dim = 128;
@@ -826,7 +829,7 @@ recurrent_step_deferred_norm_gated_slots_128_v128_kernel(
         const int64_t z_off = t_row * z_stride + static_cast<int64_t>(h) * k_head_dim;
         const __nv_bfloat16* const src = use_smem_out ? s_out[t] : (out + row_base);
         detail::rms_norm_gated_128_warp<__nv_bfloat16, float, k_emit_q8, false>(
-            src, z + z_off, norm_w, row, eps, out + row_base, q8_qs, q8_ds, lane);
+            src, z + z_off, norm_w, row, eps, out + row_base, q8_qs, q8_ds, lane, gate_silu);
     }
     pdl_launch_dependents();
 }
@@ -929,7 +932,7 @@ conv1d_recurrent_deferred_norm_gated_slots_128_v128_kernel(
     const __nv_bfloat16* __restrict__ z, int z_stride, const float* __restrict__ norm_w,
     __nv_bfloat16* __restrict__ out, int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds,
     const SlotInput* __restrict__ slots, int k_heads, int v_heads, int v_per_k, float eps,
-    DeferredBanks banks, uint32_t zero_opaque) {
+    DeferredBanks banks, bool gate_silu, uint32_t zero_opaque) {
     using V = SlotVecTraits<128>;
     using Vec = typename V::Vec;
     constexpr int k_head_dim = 128;
@@ -1367,7 +1370,7 @@ conv1d_recurrent_deferred_norm_gated_slots_128_v128_kernel(
         const int64_t z_off = t_row * z_stride + static_cast<int64_t>(h) * k_head_dim;
         const __nv_bfloat16* const src = use_smem_out ? s_out[t] : (out + row_base);
         detail::rms_norm_gated_128_warp<__nv_bfloat16, float, k_emit_q8, false>(
-            src, z + z_off, norm_w, row, eps, out + row_base, q8_qs, q8_ds, lane);
+            src, z + z_off, norm_w, row, eps, out + row_base, q8_qs, q8_ds, lane, gate_silu);
     }
     pdl_launch_dependents();
 }
@@ -1384,7 +1387,7 @@ conv1d_recurrent_deferred_norm_gated_slots_tree_128_kernel(
     const __nv_bfloat16* __restrict__ z, int z_stride, const float* __restrict__ norm_w,
     __nv_bfloat16* __restrict__ out, int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds,
     const SlotInput* __restrict__ slots, const TreeSpec* __restrict__ slot_trees, int k_heads,
-    int v_heads, int v_per_k, float eps, DeferredBanks banks, uint32_t zero_opaque) {
+    int v_heads, int v_per_k, float eps, DeferredBanks banks, bool gate_silu, uint32_t zero_opaque) {
     using V = SlotVecTraits<128>;
     using Vec = typename V::Vec;
     constexpr int k_head_dim = 128;
@@ -1660,7 +1663,7 @@ conv1d_recurrent_deferred_norm_gated_slots_tree_128_kernel(
         const int64_t row_base = static_cast<int64_t>(row) * k_head_dim;
         const int64_t z_off = t_row * z_stride + static_cast<int64_t>(h) * k_head_dim;
         detail::rms_norm_gated_128_warp<__nv_bfloat16, float, k_emit_q8, false>(
-            s_out[t], z + z_off, norm_w, row, eps, out + row_base, q8_qs, q8_ds, lane);
+            s_out[t], z + z_off, norm_w, row, eps, out + row_base, q8_qs, q8_ds, lane, gate_silu);
     }
     pdl_launch_dependents();
 }
@@ -1669,7 +1672,8 @@ template <bool k_m1>
 void launch_rms_norm_gated_slots_128(__nv_bfloat16* out, const __nv_bfloat16* z, int z_stride,
                                      const float* norm_w, int32_t* q8_qs, float* q8_ds,
                                      const SlotInput* slots_dev, int v_heads, int bucket_slots,
-                                     float eps, bool emit_q8, bool use_pdl, cudaStream_t stream) {
+                                     float eps, bool gate_silu, bool emit_q8, bool use_pdl,
+                                     cudaStream_t stream) {
     const dim3 grid(static_cast<unsigned>(v_heads), static_cast<unsigned>(bucket_slots));
     const dim3 block(k_m1 ? 32u : static_cast<unsigned>(k_g16_threads));
     for_bools(
@@ -1677,7 +1681,8 @@ void launch_rms_norm_gated_slots_128(__nv_bfloat16* out, const __nv_bfloat16* z,
             CUDA_CHECK(pdl_launch(
                 rms_norm_gated_slots_128_kernel<decltype(q8_c)::value, k_m1>, grid, block, 0,
                 stream, use_pdl, out, z, z_stride, norm_w, emit_q8 ? q8_qs : nullptr,
-                emit_q8 ? reinterpret_cast<float2*>(q8_ds) : nullptr, slots_dev, v_heads, eps, 0u));
+                emit_q8 ? reinterpret_cast<float2*>(q8_ds) : nullptr, slots_dev, v_heads, eps,
+                gate_silu, 0u));
         },
         emit_q8);
 }
@@ -1778,7 +1783,7 @@ bool launch_recurrent_step_deferred_norm_gated_slots(
                 rec_state_out_base, rec_slot_stride_elems, z, eff_z_stride, norm_w, out,
                 emit_q8 ? q8_qs : nullptr, emit_q8 ? reinterpret_cast<float2*>(q8_ds) : nullptr,
                 slots_dev, shape.k_heads, shape.v_heads, shape.v_per_k(), shape.rms_eps, deferred,
-                0u));
+                shape.gate_act == GateAct::silu, 0u));
         },
         shape.head_map == HeadMap::tiled, emit_q8, evict);
     return emit_q8;
@@ -1920,7 +1925,7 @@ bool recurrent_step_fused_norm_gated_slots(
                         emit_q8 ? q8_qs : nullptr,
                         emit_q8 ? reinterpret_cast<float2*>(q8_ds) : nullptr, head_counters,
                         slots_dev, shape.k_heads, shape.v_heads, shape.v_per_k(), shape.rms_eps,
-                        0u));
+                        shape.gate_act == GateAct::silu, 0u));
                 },
                 shape.head_map == HeadMap::tiled, emit_q8, evict);
             return emit_q8;
@@ -1935,12 +1940,13 @@ bool recurrent_step_fused_norm_gated_slots(
                     rec_slot_stride_elems, z, eff_z_stride, norm_w, out,
                     static_cast<int32_t*>(nullptr), static_cast<float2*>(nullptr),
                     static_cast<int32_t*>(nullptr), slots_dev, shape.k_heads, shape.v_heads,
-                    shape.v_per_k(), shape.rms_eps, 0u));
+                    shape.v_per_k(), shape.rms_eps, shape.gate_act == GateAct::silu, 0u));
             },
             shape.head_map == HeadMap::tiled, evict);
         launch_rms_norm_gated_slots_128<true>(out, z, eff_z_stride, norm_w, q8_qs, q8_ds, slots_dev,
-                                              shape.v_heads, bucket_slots, shape.rms_eps, emit_q8,
-                                              use_pdl, stream);
+                                              shape.v_heads, bucket_slots, shape.rms_eps,
+                                              shape.gate_act == GateAct::silu, emit_q8, use_pdl,
+                                              stream);
         return emit_q8;
     }
 
@@ -1950,10 +1956,10 @@ bool recurrent_step_fused_norm_gated_slots(
     if (emit_q8) {
         return rms_norm_gated_sigmoid_strided_q8(out, z, eff_z_stride, norm_w, bucket_slots,
                                                  shape.v_heads, shape.head_dim, shape.rms_eps, out,
-                                                 q8_qs, q8_ds, stream);
+                                                 q8_qs, q8_ds, stream, shape.gate_act);
     }
     rms_norm_gated_sigmoid_strided(out, z, eff_z_stride, norm_w, bucket_slots, shape.v_heads,
-                                   shape.head_dim, shape.rms_eps, out, stream);
+                                   shape.head_dim, shape.rms_eps, out, stream, shape.gate_act);
     return false;
 }
 
@@ -2050,7 +2056,8 @@ bool conv1d_recurrent_deferred_norm_gated_slots(
                     const_cast<float*>(rec_state_base), rec_slot_stride_elems, z, eff_z_stride,
                     norm_w, out, emit_q8 ? q8_qs : nullptr,
                     emit_q8 ? reinterpret_cast<float2*>(q8_ds) : nullptr, slots_dev, slot_trees,
-                    shape.k_heads, shape.v_heads, shape.v_per_k(), shape.rms_eps, empty_banks, 0u));
+                    shape.k_heads, shape.v_heads, shape.v_per_k(), shape.rms_eps, empty_banks,
+                    shape.gate_act == GateAct::silu, 0u));
             },
             shape.head_map == HeadMap::tiled, emit_q8, evict);
         return emit_q8;
@@ -2075,7 +2082,8 @@ bool conv1d_recurrent_deferred_norm_gated_slots(
                     rec_slot_stride_elems, z, eff_z_stride, norm_w, out,
                     emit_q8 ? q8_qs : nullptr,
                     emit_q8 ? reinterpret_cast<float2*>(q8_ds) : nullptr, slots_dev, shape.k_heads,
-                    shape.v_heads, shape.v_per_k(), shape.rms_eps, empty_banks, 0u));
+                    shape.v_heads, shape.v_per_k(), shape.rms_eps, empty_banks,
+                    shape.gate_act == GateAct::silu, 0u));
             },
             shape.head_map == HeadMap::tiled, emit_q8, evict);
         return emit_q8;
@@ -2143,7 +2151,8 @@ bool conv1d_recurrent_deferred_norm_gated_slots(
                     b, a_log, dt_bias, a_is_neg_exp, gate_stride, rec_state_base,
                     rec_slot_stride_elems, z, eff_z_stride, norm_w, out, emit_q8 ? q8_qs : nullptr,
                     emit_q8 ? reinterpret_cast<float2*>(q8_ds) : nullptr, slots_dev, slot_trees,
-                    shape.k_heads, shape.v_heads, shape.v_per_k(), shape.rms_eps, banks, 0u));
+                    shape.k_heads, shape.v_heads, shape.v_per_k(), shape.rms_eps, banks,
+                    shape.gate_act == GateAct::silu, 0u));
             },
             shape.head_map == HeadMap::tiled, emit_q8, evict);
         return emit_q8;
@@ -2160,7 +2169,8 @@ bool conv1d_recurrent_deferred_norm_gated_slots(
                 a_log, dt_bias, a_is_neg_exp, gate_stride, rec_state_base, rec_slot_stride_elems, z,
                 eff_z_stride, norm_w, out, emit_q8 ? q8_qs : nullptr,
                 emit_q8 ? reinterpret_cast<float2*>(q8_ds) : nullptr, slots_dev, shape.k_heads,
-                shape.v_heads, shape.v_per_k(), shape.rms_eps, banks, 0u));
+                shape.v_heads, shape.v_per_k(), shape.rms_eps, banks,
+                shape.gate_act == GateAct::silu, 0u));
         },
         shape.head_map == HeadMap::tiled, emit_q8, evict);
     return emit_q8;

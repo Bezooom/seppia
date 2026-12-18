@@ -55,7 +55,13 @@ draft::Proposal make_greedy_proposal(const int32_t* tokens_dev, int count) noexc
 template <class Cache, class Key, class Fn>
 void replay_or_emit(Cache& cache, const Key& key, cudaStream_t s, Fn&& emit_body) {
     const auto replay = model::capture_or_replay(cache, key, s, emit_body);
-    if (replay.status == model::GraphReplay::fallback) emit_body();
+    if (replay.status == model::GraphReplay::fallback) {
+        perf::state().note("mtp_graph_fallback",
+                           replay.error ? replay.error : "qwen35::mtp: graph capture failed");
+        emit_body();
+    }
+    model::record_graph_result(perf::state().spec_graph, replay,
+                               "qwen35::mtp: graph capture failed");
 }
 
 }  // namespace
@@ -415,9 +421,7 @@ void MtpDrafter::emit_kv_only(nn::Ctx& c, int tokens, const int32_t* tok_dev,
 }
 
 void MtpDrafter::emit_layer(nn::Ctx& c, nn::Tensor<__nv_bfloat16> h, int pos0, int rope_pos0,
-                            const int64_t* pos_dev, int kv_len, bool is_prefill) const {
-    (void)kv_len;
-    (void)is_prefill;
+                            const int64_t* pos_dev) const {
     const int hidden = rt_.config().hidden;
     const int q_heads = rt_.config().q_heads;
     const int kv_heads = rt_.config().kv_heads;
@@ -524,7 +528,7 @@ void MtpDrafter::emit_layer(nn::Ctx& c, nn::Tensor<__nv_bfloat16> h, int pos0, i
     }
 
     bool next_q8 = false;
-    rt_.run_moe_block(c, lw.moe, post_x, h, nullptr, {}, false, nullptr, next_q8, nullptr);
+    rt_.run_moe_block(c, lw.moe, post_x, h, nullptr, {}, false, nullptr, false, next_q8, nullptr);
 }
 
 void MtpDrafter::emit_head(nn::Ctx& c, int step_idx, nn::Tensor<const __nv_bfloat16> final_h,
@@ -551,6 +555,21 @@ void MtpDrafter::emit_head(nn::Ctx& c, int step_idx, nn::Tensor<const __nv_bfloa
             &dev_step_stage_->top_p, &dev_step_stage_->seed, step_idx, out_tok,
             dev_sparse_ids_ + off, dev_sparse_probs_ + off, c.stream, nullptr);
     };
+
+    const auto& pu = rt_.runtime_state().pruned_unembed;
+    if (pu.ready && hw.row_map == nullptr && (!stochastic || top_k <= k_graph_top_k)) {
+        if (!c.is_measuring()) {
+            if (!stochastic) {
+                kernels::head::pruned::argmax(final_h.data, 1, pu.weights, pu.index, cand_ids,
+                                              pu.ws, c.stream, nullptr, 0.0f);
+            } else {
+                kernels::head::pruned::topk(final_h.data, 1, top_k, pu.weights, pu.index, cand_ids,
+                                            cand_vals, pu.ws, c.stream, nullptr, false);
+                emit_commit();
+            }
+        }
+        return;
+    }
 
     if (kernels::dense::supports_gemv_topk(hw, 1, top_k)) {
         const int n_blocks = kernels::dense::gemv_topk_blocks(valid_v);
@@ -617,7 +636,7 @@ void MtpDrafter::emit_chain(nn::Ctx& c, int steps, nn::Tensor<const __nv_bfloat1
             (j == 0) ? first_h_in : nn::Tensor<const __nv_bfloat16>{dev_h_cur_, 1, hidden};
         nn::Tensor<__nv_bfloat16> h_cur{dev_h_cur_, 1, hidden};
         emit_input_proj(c, 1, tok_ptr, {}, nullptr, h_in, h_cur);
-        emit_layer(c, h_cur, 0, 0, pos_ptr, 0, false);
+        emit_layer(c, h_cur, 0, 0, pos_ptr);
         auto final_h = c.alloc<__nv_bfloat16>(1, hidden);
         if (!c.is_measuring()) {
             kernels::norm::rms_norm(h_cur.data, weights_->head_norm, 1, hidden,
@@ -755,7 +774,7 @@ draft::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float t
         nn::Tensor<__nv_bfloat16> h_cur{dev_h_cur_, 1, hidden};
         nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
         emit_input_proj(c, 1, nullptr, {}, dev_embed_stage_, h_in, h_cur);
-        emit_layer(c, h_cur, 0, 0, pos_ptr, 0, false);
+        emit_layer(c, h_cur, 0, 0, pos_ptr);
         auto final_h = c.alloc<__nv_bfloat16>(1, hidden);
         kernels::norm::rms_norm(h_cur.data, weights_->head_norm, 1, hidden,
                                 rt_.config().rms_norm_eps, final_h.data, s);
@@ -1103,7 +1122,8 @@ void MtpDrafter::observe_slots(std::span<const draft::ObserveSlot> slots,
         const bool prev_graphs = graphs_enabled_;
         bind_slot_bank(s.slot_id);
         if (s.slot_id > 0) graphs_enabled_ = false;
-        finish_round(accepted_token_ids.subspan(off, cnt), nullptr, taps_ptr, s.start_pos, stream);
+        finish_round(accepted_token_ids.subspan(off, cnt - 1), nullptr, taps_ptr, s.start_pos,
+                     stream);
         graphs_enabled_ = prev_graphs;
         bind_slot_bank(0);
     }

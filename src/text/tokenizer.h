@@ -112,6 +112,8 @@ class Tokenizer {
     SplitRule split_rule_ = SplitRule::gpt4_o200k;
     std::string pre_tokenizer_;
     bool rank_bpe_ = false;
+    bool nfc_normalize_ = false;
+    bool ignore_merges_ = true;
 };
 
 }

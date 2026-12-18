@@ -262,6 +262,7 @@ void Qwen35Runtime::bind_drafter(draft::Drafter* drafter) {
             tap_slot_[static_cast<std::size_t>(layer_id)] = static_cast<int>(i);
         }
         num_taps_ = static_cast<int>(ids.size());
+        ensure_taps_capacity(std::max(k_max_step_rows, state_->batch_logits_rows), num_taps_);
     }
 }
 
@@ -364,24 +365,16 @@ model::GraphCaptureResult Qwen35Runtime::run_step_graph(const StepGraphKey& key,
         nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                   state_->decode_scratch.capacity_bytes(), stream);
         forward_step(c, key, bs);
-        if (sample_req != nullptr) {
-            const kernels::TreeSpec* trees_dev = (bs != nullptr) ? bs->slot_trees_dev : nullptr;
-            if (key.head_kind == StepHeadKind::pruned_argmax) {
-                state_->sampler.emit_sample_argmax(state_->dev_step_out->argmax_tokens, *sample_req,
-                                                   stream, trees_dev);
-            } else if (key.head_kind == StepHeadKind::pruned_topk) {
-                state_->sampler.emit_sample_topk(state_->dev_topk_ids, state_->dev_topk_vals,
-                                                 k_graph_top_k, *sample_req, stream, trees_dev);
-            } else {
-                state_->sampler.emit_apply_and_sample(state_->dev_batch_logits, model_.vocab_size,
-                                                      *sample_req, stream, key.has_modifiers(),
-                                                      trees_dev);
-            }
-        }
     };
+
+    const bool is_spec_metric =
+        (key.mode == StepKind::batch_verify && sample_req != nullptr &&
+         sample_req->is_spec_verify());
+    auto& metric = is_spec_metric ? perf::state().spec_graph : perf::state().decode_graph;
 
     const bool use_graph = graphs_enabled_ && allow_graph;
     if (!use_graph) {
+        if (!graphs_enabled_) metric.hit(false, "disabled by config", false);
         emit();
         return model::GraphCaptureResult{model::GraphReplay::fallback, nullptr};
     }
@@ -390,9 +383,8 @@ model::GraphCaptureResult Qwen35Runtime::run_step_graph(const StepGraphKey& key,
         perf::state().note("decode_graph_fallback",
                            res.error ? res.error : "qwen35: step graph capture failed");
         emit();
-    } else {
-        perf::state().decode_graph.hit(true);
     }
+    model::record_graph_result(metric, res);
     return res;
 }
 

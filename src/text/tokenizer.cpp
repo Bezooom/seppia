@@ -44,8 +44,18 @@ bool has_type(const Json& v, const char* name) {
     return v.is_object() && v.contains("type") && v["type"] == name;
 }
 
-Tokenizer::SplitRule validate_pipeline(const Json& root, const Json& model) {
-    require(!root.contains("normalizer") || root["normalizer"].is_null(), "normalizer (expected none)");
+struct PipelineSpec {
+    Tokenizer::SplitRule split_rule = Tokenizer::SplitRule::gpt4_o200k;
+    bool nfc_normalize = false;
+    bool ignore_merges = true;
+};
+
+PipelineSpec validate_pipeline(const Json& root, const Json& model) {
+    PipelineSpec spec{};
+    if (root.contains("normalizer") && !root["normalizer"].is_null()) {
+        require(has_type(root["normalizer"], "NFC"), "normalizer (expected none or NFC)");
+        spec.nfc_normalize = true;
+    }
     const Json& pre = root.at("pre_tokenizer");
     require(has_type(pre, "Sequence") && pre.contains("pretokenizers") && pre["pretokenizers"].is_array(),
             "pre_tokenizer");
@@ -87,13 +97,19 @@ Tokenizer::SplitRule validate_pipeline(const Json& root, const Json& model) {
             "pre_tokenizer.ByteLevel");
     require(has_type(root.at("decoder"), "ByteLevel"), "decoder");
     require(has_type(model, "BPE"), "model.type");
-    require(model.value("ignore_merges", Json(false)) == true, "model.ignore_merges (expected true)");
+    if (model.contains("ignore_merges") && !model["ignore_merges"].is_null()) {
+        require(model["ignore_merges"].is_boolean(), "model.ignore_merges");
+        spec.ignore_merges = model["ignore_merges"].get<bool>();
+    } else {
+        spec.ignore_merges = false;
+    }
     require(model.value("byte_fallback", Json(false)) == false, "model.byte_fallback");
     require(!model.contains("dropout") || model["dropout"].is_null(), "model.dropout");
     for (const char* field : {"continuing_subword_prefix", "end_of_word_suffix"}) {
         require(!model.contains(field) || model[field].is_null() || model[field] == "", field);
     }
-    return rule;
+    spec.split_rule = rule;
+    return spec;
 }
 
 std::array<std::int32_t, 256> byte_to_codepoint() noexcept {
@@ -637,13 +653,15 @@ Tokenizer Tokenizer::from_tiktoken(std::string_view tiktoken_model,
 Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
     const Json root = Json::parse(tokenizer_json);
     const Json& model = root.at("model");
-    const SplitRule rule = validate_pipeline(root, model);
+    const PipelineSpec spec = validate_pipeline(root, model);
 
     const auto b2c = byte_to_codepoint();
     const auto byte_decoder = build_byte_decoder(b2c);
 
     Tokenizer tok;
-    tok.split_rule_ = rule;
+    tok.split_rule_ = spec.split_rule;
+    tok.nfc_normalize_ = spec.nfc_normalize;
+    tok.ignore_merges_ = spec.ignore_merges;
     const Json& vocab = model.at("vocab");
     StringIdMap by_symbol;
     by_symbol.reserve(vocab.size());
@@ -805,9 +823,11 @@ Tokenizer Tokenizer::from_gguf(const gguf::File& file) {
 }
 
 void Tokenizer::encode_piece(std::string_view piece, std::vector<int32_t>& ids) const {
-    if (const auto it = vocab_by_bytes_.find(piece); it != vocab_by_bytes_.end()) {
-        ids.push_back(it->second);
-        return;
+    if (ignore_merges_ || piece.size() == 1) {
+        if (const auto it = vocab_by_bytes_.find(piece); it != vocab_by_bytes_.end()) {
+            ids.push_back(it->second);
+            return;
+        }
     }
     std::vector<BpeNode> nodes(piece.size());
     for (std::size_t i = 0; i < piece.size(); ++i) {
@@ -872,6 +892,20 @@ void Tokenizer::encode_piece(std::string_view piece, std::vector<int32_t>& ids) 
 
 void Tokenizer::encode_ordinary(std::string_view text, std::vector<int32_t>& ids) const {
     if (text.empty()) return;
+    std::string normalized;
+    if (nfc_normalize_) {
+        bool has_non_ascii = false;
+        for (unsigned char ch : text) {
+            if (ch >= 0x80u) {
+                has_non_ascii = true;
+                break;
+            }
+        }
+        if (has_non_ascii) {
+            normalized = uni::normalize_nfc(text);
+            text = normalized;
+        }
+    }
     const auto spans = uni::utf8_codepoints(text, "Tokenizer::encode input");
     std::vector<std::int32_t> cps(spans.size());
     std::vector<std::uint16_t> cls(spans.size());

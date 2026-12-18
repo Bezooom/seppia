@@ -250,6 +250,13 @@ BatchResult Qwen35Runtime::step_batch(const BatchRequest& req) {
                 std::span<const int32_t>(&state_->solo_linear_accepted, 1);
             result.slot_errors = std::span<const SlotError>(&state_->solo_linear_error, 1);
         } else {
+            if (head_kind == StepHeadKind::pruned_topk) {
+                state_->sampler.emit_sample_topk(state_->dev_topk_ids, state_->dev_topk_vals,
+                                                 k_graph_top_k, effective_req, stream);
+            } else {
+                state_->sampler.emit_apply_and_sample(state_->dev_batch_logits, model_.vocab_size,
+                                                      effective_req, stream, sk.has_modifiers);
+            }
             const float* const lp_logits =
                 (head_kind == StepHeadKind::dense_logits) ? state_->dev_batch_logits : nullptr;
             result = state_->sampler.download_and_commit(effective_req, stream, lp_logits,
@@ -696,9 +703,10 @@ SpecStats Qwen35Runtime::run_spec_decode(
             break;
         }
 
-        const int rem_ctx = state_->max_ctx - pos;
-        const int rem_gen = max_new_tokens - stats.generated_tokens;
-        const int max_k = std::min({prop.max_tokens, max_verify - 1, rem_ctx - 1, rem_gen - 1});
+        const int remaining_ctx_tokens = state_->max_ctx - pos;
+        const int remaining_gen_tokens = max_new_tokens - stats.generated_tokens;
+        const int max_k = std::min({prop.max_tokens, max_verify - 1, remaining_ctx_tokens - 1,
+                                    remaining_gen_tokens - 1});
         int k_draft =
             max_k > 0 ? download_draft_tokens(prop, max_k, state_->host_draft_count,
                                               state_->host_draft_tokens, stream)

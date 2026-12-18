@@ -79,11 +79,16 @@ __device__ __forceinline__ float4 load4_f32(const T* p) {
     }
 }
 
+__device__ __forceinline__ float apply_gate_f32(float z, bool gate_silu) {
+    const float s = sigmoid_f32(z);
+    return gate_silu ? (z * s) : s;
+}
+
 template <class ActT, class WeightT, bool k_emit_q8, bool k_cg_x = false>
 __device__ __forceinline__ void rms_norm_gated_128_warp(
     const ActT* __restrict__ x_row, const __nv_bfloat16* __restrict__ z_row,
     const WeightT* __restrict__ weight, int row, float eps, __nv_bfloat16* __restrict__ out_row,
-    int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds, int lane) {
+    int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds, int lane, bool gate_silu = false) {
     const std::size_t col = static_cast<std::size_t>(lane) * 4;
     float4 xv;
     if constexpr (k_cg_x && std::is_same_v<ActT, __nv_bfloat16>) {
@@ -97,10 +102,10 @@ __device__ __forceinline__ void rms_norm_gated_128_warp(
     const float4 zv = load_bf16x4(z_row + col);
     const float4 wv = load4_f32(weight + col);
 
-    const float4 yv = make_float4(xv.x * inv * wv.x * sigmoid_f32(zv.x),
-                                  xv.y * inv * wv.y * sigmoid_f32(zv.y),
-                                  xv.z * inv * wv.z * sigmoid_f32(zv.z),
-                                  xv.w * inv * wv.w * sigmoid_f32(zv.w));
+    const float4 yv = make_float4(xv.x * inv * wv.x * apply_gate_f32(zv.x, gate_silu),
+                                  xv.y * inv * wv.y * apply_gate_f32(zv.y, gate_silu),
+                                  xv.z * inv * wv.z * apply_gate_f32(zv.z, gate_silu),
+                                  xv.w * inv * wv.w * apply_gate_f32(zv.w, gate_silu));
     if constexpr (!k_emit_q8) {
         (void)row;
         (void)q8_qs;

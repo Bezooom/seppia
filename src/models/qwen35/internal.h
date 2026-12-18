@@ -299,6 +299,7 @@ inline kernels::gdn::Shape make_gdn_shape(const ModelConfig& model, std::size_t 
         .conv_k = model.gdn_conv_k > 0 ? model.gdn_conv_k : k_gdn_conv_k,
         .rms_eps = model.rms_norm_eps,
         .head_map = head_map,
+        .gate_act = kernels::gdn::GateAct::silu,
     };
     const std::size_t slots_u = static_cast<std::size_t>(active_slots > 1 ? active_slots : 1);
     const std::size_t per_slot_bytes =
@@ -477,9 +478,6 @@ struct State {
     cuda::DmaBatch dma_batch;
     cuda::VmmReservoir vmm_reservoir;
     cuda::L2PersistPartition l2_persist_partition;
-
-    bool sleeping = false;
-    std::vector<std::byte> sleep_kv_ram;
 };
 
 std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfig& model,
@@ -529,6 +527,7 @@ class Qwen35Runtime final : public ModelRuntime {
                                                         int max_ctx_tokens) override;
     void bind_drafter(draft::Drafter* drafter) override;
     BatchSpec batch_spec() const noexcept override;
+    std::size_t finalize_reserve_bytes() const noexcept override;
     void init_batch_pool(const PoolConfig& cfg) override;
     void warm_batch_graphs(std::span<const int> slot_buckets,
                            std::span<const int> verify_row_buckets,
@@ -561,6 +560,8 @@ class Qwen35Runtime final : public ModelRuntime {
     std::vector<PrefillResult> prefill_batch(std::span<const PrefillRequest> reqs,
                                              draft::Drafter* drafter = nullptr) override;
     bool supports_logprobs() const noexcept override { return true; }
+    bool supports_paged_solo_spec() const noexcept override { return true; }
+
     SpecStats run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
                               const Sampling& sampling, std::span<const int32_t> stop_ids,
                               draft::Drafter& drafter,
@@ -584,7 +585,7 @@ class Qwen35Runtime final : public ModelRuntime {
     void run_moe_block(nn::Ctx& c, const MoeWeights& mw, nn::Tensor<const __nv_bfloat16> x,
                        nn::Tensor<__nv_bfloat16> h, const float* next_norm_w,
                        nn::Tensor<__nv_bfloat16> next_norm_out, bool is_prefill,
-                       const int32_t* active_rows_dev, bool& next_q8_ready,
+                       const int32_t* active_rows_dev, bool want_next_q8, bool& next_q8_ready,
                        const float* cvec_dir = nullptr) const;
 
   private:
@@ -612,8 +613,7 @@ class Qwen35Runtime final : public ModelRuntime {
     void run_linear_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_idx,
                           nn::Tensor<const __nv_bfloat16> x_norm, nn::Tensor<__nv_bfloat16> h,
                           nn::Tensor<__nv_bfloat16> post_norm_out, bool is_prefill,
-                          const BatchStepSlots* bs, const int32_t* active_rows_dev,
-                          bool x_q8_ready, bool& post_q8_ready,
+                          const BatchStepSlots* bs, bool x_q8_ready, bool& post_q8_ready,
                           std::span<const PrefillSlotSlice> pf_slices = {}) const;
     void run_full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int full_idx,
                              nn::Tensor<const __nv_bfloat16> x_norm, nn::Tensor<__nv_bfloat16> h,

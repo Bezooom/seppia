@@ -495,7 +495,7 @@ recurrent_step_norm_gated_128_q8_kernel(
     const __nv_bfloat16* __restrict__ z, int z_stride, const float* __restrict__ norm_w,
     __nv_bfloat16* __restrict__ out, int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds,
     int32_t* __restrict__ head_counters, int k_heads, int v_heads, int v_per_k, int tokens,
-    float eps, int eff_commit, int eff_snap) {
+    float eps, int eff_commit, int eff_snap, bool gate_silu) {
     using V = VecTraits<128>;
     using Vec = typename V::Vec;
     constexpr int k_head_dim = 128;
@@ -592,7 +592,8 @@ recurrent_step_norm_gated_128_q8_kernel(
             const std::size_t z_off = static_cast<std::size_t>(t) * z_stride +
                                       static_cast<std::size_t>(h) * k_head_dim;
             detail::rms_norm_gated_128_warp<__nv_bfloat16, float, true, true>(
-                out + row_base, z + z_off, norm_w, row, eps, out + row_base, q8_qs, q8_ds, lane);
+                out + row_base, z + z_off, norm_w, row, eps, out + row_base, q8_qs, q8_ds, lane,
+                gate_silu);
         }
     }
     pdl_trigger();
@@ -612,7 +613,8 @@ recurrent_step_conv_norm_gated_128_q8_kernel(
     const float* __restrict__ dt_bias, bool a_is_neg_exp, const float* state_in, float* state_out,
     const __nv_bfloat16* __restrict__ z, const float* __restrict__ norm_w,
     __nv_bfloat16* __restrict__ out, int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds,
-    int32_t* __restrict__ head_counters, int k_heads, int v_heads, int v_per_k, float eps) {
+    int32_t* __restrict__ head_counters, int k_heads, int v_heads, int v_per_k, float eps,
+    bool gate_silu) {
     using V = VecTraits<128>;
     using Vec = typename V::Vec;
     constexpr int k_head_dim = 128;
@@ -730,7 +732,8 @@ recurrent_step_conv_norm_gated_128_q8_kernel(
         const int hv = k_tiled_heads ? (vi * k_heads + hk) : (hk * v_per_k + vi);
         const std::size_t hv_base = static_cast<std::size_t>(hv) * k_head_dim;
         detail::rms_norm_gated_128_warp<__nv_bfloat16, float, true, true>(
-            out + hv_base, z + hv_base, norm_w, hv, eps, out + hv_base, q8_qs, q8_ds, lane);
+            out + hv_base, z + hv_base, norm_w, hv, eps, out + hv_base, q8_qs, q8_ds, lane,
+            gate_silu);
     }
     pdl_trigger();
 
@@ -757,7 +760,7 @@ recurrent_step_deferred_norm_gated_128_g16_kernel(
     int z_stride, const float* __restrict__ norm_w, __nv_bfloat16* __restrict__ out,
     int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds, int32_t* __restrict__ head_counters,
     int k_heads, int v_heads, int v_per_k, int tokens, float eps,
-    const TreeSpec* __restrict__ tree_spec) {
+    const TreeSpec* __restrict__ tree_spec, bool gate_silu) {
     using V = VecTraits<128>;
     using Vec = typename V::Vec;
     constexpr int k_head_dim = 128;
@@ -891,7 +894,8 @@ recurrent_step_deferred_norm_gated_128_g16_kernel(
             const std::size_t z_off = static_cast<std::size_t>(t) * z_stride +
                                       static_cast<std::size_t>(h) * k_head_dim;
             detail::rms_norm_gated_128_warp<__nv_bfloat16, float, k_emit_q8, true>(
-                out + row_base, z + z_off, norm_w, row, eps, out + row_base, q8_qs, q8_ds, lane);
+                out + row_base, z + z_off, norm_w, row, eps, out + row_base, q8_qs, q8_ds, lane,
+                gate_silu);
         }
     }
     pdl_trigger();
@@ -950,7 +954,7 @@ conv1d_recurrent_deferred_norm_gated_128_g16_kernel(
     float* rec_state_io, const __nv_bfloat16* __restrict__ z, int z_stride,
     const float* __restrict__ norm_w, __nv_bfloat16* __restrict__ out, int32_t* __restrict__ q8_qs,
     float2* __restrict__ q8_ds, int32_t* __restrict__ head_counters, int k_heads, int v_heads,
-    int v_per_k, int tokens, float eps, DeferredBanks banks) {
+    int v_per_k, int tokens, float eps, DeferredBanks banks, bool gate_silu) {
     using V = VecTraits<128>;
     using Vec = typename V::Vec;
     constexpr int k_head_dim = 128;
@@ -1185,7 +1189,7 @@ conv1d_recurrent_deferred_norm_gated_128_g16_kernel(
                                           static_cast<std::size_t>(h) * k_head_dim;
                 detail::rms_norm_gated_128_warp<__nv_bfloat16, float, k_emit_q8, true>(
                     out + row_base, z + z_off, norm_w, row, eps, out + row_base, q8_qs, q8_ds,
-                    lane);
+                    lane, gate_silu);
             }
         }
     }
@@ -1204,7 +1208,7 @@ conv1d_recurrent_deferred_norm_gated_128_tree_kernel(
     const float* __restrict__ norm_w, __nv_bfloat16* __restrict__ out, int32_t* __restrict__ q8_qs,
     float2* __restrict__ q8_ds, int32_t* __restrict__ head_counters, int k_heads, int v_heads,
     int v_per_k, int tokens, float eps, const TreeSpec* __restrict__ tree_spec,
-    DeferredBanks banks) {
+    DeferredBanks banks, bool gate_silu) {
     using V = VecTraits<128>;
     using Vec = typename V::Vec;
     constexpr int k_head_dim = 128;
@@ -1465,7 +1469,7 @@ conv1d_recurrent_deferred_norm_gated_128_tree_kernel(
                                           static_cast<std::size_t>(h) * k_head_dim;
                 detail::rms_norm_gated_128_warp<__nv_bfloat16, float, k_emit_q8, true>(
                     out + row_base, z + z_off, norm_w, row, eps, out + row_base, q8_qs, q8_ds,
-                    lane);
+                    lane, gate_silu);
             }
         }
     }
@@ -1873,7 +1877,8 @@ bool recurrent_step_fused_norm_gated_q8(
                     v_stride, a, b, a_log, dt_bias, a_is_neg_exp, gate_stride, state_in, state_out,
                     state_snapshots, z, eff_z_stride, norm_w, out, q8_qs,
                     reinterpret_cast<float2*>(q8_ds), head_counters, shape.k_heads, shape.v_heads,
-                    shape.v_per_k(), tokens, shape.rms_eps, eff_commit, eff_snap));
+                    shape.v_per_k(), tokens, shape.rms_eps, eff_commit, eff_snap,
+                    shape.gate_act == GateAct::silu));
             },
             shape.head_map == HeadMap::tiled, !shape.persist_state_l2);
         return true;
@@ -1884,7 +1889,7 @@ bool recurrent_step_fused_norm_gated_q8(
                                 state_snapshots, commit_tokens, snap_tokens, ba_stride);
     return rms_norm_gated_sigmoid_strided_q8(out, z, eff_z_stride, norm_w, tokens, shape.v_heads,
                                              shape.head_dim, shape.rms_eps, out, q8_qs, q8_ds,
-                                             stream);
+                                             stream, shape.gate_act);
 }
 
 bool recurrent_step_conv_norm_gated_q8(
@@ -1922,7 +1927,7 @@ bool recurrent_step_conv_norm_gated_q8(
                 grid, dim3(k_threads), 0, stream, use_pdl, qkv_raw, conv_w, conv_state, a, b,
                 a_log, dt_bias, a_is_neg_exp, state_in, state_out, z, norm_w, out, q8_qs,
                 reinterpret_cast<float2*>(q8_ds), head_counters, shape.k_heads, shape.v_heads,
-                shape.v_per_k(), shape.rms_eps));
+                shape.v_per_k(), shape.rms_eps, shape.gate_act == GateAct::silu));
         },
         shape.head_map == HeadMap::tiled, !shape.persist_state_l2);
     return true;
@@ -1968,7 +1973,7 @@ bool recurrent_step_deferred_norm_gated_q8(
                                       a_is_neg_exp, gate_stride, state_in, z, eff_z_stride, norm_w,
                                       out, q8_qs, reinterpret_cast<float2*>(q8_ds), head_counters,
                                       shape.k_heads, shape.v_heads, shape.v_per_k(), tokens,
-                                      shape.rms_eps, tree_spec));
+                                      shape.rms_eps, tree_spec, shape.gate_act == GateAct::silu));
             },
             shape.head_map == HeadMap::tiled, tree_spec != nullptr, emit_q8,
             !shape.persist_state_l2);
@@ -1983,10 +1988,10 @@ bool recurrent_step_deferred_norm_gated_q8(
     if (emit_q8) {
         return rms_norm_gated_sigmoid_strided_q8(out, z, eff_z_stride, norm_w, tokens,
                                                  shape.v_heads, shape.head_dim, shape.rms_eps, out,
-                                                 q8_qs, q8_ds, stream);
+                                                 q8_qs, q8_ds, stream, shape.gate_act);
     }
     rms_norm_gated_sigmoid_strided(out, z, eff_z_stride, norm_w, tokens, shape.v_heads,
-                                   shape.head_dim, shape.rms_eps, out, stream);
+                                   shape.head_dim, shape.rms_eps, out, stream, shape.gate_act);
     return false;
 }
 
@@ -2041,7 +2046,7 @@ bool conv1d_recurrent_deferred_norm_gated_q8(
                         a_is_neg_exp, gate_stride, const_cast<float*>(rec_state_in), z,
                         eff_z_stride, norm_w, out, q8_qs, reinterpret_cast<float2*>(q8_ds),
                         head_counters, shape.k_heads, shape.v_heads, shape.v_per_k(), tokens,
-                        shape.rms_eps, empty_banks));
+                        shape.rms_eps, empty_banks, shape.gate_act == GateAct::silu));
                 },
                 shape.head_map == HeadMap::tiled, emit_q8, !shape.persist_state_l2);
             return emit_q8;
@@ -2062,7 +2067,7 @@ bool conv1d_recurrent_deferred_norm_gated_q8(
                         a_log, dt_bias, a_is_neg_exp, gate_stride, const_cast<float*>(rec_state_in),
                         z, eff_z_stride, norm_w, out, q8_qs, reinterpret_cast<float2*>(q8_ds),
                         head_counters, shape.k_heads, shape.v_heads, shape.v_per_k(), tokens,
-                        shape.rms_eps, tree_spec, empty_banks));
+                        shape.rms_eps, tree_spec, empty_banks, shape.gate_act == GateAct::silu));
                 },
                 shape.head_map == HeadMap::tiled, emit_q8, !shape.persist_state_l2);
             return emit_q8;
@@ -2126,7 +2131,8 @@ bool conv1d_recurrent_deferred_norm_gated_q8(
                     static_cast<__nv_bfloat16*>(nullptr), a, b, a_log, dt_bias, a_is_neg_exp,
                     gate_stride, rec_state, z, eff_z_stride, norm_w, out, q8_qs,
                     reinterpret_cast<float2*>(q8_ds), head_counters, shape.k_heads, shape.v_heads,
-                    shape.v_per_k(), tokens, shape.rms_eps, banks));
+                    shape.v_per_k(), tokens, shape.rms_eps, banks,
+                    shape.gate_act == GateAct::silu));
             },
             shape.head_map == HeadMap::tiled, emit_q8, !shape.persist_state_l2);
         return emit_q8;
@@ -2147,7 +2153,8 @@ bool conv1d_recurrent_deferred_norm_gated_q8(
                 static_cast<__nv_bfloat16*>(nullptr), static_cast<__nv_bfloat16*>(nullptr), a, b,
                 a_log, dt_bias, a_is_neg_exp, gate_stride, rec_state, z, eff_z_stride, norm_w, out,
                 q8_qs, reinterpret_cast<float2*>(q8_ds), head_counters, shape.k_heads,
-                shape.v_heads, shape.v_per_k(), tokens, shape.rms_eps, tree_spec, banks));
+                shape.v_heads, shape.v_per_k(), tokens, shape.rms_eps, tree_spec, banks,
+                shape.gate_act == GateAct::silu));
         },
         shape.head_map == HeadMap::tiled, emit_q8, !shape.persist_state_l2);
     return emit_q8;

@@ -241,6 +241,26 @@ std::string py_lower(std::string_view text) {
     return out;
 }
 
+std::string normalize_nfc(std::string_view raw_utf8) {
+    if (raw_utf8.empty()) return {};
+    bool ascii = true;
+    for (unsigned char ch : raw_utf8) {
+        if (ch >= 0x80u) {
+            ascii = false;
+            break;
+        }
+    }
+    if (ascii || !is_valid_utf8(raw_utf8)) return std::string(raw_utf8);
+    utf8proc_uint8_t* raw = nullptr;
+    const utf8proc_ssize_t len = utf8proc_map(
+        reinterpret_cast<const utf8proc_uint8_t*>(raw_utf8.data()),
+        static_cast<utf8proc_ssize_t>(raw_utf8.size()), &raw,
+        static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE));
+    std::unique_ptr<utf8proc_uint8_t, decltype(&std::free)> guard(raw, &std::free);
+    if (len < 0 || raw == nullptr) return std::string(raw_utf8);
+    return std::string(reinterpret_cast<const char*>(raw), static_cast<std::size_t>(len));
+}
+
 std::string normalize_ngram_key(std::string_view raw_utf8) {
     if (raw_utf8.empty()) return {};
     if (!is_valid_utf8(raw_utf8) || raw_utf8.find(k_replacement) != std::string_view::npos) {
