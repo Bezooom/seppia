@@ -282,7 +282,7 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
             use_fp8_a16 ? kernels::dense::fp8_a16_scratch_bytes(out_cols, in_cols, n, facts) : 0;
         auto fp8_a16_ws = fp8_a16_ws_bytes > 0 ? c.alloc_ws(fp8_a16_ws_bytes) : Workspace{};
         auto y_tmp = need_y_tmp ? c.alloc<__nv_bfloat16>(n, out_cols) : Tensor<__nv_bfloat16>{};
-        const bool run_mxfp8 = use_mxfp8_lt && n >= 16;
+        const bool run_mxfp8 = use_mxfp8_lt && n >= kernels::dense::k_mxfp8_lt_min_m;
         const bool run_fp8 = use_native_fp8 && n >= 16;
         const int m_pad = (run_mxfp8 || run_fp8) ? math::align_up(n, 16) : 0;
         const bool pad_y_fp8 = run_fp8 && (m_pad != n || pad_fp8_n);

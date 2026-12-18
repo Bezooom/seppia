@@ -767,7 +767,7 @@ bool supports_block_gemm_120a(const weights::Dense& w, int m, const gpu::Facts& 
     } else if (w.format == DenseFormat::mxfp8 || w.format == DenseFormat::mxfp8_block32) {
         if ((reinterpret_cast<std::uintptr_t>(w.scales) & 3u) != 0u) return false;
         if (m <= k_max_decode_m) return false;
-        if (w.format == DenseFormat::mxfp8 && m >= 64 && w.swizzled_scales != nullptr) return false;
+        if (supports_mxfp8_cublaslt_shape(w, m, facts)) return false;
     } else if (w.format == DenseFormat::fp8_block) {
         if (m <= k_max_decode_m) return false;
     } else {

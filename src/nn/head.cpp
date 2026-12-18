@@ -1,5 +1,6 @@
 #include "nn/head.h"
 
+#include "core/math.h"
 #include "core/perf.h"
 #include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
@@ -26,6 +27,26 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
         kernels::dense::exl3_gemv(x.data, x.rows, w, logits.data, nullptr, ws.data, ws.bytes,
                                   f.sms, c.stream);
         return;
+    }
+    if (kernels::dense::supports_mxfp8_cublaslt_shape(w, x.rows, f) &&
+        kernels::blas::supports_mxfp8_gemm()) {
+        auto tmp = c.scope();
+        const int m_pad = math::align_up(x.rows, 16);
+        auto x_fp8 = c.alloc<uint8_t>(m_pad, in_features());
+        auto x_sc_ws = c.alloc_ws(kernels::dense::mxfp8_swizzled_scale_bytes(m_pad, in_features()));
+        auto y_bf16 = c.alloc<__nv_bfloat16>(m_pad, vocab_size());
+        auto blas_ws = c.alloc_ws(blas_workspace_bytes);
+        if (c.is_measuring()) return;
+        kernels::dense::quantize_mxfp8_rows(x.data, x.rows, m_pad, in_features(), x_fp8.data,
+                                            nullptr, static_cast<uint8_t*>(x_sc_ws.data), c.stream);
+        if (kernels::blas::mxfp8_gemm(x_fp8.data, x_sc_ws.data, in_features(), w.data,
+                                      w.swizzled_scales, in_features(), y_bf16.data, vocab_size(),
+                                      m_pad, vocab_size(), in_features(), blas_ws.data,
+                                      blas_ws.bytes, c.stream)) {
+            kernels::norm::bf16_to_f32(y_bf16.data, logits.data, logits.numel(), c.stream);
+            return;
+        }
+        perf::state().note("mxfp8_gemm_fallback", "nn::LmHead mxfp8_gemm unsupported; using bf16");
     }
     if (kernels::dense::supports_block_gemm_120a(w, x.rows, f, p)) {
         auto tmp = c.scope();

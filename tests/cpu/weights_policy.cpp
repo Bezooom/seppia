@@ -197,6 +197,35 @@ int main() {
         ok_blk32.cols = 48;
         validate_dense(ok_blk32);
 
+        gpu::Facts sm120_facts{};
+        sm120_facts.has_block_scaled_mma = true;
+        gpu::Facts non_sm120_facts{};
+        non_sm120_facts.has_block_scaled_mma = false;
+        Dense lt_mxfp8{};
+        lt_mxfp8.data = dummy_buf;
+        lt_mxfp8.scales = dummy_buf;
+        lt_mxfp8.swizzled_scales = dummy_buf;
+        lt_mxfp8.rows = 64;
+        lt_mxfp8.cols = 256;
+        lt_mxfp8.format = DenseFormat::mxfp8;
+        static_assert(kernels::dense::k_mxfp8_lt_min_m == 16);
+        for (int m : {1, 8, 9, 12, 15}) {
+            SEPPIA_TEST_CHECK(!kernels::dense::supports_mxfp8_cublaslt_shape(lt_mxfp8, m, sm120_facts));
+        }
+        for (int m : {16, 20, 24, 32, 48, 64}) {
+            SEPPIA_TEST_CHECK(kernels::dense::supports_mxfp8_cublaslt_shape(lt_mxfp8, m, sm120_facts));
+            SEPPIA_TEST_CHECK(!kernels::dense::supports_mxfp8_cublaslt_shape(lt_mxfp8, m, non_sm120_facts));
+        }
+        Dense no_swz = lt_mxfp8;
+        no_swz.swizzled_scales = nullptr;
+        SEPPIA_TEST_CHECK(!kernels::dense::supports_mxfp8_cublaslt_shape(no_swz, 16, sm120_facts));
+        Dense narrow_k = lt_mxfp8;
+        narrow_k.cols = 128;
+        SEPPIA_TEST_CHECK(!kernels::dense::supports_mxfp8_cublaslt_shape(narrow_k, 16, sm120_facts));
+        Dense short_n = lt_mxfp8;
+        short_n.rows = 48;
+        SEPPIA_TEST_CHECK(!kernels::dense::supports_mxfp8_cublaslt_shape(short_n, 16, sm120_facts));
+
         Expert ok_ex{};
         ok_ex.w13 = dummy_buf;
         ok_ex.w13_scale = &dummy_sc;

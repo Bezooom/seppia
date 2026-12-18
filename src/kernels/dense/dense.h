@@ -15,6 +15,7 @@
 namespace seppia::kernels::dense {
 
 inline constexpr int k_max_decode_m = 8;
+inline constexpr int k_mxfp8_lt_min_m = 16;
 inline constexpr int k_max_batch_decode_m = 32;
 inline constexpr int k_small_gemm_max_m = 48;
 inline constexpr int k_max_mix_blocks = 5;
@@ -525,8 +526,9 @@ inline constexpr bool supports_mxfp8_cublaslt_shape(const weights::Dense& w, int
                                                     const gpu::Facts& facts) noexcept {
     return facts.has_block_scaled_mma && w.format == weights::DenseFormat::mxfp8 &&
            w.layout == weights::DenseLayout::row_major && w.row_map == nullptr &&
-           w.swizzled_scales != nullptr && w.zeros == nullptr && w.group_elems == 0 && m >= 64 &&
-           w.rows >= 64 && (w.rows % 16) == 0 && w.cols >= 256 && (w.cols % 32) == 0;
+           w.swizzled_scales != nullptr && w.zeros == nullptr && w.group_elems == 0 &&
+           m >= k_mxfp8_lt_min_m && w.rows >= 64 && (w.rows % 16) == 0 && w.cols >= 256 &&
+           (w.cols % 32) == 0;
 }
 
 void quantize_mxfp8_rows(const void* x_bf16, int rows, int rows_pad, int cols, uint8_t* out_fp8,
