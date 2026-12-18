@@ -2267,8 +2267,11 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     const bool fused_s8tc = !use_prefill_moe && can_s8tc;
     const bool fused_nvfp4 = !use_prefill_moe && !fused_s8tc && can_nvfp4;
     const bool fused_nvfp4_combine = fused_nvfp4 && tokens <= kernels::dense::k_max_decode_m;
-    const bool shared_pair_mx = kernels::dense::supports_mx_mma_pair(
-        lw.moe.shared_gate, lw.moe.shared_up, tokens, cfg_.facts, cfg_.profile.precision.paths);
+    const bool shared_pair_mx =
+        !kernels::dense::supports_block_gemm_120a(lw.moe.shared_gate, tokens, cfg_.facts,
+                                                  cfg_.profile.precision.paths) &&
+        kernels::dense::supports_mx_mma_pair(lw.moe.shared_gate, lw.moe.shared_up, tokens,
+                                             cfg_.facts, cfg_.profile.precision.paths);
     const bool shared_pair_fp8 =
         !shared_pair_mx && supports_fp8_a16_pair(lw.moe.shared_gate, lw.moe.shared_up, tokens);
 

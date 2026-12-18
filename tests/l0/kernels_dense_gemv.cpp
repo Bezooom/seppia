@@ -2182,12 +2182,29 @@ bool test_mx_decode_and_block_formats(const GpuContext& ctx, Rng& rng) {
         nvfp4_w.format = F::nvfp4;
         nvfp4_w.rows = 512;
         nvfp4_w.cols = 2048;
-        for (int m : {1, 4, 8}) {
+        for (int m : {1, 2, 4, 8}) {
             SEPPIA_TEST_CHECK(!dense::supports_block_gemm_120a(nvfp4_w, m, sm120_facts, sm120_paths));
             SEPPIA_TEST_CHECK(dense::supports_mx_mma(nvfp4_w, m, sm120_facts, sm120_paths));
         }
         for (int m : {9, 16, 32}) {
             SEPPIA_TEST_CHECK(dense::supports_block_gemm_120a(nvfp4_w, m, sm120_facts, sm120_paths));
+        }
+        weights::Dense nvfp4_head = nvfp4_w;
+        nvfp4_head.rows = 248320;
+        SEPPIA_TEST_CHECK(!dense::supports_block_gemm_120a(nvfp4_head, 1, sm120_facts, sm120_paths));
+        SEPPIA_TEST_CHECK(dense::supports_mx_mma(nvfp4_head, 1, sm120_facts, sm120_paths));
+        for (int m : {2, 4, 8, 16, 32}) {
+            SEPPIA_TEST_CHECK(
+                dense::supports_block_gemm_120a(nvfp4_head, m, sm120_facts, sm120_paths));
+        }
+        gpu::Facts gb10_facts = sm120_facts;
+        gb10_facts.sms = 48;
+        weights::Dense nvfp4_med = nvfp4_w;
+        nvfp4_med.rows = 8192;
+        SEPPIA_TEST_CHECK(!dense::supports_block_gemm_120a(nvfp4_med, 1, gb10_facts, sm120_paths));
+        for (int m : {2, 4, 8}) {
+            SEPPIA_TEST_CHECK(dense::supports_block_gemm_120a(nvfp4_med, m, gb10_facts, sm120_paths));
+            SEPPIA_TEST_CHECK(!dense::supports_block_gemm_120a(nvfp4_med, m, sm120_facts, sm120_paths));
         }
 #endif
     }

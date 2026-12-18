@@ -748,6 +748,14 @@ bool is_block_gemm_120a_format(DenseFormat fmt) noexcept {
            fmt == DenseFormat::fp8_block || fmt == DenseFormat::fp8 || fmt == DenseFormat::nvfp4;
 }
 
+bool nvfp4_prefers_mx_decode(int rows, int m, int sms) noexcept {
+    if (m <= 1) return true;
+    if (m > k_max_decode_m) return false;
+    const int grid_n = (rows + k_tn - 1) / k_tn;
+    const int sm_count = sms > 0 ? sms : 128;
+    return grid_n < sm_count;
+}
+
 }  // namespace
 
 bool supports_block_gemm_120a(const weights::Dense& w, int m, const gpu::Facts& facts,
@@ -764,7 +772,7 @@ bool supports_block_gemm_120a(const weights::Dense& w, int m, const gpu::Facts& 
     if ((reinterpret_cast<std::uintptr_t>(w.data) & 15u) != 0u) return false;
     if (w.format == DenseFormat::nvfp4) {
         if ((reinterpret_cast<std::uintptr_t>(w.scales) & 7u) != 0u) return false;
-        if (m <= k_max_decode_m) return false;
+        if (nvfp4_prefers_mx_decode(w.rows, m, facts.sms)) return false;
     } else if (w.format == DenseFormat::mxfp8 || w.format == DenseFormat::mxfp8_block32) {
         if ((reinterpret_cast<std::uintptr_t>(w.scales) & 3u) != 0u) return false;
         if (m <= k_max_decode_m) return false;

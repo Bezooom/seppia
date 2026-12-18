@@ -243,7 +243,6 @@ hc_post_combine_vec8_kernel(Bf16x8* __restrict__ hc_state, const float4* __restr
     }
 
     seppia::kernels::pdl_wait_fenced(zero_opaque);
-    seppia::kernels::pdl_trigger();
     const float4* const block_f32_coh = pdl_coherent(block_f32);
     const uint4* const block_bf16_coh =
         pdl_coherent(reinterpret_cast<const uint4*>(block_bf16));
@@ -419,9 +418,10 @@ hc_post_combine_vec8_kernel(Bf16x8* __restrict__ hc_state, const float4* __restr
                                                            cvec_dir, tid, ss);
             if constexpr (EvictHcState) {
                 seppia::kernels::l2::st16<seppia::kernels::l2::Evict::first>(
-                    hc_state_coh + hc_vec_off, bf16x8_to_u4(h_new), pol_first);
+                    hc_state + hc_vec_off, bf16x8_to_u4(h_new), pol_first);
             } else {
-                hc_state_coh[hc_vec_off] = bf16x8_to_u4(h_new);
+                seppia::kernels::l2::st16<seppia::kernels::l2::Evict::none>(
+                    hc_state + hc_vec_off, bf16x8_to_u4(h_new), 0);
             }
         }
         if constexpr (WithNorm) {
@@ -451,6 +451,7 @@ hc_post_combine_vec8_kernel(Bf16x8* __restrict__ hc_state, const float4* __restr
             }
         }
     }
+    seppia::kernels::pdl_trigger();
 }
 
 template <bool HasShared, bool BlockIsF32, bool WithNorm, bool FromSlots = false,

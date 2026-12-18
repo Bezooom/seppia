@@ -68,6 +68,7 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormSpec norm, Tensor<const __nv_bf
             const gpu::Facts& facts = detail::resolve_facts(mlp.fc1.facts);
             const gpu::Paths& paths = detail::resolve_paths(mlp.fc1.paths);
             if (!mlp.fc1.has_bias() && !mlp.up.has_bias() &&
+                !kernels::dense::supports_block_gemm_120a(mlp.fc1.w, n, facts, paths) &&
                 kernels::dense::supports_mx_mma_pair(mlp.fc1.w, mlp.up.w, n, facts, paths)) {
                 auto act_buf = c.alloc<__nv_bfloat16>(n, hidden);
                 auto mx_sc = c.scope();

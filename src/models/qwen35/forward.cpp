@@ -790,6 +790,8 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
             run_dense_proj(c, x, mw.shared_gate_inp, shared_gate_logit, false);
         }
         const bool fused_mx_swiglu =
+            !kernels::dense::supports_block_gemm_120a(mw.shared_gate, tokens, cfg_.facts,
+                                                      cfg_.profile.precision.paths) &&
             kernels::dense::supports_mx_mma_pair(mw.shared_gate, mw.shared_up, tokens, cfg_.facts,
                                                  cfg_.profile.precision.paths);
         const bool fused_fp8_swiglu =
