@@ -1959,7 +1959,7 @@ bool test_mx_decode_and_block_formats(const GpuContext& ctx, Rng& rng) {
             const double l2 = rel_l2(got, ref);
             const bool pass = bit_eq && zero_ok && std::isfinite(l2) && l2 < 5e-3;
             const auto fn = weights::name_of(tc.fmt);
-            std::printf("%s mx_decode %.*s [%d,%d] M=%d: rel_l2=%.6f wpb8==wpb32=%d zero=%d\n",
+            std::printf("%s mx_decode %.*s [%d,%d] M=%d: rel_l2=%.6f wpb8==wpb16==wpb32=%d zero=%d\n",
                         pass ? "PASS" : "FAIL", static_cast<int>(fn.size()), fn.data(), tc.rows,
                         tc.cols, m, l2, int(bit_eq), int(zero_ok));
             ok &= pass;

@@ -10,6 +10,7 @@
 #include "kernels/common/l2.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/quant_blocks.cuh"
+#include "kernels/dense/fp8_common.cuh"
 #include "kernels/head/head_device.cuh"
 
 #include <cuda_fp16.h>
@@ -29,18 +30,14 @@ using detail::bf16x8_to_u4;
 using detail::emit_q8_1_lane4;
 using detail::find_slot_row;
 using detail::is_aligned_16;
-using detail::ld_dep_bf16x8;
 using detail::rmsnorm_neox_rope_head;
 using detail::slot_rmsnorm_neox_rope;
 using detail::u4_to_bf16x8;
 using seppia::kernels::block_reduce_sum;
+using seppia::kernels::dense::fp8_detail::pdl_coherent;
 using seppia::kernels::load_bf16x4;
 using seppia::kernels::pdl_device_enabled;
-using seppia::kernels::pdl_ldg_dep_bf16;
-using seppia::kernels::pdl_ldg_dep_f32;
-using seppia::kernels::pdl_ldg_dep_f32x4;
 using seppia::kernels::pdl_ldg_dep_i32;
-using seppia::kernels::pdl_ldg_dep_u4;
 using seppia::kernels::sigmoid_f32;
 using seppia::kernels::silu_f32;
 using seppia::kernels::sincos_cody_waite;
@@ -184,13 +181,6 @@ grouped_rms_norm_bf16_kernel(const __nv_bfloat16* x, const float* __restrict__ w
         out[row_off + d] = __float2bfloat16_rn(v * inv_rms * w[w_off + d]);
     }
     seppia::kernels::pdl_trigger();
-}
-
-// Empty asm strips kernel-parameter provenance so ptxas emits coherent loads ordered after pdl_wait.
-template <class T>
-__device__ __forceinline__ T* pdl_coherent(T* ptr) {
-    asm("" : "+l"(ptr));
-    return ptr;
 }
 
 __device__ __forceinline__ float block_reduce_sum_fast_256(float v, float* smem) {

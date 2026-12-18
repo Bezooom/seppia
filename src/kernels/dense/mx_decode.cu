@@ -118,6 +118,7 @@ __device__ __forceinline__ float2 mx_e4m3x2_to_f32x2(uint32_t word, bool high) {
 
 template <DenseFormat k_fmt, int Values>
 struct MxPack {
+    static_assert(Values == 8 || Values == 16);
     static constexpr int k_words = (k_fmt == DenseFormat::nvfp4) ? (Values / 8) : (Values / 4);
     uint32_t words[k_words];
 };
@@ -619,8 +620,6 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
         dst_tile[(tok0 + 1) * 16 + gid] = s1_v;
         dst_tile[tok0 * 16 + gid + 8] = s2_v;
         dst_tile[(tok0 + 1) * 16 + gid + 8] = s3_v;
-        __syncwarp();
-        pdl_launch_dependents();
         return;
     }
 
@@ -657,8 +656,6 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
             }
         }
     }
-    __syncwarp();
-    pdl_launch_dependents();
 }
 
 template <bool k_pair>
@@ -878,6 +875,7 @@ mx_decode_bf16_kernel(const uint32_t* __restrict__ x_u32, int m, const void* __r
     const int row0 = (static_cast<int>(blockIdx.x) * k_tiles + tile_in_cta) * 16;
 
     pdl_wait();
+    const uint32_t* const act_u32 = pdl_coherent(x_u32);
 
     const int r0 = row0 + gid;
     const int r1 = r0 + 8;
@@ -890,7 +888,7 @@ mx_decode_bf16_kernel(const uint32_t* __restrict__ x_u32, int m, const void* __r
             const bool has_hi = (blk * 32 + 16) < cols;
             uint32_t b_lo[2];
             uint32_t b_hi[2];
-            load_x_block32(x_u32, m, cols, blk, gid, gth, has_hi, b_lo, b_hi);
+            load_x_block32(act_u32, m, cols, blk, gid, gth, has_hi, b_lo, b_hi);
             mma_mx_block32<k_fmt, E>(w_data, w_scales, rows, cols, n_blks, r0, r1, blk, gid, gth,
                                      has_hi, b_lo[0], b_lo[1], b_hi[0], b_hi[1], acc);
         }
@@ -944,6 +942,7 @@ mx_decode_gate_up_bf16_kernel(const uint32_t* __restrict__ x_u32, int m,
     const int row0 = (static_cast<int>(blockIdx.x) * k_tiles + tile_in_cta) * 16;
 
     pdl_wait();
+    const uint32_t* const act_u32 = pdl_coherent(x_u32);
 
     const int r0 = row0 + gid;
     const int r1 = r0 + 8;
@@ -959,7 +958,7 @@ mx_decode_gate_up_bf16_kernel(const uint32_t* __restrict__ x_u32, int m,
                 const bool has_hi = (blk * 32 + 16) < cols;
                 uint32_t b_lo[2];
                 uint32_t b_hi[2];
-                load_x_block32(x_u32, m, cols, blk, gid, gth, has_hi, b_lo, b_hi);
+                load_x_block32(act_u32, m, cols, blk, gid, gth, has_hi, b_lo, b_hi);
                 mma_mx_block32<k_fmt, E>(wg_data, wg_scales, rows, cols, n_blks, r0, r1, blk, gid,
                                          gth, has_hi, b_lo[0], b_lo[1], b_hi[0], b_hi[1], acc_g);
             }
@@ -977,7 +976,7 @@ mx_decode_gate_up_bf16_kernel(const uint32_t* __restrict__ x_u32, int m,
                 const bool has_hi = (blk * 32 + 16) < cols;
                 uint32_t b_lo[2];
                 uint32_t b_hi[2];
-                load_x_block32(x_u32, m, cols, blk, gid, gth, has_hi, b_lo, b_hi);
+                load_x_block32(act_u32, m, cols, blk, gid, gth, has_hi, b_lo, b_hi);
                 mma_mx_block32<k_fmt, E>(wu_data, wu_scales, rows, cols, n_blks, r0, r1, blk, gid,
                                          gth, has_hi, b_lo[0], b_lo[1], b_hi[0], b_hi[1], acc_u);
             }
