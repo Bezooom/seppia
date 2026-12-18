@@ -66,9 +66,14 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormSpec norm, Tensor<const __nv_bf
             if (!mlp.fc1.has_bias() && !mlp.up.has_bias() &&
                 kernels::dense::supports_mx_mma_pair(mlp.fc1.w, mlp.up.w, n, facts, paths)) {
                 auto act_buf = c.alloc<__nv_bfloat16>(n, hidden);
+                auto mx_sc = c.scope();
+                const std::size_t mx_ws_bytes =
+                    kernels::dense::mx_mma_scratch_bytes(hidden, in_cols, n, facts, true);
+                auto mx_ws = mx_ws_bytes > 0 ? c.alloc_ws(mx_ws_bytes) : Workspace{};
                 if (!c.is_measuring()) {
+                    const kernels::dense::MxMmaWorkspace mws{mx_ws.data, mx_ws.bytes};
                     kernels::dense::mx_mma_gate_up_bf16(in.data, n, mlp.fc1.w, mlp.up.w,
-                                                        act_buf.data, facts, paths, c.stream);
+                                                        act_buf.data, facts, paths, c.stream, mws);
                 }
                 act_in = act_buf;
             } else {

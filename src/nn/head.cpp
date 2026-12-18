@@ -40,8 +40,12 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
     if (kernels::dense::supports_mx_mma(w, x.rows, f, p)) {
         auto tmp = c.scope();
         auto y_bf16 = c.alloc<__nv_bfloat16>(x.rows, vocab_size());
+        const std::size_t mx_ws_bytes =
+            kernels::dense::mx_mma_scratch_bytes(w.rows, w.cols, x.rows, f);
+        auto mx_ws = mx_ws_bytes > 0 ? c.alloc_ws(mx_ws_bytes) : Workspace{};
         if (c.is_measuring()) return;
-        kernels::dense::mx_mma_bf16(x.data, x.rows, w, y_bf16.data, f, p, c.stream);
+        const kernels::dense::MxMmaWorkspace mws{mx_ws.data, mx_ws.bytes};
+        kernels::dense::mx_mma_bf16(x.data, x.rows, w, y_bf16.data, f, p, c.stream, mws);
         kernels::norm::bf16_to_f32(y_bf16.data, logits.data, logits.numel(), c.stream);
         return;
     }

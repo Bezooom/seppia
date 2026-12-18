@@ -2011,6 +2011,78 @@ bool test_mx_decode_and_block_formats(const GpuContext& ctx, Rng& rng) {
         ok &= bit_eq;
     }
 
+    // 4. mx_decode fast M=1 GEMV + M=4/8 split-K workspace parity on Qwen4-like sm_120 (170 SM) shapes.
+    {
+        gpu::Facts f_5090 = ctx.facts;
+        f_5090.sms = 170;
+        gpu::Paths paths = ctx.paths;
+        paths.dense_m1 = gpu::DenseM1Path::tensor_core;
+        struct SplitCase {
+            int rows;
+            int cols;
+            bool pair;
+        };
+        for (const SplitCase& tc : {SplitCase{260, 1024, false}, SplitCase{64, 2048, false},
+                                    SplitCase{512, 2048, true}, SplitCase{512, 512, false}}) {
+            std::vector<uint8_t> dg_h, sg_h, du_h, su_h;
+            std::vector<float> sgf_h, suf_h;
+            std::vector<double> ref_g, ref_u;
+            make_block_mat(F::mxfp8, tc.rows, tc.cols, dg_h, sg_h, sgf_h, ref_g);
+            if (tc.pair) make_block_mat(F::mxfp8, tc.rows, tc.cols, du_h, su_h, suf_h, ref_u);
+            DeviceArray<uint8_t> d_wg(dg_h), d_sg(sg_h);
+            DeviceArray<uint8_t> d_wu(tc.pair ? du_h : std::vector<uint8_t>{0u});
+            DeviceArray<uint8_t> d_su(tc.pair ? su_h : std::vector<uint8_t>{0u});
+            weights::Dense wg{};
+            wg.data = d_wg.get();
+            wg.scales = d_sg.get();
+            wg.rows = tc.rows;
+            wg.cols = tc.cols;
+            wg.format = F::mxfp8;
+            weights::Dense wu = wg;
+            wu.data = d_wu.get();
+            wu.scales = d_su.get();
+
+            for (int m : {1, 4, 8}) {
+                const auto x = randn_bf16(rng, sz(m, tc.cols), 0.5);
+                DeviceArray<uint16_t> d_x(to_bf16(x));
+                DeviceArray<uint16_t> d_y(sz(m, tc.rows));
+                const std::size_t ws_b =
+                    dense::mx_mma_scratch_bytes(tc.rows, tc.cols, m, f_5090, tc.pair);
+                DeviceArray<uint8_t> d_ws(ws_b > 0 ? ws_b : 256u);
+                const dense::MxMmaWorkspace mws{ws_b > 0 ? d_ws.get() : nullptr, ws_b};
+                if (tc.pair) {
+                    dense::mx_mma_gate_up_bf16(d_x.get(), m, wg, wu, d_y.get(), f_5090, paths,
+                                               ctx.stream.get(), mws);
+                } else {
+                    dense::mx_mma_bf16(d_x.get(), m, wg, d_y.get(), f_5090, paths,
+                                       ctx.stream.get(), mws);
+                }
+                ctx.sync();
+                const auto got = bf16_download(d_y);
+                std::vector<double> ref(sz(m, tc.rows), 0.0);
+                for (int mi = 0; mi < m; ++mi) {
+                    for (int r = 0; r < tc.rows; ++r) {
+                        double ag = 0.0;
+                        double au = 0.0;
+                        for (int c = 0; c < tc.cols; ++c) {
+                            const double xv = static_cast<double>(x[sz(mi, tc.cols) + sz(c)]);
+                            ag += xv * ref_g[sz(r, tc.cols) + sz(c)];
+                            if (tc.pair) au += xv * ref_u[sz(r, tc.cols) + sz(c)];
+                        }
+                        ref[sz(mi, tc.rows) + sz(r)] =
+                            tc.pair ? ((ag / (1.0 + std::exp(-ag))) * au) : ag;
+                    }
+                }
+                const double l2 = rel_l2(got, ref);
+                const bool pass = std::isfinite(l2) && l2 < 5e-3;
+                std::printf("%s mx_decode splitk%s [%d,%d] M=%d ws=%zu: rel_l2=%.6f\n",
+                            pass ? "PASS" : "FAIL", tc.pair ? "_pair" : "", tc.rows, tc.cols, m,
+                            ws_b, l2);
+                ok &= pass;
+            }
+        }
+    }
+
     {
         alignas(16) uint8_t fake_w[16]{};
         alignas(16) float fake_s[4]{};

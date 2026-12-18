@@ -78,18 +78,28 @@ void small_gemm_bf16(const void* x_bf16, int m, int cols, const weights::Dense& 
                      void* ws, std::size_t ws_bytes, bool x_q8_ready, const gpu::Facts& facts,
                      const gpu::Paths& paths, Stream stream);
 
+struct MxMmaWorkspace {
+    void* scratch = nullptr;
+    std::size_t scratch_bytes = 0;
+};
+
 bool supports_mx_mma(const weights::Dense& w, int m, const gpu::Facts& facts,
                      const gpu::Paths& paths) noexcept;
 
 bool supports_mx_mma_pair(const weights::Dense& w_gate, const weights::Dense& w_up, int m,
                           const gpu::Facts& facts, const gpu::Paths& paths) noexcept;
 
+std::size_t mx_mma_scratch_bytes(int rows, int cols, int m, const gpu::Facts& facts,
+                                 bool pair_rows = false) noexcept;
+
 void mx_mma_bf16(const void* x_bf16, int m, const weights::Dense& w, void* out_bf16,
-                 const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+                 const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
+                 const MxMmaWorkspace& ws = {});
 
 void mx_mma_gate_up_bf16(const void* x_bf16, int m, const weights::Dense& w_gate,
                          const weights::Dense& w_up, void* out_bf16, const gpu::Facts& facts,
-                         const gpu::Paths& paths, Stream stream);
+                         const gpu::Paths& paths, Stream stream,
+                         const MxMmaWorkspace& ws = {});
 
 bool supports_block_gemm_120a(const weights::Dense& w, int m, const gpu::Facts& facts,
                               const gpu::Paths& paths) noexcept;

@@ -173,15 +173,15 @@ bool uses_direct_dense_path(const weights::Dense& w, int tokens, const gpu::Fact
            kernels::dense::supports_fp8_a16(w, tokens) || kernels::dense::supports_gemv(w, tokens);
 }
 bool is_par_dense_fmt(weights::DenseFormat f) noexcept {
-    return f == weights::DenseFormat::fp8 || f == weights::DenseFormat::int8 ||
-           f == weights::DenseFormat::bf16 || f == weights::DenseFormat::q5_k ||
-           f == weights::DenseFormat::q6_k || f == weights::DenseFormat::q4_k ||
-           f == weights::DenseFormat::q8_0;
+    return f == weights::DenseFormat::fp8 || f == weights::DenseFormat::mxfp8 ||
+           f == weights::DenseFormat::int8 || f == weights::DenseFormat::bf16 ||
+           f == weights::DenseFormat::q5_k || f == weights::DenseFormat::q6_k ||
+           f == weights::DenseFormat::q4_k || f == weights::DenseFormat::q8_0;
 }
 
 bool dense_has_fast_decode(const weights::Dense& w, int tokens) noexcept {
-    return kernels::dense::supports_fp8_a16(w, tokens) || kernels::dense::supports_gemv(w, tokens) ||
-           kernels::dense::can_prepare_q8_1(w, tokens);
+    return w.format == weights::DenseFormat::mxfp8 || kernels::dense::supports_fp8_a16(w, tokens) ||
+           kernels::dense::supports_gemv(w, tokens) || kernels::dense::can_prepare_q8_1(w, tokens);
 }
 
 bool dense_no_splitk_non_fp8(const weights::Dense& w, int tokens, int eff_sms) noexcept {
@@ -1929,14 +1929,19 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
 
     const bool qkvz_is_fp8_a16 = kernels::dense::supports_fp8_a16(lw.gdn.qkv_z, tokens);
     const bool ba_is_fp8_a16 = kernels::dense::supports_fp8_a16(lw.gdn.ba, tokens);
+    const bool qkvz_is_mx = kernels::dense::supports_mx_mma(lw.gdn.qkv_z, tokens, cfg_.facts,
+                                                            cfg_.profile.precision.paths);
+    const bool ba_is_mx = kernels::dense::supports_mx_mma(lw.gdn.ba, tokens, cfg_.facts,
+                                                          cfg_.profile.precision.paths);
     const bool can_par_ba =
         !is_prefill && state_->aux_stream && merged_qkvz && merged_ba && !merged_qkvz_ba &&
         (kernels::dense::is_native_format(lw.gdn.qkv_z.format) || q8_x) &&
         (kernels::dense::is_native_format(lw.gdn.ba.format) || q8_x) &&
         is_par_dense_fmt(lw.gdn.qkv_z.format) && is_par_dense_fmt(lw.gdn.ba.format) &&
         dense_has_fast_decode(lw.gdn.qkv_z, tokens) && dense_has_fast_decode(lw.gdn.ba, tokens) &&
-        (qkvz_is_fp8_a16 || dense_no_splitk_non_fp8(lw.gdn.qkv_z, tokens,
-                                                    cfg_.facts.sms > 0 ? cfg_.facts.sms : 128));
+        (qkvz_is_fp8_a16 || qkvz_is_mx ||
+         dense_no_splitk_non_fp8(lw.gdn.qkv_z, tokens,
+                                 cfg_.facts.sms > 0 ? cfg_.facts.sms : 128));
     constexpr std::size_t k_early_fork_min_l2_bytes = std::size_t{32} << 20;
     const bool early_aux_fork = cfg_.facts.l2_bytes >= k_early_fork_min_l2_bytes;
     const bool par_ba = can_par_ba && !c.is_measuring();
@@ -1948,11 +1953,15 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
     int ba_stride = merged_ba ? (2 * shape.v_heads) : shape.v_heads;
     nn::Tensor<__nv_bfloat16> ba{}, b{}, a{};
     kernels::dense::Fp8A16Workspace par_fws_qkvz{}, par_fws_ba{};
+    kernels::dense::MxMmaWorkspace par_mws_qkvz{}, par_mws_ba{};
     nn::Tensor<__nv_bfloat16> qkvz{};
     auto emit_ba_on_aux = [&]() {
         state_->fork_event.wait(state_->aux_stream.get());
         c.stream = state_->aux_stream.get();
-        if (ba_is_fp8_a16) {
+        if (ba_is_mx) {
+            kernels::dense::mx_mma_bf16(x.data, tokens, lw.gdn.ba, ba.data, cfg_.facts,
+                                        cfg_.profile.precision.paths, c.stream, par_mws_ba);
+        } else if (ba_is_fp8_a16) {
             kernels::dense::fp8_a16_bf16(x.data, tokens, lw.gdn.ba, ba.data, lw.gdn.ba.rows,
                                          par_fws_ba, cfg_.facts, cfg_.profile.precision.paths,
                                          c.stream);
@@ -1963,11 +1972,25 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
         c.stream = gdn_main_stream;
     };
     if (can_par_ba) {
-        if (qkvz_is_fp8_a16) {
+        if (qkvz_is_mx) {
+            const std::size_t b = kernels::dense::mx_mma_scratch_bytes(
+                lw.gdn.qkv_z.rows, lw.gdn.qkv_z.cols, tokens, cfg_.facts);
+            if (b > 0) {
+                auto ws = c.alloc_ws(b);
+                par_mws_qkvz = {ws.data, ws.bytes};
+            }
+        } else if (qkvz_is_fp8_a16) {
             par_fws_qkvz =
                 alloc_fp8_a16_ws(c, lw.gdn.qkv_z.rows, lw.gdn.qkv_z.cols, tokens, cfg_.facts);
         }
-        if (ba_is_fp8_a16) {
+        if (ba_is_mx) {
+            const std::size_t b = kernels::dense::mx_mma_scratch_bytes(
+                lw.gdn.ba.rows, lw.gdn.ba.cols, tokens, cfg_.facts);
+            if (b > 0) {
+                auto ws = c.alloc_ws(b);
+                par_mws_ba = {ws.data, ws.bytes};
+            }
+        } else if (ba_is_fp8_a16) {
             par_fws_ba = alloc_fp8_a16_ws(c, lw.gdn.ba.rows, lw.gdn.ba.cols, tokens, cfg_.facts);
         }
         ba = c.alloc<__nv_bfloat16>(tokens, 2 * shape.v_heads);
@@ -1979,7 +2002,13 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
     }
     if (merged_qkvz) {
         if (can_par_ba) {
-            if (qkvz_is_fp8_a16) {
+            if (qkvz_is_mx) {
+                if (!c.is_measuring()) {
+                    kernels::dense::mx_mma_bf16(x.data, tokens, lw.gdn.qkv_z, qkvz.data,
+                                                cfg_.facts, cfg_.profile.precision.paths, c.stream,
+                                                par_mws_qkvz);
+                }
+            } else if (qkvz_is_fp8_a16) {
                 if (!c.is_measuring()) {
                     kernels::dense::fp8_a16_bf16(x.data, tokens, lw.gdn.qkv_z, qkvz.data,
                                                  lw.gdn.qkv_z.rows, par_fws_qkvz, cfg_.facts,
@@ -2574,10 +2603,15 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         nn::Tensor<__nv_bfloat16> gate_buf{nullptr, tokens, lw.moe.shared_gate.rows};
         if (shared_pair_mx) {
             gate_buf = c.alloc<__nv_bfloat16>(tokens, lw.moe.shared_gate.rows);
+            auto mws_sc = c.scope();
+            const std::size_t mx_ws_bytes = kernels::dense::mx_mma_scratch_bytes(
+                lw.moe.shared_gate.rows, lw.moe.shared_gate.cols, tokens, cfg_.facts, true);
+            auto mx_ws = mx_ws_bytes > 0 ? c.alloc_ws(mx_ws_bytes) : nn::Workspace{};
             if (!c.is_measuring()) {
+                const kernels::dense::MxMmaWorkspace mws{mx_ws.data, mx_ws.bytes};
                 kernels::dense::mx_mma_gate_up_bf16(x.data, tokens, lw.moe.shared_gate,
                                                     lw.moe.shared_up, gate_buf.data, cfg_.facts,
-                                                    cfg_.profile.precision.paths, c.stream);
+                                                    cfg_.profile.precision.paths, c.stream, mws);
             }
         } else if (shared_pair_fp8) {
             gate_buf = c.alloc<__nv_bfloat16>(tokens, lw.moe.shared_gate.rows);

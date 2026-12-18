@@ -275,6 +275,9 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
         auto bg_ws = use_block_120a
                          ? c.alloc_ws(kernels::dense::block_gemm_120a_scratch_bytes(lin.w, n))
                          : Workspace{};
+        const std::size_t mx_mma_ws_bytes =
+            use_mx_mma ? kernels::dense::mx_mma_scratch_bytes(out_cols, in_cols, n, facts) : 0;
+        auto mx_mma_ws = mx_mma_ws_bytes > 0 ? c.alloc_ws(mx_mma_ws_bytes) : Workspace{};
         const std::size_t fp8_a16_ws_bytes =
             use_fp8_a16 ? kernels::dense::fp8_a16_scratch_bytes(out_cols, in_cols, n, facts) : 0;
         auto fp8_a16_ws = fp8_a16_ws_bytes > 0 ? c.alloc_ws(fp8_a16_ws_bytes) : Workspace{};
@@ -352,7 +355,9 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
                                             bg_ws.bytes, facts, paths, c.stream);
             gemm_done = true;
         } else if (use_mx_mma) {
-            kernels::dense::mx_mma_bf16(in.data, n, lin.w, gemm_dst.data, facts, paths, c.stream);
+            const kernels::dense::MxMmaWorkspace mws{mx_mma_ws.data, mx_mma_ws.bytes};
+            kernels::dense::mx_mma_bf16(in.data, n, lin.w, gemm_dst.data, facts, paths, c.stream,
+                                        mws);
             gemm_done = true;
         } else if (use_fp8_a16) {
             const kernels::dense::Fp8A16Workspace fws{fp8_a16_ws.data, fp8_a16_ws.bytes};
