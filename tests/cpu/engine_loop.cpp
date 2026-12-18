@@ -3219,15 +3219,6 @@ void test_loop_terminal_finish_callback_false_matrix() {
 
     FakeBatchRuntime batch_rt(make_spec(), 256);
     batch_rt.init_batch_pool({4, 128, 128, 2, 0});
-    std::atomic<int> arrived{0};
-    std::mutex mu;
-    std::condition_variable cv;
-    batch_rt.on_step_batch = [&](const models::BatchRequest& req) {
-        if (req.active_slots >= 2) {
-            arrived.store(2, std::memory_order_release);
-            cv.notify_all();
-        }
-    };
     engine::LoopConfig cfg{};
     cfg.prefill_chunk_tokens = 64;
     engine::Loop batch_loop(batch_rt, nullptr, nullptr, cfg);
