@@ -522,25 +522,21 @@ __device__ __forceinline__ void mma_q8_split_reduce(
             const uint32_t a_op[4] = {sm.q.w[rg][sb * 8 + t], sm.q.w[rg + 8][sb * 8 + t],
                                       sm.q.w[rg][sb * 8 + 4 + t], sm.q.w[rg + 8][sb * 8 + 4 + t]};
             const uint32_t b0 =
-                (rg < M) ? static_cast<uint32_t>(
-                               pdl_load_gpu_relaxed_i32(q8_qs + (rg * nblocks + blk_base + sb) * 8 + t))
-                         : 0u;
+                (rg < M)
+                    ? static_cast<uint32_t>(__ldg(q8_qs + (rg * nblocks + blk_base + sb) * 8 + t))
+                    : 0u;
             const uint32_t b1 =
-                (rg < M) ? static_cast<uint32_t>(pdl_load_gpu_relaxed_i32(
-                               q8_qs + (rg * nblocks + blk_base + sb) * 8 + 4 + t))
+                (rg < M) ? static_cast<uint32_t>(
+                               __ldg(q8_qs + (rg * nblocks + blk_base + sb) * 8 + 4 + t))
                          : 0u;
             int32_t d_int[4] = {0, 0, 0, 0};
             mma_m16n8k32_s8(d_int, a_op, b0, b1);
             const float d_a = sm.q.d[rg][sb];
             const float d_b = sm.q.d[rg + 8][sb];
             const float xd0 =
-                (2 * t < M)
-                    ? pdl_load_gpu_relaxed_f32x2(q8_ds + (2 * t) * nblocks + blk_base + sb).x
-                    : 0.0f;
+                (2 * t < M) ? __ldg(q8_ds + (2 * t) * nblocks + blk_base + sb).x : 0.0f;
             const float xd1 =
-                (2 * t + 1 < M)
-                    ? pdl_load_gpu_relaxed_f32x2(q8_ds + (2 * t + 1) * nblocks + blk_base + sb).x
-                    : 0.0f;
+                (2 * t + 1 < M) ? __ldg(q8_ds + (2 * t + 1) * nblocks + blk_base + sb).x : 0.0f;
             acc[0] = fmaf(d_a * xd0, static_cast<float>(d_int[0]), acc[0]);
             acc[1] = fmaf(d_a * xd1, static_cast<float>(d_int[1]), acc[1]);
             acc[2] = fmaf(d_b * xd0, static_cast<float>(d_int[2]), acc[2]);

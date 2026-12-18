@@ -1118,7 +1118,7 @@ q6k_topk_mma_cpasync_kernel(const uint8_t* __restrict__ w_data, const int32_t* _
     const int r_b = has_b ? (idx_b / k_u4_row) : 0;
     const int o_b = has_b ? (idx_b - r_b * k_u4_row) : 0;
 
-    auto load_xd = [&](int mi, int blk) { return pdl_ldg_dep_f32(q8_d + mi * nblocks + blk); };
+    auto load_xd = [&](int mi, int blk) { return __ldg(q8_d + mi * nblocks + blk); };
 
     const int stride = static_cast<int>(gridDim.x) * k_tile_rows;
     for (int r0 = start_row + static_cast<int>(blockIdx.x) * k_tile_rows; r0 < valid_vocab;
@@ -4839,7 +4839,7 @@ void launch_q6k_topk_cpasync_g(dim3 grid, cudaStream_t stream, const uint8_t* w_
         cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     CUDA_CHECK(carve);
     CUDA_CHECK(pdl_launch(fn, grid, dim3(static_cast<unsigned>(Chunks * 128)), 0, stream,
-                          pdl_device_enabled(), w_bytes, row_map, k, valid_vocab, top_k, q8_qs_ws,
+                          false, w_bytes, row_map, k, valid_vocab, top_k, q8_qs_ws,
                           q8_d_ws, stage_vals, stage_ids, start_row, chunk_offset, total_chunks,
                           0u));
 }

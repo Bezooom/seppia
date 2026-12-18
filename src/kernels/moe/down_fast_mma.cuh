@@ -446,13 +446,13 @@ inline void launch_down_fast_impl(const uint16_t* act, int m, const int32_t* idx
                         moe_down_m1_stream_nvfp4_kernel<kH, kI, 4,
                                                         std::decay_t<decltype(evict_c)>::value,
                                                         std::decay_t<decltype(pipe_c)>::value>,
-                        dim3(kH / 4), dim3(128), 0, stream, enable_pdl,
+                        dim3(kH / 4), dim3(128), 0, stream, false,
                         act, idx, wts, w, sc, wf, conv_w, conv_state, out, conv_hist));
                 });
             } else if constexpr (k_fmt == 1 && kI == 1152) {
                 CUDA_CHECK(pdl_launch(
                     moe_down_m1_stream2_mxfp8_kernel<std::decay_t<decltype(evict_c)>::value>,
-                    dim3(kH / 2), dim3(128), 0, stream, enable_pdl, act, idx, wts, w, sc, conv_w,
+                    dim3(kH / 2), dim3(128), 0, stream, false, act, idx, wts, w, sc, conv_w,
                     conv_state, out, conv_hist));
             } else {
                 if constexpr (k_fmt == 2 && (kI % 512) == 0 && (kH % 4) == 0) {
@@ -501,7 +501,7 @@ inline void launch_down_fast_impl(const uint16_t* act, int m, const int32_t* idx
                     moe_down_multi_stream_mxfp8_kernel<2304, 1152, 128,
                                                        std::decay_t<decltype(evict_c)>::value,
                                                        Tree>,
-                    dim3(kH / 2), dim3(128), 0, stream, enable_pdl, act, idx, wts, w, sc, m, conv_w,
+                    dim3(kH / 2), dim3(128), 0, stream, false, act, idx, wts, w, sc, m, conv_w,
                     conv_state, out, conv_hist, tree_mask));
                 return;
             }

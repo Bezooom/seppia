@@ -57,8 +57,7 @@ moe_down_m1_stream_nvfp4_kernel(const uint16_t* __restrict__ act, const int32_t*
     const int tile = static_cast<int>(blockIdx.x);
     const uint64_t wpol = l2::policy<E>();
 
-    // idx is read before pdl_wait because router completed before moe_up triggered dependents.
-    const int e = pdl_load_gpu_relaxed_i32(idx + exp_slot);
+    const int e = __ldg(idx + exp_slot);
     const float factor = ld_ro_weight_f32(wfactor + e);
     const std::size_t row_base =
         static_cast<std::size_t>(e) * k_r + static_cast<std::size_t>(tile) * kRows;
@@ -501,7 +500,7 @@ moe_down_m1_stream2_mxfp8_kernel(const uint16_t* __restrict__ act, const int32_t
     const int tile = static_cast<int>(blockIdx.x);
     const uint64_t wpol = l2::policy<E>();
 
-    const int e = pdl_load_gpu_relaxed_i32(idx + exp_slot);
+    const int e = __ldg(idx + exp_slot);
     const std::size_t row_base =
         static_cast<std::size_t>(e) * k_r + static_cast<std::size_t>(tile) * k_rows;
     const uint8_t* wbase = w + row_base * k_cb;

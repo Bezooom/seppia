@@ -204,6 +204,7 @@ moe_up_m1_stream_nvfp4_interleaved_kernel(const uint16_t* __restrict__ x,
     constexpr int k_total_tasks = k_topk * kI;
 
     __shared__ uint4 sc_sh[k_topk][k_sc_u4];
+    __shared__ uint4 x_sh[4][k_chunks];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int hw = tid >> 4;
@@ -217,10 +218,17 @@ moe_up_m1_stream_nvfp4_interleaved_kernel(const uint16_t* __restrict__ x,
     const uint16_t* sc16 = reinterpret_cast<const uint16_t*>(sc_sh[hw]);
 
     pdl_wait();
-    const int e = pdl_load_dep_i32(idx + exp_slot);
+    for (int c = tid; c < k_chunks; c += 128) {
+        x_sh[0][c] = pdl_load_gpu_relaxed_u4(x + 32 * c + 0);
+        x_sh[1][c] = pdl_load_gpu_relaxed_u4(x + 32 * c + 8);
+        x_sh[2][c] = pdl_load_gpu_relaxed_u4(x + 32 * c + 16);
+        x_sh[3][c] = pdl_load_gpu_relaxed_u4(x + 32 * c + 24);
+    }
+    const int e = pdl_load_gpu_relaxed_i32(idx + exp_slot);
     const float factor = ld_ro_weight_f32(wfactor + e);
     const std::size_t exp_row_base = static_cast<std::size_t>(e) * (2 * kI);
     const std::size_t out_exp_base = static_cast<std::size_t>(exp_slot) * kI;
+    __syncthreads();
 
 #pragma unroll 1
     for (int task = task0; task < k_total_tasks; task += stride) {
@@ -258,7 +266,8 @@ moe_up_m1_stream_nvfp4_interleaved_kernel(const uint16_t* __restrict__ x,
             const int ic = 16 * s + hl;
             const bool is_up = (k_chunks % 16 == 0) ? (s >= (k_chunks / 16)) : (ic >= k_chunks);
             const int c_idx = is_up ? (ic - k_chunks) : ic;
-            const float d = dot_nvfp4_chunk_const(q, sc16[ic], x + 32 * c_idx);
+            const float d = dot_nvfp4_chunk_u4(q, sc16[ic], x_sh[0][c_idx], x_sh[1][c_idx],
+                                               x_sh[2][c_idx], x_sh[3][c_idx]);
             if (!is_up) ag += d;
             else au += d;
         }
@@ -282,7 +291,8 @@ moe_up_m1_stream_nvfp4_interleaved_kernel(const uint16_t* __restrict__ x,
                 const int ic = 16 * s + hl;
                 const bool is_up = (k_chunks % 16 == 0) ? (s >= (k_chunks / 16)) : (ic >= k_chunks);
                 const int c_idx = is_up ? (ic - k_chunks) : ic;
-                const float d = dot_nvfp4_chunk_const(q, sc16[ic], x + 32 * c_idx);
+                const float d = dot_nvfp4_chunk_u4(q, sc16[ic], x_sh[0][c_idx], x_sh[1][c_idx],
+                                               x_sh[2][c_idx], x_sh[3][c_idx]);
                 if (!is_up) ag += d;
                 else au += d;
             }
@@ -315,6 +325,7 @@ moe_up_m1_stream_mxfp8_interleaved_kernel(const uint16_t* __restrict__ x,
     constexpr int k_total_tasks = k_topk * kI;
 
     __shared__ uint8_t sc_sh[k_topk][2 * k_sb];
+    __shared__ uint4 x_sh[2][k_u4_row];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int hw = tid >> 4;
@@ -328,9 +339,14 @@ moe_up_m1_stream_mxfp8_interleaved_kernel(const uint16_t* __restrict__ x,
     auto* sc_u32 = reinterpret_cast<uint32_t*>(sc_sh[hw]);
 
     pdl_wait();
-    const int e = pdl_load_dep_i32(idx + exp_slot);
+    for (int u = tid; u < k_u4_row; u += 128) {
+        x_sh[0][u] = pdl_load_gpu_relaxed_u4(x + 16 * u);
+        x_sh[1][u] = pdl_load_gpu_relaxed_u4(x + 16 * u + 8);
+    }
+    const int e = pdl_load_gpu_relaxed_i32(idx + exp_slot);
     const std::size_t exp_row_base = static_cast<std::size_t>(e) * (2 * kI);
     const std::size_t out_exp_base = static_cast<std::size_t>(exp_slot) * kI;
+    __syncthreads();
 
 #pragma unroll 1
     for (int task = task0; task < k_total_tasks; task += stride) {
@@ -360,7 +376,8 @@ moe_up_m1_stream_mxfp8_interleaved_kernel(const uint16_t* __restrict__ x,
                 const int iu = 16 * s + hl;
                 const bool is_up = (s >= 9);
                 const int u_in_row = is_up ? (iu - k_u4_row) : iu;
-                const float d = dot_mxfp8_u4_bf16(q, sc_sh[hw][iu >> 1], x + 16 * u_in_row);
+                const float d = dot_mxfp8_u4_bf16_vals(q, sc_sh[hw][iu >> 1], x_sh[0][u_in_row],
+                                                       x_sh[1][u_in_row]);
                 if (!is_up) ag += d;
                 else au += d;
             }
@@ -544,11 +561,11 @@ inline void launch_up_fast_impl(const uint16_t* x, int m, const int32_t* idx, co
             if constexpr (k_fmt == 0 && (kH % 256) == 0 && kH >= 512 && (kH / 256) <= 32) {
                 if (m == 1 && !std::decay_t<decltype(split_c)>::value) {
                     const int grid_x = pick_persistent_grid(k_topk * kI, k_topk, sms, 4);
-                    CUDA_CHECK(pdl_launch(
-                        moe_up_m1_stream_nvfp4_interleaved_kernel<
-                            kH, kI, k_softcap, std::decay_t<decltype(evict_c)>::value>,
-                        dim3(grid_x), dim3(128), 0, stream, enable_pdl, x, idx, w, ws, wf, out,
-                        delta_gu, swiglu_limit));
+                    constexpr auto k_fn = moe_up_m1_stream_nvfp4_interleaved_kernel<
+                        kH, kI, k_softcap, std::decay_t<decltype(evict_c)>::value>;
+                    if constexpr (kH > 2048) set_smem_carveout_once(k_fn, 100);
+                    CUDA_CHECK(pdl_launch(k_fn, dim3(grid_x), dim3(128), 0, stream, enable_pdl, x,
+                                          idx, w, ws, wf, out, delta_gu, swiglu_limit));
                     return;
                 }
             }
@@ -569,7 +586,7 @@ inline void launch_up_fast_impl(const uint16_t* x, int m, const int32_t* idx, co
                         moe_up_multi_stream_mxfp8_interleaved_kernel<
                             2304, 1152, 128, k_softcap,
                             std::decay_t<decltype(evict_c)>::value>,
-                        dim3(grid_x), dim3(128), 0, stream, enable_pdl, x, idx, w, ws, m, out,
+                        dim3(grid_x), dim3(128), 0, stream, false, x, idx, w, ws, m, out,
                         delta_gu, swiglu_limit));
                     return;
                 }

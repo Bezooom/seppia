@@ -4,7 +4,6 @@
 #include "kernels/common/convert.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/mma.cuh"
-#include "kernels/common/pdl.cuh"
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/common/quant_decode.cuh"
 #include "seppia/weights.h"
@@ -204,10 +203,9 @@ __device__ __forceinline__ void dot256_dp4a(const weights::Dense& w, int phys_ro
 #pragma unroll
         for (int m = 0; m < M; ++m) {
             const std::size_t b = static_cast<std::size_t>(m) * nblocks + blk_base + sb;
-            const int2 xq =
-                pdl_load_gpu_relaxed_i32x2(reinterpret_cast<const int2*>(q8_qs + b * 8) + q);
+            const int2 xq = __ldg(reinterpret_cast<const int2*>(q8_qs + b * 8) + q);
             const int32_t dp = __dp4a(q1, xq.y, __dp4a(q0, xq.x, 0));
-            acc[m] = fmaf(d * pdl_load_gpu_relaxed_f32x2(q8_ds + b).x, static_cast<float>(dp), acc[m]);
+            acc[m] = fmaf(d * __ldg(q8_ds + b).x, static_cast<float>(dp), acc[m]);
         }
     } else if constexpr (Fmt == F::q2_k) {
         const auto* ptr_u32 = reinterpret_cast<const uint32_t*>(
@@ -239,16 +237,16 @@ __device__ __forceinline__ void dot256_dp4a(const weights::Dense& w, int phys_ro
         for (int m = 0; m < M; ++m) {
             const std::size_t b0 = static_cast<std::size_t>(m) * nblocks + blk_base + sb0;
             const std::size_t b1 = static_cast<std::size_t>(m) * nblocks + blk_base + sb1;
-            const int32_t x0 = pdl_load_gpu_relaxed_i32(q8_qs + b0 * 8 + g);
-            const int32_t x1 = pdl_load_gpu_relaxed_i32(q8_qs + b1 * 8 + g);
+            const int32_t x0 = __ldg(q8_qs + b0 * 8 + g);
+            const int32_t x1 = __ldg(q8_qs + b1 * 8 + g);
             const int32_t dp0 = __dp4a(q0, x0, 0);
             const int32_t su0 = __dp4a(0x01010101, x0, 0);
             const int32_t dp1 = __dp4a(q1, x1, 0);
             const int32_t su1 = __dp4a(0x01010101, x1, 0);
-            acc[m] = fmaf(pdl_load_gpu_relaxed_f32x2(q8_ds + b0).x,
+            acc[m] = fmaf(__ldg(q8_ds + b0).x,
                           fmaf(ds0, static_cast<float>(dp0), -dm0 * static_cast<float>(su0)),
                           acc[m]);
-            acc[m] = fmaf(pdl_load_gpu_relaxed_f32x2(q8_ds + b1).x,
+            acc[m] = fmaf(__ldg(q8_ds + b1).x,
                           fmaf(ds1, static_cast<float>(dp1), -dm1 * static_cast<float>(su1)),
                           acc[m]);
         }
@@ -300,10 +298,10 @@ __device__ __forceinline__ void dot256_dp4a(const weights::Dense& w, int phys_ro
         for (int m = 0; m < M; ++m) {
             const std::size_t b0 = static_cast<std::size_t>(m) * nblocks + blk_base + sb0;
             const std::size_t b1 = static_cast<std::size_t>(m) * nblocks + blk_base + sb1;
-            const int32_t dp0 = __dp4a(q0, pdl_load_gpu_relaxed_i32(q8_qs + b0 * 8 + g), 0);
-            const int32_t dp1 = __dp4a(q1, pdl_load_gpu_relaxed_i32(q8_qs + b1 * 8 + g), 0);
-            acc[m] = fmaf(ds0 * pdl_load_gpu_relaxed_f32x2(q8_ds + b0).x, static_cast<float>(dp0), acc[m]);
-            acc[m] = fmaf(ds1 * pdl_load_gpu_relaxed_f32x2(q8_ds + b1).x, static_cast<float>(dp1), acc[m]);
+            const int32_t dp0 = __dp4a(q0, __ldg(q8_qs + b0 * 8 + g), 0);
+            const int32_t dp1 = __dp4a(q1, __ldg(q8_qs + b1 * 8 + g), 0);
+            acc[m] = fmaf(ds0 * __ldg(q8_ds + b0).x, static_cast<float>(dp0), acc[m]);
+            acc[m] = fmaf(ds1 * __ldg(q8_ds + b1).x, static_cast<float>(dp1), acc[m]);
         }
     } else if constexpr (Fmt == F::q4_k || Fmt == F::q5_k) {
         constexpr std::size_t k_blk_bytes =
@@ -347,10 +345,10 @@ __device__ __forceinline__ void dot256_dp4a(const weights::Dense& w, int phys_ro
         for (int m = 0; m < M; ++m) {
             const std::size_t b_lo = static_cast<std::size_t>(m) * nblocks + blk_base + sb_lo;
             const std::size_t b_hi = static_cast<std::size_t>(m) * nblocks + blk_base + sb_hi;
-            const int32_t dp_lo = __dp4a(q_lo, pdl_load_gpu_relaxed_i32(q8_qs + b_lo * 8 + g), 0);
-            const int32_t dp_hi = __dp4a(q_hi, pdl_load_gpu_relaxed_i32(q8_qs + b_hi * 8 + g), 0);
-            const float2 xd_lo = pdl_load_gpu_relaxed_f32x2(q8_ds + b_lo);
-            const float2 xd_hi = pdl_load_gpu_relaxed_f32x2(q8_ds + b_hi);
+            const int32_t dp_lo = __dp4a(q_lo, __ldg(q8_qs + b_lo * 8 + g), 0);
+            const int32_t dp_hi = __dp4a(q_hi, __ldg(q8_qs + b_hi * 8 + g), 0);
+            const float2 xd_lo = __ldg(q8_ds + b_lo);
+            const float2 xd_hi = __ldg(q8_ds + b_hi);
             acc[m] = fmaf(ds_lo * xd_lo.x, static_cast<float>(dp_lo), acc[m]);
             acc[m] = fmaf(ds_hi * xd_hi.x, static_cast<float>(dp_hi), acc[m]);
             if (g == 0) {
@@ -394,10 +392,10 @@ __device__ __forceinline__ void dot256_dp4a(const weights::Dense& w, int phys_ro
         for (int m = 0; m < M; ++m) {
             const std::size_t b_lo = static_cast<std::size_t>(m) * nblocks + blk_base + sb_lo;
             const std::size_t b_hi = static_cast<std::size_t>(m) * nblocks + blk_base + sb_hi;
-            const int32_t dp_lo = __dp4a(q_lo, pdl_load_gpu_relaxed_i32(q8_qs + b_lo * 8 + g), 0);
-            const int32_t dp_hi = __dp4a(q_hi, pdl_load_gpu_relaxed_i32(q8_qs + b_hi * 8 + g), 0);
-            acc[m] = fmaf(ds_lo * pdl_load_gpu_relaxed_f32x2(q8_ds + b_lo).x, static_cast<float>(dp_lo), acc[m]);
-            acc[m] = fmaf(ds_hi * pdl_load_gpu_relaxed_f32x2(q8_ds + b_hi).x, static_cast<float>(dp_hi), acc[m]);
+            const int32_t dp_lo = __dp4a(q_lo, __ldg(q8_qs + b_lo * 8 + g), 0);
+            const int32_t dp_hi = __dp4a(q_hi, __ldg(q8_qs + b_hi * 8 + g), 0);
+            acc[m] = fmaf(ds_lo * __ldg(q8_ds + b_lo).x, static_cast<float>(dp_lo), acc[m]);
+            acc[m] = fmaf(ds_hi * __ldg(q8_ds + b_hi).x, static_cast<float>(dp_hi), acc[m]);
         }
     } else if constexpr (Fmt == F::iq4_xs) {
         const auto* ptr_u32 = reinterpret_cast<const uint32_t*>(
@@ -419,9 +417,9 @@ __device__ __forceinline__ void dot256_dp4a(const weights::Dense& w, int phys_ro
 #pragma unroll
         for (int m = 0; m < M; ++m) {
             const std::size_t b = static_cast<std::size_t>(m) * nblocks + blk_base + ib;
-            const int32_t dp = __dp4a(q_hi, pdl_load_gpu_relaxed_i32(q8_qs + b * 8 + g + 4),
-                                      __dp4a(q_lo, pdl_load_gpu_relaxed_i32(q8_qs + b * 8 + g), 0));
-            acc[m] = fmaf(dl * pdl_load_gpu_relaxed_f32x2(q8_ds + b).x, static_cast<float>(dp), acc[m]);
+            const int32_t dp = __dp4a(q_hi, __ldg(q8_qs + b * 8 + g + 4),
+                                      __dp4a(q_lo, __ldg(q8_qs + b * 8 + g), 0));
+            acc[m] = fmaf(dl * __ldg(q8_ds + b).x, static_cast<float>(dp), acc[m]);
         }
     } else if constexpr (Fmt == F::q4_1) {
         const auto* rp = static_cast<const uint8_t*>(w.data) +
@@ -485,12 +483,12 @@ __device__ __forceinline__ void dot512_q8_0_split(const weights::Dense& w, int p
 #pragma unroll
     for (int m = 0; m < M; ++m) {
         const std::size_t b = static_cast<std::size_t>(m) * nblocks + blk_base + sb;
-        const uint4 xq = pdl_load_gpu_relaxed_u4(reinterpret_cast<const uint4*>(q8_qs + b * 8) + half);
+        const uint4 xq = __ldg(reinterpret_cast<const uint4*>(q8_qs + b * 8) + half);
         int32_t dp = __dp4a(static_cast<int32_t>(qw.x), static_cast<int32_t>(xq.x), 0);
         dp = __dp4a(static_cast<int32_t>(qw.y), static_cast<int32_t>(xq.y), dp);
         dp = __dp4a(static_cast<int32_t>(qw.z), static_cast<int32_t>(xq.z), dp);
         dp = __dp4a(static_cast<int32_t>(qw.w), static_cast<int32_t>(xq.w), dp);
-        acc[m] = fmaf(d * pdl_load_gpu_relaxed_f32x2(q8_ds + b).x, static_cast<float>(dp), acc[m]);
+        acc[m] = fmaf(d * __ldg(q8_ds + b).x, static_cast<float>(dp), acc[m]);
     }
 }
 
@@ -585,26 +583,21 @@ __device__ __forceinline__ void mma_q5k_smem_block(
     auto do_sb = [&](int sb, uint32_t a0, uint32_t b0w, uint32_t a1, uint32_t b1w) {
         const uint32_t a_op[4] = {a0, b0w, a1, b1w};
         const uint32_t x0 =
-            (rg < M) ? static_cast<uint32_t>(
-                           pdl_load_gpu_relaxed_i32(q8_qs + (rg * nblocks + blk_base + sb) * 8 + t))
+            (rg < M) ? static_cast<uint32_t>(__ldg(q8_qs + (rg * nblocks + blk_base + sb) * 8 + t))
                      : 0u;
         const uint32_t x1 =
             (rg < M)
-                ? static_cast<uint32_t>(
-                      pdl_load_gpu_relaxed_i32(q8_qs + (rg * nblocks + blk_base + sb) * 8 + 4 + t))
+                ? static_cast<uint32_t>(__ldg(q8_qs + (rg * nblocks + blk_base + sb) * 8 + 4 + t))
                 : 0u;
         int32_t d_int[4] = {0, 0, 0, 0};
         mma_m16n8k32_s8(d_int, a_op, x0, x1);
         uint32_t sca = 0u, mna = 0u, scb = 0u, mnb = 0u;
         decode_k4_fast(sb, ha.y, ha.z, ha.w, sca, mna);
         decode_k4_fast(sb, hb.y, hb.z, hb.w, scb, mnb);
-        const float2 xd0 = (2 * t < M)
-                               ? pdl_load_gpu_relaxed_f32x2(q8_ds + (2 * t) * nblocks + blk_base + sb)
-                               : make_float2(0.0f, 0.0f);
-        const float2 xd1 =
-            (2 * t + 1 < M)
-                ? pdl_load_gpu_relaxed_f32x2(q8_ds + (2 * t + 1) * nblocks + blk_base + sb)
-                : make_float2(0.0f, 0.0f);
+        const float2 xd0 = (2 * t < M) ? __ldg(q8_ds + (2 * t) * nblocks + blk_base + sb)
+                                       : make_float2(0.0f, 0.0f);
+        const float2 xd1 = (2 * t + 1 < M) ? __ldg(q8_ds + (2 * t + 1) * nblocks + blk_base + sb)
+                                           : make_float2(0.0f, 0.0f);
         acc[0] = fmaf((dma.x * static_cast<float>(sca)) * xd0.x, static_cast<float>(d_int[0]),
                       fmaf(-(dma.y * static_cast<float>(mna)), xd0.y, acc[0]));
         acc[1] = fmaf((dma.x * static_cast<float>(sca)) * xd1.x, static_cast<float>(d_int[1]),
@@ -656,8 +649,7 @@ __device__ __forceinline__ void mma_q6k_smem_block(
             const uint32_t a_op[4] = {wa0, wb0, 0u, 0u};
             const uint32_t bx =
                 (rg < M)
-                    ? static_cast<uint32_t>(
-                          pdl_load_gpu_relaxed_i32(q8_qs + (rg * nblocks + blk_base + sb) * 8 + t))
+                    ? static_cast<uint32_t>(__ldg(q8_qs + (rg * nblocks + blk_base + sb) * 8 + t))
                     : 0u;
             int32_t d_int[4] = {0, 0, 0, 0};
             mma_m16n8k32_s8(d_int, a_op, bx, 0u);
@@ -669,8 +661,8 @@ __device__ __forceinline__ void mma_q6k_smem_block(
         {
             const uint32_t a_op[4] = {wa1, wb1, 0u, 0u};
             const uint32_t bx =
-                (rg < M) ? static_cast<uint32_t>(pdl_load_gpu_relaxed_i32(
-                               q8_qs + (rg * nblocks + blk_base + sb) * 8 + 4 + t))
+                (rg < M) ? static_cast<uint32_t>(
+                               __ldg(q8_qs + (rg * nblocks + blk_base + sb) * 8 + 4 + t))
                          : 0u;
             int32_t d_int[4] = {0, 0, 0, 0};
             mma_m16n8k32_s8(d_int, a_op, bx, 0u);
@@ -752,22 +744,18 @@ __device__ __forceinline__ void mma_q5k_smem_block_tiled(
             const int m1 = m0 + 1;
             const uint32_t x0 =
                 (mr < m_rem)
-                    ? static_cast<uint32_t>(
-                          pdl_load_gpu_relaxed_i32(q8_qs + (mr * nblocks + blk_base + sb) * 8 + t))
+                    ? static_cast<uint32_t>(__ldg(q8_qs + (mr * nblocks + blk_base + sb) * 8 + t))
                     : 0u;
             const uint32_t x1 =
-                (mr < m_rem)
-                    ? static_cast<uint32_t>(pdl_load_gpu_relaxed_i32(
-                          q8_qs + (mr * nblocks + blk_base + sb) * 8 + 4 + t))
-                    : 0u;
+                (mr < m_rem) ? static_cast<uint32_t>(
+                                   __ldg(q8_qs + (mr * nblocks + blk_base + sb) * 8 + 4 + t))
+                             : 0u;
             int32_t d_int[4] = {0, 0, 0, 0};
             mma_m16n8k32_s8(d_int, a_op, x0, x1);
-            const float2 xd0 =
-                (m0 < m_rem) ? pdl_load_gpu_relaxed_f32x2(q8_ds + m0 * nblocks + blk_base + sb)
-                             : make_float2(0.0f, 0.0f);
-            const float2 xd1 =
-                (m1 < m_rem) ? pdl_load_gpu_relaxed_f32x2(q8_ds + m1 * nblocks + blk_base + sb)
-                             : make_float2(0.0f, 0.0f);
+            const float2 xd0 = (m0 < m_rem) ? __ldg(q8_ds + m0 * nblocks + blk_base + sb)
+                                            : make_float2(0.0f, 0.0f);
+            const float2 xd1 = (m1 < m_rem) ? __ldg(q8_ds + m1 * nblocks + blk_base + sb)
+                                            : make_float2(0.0f, 0.0f);
             acc[mt][0] = fmaf(sa * xd0.x, static_cast<float>(d_int[0]),
                               fmaf(ma, xd0.y, acc[mt][0]));
             acc[mt][1] = fmaf(sa * xd1.x, static_cast<float>(d_int[1]),
@@ -824,15 +812,13 @@ __device__ __forceinline__ void mma_q6k_smem_block_tiled(
             const int m0 = m_off + 2 * t;
             const int m1 = m0 + 1;
             const float xd0 =
-                (m0 < m_rem) ? pdl_load_gpu_relaxed_f32x2(q8_ds + m0 * nblocks + blk_base + sb).x
-                             : 0.0f;
+                (m0 < m_rem) ? __ldg(q8_ds + m0 * nblocks + blk_base + sb).x : 0.0f;
             const float xd1 =
-                (m1 < m_rem) ? pdl_load_gpu_relaxed_f32x2(q8_ds + m1 * nblocks + blk_base + sb).x
-                             : 0.0f;
+                (m1 < m_rem) ? __ldg(q8_ds + m1 * nblocks + blk_base + sb).x : 0.0f;
             {
                 const uint32_t bx =
-                    (mr < m_rem) ? static_cast<uint32_t>(pdl_load_gpu_relaxed_i32(
-                                       q8_qs + (mr * nblocks + blk_base + sb) * 8 + t))
+                    (mr < m_rem) ? static_cast<uint32_t>(
+                                       __ldg(q8_qs + (mr * nblocks + blk_base + sb) * 8 + t))
                                  : 0u;
                 int32_t d_int[4] = {0, 0, 0, 0};
                 mma_m16n8k32_s8(d_int, a_op0, bx, 0u);
@@ -843,8 +829,8 @@ __device__ __forceinline__ void mma_q6k_smem_block_tiled(
             }
             {
                 const uint32_t bx =
-                    (mr < m_rem) ? static_cast<uint32_t>(pdl_load_gpu_relaxed_i32(
-                                       q8_qs + (mr * nblocks + blk_base + sb) * 8 + 4 + t))
+                    (mr < m_rem) ? static_cast<uint32_t>(
+                                       __ldg(q8_qs + (mr * nblocks + blk_base + sb) * 8 + 4 + t))
                                  : 0u;
                 int32_t d_int[4] = {0, 0, 0, 0};
                 mma_m16n8k32_s8(d_int, a_op1, bx, 0u);

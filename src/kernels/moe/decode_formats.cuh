@@ -812,14 +812,20 @@ __device__ __forceinline__ float dot_e2m1x8_bf16u4(uint32_t w, uint4 xv, float a
     return dot_f32x8_bf16u4(wf, xv, acc);
 }
 
+__device__ __forceinline__ float dot_nvfp4_chunk_u4(uint4 q, uint16_t s16, uint4 x0, uint4 x1,
+                                                    uint4 x2, uint4 x3) {
+    const float2 sf = fp8x::e4m3x2_to_f32x2(s16);
+    float acc0 = dot_e2m1x8_bf16u4(q.x, x0, 0.0f);
+    acc0 = dot_e2m1x8_bf16u4(q.y, x1, acc0);
+    float acc1 = dot_e2m1x8_bf16u4(q.z, x2, 0.0f);
+    acc1 = dot_e2m1x8_bf16u4(q.w, x3, acc1);
+    return fmaf(sf.x, acc0, sf.y * acc1);
+}
+
 __device__ __forceinline__ float dot_nvfp4_chunk_const(uint4 q, uint16_t s16,
                                                        const uint16_t* xptr) {
-    const float2 sf = fp8x::e4m3x2_to_f32x2(s16);
-    float acc0 = dot_e2m1x8_bf16u4(q.x, pdl_load_gpu_relaxed_u4(xptr + 0), 0.0f);
-    acc0 = dot_e2m1x8_bf16u4(q.y, pdl_load_gpu_relaxed_u4(xptr + 8), acc0);
-    float acc1 = dot_e2m1x8_bf16u4(q.z, pdl_load_gpu_relaxed_u4(xptr + 16), 0.0f);
-    acc1 = dot_e2m1x8_bf16u4(q.w, pdl_load_gpu_relaxed_u4(xptr + 24), acc1);
-    return fmaf(sf.x, acc0, sf.y * acc1);
+    const auto* xp = reinterpret_cast<const uint4*>(xptr);
+    return dot_nvfp4_chunk_u4(q, s16, __ldg(xp + 0), __ldg(xp + 1), __ldg(xp + 2), __ldg(xp + 3));
 }
 
 __device__ __forceinline__ void unpack_e4m3x8_f32(uint2 q, float (&wf)[8]) {
@@ -860,24 +866,31 @@ __device__ __forceinline__ void load_stream_u32_16(uint32_t* dst, const void* sr
     }
 }
 
-__device__ __forceinline__ float dot_mxfp8_u4_bf16(uint4 q, uint8_t s8, const uint16_t* xptr) {
+__device__ __forceinline__ float dot_mxfp8_u4_bf16_vals(uint4 q, uint8_t s8, uint4 x0, uint4 x1) {
     float wf[8];
     unpack_e4m3x8_f32(make_uint2(q.x, q.y), wf);
-    float acc = dot_f32x8_bf16u4(wf, pdl_load_gpu_relaxed_u4(xptr), 0.0f);
+    float acc = dot_f32x8_bf16u4(wf, x0, 0.0f);
     unpack_e4m3x8_f32(make_uint2(q.z, q.w), wf);
-    acc = dot_f32x8_bf16u4(wf, pdl_load_gpu_relaxed_u4(xptr + 8), acc);
+    acc = dot_f32x8_bf16u4(wf, x1, acc);
     return acc * e8m0_to_f32(s8);
+}
+
+__device__ __forceinline__ float dot_mxfp8_u4_bf16(uint4 q, uint8_t s8, const uint16_t* xptr) {
+    const auto* xp = reinterpret_cast<const uint4*>(xptr);
+    return dot_mxfp8_u4_bf16_vals(q, s8, __ldg(xp + 0), __ldg(xp + 1));
 }
 
 __device__ __forceinline__ float2 dot_mxfp8_u4_bf16_2(uint4 q, uint8_t s8, const uint16_t* xptr0,
                                                       const uint16_t* xptr1) {
+    const auto* xp0 = reinterpret_cast<const uint4*>(xptr0);
+    const auto* xp1 = reinterpret_cast<const uint4*>(xptr1);
     float wf[8];
     unpack_e4m3x8_f32(make_uint2(q.x, q.y), wf);
-    float a = dot_f32x8_bf16u4(wf, pdl_load_gpu_relaxed_u4(xptr0), 0.0f);
-    float b = dot_f32x8_bf16u4(wf, pdl_load_gpu_relaxed_u4(xptr1), 0.0f);
+    float a = dot_f32x8_bf16u4(wf, __ldg(xp0 + 0), 0.0f);
+    float b = dot_f32x8_bf16u4(wf, __ldg(xp1 + 0), 0.0f);
     unpack_e4m3x8_f32(make_uint2(q.z, q.w), wf);
-    a = dot_f32x8_bf16u4(wf, pdl_load_gpu_relaxed_u4(xptr0 + 8), a);
-    b = dot_f32x8_bf16u4(wf, pdl_load_gpu_relaxed_u4(xptr1 + 8), b);
+    a = dot_f32x8_bf16u4(wf, __ldg(xp0 + 1), a);
+    b = dot_f32x8_bf16u4(wf, __ldg(xp1 + 1), b);
     const float sc = e8m0_to_f32(s8);
     return make_float2(a * sc, b * sc);
 }

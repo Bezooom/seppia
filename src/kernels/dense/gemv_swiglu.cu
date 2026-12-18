@@ -339,12 +339,13 @@ template <int M, int WarpsPerRow, l2::Evict Evict>
 void launch_swiglu_dp4a_wpr(const weights::Dense& w_gate, const weights::Dense& w_up,
                             const Q8ScratchDev& q8, uint16_t* out_u16, bool use_pdl,
                             cudaStream_t stream) {
+    (void)use_pdl;
     constexpr int k_rpc = 4 / WarpsPerRow;
     const dim3 grid(static_cast<unsigned>((w_gate.rows + k_rpc - 1) / k_rpc));
     dispatch_dp4a_format(w_gate.format, "dense: unsupported dp4a format", [&](auto fmt_tag) {
         constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
         launch_dense(gemv_swiglu_dp4a_kernel<k_fmt, M, WarpsPerRow, Evict>, grid, 256, 0, 1, false,
-                     use_pdl, stream, w_gate, w_up, q8.qs, q8.ds, out_u16, 0u);
+                     false, stream, w_gate, w_up, q8.qs, q8.ds, out_u16, 0u);
     });
 }
 
