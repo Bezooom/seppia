@@ -174,8 +174,18 @@ draft::SharedWeights NemochonkRuntime::shared_drafter_weights() const noexcept {
 }
 
 std::size_t NemochonkRuntime::finalize_reserve_bytes() const noexcept {
-    if (!cfg_.use_pruned_unembed) return 0;
-    return state_->pruned_unembed.reserve_bytes(weights_->lm_head, model_.vocab_size);
+    std::size_t total = 0;
+    if (cfg_.use_pruned_unembed) {
+        total += state_->pruned_unembed.reserve_bytes(weights_->lm_head, model_.vocab_size);
+    }
+    try {
+        const int chunk = std::clamp(cfg_.profile.prefill_chunk_tokens, 64, 512);
+        const std::size_t need = measure_prefill_scratch_bytes(chunk);
+        const std::size_t have = state_->prefill_scratch.capacity_bytes();
+        if (need > have) total += (need - have);
+    } catch (...) {
+    }
+    return total;
 }
 
 }  // namespace seppia::models::nemochonk

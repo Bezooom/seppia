@@ -30,27 +30,24 @@ bool wants_sparse_dsa(int total_ctx_tokens, const ModelConfig& m) noexcept {
 
 }  // namespace
 
-void NemochonkRuntime::ensure_prefill_scratch(int chunk_tokens) {
-    if (chunk_tokens <= state_->prefill_chunk_cap && state_->prefill_scratch.data() != nullptr &&
-        state_->prefill_io_arena.data() != nullptr) {
-        return;
-    }
-    const int target = std::max(chunk_tokens, 64);
+std::size_t NemochonkRuntime::measure_prefill_scratch_bytes(int target) const {
+    const int t = std::max(target, 64);
     StepGraphKey key{};
     key.bucket_rows = 0;
     key.head_kind = StepHeadKind::prefill_last;
     key.flags = k_step_sparse_dsa;
 
     std::size_t need = 4096;
-    const std::array<int, 3> probe_lens{target, std::min(target, 127), std::min(target, 64)};
+    const std::array<int, 3> probe_lens{t, std::min(t, 127), std::min(t, 64)};
     for (int p : probe_lens) {
         const int probe_pos0 =
             kv::is_sealed(state_->kv_fmt)
                 ? std::max(0, std::min(state_->max_ctx, 16384) - p)
                 : 0;
         nn::Ctx m = nn::Ctx::measure();
-        emit_step_body(m, key, p, probe_pos0, nullptr, nullptr, nullptr, nullptr, 1, true, false,
-                       nullptr, 0, state_->dev_logits, nullptr, 0);
+        const_cast<NemochonkRuntime*>(this)->emit_step_body(
+            m, key, p, probe_pos0, nullptr, nullptr, nullptr, nullptr, 1, true, false, nullptr, 0,
+            state_->dev_logits, nullptr, 0);
         need = std::max(need, m.total_bytes());
         if (mtp_drafter_ != nullptr) {
             nn::Ctx mm = nn::Ctx::measure();
@@ -59,7 +56,18 @@ void NemochonkRuntime::ensure_prefill_scratch(int chunk_tokens) {
             need = std::max(need, mm.total_bytes());
         }
     }
+    return need;
+}
+
+void NemochonkRuntime::ensure_prefill_scratch(int chunk_tokens) {
+    if (chunk_tokens <= state_->prefill_chunk_cap && state_->prefill_scratch.data() != nullptr &&
+        state_->prefill_io_arena.data() != nullptr) {
+        return;
+    }
+    const int target = std::max(chunk_tokens, 64);
+    const std::size_t need = measure_prefill_scratch_bytes(target);
     if (state_->prefill_scratch.capacity_bytes() < need) {
+        state_->prefill_scratch = cuda::Arena{};
         state_->prefill_scratch = cuda::Arena(need);
     }
     const std::size_t row_bytes = static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
@@ -73,6 +81,7 @@ void NemochonkRuntime::ensure_prefill_scratch(int chunk_tokens) {
     const std::size_t end_off = model::bump_offset(pb, row_bytes);
     const std::size_t st_off = model::bump_offset(pb, 2u * sizeof(int32_t));
     if (state_->prefill_io_arena.capacity_bytes() < pb.offset) {
+        state_->prefill_io_arena = cuda::Arena{};
         state_->prefill_io_arena = cuda::Arena(pb.offset);
     }
     auto* base = static_cast<std::byte*>(state_->prefill_io_arena.data());
@@ -112,7 +121,20 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
             : nullptr;
     const int max_pages = block_table != nullptr ? state_->max_pages_per_slot : 0;
 
-    const int chunk_cap = std::max(64, cfg_.profile.prefill_chunk_tokens);
+    int chunk_cap = std::max(64, cfg_.profile.prefill_chunk_tokens);
+    {
+        std::size_t free_now = 0;
+        std::size_t total_now = 0;
+        if (cudaMemGetInfo(&free_now, &total_now) == cudaSuccess) {
+            const std::size_t avail = free_now + state_->prefill_scratch.capacity_bytes();
+            constexpr std::size_t k_headroom = std::size_t{64} << 20;
+            const std::size_t budget = avail > k_headroom ? (avail - k_headroom) : 0;
+            while (chunk_cap > 128 &&
+                   measure_prefill_scratch_bytes(std::min(n_tok, chunk_cap)) > budget) {
+                chunk_cap = std::max(128, chunk_cap / 2);
+            }
+        }
+    }
     ensure_prefill_scratch(std::min(n_tok, chunk_cap));
 
     std::vector<EncodedVisionImage> enc_imgs;
@@ -264,6 +286,7 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
                 model::bump_offset(mb, static_cast<std::size_t>(max_pass_toks) *
                                            static_cast<std::size_t>(dim) * sizeof(uint16_t));
             if (state_->prefill_pass_arena.capacity_bytes() < mb.offset) {
+                state_->prefill_pass_arena = cuda::Arena{};
                 state_->prefill_pass_arena = cuda::Arena(mb.offset);
             }
             auto* pbase = static_cast<std::byte*>(state_->prefill_pass_arena.data());

@@ -616,8 +616,10 @@ class NemochonkRuntime final : public ModelRuntime {
 
   private:
     void allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_kv_pages,
-                             int initial_kv_pages, int checkpoint_slots);
+                             int initial_kv_pages, int checkpoint_slots,
+                             int max_verify_rows = 0);
     void ensure_mapped_ctx(int needed_tokens, Stream s);
+    std::size_t measure_prefill_scratch_bytes(int target) const;
     void ensure_prefill_scratch(int chunk_tokens);
     void measure_and_alloc_decode_scratch();
     void embed_tokens_to_bf16(nn::Ctx& c, const int32_t* tok_dev,

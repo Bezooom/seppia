@@ -1210,9 +1210,10 @@ void NemochonkRuntime::emit_step_body(nn::Ctx& c, const StepGraphKey& key, int r
 
 void NemochonkRuntime::measure_and_alloc_decode_scratch() {
     std::size_t peak = 0;
-    const std::array<int, 3> probe_rows{
-        1, k_max_decode_m,
-        std::min(k_max_step_rows, std::max(k_max_decode_m, state_->max_slots))};
+    const int max_r = std::clamp(std::max({k_max_decode_m, state_->max_slots,
+                                           state_->batch_logits_rows}),
+                                 k_max_decode_m, k_max_step_rows);
+    const std::array<int, 3> probe_rows{1, k_max_decode_m, max_r};
     for (int r : probe_rows) {
         for (bool sp : {false, true}) {
             StepGraphKey key{};
@@ -1242,6 +1243,7 @@ void NemochonkRuntime::measure_and_alloc_decode_scratch() {
     }
     const std::size_t alloc_bytes = std::max<std::size_t>(peak, 4096);
     if (state_->decode_scratch.capacity_bytes() < alloc_bytes) {
+        state_->decode_scratch = cuda::Arena{};
         state_->decode_scratch = cuda::Arena(alloc_bytes);
     }
 }

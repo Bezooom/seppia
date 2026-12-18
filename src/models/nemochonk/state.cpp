@@ -186,7 +186,8 @@ void NemochonkRuntime::flush_pending_gdp_if_needed(Stream s) {
 }
 
 void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_kv_pages,
-                                           int initial_kv_pages, int checkpoint_slots) {
+                                           int initial_kv_pages, int checkpoint_slots,
+                                           int max_verify_rows) {
     State& st = *state_;
     const ArchConfig& arch = weights_->arch;
     const kv::Format fmt = require_kv_format(cfg_.profile.precision.kv);
@@ -436,7 +437,10 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
         const std::size_t bsl_off =
             model::bump_offset(mb, k_max_active_slots * sizeof(kernels::SlotInput));
         const int bl_rows =
-            st.max_slots > 1 ? std::max(st.max_slots, k_max_step_rows) : k_max_decode_m;
+            st.max_slots > 1
+                ? std::clamp(std::max({st.max_slots, max_verify_rows, k_max_decode_m}),
+                             k_max_decode_m, k_max_step_rows)
+                : k_max_decode_m;
         const std::size_t blog_off = model::bump_offset(
             mb, static_cast<std::size_t>(bl_rows) * static_cast<std::size_t>(model_.vocab_size) *
                     sizeof(float));
@@ -606,11 +610,16 @@ BatchSpec NemochonkRuntime::batch_spec() const noexcept {
     const int pt = kernels::attn::k_kv_page_tokens;
     const std::size_t page_b =
         static_cast<std::size_t>(st.num_dsa) * single_layer_kv_bytes(st.kv_fmt, pt, model_).sum();
-    const std::size_t slot_b = slot_gdp_bytes(arch);
+    const std::size_t ckpt_b = slot_gdp_bytes(arch);
+    const std::size_t sampler_slot_b = models::Sampler::per_slot_state_bytes(model_.vocab_size);
+    const std::size_t bt_b =
+        static_cast<std::size_t>(std::max(1, st.max_pages_per_slot)) * sizeof(int32_t);
+    const std::size_t logits_b = static_cast<std::size_t>(model_.vocab_size) * sizeof(float);
+    const std::size_t slot_b = ckpt_b + sampler_slot_b + bt_b + logits_b;
     const int reported_max_slots = st.batch_pool_initialized ? st.max_slots : 32;
     const int reported_ckpt_slots = st.batch_pool_initialized ? st.checkpoint_slots : 16;
     const int reported_verify_rows =
-        (st.batch_pool_initialized && st.max_slots <= 1) ? k_max_decode_m : k_max_step_rows;
+        st.batch_pool_initialized ? st.batch_logits_rows : k_max_step_rows;
     return BatchSpec{
         .branch_mode = st.num_gdp > 0 ? BranchMode::checkpointed : BranchMode::any_page,
         .page_tokens = pt,
@@ -622,7 +631,7 @@ BatchSpec NemochonkRuntime::batch_spec() const noexcept {
         .checkpoint_slots = reported_ckpt_slots,
         .kv_page_bytes = page_b,
         .slot_state_bytes = slot_b,
-        .checkpoint_bytes = slot_b,
+        .checkpoint_bytes = ckpt_b,
         .max_neural_spec_slots = 0,
         .max_suffix_spec_slots = reported_max_slots,
         .max_spec_verify_rows = reported_verify_rows,
@@ -639,7 +648,7 @@ void NemochonkRuntime::init_batch_pool(const PoolConfig& cfg) {
     const int res_pages = std::max(1, cfg.reserved_kv_pages);
     const int init_pages = cfg.initial_kv_pages > 0 ? cfg.initial_kv_pages : res_pages;
     allocate_state_core(res_pages * pt, std::max(1, cfg.max_slots), res_pages, init_pages,
-                        cfg.checkpoint_slots);
+                        cfg.checkpoint_slots, cfg.max_spec_verify_rows);
     state_->batch_pool_initialized = true;
 }
 
@@ -754,6 +763,7 @@ void NemochonkRuntime::reset_slot(int32_t slot_id) {
         }
     }
     if (slot_id < st.max_slots) {
+        st.host_slot_pages[static_cast<std::size_t>(slot_id)].clear();
         st.host_slot_pos[static_cast<std::size_t>(slot_id)] = 0;
         st.prev_chunk_last_pos[static_cast<std::size_t>(slot_id)] = -1;
     }
