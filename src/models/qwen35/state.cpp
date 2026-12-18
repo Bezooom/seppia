@@ -308,8 +308,10 @@ void Qwen35Runtime::flush_pending_gdn_if_needed(Stream stream) {
             state_->ev_flush_gdn_h2d_done.record(stream);
             state_->flush_gdn_h2d_in_flight = true;
         }
+        const bool l2_persist_on =
+            cfg_.profile.precision.paths.l2_persist == gpu::L2PersistMode::active_state;
         const auto shape = make_gdn_shape(model_, static_cast<std::size_t>(state_->num_gdn),
-                                          cfg_.facts.l2_bytes, pg.head_map, 1, false);
+                                          cfg_.facts.l2_bytes, pg.head_map, 1, l2_persist_on);
         kernels::gdn::commit_all_layers(shape, state_->dev_gdn_commit_descs[bu], state_->num_gdn,
                                         state_->dev_flush_tree_commit, 0, stream);
         if (bank == 1) {
@@ -353,9 +355,11 @@ void Qwen35Runtime::flush_pending_gdn_if_needed(Stream stream) {
             state_->ev_flush_gdn_h2d_done.record(stream);
             state_->flush_gdn_h2d_in_flight = true;
         }
+        const bool l2_persist_on =
+            cfg_.profile.precision.paths.l2_persist == gpu::L2PersistMode::active_state;
         const auto shape = make_gdn_shape(model_, static_cast<std::size_t>(state_->num_gdn),
                                           cfg_.facts.l2_bytes, pg.head_map,
-                                          std::max(1, pg.batch_active_count), false);
+                                          std::max(1, pg.batch_active_count), l2_persist_on);
         kernels::gdn::commit_all_layers_slots(
             shape, state_->dev_gdn_commit_descs[bu], state_->num_gdn, state_->dev_flush_gdn_slots,
             state_->dev_flush_gdn_accepted, pg.batch_bucket_slots, stream, flush_commits_dev);
@@ -516,14 +520,21 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
 
     const auto ng = static_cast<std::size_t>(state_->num_gdn);
     const std::size_t conv_stride = math::align_up(gdn_conv_elems(model_), std::size_t{64});
-    const std::size_t rec_stride = math::align_up(gdn_rec_elems(model_), std::size_t{64});
+    const std::size_t rec_layer_stride = math::align_up(gdn_rec_elems(model_), std::size_t{64});
     state_->gdn_conv_slot_stride_elems = static_cast<int64_t>(conv_stride);
-    state_->gdn_rec_slot_stride_elems = static_cast<int64_t>(rec_stride);
+    state_->gdn_rec_layer_stride_elems = static_cast<int64_t>(rec_layer_stride);
+    state_->gdn_rec_slot_stride_elems = static_cast<int64_t>(ng * rec_layer_stride);
+    state_->gdn_rec_base = nullptr;
+    cuda::clear_l2_access_window(stream);
+    if (state_->aux_stream) cuda::clear_l2_access_window(state_->aux_stream.get());
+    state_->l2_persist_partition.reset();
+    state_->l2_persist_spec = {};
+    state_->l2_persist_window_bytes = 0;
+    state_->l2_window_suspended = false;
     if (ng > 0) {
         const std::size_t slots_u = static_cast<std::size_t>(state_->total_slots);
         Bump gb = Bump::measure();
         std::array<std::vector<std::size_t>, 2> c_off{};
-        std::vector<std::size_t> r_off(ng);
         for (int bank = 0; bank < 2; ++bank) {
             c_off[static_cast<std::size_t>(bank)].resize(ng);
             for (std::size_t g = 0; g < ng; ++g) {
@@ -531,9 +542,10 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
                     model::bump_offset(gb, slots_u * conv_stride * sizeof(float), k_align);
             }
         }
-        for (std::size_t g = 0; g < ng; ++g) {
-            r_off[g] = model::bump_offset(gb, slots_u * rec_stride * sizeof(float), k_align);
-        }
+        const std::size_t rec_total_b =
+            slots_u * static_cast<std::size_t>(state_->gdn_rec_slot_stride_elems) * sizeof(float);
+        const std::size_t rec_base_off =
+            rec_total_b > 0 ? model::bump_offset(gb, rec_total_b, k_align) : 0;
         state_->gdn_arena = cuda::Arena(gb.used_bytes(k_align));
         CUDA_CHECK(cudaMemsetAsync(state_->gdn_arena.data(), 0,
                                    state_->gdn_arena.capacity_bytes(), stream));
@@ -545,9 +557,51 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
                 state_->gdn_conv[bu][g] = reinterpret_cast<float*>(base + c_off[bu][g]);
             }
         }
+        state_->gdn_rec_base =
+            rec_total_b > 0 ? reinterpret_cast<float*>(base + rec_base_off) : nullptr;
         state_->gdn_rec.resize(ng);
         for (std::size_t g = 0; g < ng; ++g) {
-            state_->gdn_rec[g] = reinterpret_cast<float*>(base + r_off[g]);
+            state_->gdn_rec[g] =
+                state_->gdn_rec_base +
+                g * static_cast<std::size_t>(state_->gdn_rec_layer_stride_elems);
+        }
+
+        const std::size_t per_slot_rec_bytes =
+            static_cast<std::size_t>(state_->gdn_rec_slot_stride_elems) * sizeof(float);
+        const std::size_t per_slot_gdn_bytes =
+            per_slot_rec_bytes +
+            ng * static_cast<std::size_t>(state_->gdn_conv_slot_stride_elems) * sizeof(float);
+        if (cfg_.profile.precision.paths.l2_persist == gpu::L2PersistMode::active_state &&
+            state_->gdn_rec_base != nullptr && per_slot_rec_bytes > 0 &&
+            cfg_.facts.persisting_l2_max_bytes > 0 &&
+            per_slot_gdn_bytes * 10u <= cfg_.facts.l2_bytes * 9u) {
+            const std::size_t max_win = cfg_.facts.access_policy_max_window_bytes > 0
+                                            ? cfg_.facts.access_policy_max_window_bytes
+                                            : per_slot_rec_bytes;
+            const std::size_t win_bytes = std::min(per_slot_rec_bytes, max_win);
+            const std::size_t part_bytes = std::min(win_bytes, cfg_.facts.persisting_l2_max_bytes);
+            if (part_bytes > 0 && win_bytes > 0) {
+                state_->l2_persist_partition = cuda::L2PersistPartition(part_bytes);
+                const float hit_ratio =
+                    std::min(1.0f, static_cast<float>(part_bytes) / static_cast<float>(win_bytes));
+                const cuda::L2WindowSpec spec{
+                    .base_ptr = state_->gdn_rec_base,
+                    .num_bytes = win_bytes,
+                    .hit_ratio = hit_ratio,
+                    .hit_prop = cudaAccessPropertyPersisting,
+                    .miss_prop = cudaAccessPropertyStreaming,
+                };
+                if (cuda::apply_l2_access_window(stream, spec)) {
+                    if (state_->aux_stream) {
+                        (void)cuda::apply_l2_access_window(state_->aux_stream.get(), spec);
+                    }
+                    state_->l2_persist_spec = spec;
+                    state_->l2_persist_window_bytes = win_bytes;
+                    state_->l2_window_suspended = false;
+                } else {
+                    state_->l2_persist_partition.reset();
+                }
+            }
         }
     }
 
@@ -676,8 +730,10 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
         static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::SlotTreeCommit), k_align);
     const std::size_t sp_ftree_b = math::align_up(sizeof(kernels::TreeCommit), k_align);
     const std::size_t sp_tmeta_b = math::align_up(sizeof(draft::TreeDraftMeta), k_align);
-    const std::size_t spec_io_bytes =
-        sp_draft_b + sp_trees_b + sp_fslots_b + sp_facc_b + sp_fcommits_b + sp_ftree_b + sp_tmeta_b;
+    const std::size_t sp_page_upd_b =
+        math::align_up(static_cast<std::size_t>(k_max_active_slots) * sizeof(int32_t), k_align);
+    const std::size_t spec_io_bytes = sp_draft_b + sp_trees_b + sp_fslots_b + sp_facc_b +
+                                      sp_fcommits_b + sp_ftree_b + sp_tmeta_b + sp_page_upd_b;
     if (auto sp = cuda::try_pin(spec_io_bytes, cuda::k_default_pin_headroom_bytes)) {
         state_->spec_io_pinned = std::move(*sp);
     } else {
@@ -698,6 +754,9 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
         sp_base + sp_draft_b + sp_trees_b + sp_fslots_b + sp_facc_b + sp_fcommits_b);
     state_->host_tree_meta = reinterpret_cast<draft::TreeDraftMeta*>(
         sp_base + sp_draft_b + sp_trees_b + sp_fslots_b + sp_facc_b + sp_fcommits_b + sp_ftree_b);
+    state_->host_page_updates = reinterpret_cast<int32_t*>(
+        sp_base + sp_draft_b + sp_trees_b + sp_fslots_b + sp_facc_b + sp_fcommits_b + sp_ftree_b +
+        sp_tmeta_b);
 
     state_->host_block_tables.assign(static_cast<std::size_t>(state_->max_slots),
                                      std::vector<int32_t>(static_cast<std::size_t>(reserved_pages)));

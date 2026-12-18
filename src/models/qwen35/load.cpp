@@ -1778,31 +1778,62 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
 
     const checkpoint::TensorInfo& emb_ti = bundle.require(embed_name);
     if (cfg.policy.is_embed_host) {
-        w->embed_on_host = true;
         const std::size_t emb_bytes =
             static_cast<std::size_t>(vocab) * static_cast<std::size_t>(hidden) * sizeof(uint16_t);
-        auto pinned = cuda::try_pin(emb_bytes, cuda::k_default_pin_headroom_bytes);
-        std::byte* host_dst = nullptr;
-        if (pinned) {
-            w->embed_pinned = std::move(*pinned);
-            host_dst = w->embed_pinned.data();
-        } else {
-            perf::state().note("embed_pageable", "qwen35: host embed fell back to pageable RAM");
-            w->embed_host_fallback.resize(emb_bytes);
-            host_dst = w->embed_host_fallback.data();
+        auto copy_embed_host = [&](void* dst) {
+            if (emb_ti.storage == weights::Storage::bf16) {
+                SEPPIA_CHECK(emb_ti.bytes == emb_bytes, "qwen35 load: host embed bf16 size mismatch");
+                ld.queue_host_slice(emb_ti, dst);
+            } else {
+                const std::vector<float> vals = bundle.read_f32(embed_name);
+                SEPPIA_CHECK(vals.size() == static_cast<std::size_t>(vocab) * hidden,
+                             "qwen35 load: host embed numel mismatch");
+                auto* bf = static_cast<uint16_t*>(dst);
+                for (std::size_t i = 0; i < vals.size(); ++i) bf[i] = f32_to_bf16(vals[i]);
+            }
+        };
+        const std::size_t headroom_bytes = os::host_pin_headroom_bytes();
+        bool embed_uva_ok = false;
+        if (os::has_ram_headroom(emb_bytes, headroom_bytes)) {
+            if (auto mapped = cuda::try_map(emb_bytes, headroom_bytes)) {
+                copy_embed_host(mapped->data());
+                w->embed = weights::Dense{mapped->device_ptr(), nullptr, nullptr, nullptr, vocab,
+                                          hidden, 0, weights::DenseFormat::bf16};
+                w->embed_mapped = std::move(*mapped);
+                w->embed_on_host = false;
+                embed_uva_ok = true;
+            } else if (auto pinned = cuda::try_pin(emb_bytes, headroom_bytes)) {
+                if (void* dev_ptr = pinned->device_ptr(); dev_ptr != nullptr) {
+                    copy_embed_host(pinned->data());
+                    w->embed = weights::Dense{dev_ptr, nullptr, nullptr, nullptr, vocab, hidden, 0,
+                                              weights::DenseFormat::bf16};
+                    w->embed_pinned = std::move(*pinned);
+                    w->embed_on_host = false;
+                    embed_uva_ok = true;
+                }
+            }
         }
-        if (emb_ti.storage == weights::Storage::bf16) {
-            SEPPIA_CHECK(emb_ti.bytes == emb_bytes, "qwen35 load: host embed bf16 size mismatch");
-            ld.queue_host_slice(emb_ti, host_dst);
-        } else {
-            const std::vector<float> vals = bundle.read_f32(embed_name);
-            SEPPIA_CHECK(vals.size() == static_cast<std::size_t>(vocab) * hidden,
-                         "qwen35 load: host embed numel mismatch");
-            auto* bf = reinterpret_cast<uint16_t*>(host_dst);
-            for (std::size_t i = 0; i < vals.size(); ++i) bf[i] = f32_to_bf16(vals[i]);
+        if (!embed_uva_ok) {
+            perf::state().note("embed_host_unmapped",
+                               "qwen35 load: embedding table fell back from UVA to host staging");
+            w->embed_on_host = true;
+            auto pinned = os::has_ram_headroom(emb_bytes, headroom_bytes)
+                              ? cuda::try_pin(emb_bytes, headroom_bytes)
+                              : std::nullopt;
+            std::byte* host_dst = nullptr;
+            if (pinned) {
+                w->embed_pinned = std::move(*pinned);
+                host_dst = w->embed_pinned.data();
+            } else {
+                perf::state().note("embed_pageable",
+                                   "qwen35: host embed fell back to pageable RAM");
+                w->embed_host_fallback.resize(emb_bytes);
+                host_dst = w->embed_host_fallback.data();
+            }
+            copy_embed_host(host_dst);
+            w->embed = weights::Dense{host_dst, nullptr, nullptr, nullptr, vocab, hidden, 0,
+                                      weights::DenseFormat::bf16};
         }
-        w->embed = weights::Dense{host_dst, nullptr, nullptr, nullptr, vocab, hidden, 0,
-                                  weights::DenseFormat::bf16};
     } else {
         w->embed = ld.dense(embed_name, vocab, hidden, weights::DenseFormat::bf16, false, false);
     }

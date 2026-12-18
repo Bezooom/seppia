@@ -301,6 +301,23 @@ uint8_t Qwen35Runtime::current_step_flags(bool paged, bool has_mods, bool has_ma
 
 void Qwen35Runtime::clear_all_graphs() noexcept { step_graphs_.clear(stream_.get()); }
 
+void Qwen35Runtime::set_l2_window_suspended(bool suspend) noexcept {
+    if (!state_ || state_->l2_persist_window_bytes == 0 ||
+        state_->l2_window_suspended == suspend) {
+        return;
+    }
+    if (suspend) {
+        cuda::clear_l2_access_window(stream_.get());
+        if (state_->aux_stream) cuda::clear_l2_access_window(state_->aux_stream.get());
+    } else {
+        (void)cuda::apply_l2_access_window(stream_.get(), state_->l2_persist_spec);
+        if (state_->aux_stream) {
+            (void)cuda::apply_l2_access_window(state_->aux_stream.get(), state_->l2_persist_spec);
+        }
+    }
+    state_->l2_window_suspended = suspend;
+}
+
 void Qwen35Runtime::ensure_pool_initialized() {
     if (state_->batch_pool_initialized) return;
     finalize_ctx_and_graphs(std::max(16, cfg_.max_ctx_tokens));
@@ -380,6 +397,18 @@ void Qwen35Runtime::stage_embed_if_host(std::span<const int32_t> tokens, Stream 
 model::GraphCaptureResult Qwen35Runtime::run_step_graph(const StepGraphKey& key, bool allow_graph,
                                                         const BatchStepSlots* bs,
                                                         const BatchRequest* sample_req) {
+    if (state_->l2_persist_window_bytes > 0) {
+        const int active_slots = (bs != nullptr && bs->bucket_slots > 1) ? bs->bucket_slots : 1;
+        const std::size_t per_slot_gdn_bytes =
+            (static_cast<std::size_t>(state_->gdn_rec_slot_stride_elems) +
+             static_cast<std::size_t>(state_->num_gdn) *
+                 static_cast<std::size_t>(state_->gdn_conv_slot_stride_elems)) *
+            sizeof(float);
+        const bool suspend_l2 = active_slots > 1 &&
+                                static_cast<std::size_t>(active_slots) * per_slot_gdn_bytes * 10u >
+                                    cfg_.facts.l2_bytes * 9u;
+        set_l2_window_suspended(suspend_l2);
+    }
     Stream stream = stream_.get();
     auto emit = [&] {
         nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),

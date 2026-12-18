@@ -180,7 +180,7 @@ void Qwen35Runtime::run_linear_layer(nn::Ctx& c, const LayerWeights& lw, int gdn
     const auto shape = make_gdn_shape(
         model_, static_cast<std::size_t>(state_->num_gdn), cfg_.facts.l2_bytes, gw.head_map,
         bs != nullptr ? bs->bucket_slots : 1,
-        cfg_.profile.precision.paths.l2_hints == gpu::L2HintMode::evict_first);
+        cfg_.profile.precision.paths.l2_persist == gpu::L2PersistMode::active_state);
 
     if (is_prefill) {
         auto gdn_raw_out = c.alloc<__nv_bfloat16>(tokens, val_dim);
@@ -1333,15 +1333,26 @@ void Qwen35Runtime::run_prefill_chunk(std::span<const int32_t> tokens,
     if (weights_->embed_on_host) {
         const auto* base = static_cast<const std::byte*>(weights_->embed.data);
         const std::size_t row_b = static_cast<std::size_t>(hidden) * sizeof(uint16_t);
-        std::vector<std::byte> host_rows(static_cast<std::size_t>(n_tok) * row_b);
+        const std::size_t total_b = static_cast<std::size_t>(n_tok) * row_b;
+        if (total_b > state_->prefill_embed_cap_bytes) {
+            if (auto p = cuda::try_pin(total_b, cuda::k_default_pin_headroom_bytes)) {
+                state_->prefill_embed_pinned = std::move(*p);
+                state_->prefill_embed_cap_bytes = total_b;
+            } else {
+                perf::state().note("pageable_h2d",
+                                   "qwen35: prefill host-embed staging fell back to pageable");
+                state_->prefill_embed_pinned = cuda::PinnedHost::unpinned(total_b);
+                state_->prefill_embed_cap_bytes = total_b;
+            }
+        }
+        std::byte* stage = state_->prefill_embed_pinned.data();
         for (int i = 0; i < n_tok; ++i) {
             const int32_t tid = std::clamp(tokens[static_cast<std::size_t>(i)], 0,
                                            model_.vocab_size - 1);
-            std::memcpy(host_rows.data() + static_cast<std::size_t>(i) * row_b,
+            std::memcpy(stage + static_cast<std::size_t>(i) * row_b,
                         base + static_cast<std::size_t>(tid) * row_b, row_b);
         }
-        CUDA_CHECK(cudaMemcpyAsync(h.data, host_rows.data(), host_rows.size(),
-                                   cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(h.data, stage, total_b, cudaMemcpyHostToDevice, stream));
         cuda::sync_setup(stream);
     } else {
         const int32_t* src_tok = tokens.data();

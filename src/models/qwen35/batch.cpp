@@ -269,9 +269,10 @@ BatchResult Qwen35Runtime::step_batch(const BatchRequest& req) {
             slot0.new_logical_page < state_->max_pages_per_slot) {
             state_->host_block_tables[0][static_cast<std::size_t>(slot0.new_logical_page)] =
                 slot0.new_page_id;
+            state_->host_page_updates[0] = slot0.new_page_id;
             CUDA_CHECK(cudaMemcpyAsync(state_->dev_block_tables + slot0.new_logical_page,
-                                       &slot0.new_page_id, sizeof(int32_t), cudaMemcpyHostToDevice,
-                                       stream));
+                                       state_->host_page_updates, sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, stream));
         }
 
         StepInDev in{};
@@ -423,11 +424,12 @@ BatchResult Qwen35Runtime::step_batch(const BatchRequest& req) {
             state_->host_block_tables[static_cast<std::size_t>(si.slot_id)]
                                      [static_cast<std::size_t>(si.new_logical_page)] =
                 si.new_page_id;
+            state_->host_page_updates[i] = si.new_page_id;
             CUDA_CHECK(cudaMemcpyAsync(
                 state_->dev_block_tables +
                     static_cast<std::size_t>(si.slot_id) * state_->max_pages_per_slot +
                     si.new_logical_page,
-                &si.new_page_id, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+                state_->host_page_updates + i, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         }
     }
 

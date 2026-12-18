@@ -278,6 +278,7 @@ struct LayerWeights {
 
 struct Weights {
     cuda::Heap heap;
+    cuda::MappedHost embed_mapped;
     cuda::PinnedHost embed_pinned;
     std::vector<std::byte> embed_host_fallback;
     bool embed_on_host = false;
@@ -397,6 +398,7 @@ struct State {
     int64_t sink_slot_stride_bytes = 0;
     int64_t win_slot_stride_bytes = 0;
     int64_t gdn_conv_slot_stride_elems = 0;
+    int64_t gdn_rec_layer_stride_elems = 0;
     int64_t gdn_rec_slot_stride_elems = 0;
 
     std::vector<cuda::Heap> k_heaps;
@@ -417,6 +419,7 @@ struct State {
 
     cuda::Arena gdn_arena;
     std::array<std::vector<float*>, 2> gdn_conv;
+    float* gdn_rec_base = nullptr;
     std::vector<float*> gdn_rec;
 
     cuda::Arena gdn_stash_arena;
@@ -468,6 +471,8 @@ struct State {
     cuda::PinnedHost prefill_tok_pinned;
     int32_t* host_prefill_tokens = nullptr;
     int prefill_tok_cap = 0;
+    cuda::PinnedHost prefill_embed_pinned;
+    std::size_t prefill_embed_cap_bytes = 0;
     cuda::PinnedHost spec_io_pinned;
     int32_t* host_draft_count = nullptr;
     int32_t* host_draft_tokens = nullptr;
@@ -477,6 +482,7 @@ struct State {
     kernels::SlotTreeCommit* host_flush_gdn_commits = nullptr;
     kernels::TreeCommit* host_flush_tree_commit = nullptr;
     draft::TreeDraftMeta* host_tree_meta = nullptr;
+    int32_t* host_page_updates = nullptr;
     std::vector<uint32_t> host_spec_bitmask;
     std::vector<std::vector<int32_t>> host_block_tables;
     int64_t rope_pos_delta = 0;
@@ -505,6 +511,9 @@ struct State {
     cuda::DmaBatch dma_batch;
     cuda::VmmReservoir vmm_reservoir;
     cuda::L2PersistPartition l2_persist_partition;
+    cuda::L2WindowSpec l2_persist_spec{};
+    std::size_t l2_persist_window_bytes = 0;
+    bool l2_window_suspended = false;
 };
 
 std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfig& model,
@@ -626,6 +635,7 @@ class Qwen35Runtime final : public ModelRuntime {
     uint8_t current_step_flags(bool paged, bool has_mods = false, bool has_mask = false,
                                bool draft_ctx_proj = false) const noexcept;
     void clear_all_graphs() noexcept;
+    void set_l2_window_suspended(bool suspend) noexcept;
     void allocate_gdn_stash(int max_rows);
     void upload_gdn_commit_descs(Stream stream);
     void ensure_decode_scratch();
