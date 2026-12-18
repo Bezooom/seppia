@@ -310,9 +310,16 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
             state_->step_in_in_flight = false;
         }
         result.was_graph_capture = (replay.status == model::GraphReplay::captured);
-        if (req.record_taps && num_taps_ > 0 && state_->dev_taps != nullptr) {
-            result.verified_taps_bf16_dev = state_->dev_taps;
-            result.tap_row_stride_elems = num_taps_ * model_.hidden;
+        if (req.record_taps) {
+            if (wants_raw_hc_ && state_->dev_hc_mid != nullptr) {
+                const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
+                result.verified_taps_bf16_dev =
+                    reinterpret_cast<const uint16_t*>(state_->dev_hc_mid);
+                result.tap_row_stride_elems = hc_count * model_.hidden;
+            } else if (num_taps_ > 0 && state_->dev_taps != nullptr) {
+                result.verified_taps_bf16_dev = state_->dev_taps;
+                result.tap_row_stride_elems = num_taps_ * model_.hidden;
+            }
         }
 
         const int accepted_tokens =
@@ -617,9 +624,15 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
         effective_req, stream, logits_for_logprobs, model_.vocab_size);
     state_->step_in_in_flight = false;
     result.was_graph_capture = (replay.status == model::GraphReplay::captured);
-    if (req.record_taps && num_taps_ > 0 && state_->dev_batch_taps != nullptr) {
-        result.verified_taps_bf16_dev = state_->dev_batch_taps;
-        result.tap_row_stride_elems = num_taps_ * model_.hidden;
+    if (req.record_taps) {
+        if (wants_raw_hc_ && exec_rows <= k_max_step_rows && state_->dev_hc_mid != nullptr) {
+            const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
+            result.verified_taps_bf16_dev = reinterpret_cast<const uint16_t*>(state_->dev_hc_mid);
+            result.tap_row_stride_elems = hc_count * model_.hidden;
+        } else if (num_taps_ > 0 && state_->dev_batch_taps != nullptr) {
+            result.verified_taps_bf16_dev = state_->dev_batch_taps;
+            result.tap_row_stride_elems = num_taps_ * model_.hidden;
+        }
     }
 
     for (int slot_idx = 0; slot_idx < req.active_slots; ++slot_idx) {

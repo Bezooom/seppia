@@ -1,10 +1,9 @@
-#include "core/cuda_check.h"
 #include "core/check.h"
+#include "core/cuda_check.h"
 #include "core/math.h"
 #include "kernels/dense/dense.h"
 #include "kernels/dense/gemv_common.cuh"
 #include "kernels/dense/s8tc_tiles.cuh"
-#include "kernels/dense/small_gemm.h"
 #include "kernels/dense/weight_tile_dp4a.cuh"
 
 #include <cuda_bf16.h>
@@ -16,8 +15,22 @@
 namespace seppia::kernels::dense {
 namespace {
 
-constexpr int k_hc_mix_max_m = 64;
-constexpr int k_hc_mix_max_rows = 1024;
+constexpr int k_gated_mix_max_m = 64;
+constexpr int k_gated_mix_max_rows = 1024;
+constexpr int k_gated_mix_max_groups = 8;
+
+__device__ __forceinline__ int dp4a_u4_q8(uint4 a, uint4 b) {
+    int dp = __dp4a(static_cast<int32_t>(a.x), static_cast<int32_t>(b.x), 0);
+    dp = __dp4a(static_cast<int32_t>(a.y), static_cast<int32_t>(b.y), dp);
+    dp = __dp4a(static_cast<int32_t>(a.z), static_cast<int32_t>(b.z), dp);
+    return __dp4a(static_cast<int32_t>(a.w), static_cast<int32_t>(b.w), dp);
+}
+
+bool is_split_q8_0_weight(const weights::Dense& w) noexcept {
+    return w.format == weights::DenseFormat::q8_0 && w.layout == weights::DenseLayout::row_major &&
+           w.scales != nullptr && w.row_map == nullptr && w.data != nullptr &&
+           (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u;
+}
 
 template <bool NeedsSum>
 __global__ void __launch_bounds__(128)
@@ -35,6 +48,53 @@ quantize_x_q8_1_dyn_kernel(const __nv_bfloat16* __restrict__ x, int m_total, int
     quantize_x32_warp<NeedsSum>(x + static_cast<std::size_t>(m) * cols + b * 32,
                                 q8_qs + static_cast<std::size_t>(idx) * 8, d, &s, lane);
     if (lane == 0) q8_ds[idx] = make_float2(d, s);
+}
+
+template <l2::Evict Evict>
+__global__ void __launch_bounds__(256, 3)
+small_gemm_q8_0_down_f32_kernel(const uint8_t* __restrict__ w_qs,
+                                const uint16_t* __restrict__ w_ds, int rows, int cols,
+                                const int32_t* __restrict__ in_qs, const float2* __restrict__ in_ds,
+                                int m, float* __restrict__ out_f32) {
+    const int wid = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row = static_cast<int>(blockIdx.x) * 8 + wid;
+    const int m_base = static_cast<int>(blockIdx.y) * 8;
+    const int m_cnt = min(8, m - m_base);
+    if (row >= rows || m_cnt <= 0) return;
+
+    const int nblocks = cols >> 5;
+    const uint64_t pol = l2::policy<Evict>();
+    const std::size_t row_q_off = static_cast<std::size_t>(row) * cols;
+    const std::size_t row_d_off = static_cast<std::size_t>(row) * nblocks;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll 1
+    for (int kb = lane; kb < nblocks; kb += 32) {
+        const uint4 wq0 = l2::ld_stream<Evict>(w_qs + row_q_off + kb * 32, pol);
+        const uint4 wq1 = l2::ld_stream<Evict>(w_qs + row_q_off + kb * 32 + 16, pol);
+        const float wd = quant_f16_to_f32(__ldg(w_ds + row_d_off + kb));
+#pragma unroll
+        for (int mi = 0; mi < 8; ++mi) {
+            if (mi < m_cnt) {
+                const std::size_t xb = static_cast<std::size_t>(m_base + mi) * nblocks + kb;
+                const uint4 xq0 = __ldg(reinterpret_cast<const uint4*>(in_qs + xb * 8u));
+                const uint4 xq1 = __ldg(reinterpret_cast<const uint4*>(in_qs + xb * 8u + 4u));
+                const float xd = __ldg(&in_ds[xb].x);
+                const int dp = dp4a_u4_q8(wq0, xq0) + dp4a_u4_q8(wq1, xq1);
+                acc[mi] = fmaf(wd * xd, static_cast<float>(dp), acc[mi]);
+            }
+        }
+    }
+#pragma unroll
+    for (int mi = 0; mi < 8; ++mi) {
+        if (mi < m_cnt) {
+            const float v = warp_reduce_sum(acc[mi]);
+            if (lane == 0) {
+                out_f32[static_cast<std::size_t>(m_base + mi) * rows + row] = v;
+            }
+        }
+    }
 }
 
 __global__ void __launch_bounds__(256)
@@ -70,6 +130,102 @@ small_gemm_silu_q8_emit_kernel(const float* __restrict__ down_f32, int m, int w_
         const float scaled = round_bf16(total) * pre_scale;
         tail_out[static_cast<std::size_t>(mi) * tail_rows + tid] =
             tail_scale / (1.0f + expf(-scaled));
+    }
+}
+
+template <l2::Evict Evict>
+__global__ void __launch_bounds__(256, 4)
+small_gemm_q8_0_gated_mix_kernel(const uint8_t* __restrict__ w_qs,
+                                 const uint16_t* __restrict__ w_ds, int silu_rows, int groups,
+                                 int group_dim, const int32_t* __restrict__ lo_qs,
+                                 const float2* __restrict__ lo_ds,
+                                 const __nv_bfloat16* __restrict__ xn, int m,
+                                 uint16_t* __restrict__ out_bf16, uint16_t* __restrict__ tap_out,
+                                 std::size_t tap_row_elems, std::size_t tap_col_offset,
+                                 int32_t* __restrict__ q8_qs_out, float2* __restrict__ q8_ds_out) {
+    __shared__ uint16_t s_out[8][32];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int ch_in_warp = lane >> 3;
+    const int k_lane = lane & 7;
+    const int ch = wid * 4 + ch_in_warp;
+    const int tile32 = static_cast<int>(blockIdx.x);
+    const int d = tile32 * 32 + ch;
+    const int m_base = static_cast<int>(blockIdx.y) * 8;
+    const int m_cnt = min(8, m - m_base);
+    if (d >= group_dim || m_cnt <= 0) return;
+
+    const int lo_nb = silu_rows >> 5;
+    const uint64_t pol = l2::policy<Evict>();
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+#pragma unroll 1
+    for (int g = 0; g < groups; ++g) {
+        const int row = g * group_dim + d;
+        const std::size_t row_q_off = static_cast<std::size_t>(row) * silu_rows;
+        const std::size_t row_d_off = static_cast<std::size_t>(row) * lo_nb;
+        float dot[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll 1
+        for (int kb = k_lane; kb < lo_nb; kb += 8) {
+            const uint4 wq0 = l2::ld_stream<Evict>(w_qs + row_q_off + kb * 32, pol);
+            const uint4 wq1 = l2::ld_stream<Evict>(w_qs + row_q_off + kb * 32 + 16, pol);
+            const float wd = quant_f16_to_f32(__ldg(w_ds + row_d_off + kb));
+#pragma unroll
+            for (int mi = 0; mi < 8; ++mi) {
+                if (mi < m_cnt) {
+                    const std::size_t xb = static_cast<std::size_t>(m_base + mi) * lo_nb + kb;
+                    const uint4 xq0 = __ldg(reinterpret_cast<const uint4*>(lo_qs + xb * 8u));
+                    const uint4 xq1 = __ldg(reinterpret_cast<const uint4*>(lo_qs + xb * 8u + 4u));
+                    const float xd = __ldg(&lo_ds[xb].x);
+                    const int dp = dp4a_u4_q8(wq0, xq0) + dp4a_u4_q8(wq1, xq1);
+                    dot[mi] = fmaf(wd * xd, static_cast<float>(dp), dot[mi]);
+                }
+            }
+        }
+#pragma unroll
+        for (int mi = 0; mi < 8; ++mi) {
+            if (mi < m_cnt) {
+                float v = dot[mi];
+                v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+                v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
+                v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+                if (k_lane == 0) {
+                    const float g_bf = round_bf16(v);
+                    const float sig = 1.0f / (1.0f + expf(-g_bf));
+                    const std::size_t xn_off =
+                        (static_cast<std::size_t>(m_base + mi) * groups + g) * group_dim + d;
+                    const float x_val = __bfloat162float(xn[xn_off]);
+                    acc[mi] = fmaf(x_val, sig, acc[mi]);
+                }
+            }
+        }
+    }
+
+    const float inv_groups = 1.0f / static_cast<float>(groups);
+    if (k_lane == 0) {
+#pragma unroll
+        for (int mi = 0; mi < 8; ++mi) {
+            if (mi < m_cnt) {
+                const uint16_t bf_bits = f32_to_bf16_bits(acc[mi] * inv_groups);
+                const std::size_t row_m = static_cast<std::size_t>(m_base + mi);
+                out_bf16[row_m * group_dim + d] = bf_bits;
+                if (tap_out != nullptr) {
+                    tap_out[row_m * tap_row_elems + tap_col_offset + d] = bf_bits;
+                }
+                if (q8_qs_out != nullptr) s_out[mi][ch] = bf_bits;
+            }
+        }
+    }
+    if (q8_qs_out != nullptr) {
+        __syncthreads();
+        if (wid < m_cnt) {
+            const std::size_t blk = static_cast<std::size_t>(m_base + wid) *
+                                        static_cast<std::size_t>(group_dim >> 5) +
+                                    tile32;
+            detail::emit_q8_blk_warp32(s_out[wid][lane], q8_qs_out, q8_ds_out, blk, lane);
+        }
     }
 }
 
@@ -181,14 +337,24 @@ void small_gemm_bf16(const void* x_bf16, int m, int cols, const weights::Dense& 
                          use_pdl, use_l2, stream, q8.split_partial, q8.split_done);
 }
 
-bool supports_small_gemm_hc_mix(const weights::Dense& down_w, const weights::Dense& up_w, int m,
-                                int silu_rows, int tail_rows, int groups, int group_dim) noexcept {
-    if (m <= k_max_batch_decode_m || m > k_hc_mix_max_m) return false;
-    if (groups != 4 || silu_rows != 256 || tail_rows < 0 || tail_rows > 32) return false;
-    if ((silu_rows + tail_rows) != down_w.rows || down_w.rows > k_hc_mix_max_rows) return false;
+bool supports_small_gemm_gated_mix(const weights::Dense& down_w, const weights::Dense& up_w, int m,
+                                   int silu_rows, int tail_rows, int groups,
+                                   int group_dim) noexcept {
+    if (groups < 1 || groups > k_gated_mix_max_groups) return false;
+    if (silu_rows <= 0 || (silu_rows & 31) != 0 || tail_rows < 0 || tail_rows > 32) return false;
+    if ((silu_rows + tail_rows) != down_w.rows || down_w.rows > k_gated_mix_max_rows) return false;
     if (group_dim <= 0 || (group_dim & 31) != 0 || groups * group_dim != up_w.rows) return false;
-    if (up_w.layout != weights::DenseLayout::s8tc_16x32 || up_w.cols != 256 ||
-        !s8tc_supports_format(up_w.format) || up_w.data == nullptr || up_w.row_map != nullptr ||
+    if (up_w.cols != silu_rows) return false;
+
+    if (is_split_q8_0_weight(down_w) && is_split_q8_0_weight(up_w)) {
+        return m > k_max_decode_m && m <= k_gated_mix_max_m && down_w.cols > 0 &&
+               (down_w.cols & 31) == 0;
+    }
+
+    if (m <= k_max_batch_decode_m || m > k_gated_mix_max_m) return false;
+    if (groups != 4 || silu_rows != 256) return false;
+    if (up_w.layout != weights::DenseLayout::s8tc_16x32 || !s8tc_supports_format(up_w.format) ||
+        up_w.data == nullptr || up_w.row_map != nullptr ||
         (reinterpret_cast<std::uintptr_t>(up_w.data) & 15u) != 0u) {
         return false;
     }
@@ -198,10 +364,10 @@ bool supports_small_gemm_hc_mix(const weights::Dense& down_w, const weights::Den
            (reinterpret_cast<std::uintptr_t>(down_w.data) & 15u) == 0u;
 }
 
-std::size_t small_gemm_hc_mix_scratch_bytes(int m, int hc_dim, int down_rows,
-                                            int silu_rows) noexcept {
-    if (m <= 0 || hc_dim <= 0 || down_rows <= 0 || silu_rows <= 0) return 0;
-    const std::size_t in_nb = static_cast<std::size_t>(hc_dim >> 5);
+std::size_t small_gemm_gated_mix_scratch_bytes(int m, int in_cols, int down_rows,
+                                               int silu_rows) noexcept {
+    if (m <= 0 || in_cols <= 0 || down_rows <= 0 || silu_rows <= 0) return 0;
+    const std::size_t in_nb = static_cast<std::size_t>(in_cols >> 5);
     const std::size_t lo_nb = static_cast<std::size_t>(silu_rows >> 5);
     const std::size_t in_qs =
         math::align_up(static_cast<std::size_t>(m) * in_nb * 8u * sizeof(int32_t), 256u);
@@ -216,22 +382,23 @@ std::size_t small_gemm_hc_mix_scratch_bytes(int m, int hc_dim, int down_rows,
     return in_qs + in_ds + lo_qs + lo_ds + part;
 }
 
-void small_gemm_hc_mix(const void* xn_bf16, int m, int hc_dim, const weights::Dense& down_w,
-                       const weights::Dense& up_w, int silu_rows, int tail_rows, int groups,
-                       int group_dim, float pre_scale, float tail_scale, float* tail_out,
-                       void* out_bf16, void* tap_out, std::size_t tap_row_elems,
-                       std::size_t tap_col_offset, void* ws, std::size_t ws_bytes,
-                       const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
-                       int q8_out_slot) {
+void small_gemm_gated_mix(const void* xn_bf16, int m, int in_cols, const weights::Dense& down_w,
+                          const weights::Dense& up_w, int silu_rows, int tail_rows, int groups,
+                          int group_dim, float pre_scale, float tail_scale, float* tail_out,
+                          void* out_bf16, void* tap_out, std::size_t tap_row_elems,
+                          std::size_t tap_col_offset, void* ws, std::size_t ws_bytes,
+                          const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
+                          int q8_out_slot) {
     SEPPIA_CHECK(xn_bf16 != nullptr && out_bf16 != nullptr && ws != nullptr &&
-                     down_w.cols == hc_dim &&
-                     supports_small_gemm_hc_mix(down_w, up_w, m, silu_rows, tail_rows, groups,
-                                                group_dim),
-                 "dense::small_gemm_hc_mix: invalid arguments");
-    const std::size_t need = small_gemm_hc_mix_scratch_bytes(m, hc_dim, down_w.rows, silu_rows);
-    SEPPIA_CHECK(ws_bytes >= need, "dense::small_gemm_hc_mix: workspace too small");
+                     down_w.cols == in_cols &&
+                     supports_small_gemm_gated_mix(down_w, up_w, m, silu_rows, tail_rows, groups,
+                                                   group_dim),
+                 "dense::small_gemm_gated_mix: invalid arguments");
+    const std::size_t need =
+        small_gemm_gated_mix_scratch_bytes(m, in_cols, down_w.rows, silu_rows);
+    SEPPIA_CHECK(ws_bytes >= need, "dense::small_gemm_gated_mix: workspace too small");
 
-    const int in_nb = hc_dim >> 5;
+    const int in_nb = in_cols >> 5;
     const int lo_nb = silu_rows >> 5;
     const std::size_t in_qs_b =
         math::align_up(static_cast<std::size_t>(m) * in_nb * 8u * sizeof(int32_t), 256u);
@@ -251,16 +418,67 @@ void small_gemm_hc_mix(const void* xn_bf16, int m, int hc_dim, const weights::De
     const auto* xn_ptr = static_cast<const __nv_bfloat16*>(xn_bf16);
     const dim3 qgrid(static_cast<unsigned>((m * in_nb + 3) / 4));
     if (q8_1_needs_sum(down_w.format)) {
-        quantize_x_q8_1_dyn_kernel<true><<<qgrid, 128, 0, stream>>>(xn_ptr, m, hc_dim, in_nb, in_qs,
-                                                                    in_ds);
+        quantize_x_q8_1_dyn_kernel<true>
+            <<<qgrid, 128, 0, stream>>>(xn_ptr, m, in_cols, in_nb, in_qs, in_ds);
     } else {
-        quantize_x_q8_1_dyn_kernel<false><<<qgrid, 128, 0, stream>>>(xn_ptr, m, hc_dim, in_nb,
-                                                                     in_qs, in_ds);
+        quantize_x_q8_1_dyn_kernel<false>
+            <<<qgrid, 128, 0, stream>>>(xn_ptr, m, in_cols, in_nb, in_qs, in_ds);
     }
     CUDA_CHECK(cudaGetLastError());
 
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    const bool split_q8 = is_split_q8_0_weight(down_w) && is_split_q8_0_weight(up_w);
+
+    const bool emit_q8 = (q8_out_slot >= 0);
+    if (emit_q8) {
+        SEPPIA_CHECK(m <= k_max_batch_decode_m && (group_dim >> 5) <= detail::k_q8_max_blocks,
+                     "dense::small_gemm_gated_mix: q8_out_slot requires m <= 32");
+    }
+
+    if (split_q8) {
+        const dim3 dgrid(static_cast<unsigned>((down_w.rows + 7) / 8),
+                         static_cast<unsigned>((m + 7) / 8));
+        if (use_l2) {
+            small_gemm_q8_0_down_f32_kernel<l2::Evict::first><<<dgrid, 256, 0, stream>>>(
+                static_cast<const uint8_t*>(down_w.data),
+                static_cast<const uint16_t*>(down_w.scales), down_w.rows, in_cols, in_qs, in_ds, m,
+                part);
+        } else {
+            small_gemm_q8_0_down_f32_kernel<l2::Evict::none><<<dgrid, 256, 0, stream>>>(
+                static_cast<const uint8_t*>(down_w.data),
+                static_cast<const uint16_t*>(down_w.scales), down_w.rows, in_cols, in_qs, in_ds, m,
+                part);
+        }
+        CUDA_CHECK(cudaGetLastError());
+
+        const dim3 rgrid(static_cast<unsigned>(m), static_cast<unsigned>((silu_rows + 255) / 256));
+        small_gemm_silu_q8_emit_kernel<<<rgrid, 256, 0, stream>>>(
+            part, m, down_w.rows, tail_out, lo_qs, lo_ds, silu_rows, tail_rows, lo_nb, pre_scale,
+            tail_scale);
+        CUDA_CHECK(cudaGetLastError());
+
+        const detail::Q8ScratchDev q8_out =
+            emit_q8 ? detail::slot_of(detail::q8_scratch_for_current_device(stream), q8_out_slot)
+                    : detail::Q8ScratchDev{};
+        const dim3 mgrid(static_cast<unsigned>(group_dim >> 5), static_cast<unsigned>((m + 7) / 8));
+        if (use_l2) {
+            small_gemm_q8_0_gated_mix_kernel<l2::Evict::first><<<mgrid, 256, 0, stream>>>(
+                static_cast<const uint8_t*>(up_w.data), static_cast<const uint16_t*>(up_w.scales),
+                silu_rows, groups, group_dim, lo_qs, lo_ds, xn_ptr, m,
+                static_cast<uint16_t*>(out_bf16), static_cast<uint16_t*>(tap_out), tap_row_elems,
+                tap_col_offset, q8_out.qs, q8_out.ds);
+        } else {
+            small_gemm_q8_0_gated_mix_kernel<l2::Evict::none><<<mgrid, 256, 0, stream>>>(
+                static_cast<const uint8_t*>(up_w.data), static_cast<const uint16_t*>(up_w.scales),
+                silu_rows, groups, group_dim, lo_qs, lo_ds, xn_ptr, m,
+                static_cast<uint16_t*>(out_bf16), static_cast<uint16_t*>(tap_out), tap_row_elems,
+                tap_col_offset, q8_out.qs, q8_out.ds);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
     const detail::Q8ScratchDev q8 = detail::q8_scratch_for_current_device(stream);
     detail::s8tc_gemv_q8(down_w, m, in_qs, in_ds, nullptr, part, facts.sms, use_pdl, use_l2,
                          stream, q8.split_partial, q8.split_done);
@@ -271,11 +489,6 @@ void small_gemm_hc_mix(const void* xn_bf16, int m, int hc_dim, const weights::De
         tail_scale);
     CUDA_CHECK(cudaGetLastError());
 
-    const bool emit_q8 = (q8_out_slot >= 0);
-    if (emit_q8) {
-        SEPPIA_CHECK(m <= k_max_batch_decode_m && (group_dim >> 5) <= detail::k_q8_max_blocks,
-                     "dense::small_gemm_hc_mix: q8_out_slot requires m <= 32");
-    }
     const detail::Q8ScratchDev q8_out =
         emit_q8 ? detail::slot_of(q8, q8_out_slot) : detail::Q8ScratchDev{};
     GatedMixSpec mix_spec{};

@@ -1107,5 +1107,4 @@ void qsa_idx_prep_bf16(const __nv_bfloat16* qk_src, int src_row_stride, const fl
         head_dim, rotary_dim, eps, neg_2_log_theta_over_d, pos0, pos_dev, tree_depth_dev));
 }
 
-
 }  // namespace seppia::models::qwen4::kernels_q4

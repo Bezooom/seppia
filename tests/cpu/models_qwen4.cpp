@@ -1,5 +1,6 @@
 #include "core/os.h"
 #include "core/safetensors.h"
+#include "kernels/common/format_predicates.h"
 #include "models/common/registry.h"
 #include "models/common/weight_helpers.h"
 #include "models/qwen4/arch.h"
@@ -1249,57 +1250,106 @@ void test_spilled_moe_decode_routing_sweep() {
     SEPPIA_TEST_CHECK(!q4::should_use_prefill_moe(false, 32, false, true, true, 192, 64, k_exp, k_tk));
 }
 
-void test_prefill_w8a8_policy() {
+void test_qwen4_mtp_window_and_batch_keys() {
     alignas(16) uint8_t dummy_data[64]{};
-    float dummy_scales[1]{1.0f};
+    alignas(16) float dummy_scales[4]{1.0f, 1.0f, 1.0f, 1.0f};
     gpu::Facts sm86{};
     sm86.cc_major = 8;
     sm86.cc_minor = 6;
-    sm86.has_fp8 = false;
-    gpu::Facts sm89{};
-    sm89.cc_major = 8;
-    sm89.cc_minor = 9;
-    sm89.has_fp8 = true;
     gpu::Facts sm75{};
     sm75.cc_major = 7;
     sm75.cc_minor = 5;
-    sm75.has_fp8 = false;
 
-    weights::Dense native_i8{};
-    native_i8.data = dummy_data;
-    native_i8.scales = dummy_scales;
-    native_i8.rows = 2048;
-    native_i8.cols = 2048;
-    native_i8.format = weights::DenseFormat::int8;
-    native_i8.layout = weights::DenseLayout::row_major;
+    weights::Dense q8_split{};
+    q8_split.data = dummy_data;
+    q8_split.scales = dummy_scales;
+    q8_split.rows = 2048;
+    q8_split.cols = 2048;
+    q8_split.format = weights::DenseFormat::q8_0;
+    q8_split.layout = weights::DenseLayout::row_major;
+    SEPPIA_TEST_CHECK(kernels::supports_q8_tc_gemm_shape(q8_split, sm86));
+    SEPPIA_TEST_CHECK(!kernels::supports_q8_tc_gemm_shape(q8_split, sm75));
 
-    SEPPIA_TEST_CHECK(q4::use_prefill_w8a8(native_i8, 128, sm86));
-    SEPPIA_TEST_CHECK(q4::use_prefill_w8a8(native_i8, 512, sm89));
-    SEPPIA_TEST_CHECK(!q4::use_prefill_w8a8(native_i8, 127, sm86));
-    SEPPIA_TEST_CHECK(!q4::use_prefill_w8a8(native_i8, 128, sm75));
+    weights::Dense q8_raw = q8_split;
+    q8_raw.scales = nullptr;
+    SEPPIA_TEST_CHECK(kernels::supports_q8_tc_gemm_shape(q8_raw, sm86));
 
-    weights::Dense bad_align = native_i8;
-    bad_align.data = dummy_data + 1;
-    SEPPIA_TEST_CHECK(!q4::use_prefill_w8a8(bad_align, 256, sm86));
-    weights::Dense no_scales = native_i8;
-    no_scales.scales = nullptr;
-    SEPPIA_TEST_CHECK(!q4::use_prefill_w8a8(no_scales, 256, sm86));
+    weights::Dense q8_bad_align = q8_split;
+    q8_bad_align.data = dummy_data + 1;
+    SEPPIA_TEST_CHECK(!kernels::supports_q8_tc_gemm_shape(q8_bad_align, sm86));
 
-    for (weights::DenseFormat fmt : {weights::DenseFormat::q5_k, weights::DenseFormat::q6_k,
-                                     weights::DenseFormat::q8_0, weights::DenseFormat::q4_k,
-                                     weights::DenseFormat::bf16, weights::DenseFormat::fp8,
-                                     weights::DenseFormat::exl3}) {
-        weights::Dense w{};
-        w.data = dummy_data;
-        w.scales = dummy_scales;
-        w.rows = 2048;
-        w.cols = 2048;
-        w.format = fmt;
-        w.layout = weights::DenseLayout::row_major;
-        SEPPIA_TEST_CHECK(!q4::use_prefill_w8a8(w, 128, sm86));
-        SEPPIA_TEST_CHECK(!q4::use_prefill_w8a8(w, 512, sm86));
-        SEPPIA_TEST_CHECK(!q4::use_prefill_w8a8(w, 512, sm89));
-    }
+    weights::Dense q8_bad_cols = q8_split;
+    q8_bad_cols.cols = 288;
+    SEPPIA_TEST_CHECK(!kernels::supports_q8_tc_gemm_shape(q8_bad_cols, sm86));
+
+    SEPPIA_TEST_CHECK(kernels::wgemm_q8_supported_shape(
+        kernels::ExpertFormat::q6_k, kernels::GateUpLayout::interleaved, true, 17, 512, 2048));
+    SEPPIA_TEST_CHECK(kernels::wgemm_q8_supported_shape(
+        kernels::ExpertFormat::q3_k, kernels::GateUpLayout::split, true, 64, 512, 256));
+    SEPPIA_TEST_CHECK(kernels::wgemm_q8_supported_shape(
+        kernels::ExpertFormat::q8_0, kernels::GateUpLayout::interleaved, false, 33, 256, 128));
+    SEPPIA_TEST_CHECK(!kernels::wgemm_q8_supported_shape(
+        kernels::ExpertFormat::q8_0, kernels::GateUpLayout::nongated, true, 33, 256, 256));
+    SEPPIA_TEST_CHECK(kernels::supports_s8tc_decode_shape(
+        kernels::ExpertFormat::iq4_xs, kernels::ExpertFormat::iq4_xs,
+        kernels::GateUpLayout::interleaved, 64, 2048, 512, 256, 8));
+    SEPPIA_TEST_CHECK(!kernels::supports_s8tc_decode_shape(
+        kernels::ExpertFormat::iq4_xs, kernels::ExpertFormat::iq4_xs,
+        kernels::GateUpLayout::interleaved, 65, 2048, 512, 256, 8));
+    SEPPIA_TEST_CHECK(!kernels::supports_s8tc_decode_shape(
+        kernels::ExpertFormat::iq4_xs, kernels::ExpertFormat::iq4_xs,
+        kernels::GateUpLayout::nongated, 32, 2048, 512, 256, 8));
+
+    SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(0), 1);
+    SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(1), 1);
+    SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(2), 2);
+    SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(3), 4);
+    SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(4), 4);
+    SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(5), 8);
+    SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(8), 8);
+    SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(9), 12);
+    SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(12), 12);
+    SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(13), 16);
+    SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(16), 16);
+
+    SEPPIA_TEST_EQ(models::mtp_slot_caps_bytes(100, 200, 0, 50, 256), std::size_t{768});
+    SEPPIA_TEST_EQ(models::mtp_slot_caps_bytes(100, 200, 12, 50, 256), std::size_t{1024});
+
+    models::MtpWindow w{.max_ctx = 64, .pos_base = 100};
+    SEPPIA_TEST_EQ(w.remaining_from(99), 0);
+    SEPPIA_TEST_EQ(w.remaining_from(100), 64);
+    SEPPIA_TEST_EQ(w.remaining_from(160), 4);
+    SEPPIA_TEST_EQ(w.remaining_from(163), 1);
+    SEPPIA_TEST_EQ(w.remaining_from(164), 0);
+
+    const models::MtpGraphKey base{
+        .mode = models::MtpGraphMode::batch_propose,
+        .accepted = 0,
+        .steps = 4,
+        .draft_vocab = 248320,
+        .taps_ptr = nullptr,
+        .exec_slots = 4,
+        .stochastic = false,
+    };
+    models::MtpGraphKey diff_mode = base;
+    diff_mode.mode = models::MtpGraphMode::propose_full;
+    models::MtpGraphKey diff_acc = base;
+    diff_acc.accepted = 2;
+    models::MtpGraphKey diff_steps = base;
+    diff_steps.steps = 3;
+    models::MtpGraphKey diff_vocab = base;
+    diff_vocab.draft_vocab = 16384;
+    models::MtpGraphKey diff_slots = base;
+    diff_slots.exec_slots = 8;
+    models::MtpGraphKey diff_stoch = base;
+    diff_stoch.stochastic = true;
+    SEPPIA_TEST_CHECK(base == base);
+    SEPPIA_TEST_CHECK(!(base == diff_mode));
+    SEPPIA_TEST_CHECK(!(base == diff_acc));
+    SEPPIA_TEST_CHECK(!(base == diff_steps));
+    SEPPIA_TEST_CHECK(!(base == diff_vocab));
+    SEPPIA_TEST_CHECK(!(base == diff_slots));
+    SEPPIA_TEST_CHECK(!(base == diff_stoch));
 }
 
 }  // namespace
@@ -1320,6 +1370,6 @@ int main() {
         test_ct_nvfp4_and_storage_u8_guard();
         test_ple_path_override_duplicate_tensor();
         test_spilled_moe_decode_routing_sweep();
-        test_prefill_w8a8_policy();
+        test_qwen4_mtp_window_and_batch_keys();
     });
 }

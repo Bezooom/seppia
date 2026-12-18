@@ -293,6 +293,20 @@ struct HcWeights {
     bool has_inject() const noexcept { return down_inject.data != nullptr || inject.data != nullptr; }
 };
 
+inline constexpr int k_hc_prefill_min_tokens = 9;
+
+struct HcPrefillPlan {
+    weights::Dense down_w{};
+    weights::Dense inj_w{};
+    kernels_q4::HcPrefillQuant quant_mode = kernels_q4::HcPrefillQuant::none;
+    bool fuse_inject = false;
+    bool sep_inject_linear = false;
+    bool supported = false;
+};
+
+HcPrefillPlan plan_hc_prefill(const HcWeights& hc, bool need_inject, int tokens, int hidden,
+                              int hc_count, int hc_lowrank, const gpu::Facts& facts) noexcept;
+
 inline bool hc_down_is_dp4a(const HcWeights& hc, int tokens) noexcept {
     if (tokens <= 0 || tokens > kernels::dense::k_max_batch_decode_m) return false;
     const weights::Dense& w = hc.has_merged_down_inject() ? hc.down_inject : hc.down;
@@ -868,39 +882,14 @@ class Qwen4Runtime final : public ModelRuntime {
 
     nn::Linear make_linear(const weights::Dense& w) const noexcept;
     nn::LmHead make_lm_head() const noexcept;
-    struct QuantAct {
-        void* data = nullptr;
-        const float* scales = nullptr;
-        const uint8_t* swizzled_scales = nullptr;
-        std::size_t ws_bytes = 0;
-        int rows = 0;
-        int m_pad = 0;
-        int cols = 0;
-        bool is_fp8 = false;
-        bool is_mxfp8 = false;
-        bool is_q8_small = false;
-        bool has_sum = false;
-        bool active = false;
-        bool source_valid = true;
-        bool valid() const noexcept { return active; }
-    };
-
     int prefill_chunk_cap() const noexcept;
-    QuantAct prepare_prefill_act(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
-                                 std::initializer_list<const weights::Dense*> ws) const;
-    void run_linear_bf16(nn::Ctx& c, const weights::Dense& w, nn::Tensor<const __nv_bfloat16> x,
-                         nn::Tensor<__nv_bfloat16> out,
-                         const QuantAct* prefill_act = nullptr) const;
-    nn::Tensor<__nv_bfloat16> run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
-                                              nn::Tensor<const __nv_bfloat16> x,
-                                              const QuantAct* prefill_act = nullptr) const;
     void run_linear_bf16_prepared(nn::Ctx& c, const weights::Dense& w,
                                   nn::Tensor<const __nv_bfloat16> x,
                                   nn::Tensor<__nv_bfloat16> out, bool q8_ready,
-                                  const QuantAct* prefill_act = nullptr, int q8_slot = 0) const;
+                                  const nn::QuantAct* prefill_act = nullptr, int q8_slot = 0) const;
     nn::Tensor<__nv_bfloat16> run_linear_bf16_prepared(
         nn::Ctx& c, const weights::Dense& w, nn::Tensor<const __nv_bfloat16> x, bool q8_ready,
-        const QuantAct* prefill_act = nullptr, int q8_slot = 0) const;
+        const nn::QuantAct* prefill_act = nullptr, int q8_slot = 0) const;
     const float* next_layer_norm_w(int layer_idx, int end_layer, bool fuse_head_norm,
                                    int tokens = 0) const noexcept;
     bool next_layer_wants_hc_q8(int layer_idx, int end_layer, bool fuse_head_norm,
@@ -949,7 +938,7 @@ class Qwen4Runtime final : public ModelRuntime {
     void emit_attn_out(nn::Ctx& c, const weights::Dense& w, nn::Tensor<const __nv_bfloat16> in,
                        nn::Tensor<__nv_bfloat16> out, bool in_q8_ready,
                        const kernels_q4::HcWriteSpec* hc_write,
-                       const QuantAct* prefill_act = nullptr) const;
+                       const nn::QuantAct* prefill_act = nullptr) const;
     void shift_slot_ple_prev(int slot_id, std::span<const int32_t> tokens) noexcept;
     void stage_embed_if_host(std::span<const int32_t> tokens);
     void wait_step_in_consumed() noexcept;

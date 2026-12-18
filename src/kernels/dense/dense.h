@@ -82,6 +82,26 @@ void small_gemm_bf16(const void* x_bf16, int m, int cols, const weights::Dense& 
                      void* ws, std::size_t ws_bytes, bool x_q8_ready, const gpu::Facts& facts,
                      const gpu::Paths& paths, Stream stream);
 
+bool supports_small_gemm_gated_mix(const weights::Dense& down_w, const weights::Dense& up_w, int m,
+                                   int silu_rows, int tail_rows, int groups,
+                                   int group_dim) noexcept;
+
+std::size_t small_gemm_gated_mix_scratch_bytes(int m, int in_cols, int down_rows,
+                                               int silu_rows) noexcept;
+
+void small_gemm_gated_mix(const void* xn_bf16, int m, int in_cols, const weights::Dense& down_w,
+                          const weights::Dense& up_w, int silu_rows, int tail_rows, int groups,
+                          int group_dim, float pre_scale, float tail_scale, float* tail_out,
+                          void* out_bf16, void* tap_out, std::size_t tap_row_elems,
+                          std::size_t tap_col_offset, void* ws, std::size_t ws_bytes,
+                          const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
+                          int q8_out_slot = -1);
+
+bool supports_bf16_row1_dot(const weights::Dense& w) noexcept;
+
+void bf16_row1_dot(const void* x_bf16, int m, const weights::Dense& w, void* out_bf16,
+                   Stream stream);
+
 struct MxMmaWorkspace {
     void* scratch = nullptr;
     std::size_t scratch_bytes = 0;
@@ -317,6 +337,26 @@ bool supports_w8a8_gemm(int m, int n, int k, int ldx, int ldw, int ldy,
                         const gpu::Facts& facts) noexcept;
 
 void w8a8_gemm(const W8A8Gemm& args, const gpu::Facts& facts, Stream stream);
+
+struct Q8TcGemm {
+    const void* x_i8 = nullptr;
+    const float* x_d = nullptr;
+    const weights::Dense* w = nullptr;
+    void* y_bf16 = nullptr;
+    int ldy = 0;
+    int m = 0;
+};
+static_assert(std::is_trivially_copyable_v<Q8TcGemm>);
+static_assert(!std::is_polymorphic_v<Q8TcGemm>);
+
+bool supports_q8_tc_gemm_shape(const weights::Dense& w, const gpu::Facts& facts) noexcept;
+
+bool supports_q8_tc_gemm(const weights::Dense& w, int m, const gpu::Facts& facts) noexcept;
+
+void quantize_act_q8_tc(const void* x_bf16, int m, int k, int8_t* out_i8, float* out_d,
+                        Stream stream);
+
+void q8_tc_gemm(const Q8TcGemm& args, const gpu::Facts& facts, Stream stream);
 
 void quantize_fp8_rows(const void* w_bf16, int rows, int cols, void* out_fp8, float* out_scales,
                        Stream stream);
@@ -570,6 +610,9 @@ void quantize_mxfp8_rows(const void* x_bf16, int rows, int rows_pad, int cols, u
 
 void quantize_act_int8(const void* x_bf16, int slots, int slot_rows, int slot_stride, int cols,
                        int8_t* out_i8, float* out_scales, Stream stream);
+
+void scale_bf16_unpad(const void* src, int src_ld, void* dst, int dst_ld, const float* row_scales,
+                      const float* col_scales, int rows, int cols, Stream stream);
 
 void scale_bf16_rows_cols(void* y_bf16, int ldy, const float* row_scales, const float* col_scales,
                           int rows, int cols, Stream stream);

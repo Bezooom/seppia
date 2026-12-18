@@ -4,6 +4,7 @@
 #include "core/math.h"
 #include "kernels/common/expert_types.h"
 #include "seppia/model_config.h"
+#include "seppia/weights.h"
 
 #include <cuda_runtime.h>
 
@@ -203,10 +204,22 @@ constexpr std::size_t decode_split_u_bytes(int hidden) noexcept {
                           k_workspace_align_bytes);
 }
 
-inline constexpr int k_s8tc_max_decode_m = k_max_batch_decode_m;
-inline constexpr std::size_t k_s8tc_wl_bytes = 8192u;
+inline constexpr int k_s8tc_max_decode_m = 64;
+inline constexpr std::size_t k_s8tc_wl_bytes = 12288u;
 
-constexpr std::size_t s8tc_decode_scratch_bytes(int max_m, const Shape& shape = {}) noexcept {
+struct SharedExpert {
+    weights::Dense gate{};
+    weights::Dense up{};
+    weights::Dense down{};
+    void* out_bf16 = nullptr;
+
+    constexpr int inter() const noexcept { return gate.rows; }
+};
+static_assert(std::is_trivially_copyable_v<SharedExpert>);
+static_assert(!std::is_polymorphic_v<SharedExpert>);
+
+constexpr std::size_t s8tc_decode_scratch_bytes(int max_m, const Shape& shape = {},
+                                                int shared_inter = 0) noexcept {
     if (max_m <= 0 || shape.hidden <= 0 || shape.inter <= 0 || shape.top_k <= 0) return 0;
     const int m = max_m > k_s8tc_max_decode_m ? k_s8tc_max_decode_m : max_m;
     const std::size_t nslots = static_cast<std::size_t>(m) * static_cast<std::size_t>(shape.top_k);
@@ -220,11 +233,18 @@ constexpr std::size_t s8tc_decode_scratch_bytes(int max_m, const Shape& shape = 
     const std::size_t inter_q8_bytes =
         math::align_up(inter_blks * 32u, k_workspace_align_bytes) +
         math::align_up(inter_blks * 8u, k_workspace_align_bytes);
+    std::size_t sh_q8_bytes = 0;
+    if (shared_inter > 0) {
+        const std::size_t sh_blks =
+            static_cast<std::size_t>(m) * static_cast<std::size_t>(shared_inter / 32);
+        sh_q8_bytes = math::align_up(sh_blks * 32u, k_workspace_align_bytes) +
+                      math::align_up(sh_blks * 8u, k_workspace_align_bytes);
+    }
     const std::size_t part_bytes =
         math::align_up(nslots * static_cast<std::size_t>(shape.hidden) * sizeof(float),
                        k_workspace_align_bytes);
     const std::size_t tail_bytes = x_q8_bytes > part_bytes ? x_q8_bytes : part_bytes;
-    return wl_bytes + inter_q8_bytes + tail_bytes;
+    return wl_bytes + inter_q8_bytes + sh_q8_bytes + tail_bytes;
 }
 
 constexpr std::size_t route_scratch_bytes(int max_prefill_tokens, const Shape& shape = {}) noexcept {
@@ -309,6 +329,9 @@ void up(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
 
 bool supports_fused_s8tc_decode(const Expert& expert, int m, const Shape& shape) noexcept;
 
+bool supports_fused_s8tc_shared_decode(const Expert& expert, const SharedExpert& shared, int m,
+                                       const Shape& shape) noexcept;
+
 void up_down_s8tc(const uint16_t* x_bf16, int m, const int32_t* idx, const float* wts,
                   const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
                   float* conv_hist_f32, const uint8_t* tree_mask, const Workspace& ws,
@@ -321,7 +344,8 @@ const float* up_down_s8tc_slots(const uint16_t* x_bf16, int m, const int32_t* id
                                 const LaunchPolicy& policy, cudaStream_t stream,
                                 const Shape& shape = {}, const float2* delta_gu = nullptr,
                                 const int32_t* x_q8_qs = nullptr,
-                                const float* x_q8_ds = nullptr);
+                                const float* x_q8_ds = nullptr,
+                                const SharedExpert* shared = nullptr);
 
 void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
           const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,

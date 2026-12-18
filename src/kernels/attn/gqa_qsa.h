@@ -421,11 +421,21 @@ struct GqaPrefill {
     int64_t k_page_stride_bytes = 0;
     int64_t v_page_stride_bytes = 0;
     int64_t aux_page_stride_bytes = 0;
+    int cc = 0;
 };
 static_assert(std::is_trivially_copyable_v<GqaPrefill>);
 static_assert(!std::is_polymorphic_v<GqaPrefill>);
 
 inline constexpr int k_gqa_prefill_unpack_max_kv = 16384;
+inline constexpr int k_gqa_i8tc_max_bm_blocks = 32256;
+
+constexpr bool can_group_sparse_u8_i8(const GqaPrefill& args, int kv_len) noexcept {
+    return args.compress_ratio >= 1 && args.compress_ratio <= 16 &&
+           (16 % args.compress_ratio) == 0 && args.top_blocks > 0 &&
+           args.top_blocks <= k_qsa_max_top_blocks && args.selected_blocks != nullptr &&
+           args.pos_dev == nullptr && args.shape.head_dim == 256 && kv_len > 0 &&
+           ((kv_len + args.compress_ratio - 1) / args.compress_ratio) <= k_gqa_i8tc_max_bm_blocks;
+}
 
 std::size_t gqa_prefill_scratch_bytes(kv::Format format, int kv_len,
                                       const GqaShape& shape = {}) noexcept;

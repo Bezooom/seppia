@@ -1,5 +1,7 @@
+#include "core/perf.h"
 #include "kernels/attn/gqa_prefill_device.cuh"
 #include "kernels/attn/gqa_prefill_sparse_fp8tc.cuh"
+#include "kernels/attn/gqa_prefill_sparse_i8tc.cuh"
 
 #include <atomic>
 #include <cstddef>
@@ -865,74 +867,9 @@ gqa_prefill_sparse_grouped_u8_tc_kernel(
 
     const int cr_shift = __ffs(compress_ratio) - 1;
     const int cr_mask = compress_ratio - 1;
-    const int max_bm_blks = min(k_pf_u8_max_bm_blocks, ((kv_len + cr_mask) >> cr_shift) + 1);
-    const int n_words = (max_bm_blks + 3) >> 2;
-
-    auto* const bitmap = reinterpret_cast<uint32_t*>(s_k);
-    for (int i = tid; i < n_words; i += k_pf_u8_nt) bitmap[i] = 0u;
-    if (tid == 0) s_bkt[16] = 0u;
-    __syncthreads();
-
-    if (warp < n_q) {
-        const int qi = qi_base + warp;
-        const int32_t* const row =
-            (remapped_blocks != nullptr)
-                ? (remapped_blocks + static_cast<std::size_t>(qi - qi_offset) * top_blocks)
-                : (selected_blocks + static_cast<std::size_t>(qi) * top_blocks);
-        const uint32_t bit = 1u << warp;
-        for (int b_ord = lane; b_ord < top_blocks; b_ord += 32) {
-            const int blk = row[b_ord];
-            if (blk >= 0 && blk < max_bm_blks) {
-                atomicOr(&bitmap[blk >> 2], bit << ((blk & 3) << 3));
-            }
-        }
-    }
-    __syncthreads();
-
-    for (int base = 0; base < n_words; base += k_pf_u8_nt) {
-        const int wi = base + tid;
-        const uint32_t w = (wi < n_words) ? bitmap[wi] : 0u;
-        if (!__syncthreads_or(w != 0u)) continue;
-        const uint32_t m0 = w & 0xFFu;
-        const uint32_t m1 = (w >> 8) & 0xFFu;
-        const uint32_t m2 = (w >> 16) & 0xFFu;
-        const uint32_t m3 = (w >> 24) & 0xFFu;
-        const uint32_t cnt = (m0 != 0u) + (m1 != 0u) + (m2 != 0u) + (m3 != 0u);
-        uint32_t scan = cnt;
-#pragma unroll
-        for (int off = 1; off < 32; off <<= 1) {
-            const uint32_t prev = __shfl_up_sync(0xFFFFFFFFu, scan, off);
-            if (lane >= off) scan += prev;
-        }
-        if (lane == 31) s_bkt[warp] = scan;
-        __syncthreads();
-        if (warp == 0) {
-            const uint32_t wc = (lane < k_pf_u8_nw) ? s_bkt[lane] : 0u;
-            uint32_t wscan = wc;
-#pragma unroll
-            for (int off = 1; off < k_pf_u8_nw; off <<= 1) {
-                const uint32_t prev = __shfl_up_sync(0xFFFFFFFFu, wscan, off);
-                if (lane >= off && lane < k_pf_u8_nw) wscan += prev;
-            }
-            if (lane < k_pf_u8_nw) s_bkt[8 + lane] = wscan - wc;
-            if (lane == k_pf_u8_nw - 1) {
-                s_bkt[17] = s_bkt[16];
-                s_bkt[16] += wscan;
-            }
-        }
-        __syncthreads();
-        if (w != 0u) {
-            uint32_t pos = s_bkt[17] + s_bkt[8 + warp] + (scan - cnt);
-            const uint32_t blk0 = static_cast<uint32_t>(wi) << 2;
-            if (m0 != 0u && pos < k_pf_u8_max_unique) u_list[pos++] = (blk0 << 8) | m0;
-            if (m1 != 0u && pos < k_pf_u8_max_unique) u_list[pos++] = ((blk0 + 1u) << 8) | m1;
-            if (m2 != 0u && pos < k_pf_u8_max_unique) u_list[pos++] = ((blk0 + 2u) << 8) | m2;
-            if (m3 != 0u && pos < k_pf_u8_max_unique) u_list[pos++] = ((blk0 + 3u) << 8) | m3;
-        }
-        __syncthreads();
-    }
-
-    const int n_unique = static_cast<int>(min(s_bkt[16], static_cast<uint32_t>(k_pf_u8_max_unique)));
+    const int n_unique = build_sparse_u8_union_list<k_pf_u8_max_bm_blocks, k_pf_u8_max_unique>(
+        reinterpret_cast<uint32_t*>(s_k), u_list, s_bkt, selected_blocks, remapped_blocks,
+        qi_offset, qi_base, n_q, kv_len, top_blocks, cr_shift, cr_mask, tid, warp, lane);
 
     {
         const int g_pro = kv_head_offset + cache_g;
@@ -1420,7 +1357,7 @@ void run_gqa_prefill_sparse_impl(const GqaPrefill& args, int dense_tokens, int s
     const int q_groups = (args.shape.gqa() + 7) / 8;
     if (can_group_sparse_u8(args, kv_len)) {
         if constexpr (Tag::k_kind == GqaKvKind::fp8 && !RotateQOut) {
-            const int cc = gqa_device_cc();
+            const int cc = args.cc > 0 ? args.cc : gqa_device_cc();
 #ifdef SEPPIA_HAS_SM120A
             if (cc >= 120) {
                 launch_gqa_prefill_sparse_grouped_u8_fp8tc_120a(
@@ -1433,6 +1370,20 @@ void run_gqa_prefill_sparse_impl(const GqaPrefill& args, int dense_tokens, int s
                 fp8tc::launch_fp8tc_impl(args, dense_tokens, sparse_tokens, kv_len, gate_hs,
                                          gate_rs, scale_log2e, stream);
                 return;
+            }
+        }
+        if constexpr (Tag::k_kind == GqaKvKind::int8 && !RotateQOut) {
+            const int cc = args.cc > 0 ? args.cc : gqa_device_cc();
+            if (cc >= 80 && can_group_sparse_u8_i8(args, kv_len)) {
+                i8tc::launch_i8tc_impl(args, dense_tokens, sparse_tokens, kv_len, gate_hs, gate_rs,
+                                       scale_log2e, stream);
+                return;
+            }
+            if (cc >= 80) {
+                perf::state().note(
+                    "gqa_i8tc_fallback",
+                    "gqa_prefill_sparse int8 fell back to BF16-dequant u8 (kv_len > 129024 or "
+                    "unsupported shape)");
             }
         }
         constexpr std::size_t k_smem =

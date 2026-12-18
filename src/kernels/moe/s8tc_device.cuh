@@ -20,7 +20,7 @@ static_assert(sizeof(MoeS8tcTileQ2_K) == 16u * sizeof(BlockQ2_K));
 static_assert(sizeof(MoeS8tcTileQ3_K) == 16u * sizeof(BlockQ3_K));
 
 inline constexpr int k_s8tc_m1_max_slots = 64;
-inline constexpr int k_s8tc_max_slots = 256;
+inline constexpr int k_s8tc_max_slots = 512;
 
 struct alignas(16) S8tcWorklist {
     int32_t n_active;
@@ -37,14 +37,17 @@ struct S8tcScratch {
     S8tcWorklist* wl = nullptr;
     uint32_t* inter_qs = nullptr;
     float2* inter_ds = nullptr;
+    uint32_t* sh_inter_qs = nullptr;
+    float2* sh_inter_ds = nullptr;
     uint32_t* x_qs = nullptr;
     float2* x_ds = nullptr;
     float* part_f32 = nullptr;
 };
 
-inline S8tcScratch bind_s8tc_scratch(const Workspace& ws, int m, const Shape& shape) {
-    SEPPIA_CHECK(m >= 1 && m <= k_s8tc_max_decode_m, "moe::s8tc: m must be in 1..32");
-    const std::size_t need = s8tc_decode_scratch_bytes(m, shape);
+inline S8tcScratch bind_s8tc_scratch(const Workspace& ws, int m, const Shape& shape,
+                                     int shared_inter = 0) {
+    SEPPIA_CHECK(m >= 1 && m <= k_s8tc_max_decode_m, "moe::s8tc: m must be in 1..64");
+    const std::size_t need = s8tc_decode_scratch_bytes(m, shape, shared_inter);
     SEPPIA_CHECK(ws.scratch != nullptr && ws.scratch_bytes >= need,
                  "moe::s8tc: insufficient workspace scratch");
     const std::size_t nslots = static_cast<std::size_t>(m) * static_cast<std::size_t>(shape.top_k);
@@ -63,6 +66,16 @@ inline S8tcScratch bind_s8tc_scratch(const Workspace& ws, int m, const Shape& sh
     off += inter_qs_bytes;
     s.inter_ds = reinterpret_cast<float2*>(base + off);
     off += inter_ds_bytes;
+    if (shared_inter > 0) {
+        const std::size_t sh_blks =
+            static_cast<std::size_t>(m) * static_cast<std::size_t>(shared_inter >> 5);
+        const std::size_t sh_qs_bytes = math::align_up(sh_blks * 32u, k_workspace_align_bytes);
+        const std::size_t sh_ds_bytes = math::align_up(sh_blks * 8u, k_workspace_align_bytes);
+        s.sh_inter_qs = reinterpret_cast<uint32_t*>(base + off);
+        off += sh_qs_bytes;
+        s.sh_inter_ds = reinterpret_cast<float2*>(base + off);
+        off += sh_ds_bytes;
+    }
     s.x_qs = reinterpret_cast<uint32_t*>(base + off);
     s.x_ds = reinterpret_cast<float2*>(base + off + x_qs_bytes);
     s.part_f32 = reinterpret_cast<float*>(base + off);
@@ -83,7 +96,7 @@ __device__ __forceinline__ void quantize_block32_q8(const uint16_t* __restrict__
     amax = fmaxf(amax, __shfl_xor_sync(gmask, amax, 2));
     amax = fmaxf(amax, __shfl_xor_sync(gmask, amax, 1));
     const float d = amax * (1.0f / 127.0f);
-    const float inv_d = (amax > 0.0f) ? (127.0f * __frcp_rn(amax)) : 0.0f;
+    const float inv_d = (amax >= 1e-30f) ? (127.0f * __frcp_rn(amax)) : 0.0f;
     const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
     const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
     const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
@@ -160,16 +173,19 @@ __device__ __forceinline__ void build_s8tc_worklist_cta256(
     const int tid = static_cast<int>(threadIdx.x);
     const int wid = tid >> 5;
     const int lane = tid & 31;
-    const int my_e = (tid < nslots) ? pdl_load_gpu_relaxed_i32(idx + tid) : -1;
-    s_e[tid] = my_e;
-    s_rep_cnt[tid] = 0;
-    const bool all_lt_256 = (__syncthreads_and(my_e < 256) != 0);
+    const int s0 = tid;
+    const int s1 = tid + 256;
+    const int e0 = (s0 < nslots) ? pdl_load_gpu_relaxed_i32(idx + s0) : -1;
+    const int e1 = (s1 < nslots) ? pdl_load_gpu_relaxed_i32(idx + s1) : -1;
+    s_e[s0] = e0;
+    s_e[s1] = e1;
+    s_rep_cnt[s0] = 0;
+    s_rep_cnt[s1] = 0;
+    const bool all_lt_256 = (__syncthreads_and(e0 < 256 && e1 < 256) != 0);
 
     if (all_lt_256) {
-        int my_rank = -1;
-        if (tid < nslots && my_e >= 0) {
-            my_rank = atomicAdd(&s_rep_cnt[my_e], 1);
-        }
+        const int rank0 = (s0 < nslots && e0 >= 0) ? atomicAdd(&s_rep_cnt[e0], 1) : -1;
+        const int rank1 = (s1 < nslots && e1 >= 0) ? atomicAdd(&s_rep_cnt[e1], 1) : -1;
         __syncthreads();
 
         const int c = s_rep_cnt[tid];
@@ -221,33 +237,45 @@ __device__ __forceinline__ void build_s8tc_worklist_cta256(
         if (tid == 255) wl_global->n_active = s_warp_nz[7];
         __syncthreads();
 
-        if (my_rank >= 0) {
-            const int p = s_start[my_e] + my_rank;
-            wl_global->sorted_tok[p] = tid / top_k;
-            wl_global->sorted_slot[p] = tid;
+        if (rank0 >= 0) {
+            const int p = s_start[e0] + rank0;
+            wl_global->sorted_tok[p] = s0 / top_k;
+            wl_global->sorted_slot[p] = s0;
+        }
+        if (rank1 >= 0) {
+            const int p = s_start[e1] + rank1;
+            wl_global->sorted_tok[p] = s1 / top_k;
+            wl_global->sorted_slot[p] = s1;
         }
         return;
     }
 
-    int is_rep = 0;
-    int my_cnt = 0;
-    if (tid < nslots && my_e >= 0) {
-        bool first = true;
-        for (int j = 0; j < tid; ++j) {
-            if (s_e[j] == my_e) {
-                first = false;
-                break;
+    int is_rep[2] = {0, 0};
+    const int slots[2] = {s0, s1};
+    const int exps[2] = {e0, e1};
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int s = slots[k];
+        const int e = exps[k];
+        int my_cnt = 0;
+        if (s < nslots && e >= 0) {
+            bool first = true;
+            for (int j = 0; j < s; ++j) {
+                if (s_e[j] == e) {
+                    first = false;
+                    break;
+                }
+            }
+            if (first) {
+                is_rep[k] = 1;
+                my_cnt = 1;
+                for (int j = s + 1; j < nslots; ++j) {
+                    if (s_e[j] == e) ++my_cnt;
+                }
             }
         }
-        if (first) {
-            is_rep = 1;
-            my_cnt = 1;
-            for (int j = tid + 1; j < nslots; ++j) {
-                if (s_e[j] == my_e) ++my_cnt;
-            }
-        }
+        s_rep_cnt[s] = is_rep[k] ? my_cnt : 0;
     }
-    s_rep_cnt[tid] = is_rep ? my_cnt : 0;
     __syncthreads();
 
     if (tid == 0) {
@@ -270,13 +298,18 @@ __device__ __forceinline__ void build_s8tc_worklist_cta256(
     }
     __syncthreads();
 
-    if (is_rep) {
-        int p = s_start[tid];
-        for (int j = tid; j < nslots; ++j) {
-            if (s_e[j] == my_e) {
-                wl_global->sorted_tok[p] = j / top_k;
-                wl_global->sorted_slot[p] = j;
-                ++p;
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        if (is_rep[k]) {
+            const int s = slots[k];
+            const int e = exps[k];
+            int p = s_start[s];
+            for (int j = s; j < nslots; ++j) {
+                if (s_e[j] == e) {
+                    wl_global->sorted_tok[p] = j / top_k;
+                    wl_global->sorted_slot[p] = j;
+                    ++p;
+                }
             }
         }
     }
@@ -584,5 +617,11 @@ void up_s8tc_fused_emit_q8(const S8tcScratch& s, const uint16_t* x_bf16, const i
                            const Expert& expert, const LaunchPolicy& policy, const Shape& shape,
                            const float2* delta_gu, const uint32_t* x_qs, const float2* x_ds,
                            bool has_x_q8, cudaStream_t stream);
+
+void up_s8tc_shared_emit_q8(const S8tcScratch& s, const uint16_t* x_bf16, const int32_t* idx, int m,
+                            const Expert& expert, const SharedExpert& shared,
+                            const LaunchPolicy& policy, const Shape& shape, const float2* delta_gu,
+                            const uint32_t* x_qs, const float2* x_ds, bool has_x_q8,
+                            cudaStream_t stream);
 
 }  // namespace seppia::kernels::moe::detail

@@ -585,4 +585,148 @@ void qsa_idx_prep_slots_bf16(const __nv_bfloat16* qk_src, int src_row_stride,
                                    rotary_dim, eps, neg_2_log_theta_over_d, 0u));
 }
 
+__global__ void __launch_bounds__(k_threads)
+mtp_gather_slot_hc_vec8_kernel(const __nv_bfloat16* __restrict__ pool,
+                               const int32_t* __restrict__ slot_ids, int exec_slots, int hc_dim8,
+                               __nv_bfloat16* __restrict__ out) {
+    const int b = static_cast<int>(blockIdx.y);
+    if (b >= exec_slots) return;
+    const int idx8 = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    if (idx8 >= hc_dim8) return;
+    const int32_t sid = slot_ids[b];
+    auto* dst = reinterpret_cast<uint4*>(out) + static_cast<std::size_t>(b) * hc_dim8 + idx8;
+    if (sid < 0) {
+        *dst = make_uint4(0u, 0u, 0u, 0u);
+    } else {
+        const auto* src =
+            reinterpret_cast<const uint4*>(pool) + static_cast<std::size_t>(sid) * hc_dim8 + idx8;
+        *dst = *src;
+    }
+}
+
+__global__ void __launch_bounds__(k_threads)
+mtp_gather_slot_hc_scalar_kernel(const __nv_bfloat16* __restrict__ pool,
+                                 const int32_t* __restrict__ slot_ids, int exec_slots, int hc_dim,
+                                 __nv_bfloat16* __restrict__ out) {
+    const int b = static_cast<int>(blockIdx.y);
+    if (b >= exec_slots) return;
+    const int col = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    if (col >= hc_dim) return;
+    const int32_t sid = slot_ids[b];
+    __nv_bfloat16* dst = out + static_cast<std::size_t>(b) * hc_dim + col;
+    *dst = (sid < 0) ? __float2bfloat16_rn(0.0f)
+                     : pool[static_cast<std::size_t>(sid) * hc_dim + col];
+}
+
+void mtp_gather_slot_hc(const __nv_bfloat16* pool, const int32_t* slot_ids_dev, int exec_slots,
+                        int hc_dim, __nv_bfloat16* out, cudaStream_t stream) {
+    if (exec_slots <= 0 || hc_dim <= 0) return;
+    SEPPIA_CHECK(pool != nullptr && slot_ids_dev != nullptr && out != nullptr,
+                 "qwen4::mtp_gather_slot_hc: null pointer");
+    if ((hc_dim & 7) == 0 && ((reinterpret_cast<std::uintptr_t>(pool) & 15u) == 0u) &&
+        ((reinterpret_cast<std::uintptr_t>(out) & 15u) == 0u)) {
+        const int hc_dim8 = hc_dim >> 3;
+        const dim3 grid(static_cast<unsigned>(math::ceil_div(hc_dim8, k_threads)),
+                        static_cast<unsigned>(exec_slots));
+        mtp_gather_slot_hc_vec8_kernel<<<grid, k_threads, 0, stream>>>(pool, slot_ids_dev,
+                                                                       exec_slots, hc_dim8, out);
+    } else {
+        const dim3 grid(static_cast<unsigned>(math::ceil_div(hc_dim, k_threads)),
+                        static_cast<unsigned>(exec_slots));
+        mtp_gather_slot_hc_scalar_kernel<<<grid, k_threads, 0, stream>>>(pool, slot_ids_dev,
+                                                                         exec_slots, hc_dim, out);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+__global__ void __launch_bounds__(32)
+mtp_gather_step_tokens_kernel(const int32_t* __restrict__ draft_tokens_mat, int exec_slots,
+                              int stride, int src_step, int32_t* __restrict__ out_step_toks) {
+    const int b = static_cast<int>(threadIdx.x);
+    if (b < exec_slots) {
+        out_step_toks[b] = draft_tokens_mat[b * stride + src_step];
+    }
+}
+
+void mtp_gather_step_tokens(const int32_t* draft_tokens_mat, int exec_slots, int stride,
+                            int src_step, int32_t* out_step_toks, cudaStream_t stream) {
+    if (exec_slots <= 0) return;
+    SEPPIA_CHECK(draft_tokens_mat != nullptr && out_step_toks != nullptr && exec_slots <= 32 &&
+                     src_step >= 0 && src_step < stride,
+                 "qwen4::mtp_gather_step_tokens: invalid arguments");
+    mtp_gather_step_tokens_kernel<<<1, 32, 0, stream>>>(draft_tokens_mat, exec_slots, stride,
+                                                        src_step, out_step_toks);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+__global__ void __launch_bounds__(32)
+mtp_scatter_draft_step_tokens_kernel(const int32_t* __restrict__ step_toks, int exec_slots,
+                                     int stride, int dst_step,
+                                     int32_t* __restrict__ draft_tokens_mat) {
+    const int b = static_cast<int>(threadIdx.x);
+    if (b < exec_slots) {
+        draft_tokens_mat[b * stride + dst_step] = step_toks[b];
+    }
+}
+
+void mtp_scatter_draft_step_tokens(const int32_t* step_toks, int exec_slots, int stride,
+                                   int dst_step, int32_t* draft_tokens_mat, cudaStream_t stream) {
+    if (exec_slots <= 0) return;
+    SEPPIA_CHECK(step_toks != nullptr && draft_tokens_mat != nullptr && exec_slots <= 32 &&
+                     dst_step >= 0 && dst_step < stride,
+                 "qwen4::mtp_scatter_draft_step_tokens: invalid arguments");
+    mtp_scatter_draft_step_tokens_kernel<<<1, 32, 0, stream>>>(step_toks, exec_slots, stride,
+                                                               dst_step, draft_tokens_mat);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+__global__ void __launch_bounds__(32)
+mtp_sample_batch_step_tokens_kernel(const int32_t* __restrict__ cand_ids,
+                                    const float* __restrict__ cand_logits, int k_elems,
+                                    const float* __restrict__ temp_dev,
+                                    const int32_t* __restrict__ top_k_dev,
+                                    const float* __restrict__ top_p_dev,
+                                    const uint64_t* __restrict__ seed_dev, int step_idx, int stride,
+                                    int32_t* __restrict__ draft_tokens_mat) {
+    const int b = static_cast<int>(blockIdx.x);
+    const int lane = static_cast<int>(threadIdx.x);
+    const float temp = temp_dev[b];
+    const int32_t* const row_ids = cand_ids + static_cast<std::size_t>(b) * k_elems;
+    const float* const row_logits = cand_logits + static_cast<std::size_t>(b) * k_elems;
+    if (!(temp > 0.0f)) {
+        if (lane == 0) draft_tokens_mat[b * stride + step_idx] = (k_elems > 0) ? row_ids[0] : 0;
+        return;
+    }
+    const float val = (lane < k_elems) ? row_logits[lane] : -CUDART_INF_F;
+    const int32_t cid = (lane < k_elems) ? row_ids[lane] : INT_MAX;
+    float u = 0.0f;
+    if (lane == 0) {
+        const unsigned long long seed = static_cast<unsigned long long>(seed_dev[b]);
+        u = static_cast<float>(kernels::head::detail::random_bits(
+                seed, static_cast<unsigned long long>(step_idx), 0x53504152u, 0u)) *
+            (1.0f / 16777216.0f);
+    }
+    u = __shfl_sync(0xFFFFFFFFu, u, 0);
+    float top_p0 = 0.0f;
+    const int32_t chosen = kernels::head::detail::warp_sample_sparse_topk(
+        val, cid, k_elems, temp, top_k_dev[b], top_p_dev[b], u, lane, nullptr, nullptr, &top_p0);
+    if (lane == 0) draft_tokens_mat[b * stride + step_idx] = chosen;
+}
+
+void mtp_sample_batch_step_tokens(const int32_t* cand_ids, const float* cand_logits, int exec_slots,
+                                  int k_elems, const float* temp_dev, const int32_t* top_k_dev,
+                                  const float* top_p_dev, const uint64_t* seed_dev, int step_idx,
+                                  int stride, int32_t* draft_tokens_mat, cudaStream_t stream) {
+    if (exec_slots <= 0) return;
+    SEPPIA_CHECK(cand_ids != nullptr && cand_logits != nullptr && temp_dev != nullptr &&
+                     top_k_dev != nullptr && top_p_dev != nullptr && seed_dev != nullptr &&
+                     draft_tokens_mat != nullptr && k_elems >= 1 && k_elems <= 32 &&
+                     step_idx >= 0 && step_idx < stride,
+                 "qwen4::mtp_sample_batch_step_tokens: invalid arguments");
+    mtp_sample_batch_step_tokens_kernel<<<static_cast<unsigned>(exec_slots), 32, 0, stream>>>(
+        cand_ids, cand_logits, k_elems, temp_dev, top_k_dev, top_p_dev, seed_dev, step_idx, stride,
+        draft_tokens_mat);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 }  // namespace seppia::models::qwen4::kernels_q4

@@ -24,6 +24,37 @@ __device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t sel) {
     return r;
 }
 
+// Reads 4B from a 2B-aligned address inside a 4B-aligned GPU buffer via aligned uint32_t + prmt.
+// Caller must guarantee (ptr + 6 <= alloc_end) whenever ((uintptr_t)ptr & 2) != 0.
+__device__ __forceinline__ uint32_t load_u32_b2_perm(const uint8_t* ptr) {
+    const bool odd = (reinterpret_cast<std::uintptr_t>(ptr) & 2u) != 0u;
+    const auto* p32 = reinterpret_cast<const uint32_t*>(odd ? (ptr - 2) : ptr);
+    const uint32_t w0 = __ldg(p32);
+    return odd ? __byte_perm(w0, __ldg(p32 + 1), 0x5432u) : w0;
+}
+
+template <int k_words, l2::Evict E>
+__device__ __forceinline__ void load_2b_words_4l(const uint8_t* blk, int g, uint64_t pol,
+                                                 uint32_t (&out_w)[k_words], uint32_t& out_tail,
+                                                 bool& odd_out) {
+    const bool odd = (reinterpret_cast<std::uintptr_t>(blk) & 2u) != 0u;
+    odd_out = odd;
+    const auto* p32 = reinterpret_cast<const uint32_t*>(odd ? (blk - 2) : blk);
+#pragma unroll
+    for (int j = 0; j < k_words; ++j) {
+        out_w[j] = l2::ld_stream_u32<E>(p32 + j * 4 + g, pol);
+    }
+    if (g == 0) {
+        out_tail = odd ? l2::ld_stream_u32<E>(p32 + k_words * 4, pol)
+                       : static_cast<uint32_t>(l2::ld_stream_u16<E>(blk + k_words * 16, pol));
+    }
+}
+
+__device__ __forceinline__ uint32_t stitch_2b_word_4l(uint32_t w, uint32_t next_in_j,
+                                                      uint32_t next_j0, int g, bool odd) {
+    return odd ? prmt(w, (g == 3) ? next_j0 : next_in_j, 0x5432u) : w;
+}
+
 // 4 packed E2M1 nibbles -> 4 scaled E4M3 bytes via 1 prmt.b32 magnitude LUT + sign scatter.
 __device__ __forceinline__ uint32_t e2m1x4_lut_e4m3x4(uint32_t u16, uint32_t lut_lo,
                                                       uint32_t lut_hi) {

@@ -1,12 +1,55 @@
 #pragma once
 
+#include "core/math.h"
+
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <ranges>
 #include <span>
 
 namespace seppia::models {
+
+inline constexpr int k_mtp_max_batch_slots = 16;
+
+enum class MtpGraphMode : uint8_t {
+    advance_full = 0,
+    propose_full = 1,
+    advance_d1 = 2,
+    propose_d1 = 3,
+    tail_after_d1 = 4,
+    commit_kv = 5,
+    batch_propose = 6,
+};
+
+struct MtpGraphKey {
+    MtpGraphMode mode = MtpGraphMode::advance_full;
+    int accepted = 0;
+    int steps = 0;
+    int draft_vocab = 0;
+    const void* taps_ptr = nullptr;
+    int exec_slots = 1;
+    bool stochastic = false;
+    bool operator==(const MtpGraphKey&) const noexcept = default;
+};
+
+constexpr int bucket_mtp_batch_slots(int active) noexcept {
+    if (active <= 1) return 1;
+    if (active <= 2) return 2;
+    if (active <= 4) return 4;
+    if (active <= 8) return 8;
+    if (active <= 12) return 12;
+    return k_mtp_max_batch_slots;
+}
+
+constexpr std::size_t mtp_slot_caps_bytes(std::size_t per_k, std::size_t per_v,
+                                          std::size_t per_aux, std::size_t hidden_bytes,
+                                          std::size_t align) noexcept {
+    return math::align_up(per_k, align) + math::align_up(per_v, align) +
+           (per_aux > 0 ? math::align_up(per_aux, align) : std::size_t{0}) +
+           math::align_up(hidden_bytes, align);
+}
 
 struct MtpWindow {
     int max_ctx = 0;

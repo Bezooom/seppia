@@ -316,7 +316,10 @@ void test_measure_linear_and_mlp() {
         const auto y = lin(mc, x);
         SEPPIA_TEST_EQ(y.rows, 4);
         SEPPIA_TEST_EQ(y.cols, 128);
-        SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{4 * 128 * 2 + 4 * 128 * 4});
+        SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{4 * 128 * 2});
+        nn::Ctx mc_add = nn::Ctx::measure();
+        lin.add_to(mc_add, x, y);
+        SEPPIA_TEST_EQ(mc_add.total_bytes(), std::size_t{4 * 128 * 4});
     }
 
     {
@@ -549,6 +552,140 @@ void test_pruned_unembed_eligibility() {
     check_head(bad, false);
 }
 
+void test_nn_quant_act_selection_measure_and_chunking() {
+    alignas(16) std::byte d0[64]{};
+    alignas(16) std::byte d1[64]{};
+    alignas(16) float s0[4]{1.0f, 1.0f, 1.0f, 1.0f};
+
+    gpu::Facts sm86{};
+    sm86.cc_major = 8;
+    sm86.cc_minor = 6;
+    gpu::Facts sm89{};
+    sm89.cc_major = 8;
+    sm89.cc_minor = 9;
+    sm89.has_fp8 = true;
+    gpu::Facts sm120{};
+    sm120.cc_major = 12;
+    sm120.cc_minor = 0;
+    sm120.has_fp8 = true;
+    sm120.has_block_scaled_mma = true;
+    const gpu::Paths paths{};
+
+    auto make_w = [&](weights::DenseFormat fmt, int rows, int cols,
+                      weights::DenseLayout layout = weights::DenseLayout::row_major,
+                      const void* sc = nullptr, int grp = 0) {
+        weights::Dense w{};
+        w.data = d0;
+        w.scales = sc;
+        w.rows = rows;
+        w.cols = cols;
+        w.group_elems = grp;
+        w.format = fmt;
+        w.layout = layout;
+        return w;
+    };
+
+    const nn::Tensor<const __nv_bfloat16> x128{nullptr, 128, 2048};
+    const nn::Tensor<const __nv_bfloat16> x32{nullptr, 32, 2048};
+
+    {
+        nn::Ctx mc = nn::Ctx::measure();
+        const auto w_a = make_w(weights::DenseFormat::q8_0, 2048, 2048,
+                                weights::DenseLayout::row_major, s0);
+        const auto w_b = make_w(weights::DenseFormat::q8_0, 1024, 2048,
+                                weights::DenseLayout::row_major, s0);
+        const nn::QuantAct single = nn::prepare_quant_act(mc, x128, {&w_a}, sm86, paths);
+        SEPPIA_TEST_CHECK(!single.valid());
+        const nn::QuantAct q8 = nn::prepare_quant_act(mc, x128, {&w_a, &w_b}, sm86, paths);
+        SEPPIA_TEST_EQ(q8.kind, nn::QuantActKind::q8_tc);
+        SEPPIA_TEST_EQ(q8.rows, 128);
+        SEPPIA_TEST_EQ(q8.cols, 2048);
+        const std::size_t after_prep = mc.scratch.offset;
+        nn::Linear lin_a{.w = w_a, .facts = &sm86, .paths = &paths};
+        nn::Linear lin_b{.w = w_b, .facts = &sm86, .paths = &paths};
+        const auto ya = mc.alloc<__nv_bfloat16>(128, 2048);
+        const auto yb = mc.alloc<__nv_bfloat16>(128, 1024);
+        const std::size_t before_lin = mc.scratch.offset;
+        lin_a.forward(mc, x128, ya, &q8);
+        SEPPIA_TEST_EQ(mc.peak_bytes, before_lin);
+        lin_b.forward(mc, x128, yb, &q8);
+        SEPPIA_TEST_EQ(mc.peak_bytes, before_lin);
+        SEPPIA_TEST_CHECK(after_prep > 0);
+    }
+
+    {
+        nn::Ctx mc = nn::Ctx::measure();
+        auto w_a = make_w(weights::DenseFormat::mxfp8, 2048, 2048, weights::DenseLayout::row_major,
+                          d1, 0);
+        w_a.swizzled_scales = d1;
+        auto w_b = make_w(weights::DenseFormat::mxfp8, 2048, 2048, weights::DenseLayout::row_major,
+                          d1, 0);
+        w_b.swizzled_scales = d1;
+        const nn::QuantAct qa = nn::prepare_quant_act(mc, x128, {&w_a, &w_b}, sm120, paths);
+        const auto expected_mx = kernels::blas::supports_mxfp8_gemm() ? nn::QuantActKind::mxfp8
+                                                                      : nn::QuantActKind::none;
+        SEPPIA_TEST_EQ(qa.kind, expected_mx);
+    }
+
+    {
+        nn::Ctx mc = nn::Ctx::measure();
+        const auto w_a = make_w(weights::DenseFormat::fp8, 2048, 2048,
+                                weights::DenseLayout::row_major, s0, 0);
+        const auto w_b = make_w(weights::DenseFormat::fp8, 2048, 2048,
+                                weights::DenseLayout::row_major, s0, 0);
+        const nn::QuantAct qa = nn::prepare_quant_act(mc, x128, {&w_a, &w_b}, sm89, paths);
+        SEPPIA_TEST_EQ(qa.kind, nn::QuantActKind::fp8);
+    }
+
+    {
+        nn::Ctx mc = nn::Ctx::measure();
+        const auto w_a = make_w(weights::DenseFormat::int8, 2048, 2048,
+                                weights::DenseLayout::row_major, s0, 0);
+        const auto w_b = make_w(weights::DenseFormat::int8, 2048, 2048,
+                                weights::DenseLayout::row_major, s0, 0);
+        const nn::QuantAct qa = nn::prepare_quant_act(mc, x128, {&w_a, &w_b}, sm86, paths);
+        SEPPIA_TEST_EQ(qa.kind, nn::QuantActKind::int8);
+    }
+
+    {
+        nn::Ctx mc = nn::Ctx::measure();
+        const auto w_a = make_w(weights::DenseFormat::q4_k, 2048, 2048,
+                                weights::DenseLayout::s8tc_16x32);
+        const auto w_b = make_w(weights::DenseFormat::q4_k, 1024, 2048,
+                                weights::DenseLayout::s8tc_16x32);
+        const nn::QuantAct qa = nn::prepare_quant_act(mc, x32, {&w_a, &w_b}, sm86, paths);
+        SEPPIA_TEST_EQ(qa.kind, nn::QuantActKind::q8_small);
+        SEPPIA_TEST_CHECK(qa.has_sum);
+    }
+
+    {
+        nn::Ctx mc = nn::Ctx::measure();
+        const nn::Tensor<const __nv_bfloat16> x192{nullptr, 192, 2048};
+        const auto w_a = make_w(weights::DenseFormat::fp8, 2048, 2048,
+                                weights::DenseLayout::row_major, s0, 0);
+        const auto w_b = make_w(weights::DenseFormat::fp8, 2048, 2048,
+                                weights::DenseLayout::row_major, s0, 0);
+        const nn::QuantAct qa = nn::prepare_quant_act(mc, x192, {&w_a, &w_b}, sm89, paths);
+        SEPPIA_TEST_EQ(qa.kind, nn::QuantActKind::fp8);
+        nn::Linear lin{.w = w_a, .facts = &sm89, .paths = &paths, .chunk_rows = 64};
+        const auto y = mc.alloc<__nv_bfloat16>(192, 2048);
+        const std::size_t before = mc.scratch.offset;
+        lin.forward(mc, x192, y, &qa);
+        const std::size_t fp8_peak = mc.peak_bytes;
+        SEPPIA_TEST_CHECK(fp8_peak >= before + std::size_t{192} * 2048 * 2);
+
+        nn::QuantAct bad_shape = qa;
+        bad_shape.rows = 128;
+        SEPPIA_TEST_THROWS(lin.forward(mc, x192, y, &bad_shape), std::runtime_error);
+
+        nn::QuantAct no_src = qa;
+        no_src.source_valid = false;
+        const auto w_bf16 = make_w(weights::DenseFormat::bf16, 2048, 2048);
+        nn::Linear lin_bf16{.w = w_bf16, .facts = &sm89, .paths = &paths};
+        SEPPIA_TEST_THROWS(lin_bf16.forward(mc, x192, y, &no_src), std::runtime_error);
+    }
+}
+
 }
 
 int main() {
@@ -561,5 +698,6 @@ int main() {
         test_measure_linear_and_mlp();
         test_measure_embedding_attn_moe_head();
         test_pruned_unembed_eligibility();
+        test_nn_quant_act_selection_measure_and_chunking();
     });
 }

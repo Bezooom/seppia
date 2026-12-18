@@ -3,7 +3,6 @@
 #include "core/convert.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
-#include "kernels/dense/small_gemm.h"
 #include "models/inkling2/arch.h"
 
 #include <algorithm>
@@ -1482,13 +1481,14 @@ bool test_s8tc_16x32(const GpuContext& ctx, Rng& rng) {
             const std::vector<float> xn = randn_bf16(rng, sz(m, cols), 0.5);
             DeviceArray<uint16_t> dxn(to_bf16(xn)), mix_s8(sz(m, 2048));
             DeviceArray<float> tail_s8(sz(m, tail_rows));
-            SEPPIA_TEST_CHECK(dense::supports_small_gemm_hc_mix(w_dn, w_up, m, silu_rows,
-                                                                tail_rows, 4, 2048));
-            const std::size_t ws_b = dense::small_gemm_hc_mix_scratch_bytes(m, cols, rows, silu_rows);
+            SEPPIA_TEST_CHECK(dense::supports_small_gemm_gated_mix(w_dn, w_up, m, silu_rows,
+                                                                   tail_rows, 4, 2048));
+            const std::size_t ws_b =
+                dense::small_gemm_gated_mix_scratch_bytes(m, cols, rows, silu_rows);
             DeviceArray<uint8_t> ws(ws_b);
-            dense::small_gemm_hc_mix(dxn.get(), m, cols, w_dn, w_up, silu_rows, tail_rows, 4, 2048,
-                                     0.25f, 2.0f, tail_s8.get(), mix_s8.get(), nullptr, 0, 0,
-                                     ws.get(), ws_b, ctx.facts, ctx.paths, s);
+            dense::small_gemm_gated_mix(dxn.get(), m, cols, w_dn, w_up, silu_rows, tail_rows, 4,
+                                        2048, 0.25f, 2.0f, tail_s8.get(), mix_s8.get(), nullptr, 0,
+                                        0, ws.get(), ws_b, ctx.facts, ctx.paths, s);
             ctx.sync();
             std::vector<double> ref_t(sz(m, tail_rows)), ref_m(sz(m, 2048));
             for (int mi = 0; mi < m; ++mi) {
@@ -1501,8 +1501,8 @@ bool test_s8tc_16x32(const GpuContext& ctx, Rng& rng) {
                     ref_m[sz(mi, 2048) + sz(d)] = acc * 0.25;
                 }
             }
-            ok &= check_dp4a_parity("s8tc small_gemm_hc_mix M=48 tail", tail_s8.download(), ref_t);
-            ok &= check_rel_l2("s8tc small_gemm_hc_mix M=48 out", bf16_download(mix_s8), ref_m, 2.0e-2);
+            ok &= check_dp4a_parity("s8tc small_gemm_gated_mix M=48 tail", tail_s8.download(), ref_t);
+            ok &= check_rel_l2("s8tc small_gemm_gated_mix M=48 out", bf16_download(mix_s8), ref_m, 2.0e-2);
         }
 
         for (int m : {16, 24, 32}) {
@@ -3089,6 +3089,184 @@ int main() {
             }
             std::printf("PASS quantize_mxfp8_rows + blas::mxfp8_gemm (supports_mxfp8=%d)\n",
                         has_mx ? 1 : 0);
+        }
+
+        {
+            const Stream s = ctx.stream.get();
+            for (int cols : {1, 7, 13, 65, 257}) {
+                const int rows = 11;
+                const int src_ld = cols + 9;
+                const int dst_ld = cols + 5;
+                std::vector<uint16_t> src(sz(rows, src_ld), f32_to_bf16(99.0f));
+                std::vector<float> rs(rows), cs(cols);
+                for (int r = 0; r < rows; ++r) {
+                    rs[r] = (r == 0) ? 0.0f : (r == 1 ? 1e-40f : static_cast<float>(0.5 * rng.normal()));
+                    for (int c = 0; c < cols; ++c) {
+                        src[sz(r, src_ld) + c] = f32_to_bf16(static_cast<float>(0.5 * rng.normal()));
+                    }
+                }
+                for (int c = 0; c < cols; ++c) {
+                    cs[c] = (c == 0) ? 0.0f : static_cast<float>(0.5 * rng.normal());
+                }
+                DeviceArray<uint16_t> d_src(src);
+                DeviceArray<uint16_t> d_dst(std::vector<uint16_t>(sz(rows, dst_ld), f32_to_bf16(-7.0f)));
+                DeviceArray<float> d_rs(rs), d_cs(cs);
+                dense::scale_bf16_unpad(d_src.get(), src_ld, d_dst.get(), dst_ld, d_rs.get(),
+                                        d_cs.get(), rows, cols, s);
+                dense::scale_bf16_unpad(d_src.get(), src_ld, d_src.get(), src_ld, d_rs.get(),
+                                        d_cs.get(), rows, cols, s);
+                ctx.sync();
+                const auto got_oo = d_dst.download();
+                const auto got_ip = d_src.download();
+                std::vector<float> got_f(sz(rows, cols)), got_ip_f(sz(rows, cols));
+                std::vector<double> ref(sz(rows, cols)), rnd(sz(rows, cols));
+                for (int r = 0; r < rows; ++r) {
+                    for (int c = 0; c < cols; ++c) {
+                        const std::size_t idx = sz(r, cols) + c;
+                        got_f[idx] = bf16_to_f32(got_oo[sz(r, dst_ld) + c]);
+                        got_ip_f[idx] = bf16_to_f32(got_ip[sz(r, src_ld) + c]);
+                        const double v = static_cast<double>(bf16_to_f32(src[sz(r, src_ld) + c])) *
+                                         rs[r] * cs[c];
+                        ref[idx] = v;
+                        rnd[idx] = rbf(v);
+                    }
+                }
+                ok &= OracleCheck{"scale_bf16_unpad oop", 1e-2, 1e-5, 0.0}(got_f, ref, &rnd);
+                ok &= OracleCheck{"scale_bf16_unpad ip", 1e-2, 1e-5, 0.0}(got_ip_f, ref, &rnd);
+            }
+
+            auto pack_split_q8 = [&](const DenseMat& mat, DeviceArray<uint8_t>& d_q,
+                                     DeviceArray<uint16_t>& d_sc) -> weights::Dense {
+                const int nb = mat.cols / 32;
+                std::vector<uint8_t> q(sz(mat.rows, mat.cols));
+                std::vector<uint16_t> sc(sz(mat.rows, nb));
+                for (int r = 0; r < mat.rows; ++r) {
+                    for (int b = 0; b < nb; ++b) {
+                        const uint8_t* blk =
+                            mat.raw_host.data() + (sz(r, nb) + sz(b)) * std::size_t{34};
+                        std::memcpy(&sc[sz(r, nb) + sz(b)], blk, 2);
+                        std::memcpy(&q[sz(r, mat.cols) + sz(b) * 32u], blk + 2, 32);
+                    }
+                }
+                d_q = DeviceArray<uint8_t>(q);
+                d_sc = DeviceArray<uint16_t>(sc);
+                weights::Dense w = mat.desc();
+                w.data = d_q.get();
+                w.scales = d_sc.get();
+                return w;
+            };
+
+            for (const auto& [groups, silu_rows, group_dim] :
+                 std::array<std::tuple<int, int, int>, 2>{{{2, 128, 256}, {4, 256, 256}}}) {
+                const int in_cols = groups * group_dim;
+                const int tail_rows = groups * (groups + 1);
+                const int down_rows = silu_rows + tail_rows;
+                const DenseMat raw_dn = make_dense(rng, down_rows, in_cols, F::q8_0, 0.03);
+                const DenseMat raw_up = make_dense(rng, in_cols, silu_rows, F::q8_0, 0.03);
+                DeviceArray<uint8_t> dq_dn, dq_up;
+                DeviceArray<uint16_t> ds_dn, ds_up;
+                const weights::Dense w_dn = pack_split_q8(raw_dn, dq_dn, ds_dn);
+                const weights::Dense w_up = pack_split_q8(raw_up, dq_up, ds_up);
+
+                SEPPIA_TEST_CHECK(!dense::supports_small_gemm_gated_mix(
+                    raw_dn.desc(), w_up, 16, silu_rows, tail_rows, groups, group_dim));
+
+                for (int m : {9, 16, 32, 33, 48, 64}) {
+                    SEPPIA_TEST_CHECK(dense::supports_small_gemm_gated_mix(
+                        w_dn, w_up, m, silu_rows, tail_rows, groups, group_dim));
+                    const std::vector<float> xn = randn_bf16(rng, sz(m, in_cols), 0.5);
+                    DeviceArray<uint16_t> dxn(to_bf16(xn)), out_d(sz(m, group_dim));
+                    DeviceArray<uint16_t> tap_d(sz(m, group_dim * 2));
+                    DeviceArray<float> tail_d(sz(m, tail_rows));
+                    const std::size_t ws_b =
+                        dense::small_gemm_gated_mix_scratch_bytes(m, in_cols, down_rows, silu_rows);
+                    DeviceArray<uint8_t> ws(ws_b);
+                    dense::small_gemm_gated_mix(
+                        dxn.get(), m, in_cols, w_dn, w_up, silu_rows, tail_rows, groups, group_dim,
+                        1.0f / static_cast<float>(groups), 2.0f, tail_d.get(), out_d.get(),
+                        tap_d.get(), static_cast<std::size_t>(group_dim * 2),
+                        static_cast<std::size_t>(group_dim), ws.get(), ws_b, ctx.facts, ctx.paths,
+                        s, -1);
+                    ctx.sync();
+                    std::vector<double> ref_t(sz(m, tail_rows)), ref_o(sz(m, group_dim));
+                    for (int mi = 0; mi < m; ++mi) {
+                        std::vector<float> silu(silu_rows);
+                        for (int r = 0; r < silu_rows; ++r) {
+                            silu[sz(r)] = static_cast<float>(
+                                silu_f64(raw_dn.dot(r, &xn[sz(mi, in_cols)]) / groups));
+                        }
+                        for (int r = 0; r < tail_rows; ++r) {
+                            ref_t[sz(mi, tail_rows) + r] =
+                                2.0 * sigmoid_f64(raw_dn.dot(silu_rows + r, &xn[sz(mi, in_cols)]) /
+                                                  groups);
+                        }
+                        for (int d = 0; d < group_dim; ++d) {
+                            double acc = 0.0;
+                            for (int g = 0; g < groups; ++g) {
+                                acc += sigmoid_f64(raw_up.dot(g * group_dim + d, silu.data())) *
+                                       xn[sz(mi, in_cols) + sz(g * group_dim + d)];
+                            }
+                            ref_o[sz(mi, group_dim) + d] = acc / groups;
+                        }
+                    }
+                    ok &= check_dp4a_parity("q8_0 small_gemm_gated_mix tail", tail_d.download(), ref_t);
+                    const auto got_o = bf16_download(out_d);
+                    ok &= check_rel_l2("q8_0 small_gemm_gated_mix out", got_o, ref_o, 1.5e-2);
+                    const auto got_tap = bf16_download(tap_d);
+                    for (int mi = 0; mi < m; ++mi) {
+                        for (int d = 0; d < group_dim; ++d) {
+                            SEPPIA_TEST_EQ(got_tap[sz(mi, group_dim * 2) + group_dim + d],
+                                           got_o[sz(mi, group_dim) + d]);
+                        }
+                    }
+                    if (m == 33) {
+                        SEPPIA_TEST_THROWS(
+                            dense::small_gemm_gated_mix(
+                                dxn.get(), m, in_cols, w_dn, w_up, silu_rows, tail_rows, groups,
+                                group_dim, 0.25f, 2.0f, tail_d.get(), out_d.get(), nullptr, 0, 0,
+                                ws.get(), ws_b, ctx.facts, ctx.paths, s, 0),
+                            std::runtime_error);
+                    }
+                }
+            }
+            {
+                const int m = 64, cols = 2048, silu_rows = 256, tail_rows = 20, gdim = 512;
+                const DenseMat raw_dn = make_dense(rng, silu_rows + tail_rows, cols, F::q4_k, 0.03);
+                const DenseMat raw_up = make_dense(rng, cols, silu_rows, F::q4_k, 0.03);
+                DeviceArray<uint8_t> t_dn, t_up;
+                const weights::Dense w_dn = repack_s8tc(ctx, raw_dn, t_dn);
+                const weights::Dense w_up = repack_s8tc(ctx, raw_up, t_up);
+                SEPPIA_TEST_CHECK(dense::supports_small_gemm_gated_mix(
+                    w_dn, w_up, m, silu_rows, tail_rows, 4, gdim));
+                const std::vector<float> xn = randn_bf16(rng, sz(m, cols), 0.5);
+                DeviceArray<uint16_t> dxn(to_bf16(xn)), out_d(sz(m, gdim));
+                DeviceArray<float> tail_d(sz(m, tail_rows));
+                const std::size_t ws_b =
+                    dense::small_gemm_gated_mix_scratch_bytes(m, cols, silu_rows + tail_rows, silu_rows);
+                DeviceArray<uint8_t> ws(ws_b);
+                dense::small_gemm_gated_mix(dxn.get(), m, cols, w_dn, w_up, silu_rows, tail_rows, 4,
+                                            gdim, 0.25f, 2.0f, tail_d.get(), out_d.get(), nullptr, 0,
+                                            0, ws.get(), ws_b, ctx.facts, ctx.paths, s, -1);
+                ctx.sync();
+                std::vector<double> ref_o(sz(m, gdim));
+                for (int mi = 0; mi < m; ++mi) {
+                    std::vector<float> silu(silu_rows);
+                    for (int r = 0; r < silu_rows; ++r) {
+                        silu[sz(r)] = static_cast<float>(silu_f64(raw_dn.dot(r, &xn[sz(mi, cols)]) * 0.25));
+                    }
+                    for (int d = 0; d < gdim; ++d) {
+                        double acc = 0.0;
+                        for (int g = 0; g < 4; ++g) {
+                            acc += sigmoid_f64(raw_up.dot(g * gdim + d, silu.data())) *
+                                   xn[sz(mi, cols) + sz(g * gdim + d)];
+                        }
+                        ref_o[sz(mi, gdim) + d] = acc * 0.25;
+                    }
+                }
+                ok &= check_rel_l2("s8tc small_gemm_gated_mix M=64 out", bf16_download(out_d),
+                                   ref_o, 2.0e-2);
+            }
+            std::printf("PASS test_scale_bf16_unpad_and_small_gemm_gated_mix\n");
         }
 
         SEPPIA_TEST_CHECK(ok);

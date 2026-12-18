@@ -1,6 +1,7 @@
 #include "l0_common.h"
 
 #include "kernels/attn/attn.h"
+#include "kernels/attn/gqa_qsa.h"
 #include "kernels/dense/dense.h"
 #include "kernels/moe/moe.h"
 #include "nn/moe.h"
@@ -287,6 +288,182 @@ uint64_t hash_attn(const GpuContext& ctx, int m) {
     return fnv.h;
 }
 
+uint64_t hash_wave2a_kernels(const GpuContext& ctx) {
+    LockGen g(0xBEEF2026ULL);
+    Fnv64 fnv;
+    const Stream stream = ctx.stream.get();
+
+    {
+        constexpr int m = 64, n = 128, k = 256;
+        DeviceArray<uint16_t> dx(to_bf16(g.vec_bf16(static_cast<std::size_t>(m) * k, 0.5f)));
+        DeviceArray<int8_t> dxi(static_cast<std::size_t>(m) * k);
+        DeviceArray<float> dxd(static_cast<std::size_t>(m) * (k / 32));
+        std::vector<uint8_t> wq(static_cast<std::size_t>(n) * k, 5);
+        std::vector<uint16_t> ws(static_cast<std::size_t>(n) * (k / 32), 0x3800u);
+        DeviceArray<uint8_t> dwq(wq);
+        DeviceArray<uint16_t> dws(ws);
+        DeviceArray<uint16_t> dy(static_cast<std::size_t>(m) * n);
+        weights::Dense w{};
+        w.data = dwq.get();
+        w.scales = dws.get();
+        w.rows = n;
+        w.cols = k;
+        w.format = weights::DenseFormat::q8_0;
+        w.layout = weights::DenseLayout::row_major;
+        dense::quantize_act_q8_tc(dx.get(), m, k, dxi.get(), dxd.get(), stream);
+        dense::q8_tc_gemm(dense::Q8TcGemm{dxi.get(), dxd.get(), &w, dy.get(), n, m}, ctx.facts,
+                          stream);
+        ctx.sync();
+        fnv.add(dy.download());
+    }
+
+    {
+        constexpr int k_h = 256, k_i = 128, k_e = 8, k_k = 2, k_t = 32;
+        constexpr moe::Shape sh{k_h, k_i, k_e, k_k, false};
+        moe::LaunchPolicy pol{};
+        pol.cc = ctx.facts.cc();
+        pol.sms = ctx.facts.sms;
+        pol.smem_block_optin_bytes = ctx.facts.smem_block_optin_bytes;
+        DeviceArray<uint16_t> dx(to_bf16(g.vec_bf16(static_cast<std::size_t>(k_t) * k_h, 0.5f)));
+        std::vector<int32_t> idx(static_cast<std::size_t>(k_t) * k_k);
+        for (int i = 0; i < k_t * k_k; ++i) idx[static_cast<std::size_t>(i)] = i % k_e;
+        DeviceArray<int32_t> didx(idx);
+        DeviceArray<uint8_t> rws(moe::route_scratch_bytes(k_t, sh));
+        const auto work = moe::bind_route_work({rws.get(), rws.bytes(), nullptr, 0}, k_t, sh);
+        moe::route(didx.get(), k_t, work, stream);
+        DeviceArray<int8_t> dxi(static_cast<std::size_t>(k_t) * k_h);
+        DeviceArray<float> dxds(static_cast<std::size_t>(k_t) * (k_h / 32) * 2);
+        moe::quantize_q8(dx.get(), k_t, k_h, dxi.get(), dxds.get(), stream);
+        DeviceArray<uint16_t> dact(static_cast<std::size_t>(k_t) * k_k * k_i);
+        for (auto fmt : {weights::ExpertFormat::q6_k, weights::ExpertFormat::q8_0,
+                         weights::ExpertFormat::iq4_nl, weights::ExpertFormat::q3_k}) {
+            const auto sp = weights::expert_spec(fmt);
+            const std::size_t rb = static_cast<std::size_t>(k_h / sp.qk) * sp.block_bytes;
+            DeviceArray<uint8_t> dw13(
+                std::vector<uint8_t>(static_cast<std::size_t>(k_e) * 2 * k_i * rb, 0x33u));
+            weights::Expert ex{};
+            ex.w13 = dw13.get();
+            ex.w13_format = fmt;
+            ex.gate_up = weights::GateUpLayout::split;
+            moe::wgemm_gate_up_q8(ex, dxi.get(), dxds.get(), k_t, work, dact.get(), pol, stream);
+            ctx.sync();
+            const auto act_raw = dact.download();
+            std::vector<int32_t> dst_host(static_cast<std::size_t>(k_t) * k_k);
+            CUDA_CHECK(cudaMemcpy(dst_host.data(), work.pair_dst,
+                                  dst_host.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            std::vector<uint16_t> act_canon(act_raw.size(), 0);
+            for (int p = 0; p < k_t * k_k; ++p) {
+                const int orig = dst_host[static_cast<std::size_t>(p)];
+                std::memcpy(act_canon.data() + static_cast<std::size_t>(orig) * k_i,
+                            act_raw.data() + static_cast<std::size_t>(p) * k_i,
+                            static_cast<std::size_t>(k_i) * sizeof(uint16_t));
+            }
+            fnv.add(act_canon);
+        }
+    }
+
+    {
+        constexpr int k_h = 512, k_i = 512, k_e = 8, k_k = 4;
+        constexpr moe::Shape sh{k_h, k_i, k_e, k_k, false};
+        moe::LaunchPolicy pol{};
+        pol.cc = ctx.facts.cc();
+        pol.sms = ctx.facts.sms;
+        pol.smem_block_optin_bytes = ctx.facts.smem_block_optin_bytes;
+        const auto iq_sp = weights::expert_spec(weights::ExpertFormat::iq4_xs);
+        const std::size_t w13_rb = static_cast<std::size_t>(k_h / iq_sp.qk) * iq_sp.block_bytes;
+        const std::size_t w2_rb = static_cast<std::size_t>(k_i / iq_sp.qk) * iq_sp.block_bytes;
+        DeviceArray<uint8_t> dw13(
+            std::vector<uint8_t>(static_cast<std::size_t>(k_e) * 2 * k_i * w13_rb, 0x25u));
+        DeviceArray<uint8_t> dw2(
+            std::vector<uint8_t>(static_cast<std::size_t>(k_e) * k_h * w2_rb, 0x25u));
+        moe::repack_s8tc_inplace(dw13.get(), k_e, 2 * k_i, k_h, weights::ExpertFormat::iq4_xs, stream);
+        moe::repack_s8tc_inplace(dw2.get(), k_e, k_h, k_i, weights::ExpertFormat::iq4_xs, stream);
+        weights::Expert ex{};
+        ex.w13 = dw13.get();
+        ex.w2 = dw2.get();
+        ex.w13_format = weights::ExpertFormat::iq4_xs;
+        ex.w2_format = weights::ExpertFormat::iq4_xs;
+        ex.w13_layout = weights::ExpertLayout::s8tc_16x256;
+        ex.w2_layout = weights::ExpertLayout::s8tc_16x256;
+        ex.gate_up = weights::GateUpLayout::split;
+
+        constexpr int m64 = 64;
+        DeviceArray<uint16_t> dx64(to_bf16(g.vec_bf16(static_cast<std::size_t>(m64) * k_h, 0.5f)));
+        std::vector<int32_t> idx64(static_cast<std::size_t>(m64) * k_k);
+        for (int i = 0; i < m64 * k_k; ++i) idx64[static_cast<std::size_t>(i)] = i % k_e;
+        DeviceArray<int32_t> didx64(idx64);
+        DeviceArray<float> dwts64(std::vector<float>(static_cast<std::size_t>(m64) * k_k, 0.25f));
+        DeviceArray<float> dout64(static_cast<std::size_t>(m64) * k_h);
+        DeviceArray<uint8_t> ws64(moe::s8tc_decode_scratch_bytes(m64, sh, k_i));
+        const moe::Workspace wv64{ws64.get(), ws64.bytes(), nullptr, 0};
+        moe::up_down_s8tc(dx64.get(), m64, didx64.get(), dwts64.get(), ex, nullptr, nullptr,
+                          dout64.get(), nullptr, nullptr, wv64, pol, stream, sh);
+
+        DeviceArray<uint8_t> dqg(std::vector<uint8_t>(static_cast<std::size_t>(k_i) * k_h, 5));
+        DeviceArray<uint16_t> dsg(std::vector<uint16_t>(static_cast<std::size_t>(k_i) * (k_h / 32), 0x3800u));
+        DeviceArray<uint16_t> dsh(static_cast<std::size_t>(4) * k_h);
+        weights::Dense wg{};
+        wg.data = dqg.get();
+        wg.scales = dsg.get();
+        wg.rows = k_i;
+        wg.cols = k_h;
+        wg.format = weights::DenseFormat::q8_0;
+        wg.layout = weights::DenseLayout::row_major;
+        moe::SharedExpert shared{.gate = wg, .up = wg, .down = wg, .out_bf16 = dsh.get()};
+        (void)moe::up_down_s8tc_slots(dx64.get(), 4, didx64.get(), dwts64.get(), ex, wv64, pol,
+                                      stream, sh, nullptr, nullptr, nullptr, &shared);
+        ctx.sync();
+        fnv.add(dout64.download());
+        fnv.add(dsh.download());
+    }
+
+    {
+        constexpr int k_kv = 128, k_t = 8, k_hq = 16, k_hkv = 2, k_d = 256, k_tb = 16;
+        constexpr attn::GqaShape gsh{k_hq, k_hkv, k_d};
+        DeviceArray<uint16_t> dq(to_bf16(g.vec_bf16(static_cast<std::size_t>(k_t) * k_hq * k_d, 0.5f)));
+        DeviceArray<uint16_t> dk(to_bf16(g.vec_bf16(static_cast<std::size_t>(k_kv) * k_hkv * k_d, 0.5f)));
+        DeviceArray<uint16_t> dv(to_bf16(g.vec_bf16(static_cast<std::size_t>(k_kv) * k_hkv * k_d, 0.5f)));
+        DeviceArray<uint8_t> kc(static_cast<std::size_t>(k_kv) * k_hkv * k_d);
+        DeviceArray<uint8_t> vc(static_cast<std::size_t>(k_kv) * k_hkv * k_d);
+        DeviceArray<uint8_t> aux(attn::gqa_aux_bytes(kv::Format::int8, k_kv, k_hkv, k_d));
+        attn::GqaPackKv pk{};
+        pk.format = kv::Format::int8;
+        pk.k = dk.get();
+        pk.v = dv.get();
+        pk.k_cache = kc.get();
+        pk.v_cache = vc.get();
+        pk.aux_cache = aux.get();
+        pk.tokens = k_kv;
+        pk.shape = gsh;
+        attn::gqa_pack_kv(pk, stream);
+        std::vector<int32_t> sel(static_cast<std::size_t>(k_t) * k_tb);
+        for (int i = 0; i < k_t * k_tb; ++i) sel[static_cast<std::size_t>(i)] = i % 24;
+        DeviceArray<int32_t> dsel(sel);
+        DeviceArray<uint16_t> dout(static_cast<std::size_t>(k_t) * k_hq * k_d);
+        attn::GqaPrefill sp{};
+        sp.q = dq.get();
+        sp.format = kv::Format::int8;
+        sp.k_cache = kc.get();
+        sp.v_cache = vc.get();
+        sp.aux_cache = aux.get();
+        sp.tokens = k_t;
+        sp.pos0 = k_kv - k_t;
+        sp.kv_len = k_kv;
+        sp.selected_blocks = dsel.get();
+        sp.top_blocks = k_tb;
+        sp.compress_ratio = 4;
+        sp.budget_tokens = k_tb * 4;
+        sp.out = dout.get();
+        sp.shape = gsh;
+        sp.cc = 86;
+        attn::gqa_prefill(sp, stream);
+        ctx.sync();
+        fnv.add(dout.download());
+    }
+
+    return fnv.h;
+}
+
 }  // namespace
 
 int main() {
@@ -314,5 +491,10 @@ int main() {
                         static_cast<unsigned long long>(e1),
                         static_cast<unsigned long long>(a1));
         }
+        const uint64_t w1 = hash_wave2a_kernels(ctx);
+        const uint64_t w2 = hash_wave2a_kernels(ctx);
+        SEPPIA_TEST_CHECK(w1 != math::k_fnv1a64_offset);
+        SEPPIA_TEST_EQ(w1, w2);
+        std::printf("bitlock wave2a=0x%016llx\n", static_cast<unsigned long long>(w1));
     });
 }

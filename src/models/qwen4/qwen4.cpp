@@ -929,7 +929,7 @@ void Qwen4Runtime::allocate_scratch() {
         }
     }
     state_->prefill_chunk_cap = cap;
-    for (int tail_m : {255, 128, 127, 63, 17, 16}) {
+    for (int tail_m : {255, 128, 127, 63, 49, 48, 17, 16}) {
         if (tail_m > 0 && tail_m < cap) {
             peak_prefill = std::max(peak_prefill, measure_prefill_scratch_bytes(tail_m));
         }

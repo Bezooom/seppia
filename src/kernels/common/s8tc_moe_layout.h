@@ -95,7 +95,7 @@ SEPPIA_S8TC_HD constexpr bool supports_moe_s8tc(ExpertFormat fmt, int rows, int 
 
 SEPPIA_S8TC_HD constexpr bool supports_moe_s8tc_gate_up(ExpertFormat fmt, GateUpLayout gate_up,
                                                         int inter, int hidden) noexcept {
-    if (inter <= 0) return false;
+    if (inter <= 0 || gate_up == GateUpLayout::nongated) return false;
     if (gate_up == GateUpLayout::split && (inter % k_moe_s8tc_tile_rows) != 0) return false;
     return supports_moe_s8tc(fmt, 2 * inter, hidden);
 }

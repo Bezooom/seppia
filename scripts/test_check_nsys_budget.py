@@ -294,6 +294,16 @@ def test_mega_graph_break_pageable_h2d_and_cuda_alloc() -> None:
         assert cnb.main(["--sqlite", str(broken_db), "--layers", "4", "--expect-mega-graph", "--strict"]) == 1
 
 
+def test_wave2a_kernel_classification() -> None:
+    assert cnb.classify_kernel("q8_tc_gemm_bf16_kernel") == "dense"
+    assert cnb.classify_kernel("small_gemm_q8_0_gated_mix_kernel") == "dense"
+    assert cnb.classify_kernel("gqa_prefill_sparse_grouped_u8_i8tc_kernel") == "qsa_attn"
+    assert cnb.classify_kernel("moe_up_shared_s8tc_kernel") == "moe_up"
+    assert cnb.classify_kernel("moe_down_shared_s8tc_kernel") == "moe_down"
+    assert cnb.classify_kernel("mtp_gather_slot_hc_kernel") == "dflash2"
+    assert cnb.classify_kernel("mtp_sample_batch_step_tokens_kernel") == "dflash2"
+
+
 def main() -> int:
     test_clean_pass_with_warmup_and_initial_prefill_trimmed()
     test_forbidden_fallback_kernels()
@@ -301,7 +311,8 @@ def main() -> int:
     test_baseline_save_and_regression_diff()
     test_middle_pct_and_error_handling()
     test_mega_graph_break_pageable_h2d_and_cuda_alloc()
-    print("PASS test_check_nsys_budget (6/6)")
+    test_wave2a_kernel_classification()
+    print("PASS test_check_nsys_budget (7/7)")
     return 0
 
 

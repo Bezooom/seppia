@@ -510,6 +510,100 @@ __device__ __forceinline__ int resolve_grouped_tok(
     return tok;
 }
 
+// 16B-chunk XOR swizzle spreads 8 consecutive 256B rows across all 32 banks for ldmatrix_x4.
+__device__ __forceinline__ int swz_u8_256(int row, int chunk) {
+    return row * 256 + ((chunk ^ (row & 7)) << 4);
+}
+
+// 4-row-group XOR swizzle reduces bank conflicts when reading 4x4 byte tiles from s_v_raw.
+__device__ __forceinline__ int swz_u8_vraw(int row, int chunk) {
+    return row * 256 + ((chunk ^ ((row >> 2) & 15)) << 4);
+}
+
+// 4-chunk XOR swizzle on (row >> 1) & 3 spreads 8 consecutive 64B rows across all 32 banks.
+__device__ __forceinline__ int swz_u8_64(int row, int chunk) {
+    return row * 64 + ((chunk ^ ((row >> 1) & 3)) << 4);
+}
+
+// 2-chunk XOR swizzle on (row >> 2) & 1 spreads 8 consecutive 32B rows across all 32 banks.
+__device__ __forceinline__ int swz_u8_32(int row, int byte_col) {
+    return row * 32 + (byte_col ^ (((row >> 2) & 1) << 4));
+}
+
+template <int MaxBmBlocks, int MaxUnique>
+__device__ __forceinline__ int build_sparse_u8_union_list(
+    uint32_t* bitmap, uint32_t* u_list, uint32_t* s_bkt,
+    const int32_t* __restrict__ selected_blocks, const int32_t* __restrict__ remapped_blocks,
+    int qi_offset, int qi_base, int n_q, int kv_len, int top_blocks, int cr_shift, int cr_mask,
+    int tid, int warp, int lane) {
+    const int max_bm_blks = min(MaxBmBlocks, ((kv_len + cr_mask) >> cr_shift) + 1);
+    const int n_words = (max_bm_blks + 3) >> 2;
+    for (int i = tid; i < n_words; i += k_pf_u8_nt) bitmap[i] = 0u;
+    if (tid == 0) s_bkt[16] = 0u;
+    __syncthreads();
+
+    if (warp < n_q) {
+        const int qi = qi_base + warp;
+        const int32_t* const row =
+            (remapped_blocks != nullptr)
+                ? (remapped_blocks + static_cast<std::size_t>(qi - qi_offset) * top_blocks)
+                : (selected_blocks + static_cast<std::size_t>(qi) * top_blocks);
+        const uint32_t bit = 1u << warp;
+        for (int b_ord = lane; b_ord < top_blocks; b_ord += 32) {
+            const int blk = row[b_ord];
+            if (blk >= 0 && blk < max_bm_blks) {
+                atomicOr(&bitmap[blk >> 2], bit << ((blk & 3) << 3));
+            }
+        }
+    }
+    __syncthreads();
+
+    for (int base = 0; base < n_words; base += k_pf_u8_nt) {
+        const int wi = base + tid;
+        const uint32_t w = (wi < n_words) ? bitmap[wi] : 0u;
+        if (!__syncthreads_or(w != 0u)) continue;
+        const uint32_t m0 = w & 0xFFu;
+        const uint32_t m1 = (w >> 8) & 0xFFu;
+        const uint32_t m2 = (w >> 16) & 0xFFu;
+        const uint32_t m3 = (w >> 24) & 0xFFu;
+        const uint32_t cnt = (m0 != 0u) + (m1 != 0u) + (m2 != 0u) + (m3 != 0u);
+        uint32_t scan = cnt;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const uint32_t prev = __shfl_up_sync(0xFFFFFFFFu, scan, off);
+            if (lane >= off) scan += prev;
+        }
+        if (lane == 31) s_bkt[warp] = scan;
+        __syncthreads();
+        if (warp == 0) {
+            const uint32_t wc = (lane < k_pf_u8_nw) ? s_bkt[lane] : 0u;
+            uint32_t wscan = wc;
+#pragma unroll
+            for (int off = 1; off < k_pf_u8_nw; off <<= 1) {
+                const uint32_t prev = __shfl_up_sync(0xFFFFFFFFu, wscan, off);
+                if (lane >= off && lane < k_pf_u8_nw) wscan += prev;
+            }
+            if (lane < k_pf_u8_nw) s_bkt[8 + lane] = wscan - wc;
+            if (lane == k_pf_u8_nw - 1) {
+                s_bkt[17] = s_bkt[16];
+                s_bkt[16] += wscan;
+            }
+        }
+        __syncthreads();
+        if (w != 0u) {
+            uint32_t pos = s_bkt[17] + s_bkt[8 + warp] + (scan - cnt);
+            const uint32_t blk0 = static_cast<uint32_t>(wi) << 2;
+            if (m0 != 0u && pos < MaxUnique) u_list[pos++] = (blk0 << 8) | m0;
+            if (m1 != 0u && pos < MaxUnique) u_list[pos++] = ((blk0 + 1u) << 8) | m1;
+            if (m2 != 0u && pos < MaxUnique) u_list[pos++] = ((blk0 + 2u) << 8) | m2;
+            if (m3 != 0u && pos < MaxUnique) u_list[pos++] = ((blk0 + 3u) << 8) | m3;
+        }
+        __syncthreads();
+    }
+    return static_cast<int>(min(s_bkt[16], static_cast<uint32_t>(MaxUnique)));
+}
+
+template <int KvTile = k_pf_u8_kv_tile>
 __device__ __forceinline__ int resolve_grouped_tok_u8(
     int tile, int row, int n_u_tiles, int n_unique, int blocks_per_tile, int cr_shift, int cr_mask,
     int min_tail, int max_kv_end, int p0, int qi_base, int n_q, int kvl,
@@ -525,7 +619,7 @@ __device__ __forceinline__ int resolve_grouped_tok_u8(
         qmask_out = 0u;
         return -1;
     }
-    const int tok = min_tail + (tile - n_u_tiles) * k_pf_u8_kv_tile + row;
+    const int tok = min_tail + (tile - n_u_tiles) * KvTile + row;
     uint32_t qm = 0u;
     if (tok < max_kv_end) {
 #pragma unroll

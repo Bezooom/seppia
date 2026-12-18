@@ -555,6 +555,131 @@ void test_s8tc_router_qwen4_moe_pdl_chain(const GpuContext& ctx, Rng& rng) {
     std::printf("PASS pdl_graph qwen4 moe::down q4_k/q5_k/q6_k (M=1,8 + CUDA graph)\n");
 }
 
+void test_wave2a_s8tc_m64_and_sh9_pdl(const GpuContext& ctx, Rng& rng) {
+    constexpr int k_h = 512;
+    constexpr int k_i = 512;
+    constexpr int k_e = 16;
+    constexpr int k_k = 4;
+    constexpr moe::Shape sh{k_h, k_i, k_e, k_k, false};
+    const Stream stream = ctx.stream.get();
+
+    const auto iq_sp = weights::expert_spec(weights::ExpertFormat::iq4_xs);
+    const std::size_t w13_rb = static_cast<std::size_t>(k_h / iq_sp.qk) * iq_sp.block_bytes;
+    const std::size_t w2_rb = static_cast<std::size_t>(k_i / iq_sp.qk) * iq_sp.block_bytes;
+    std::vector<uint8_t> h13(static_cast<std::size_t>(k_e) * 2 * k_i * w13_rb);
+    std::vector<uint8_t> h2(static_cast<std::size_t>(k_e) * k_h * w2_rb);
+    for (auto& b : h13) b = static_cast<uint8_t>(rng.uniform(1, 250));
+    for (auto& b : h2) b = static_cast<uint8_t>(rng.uniform(1, 250));
+    DeviceArray<uint8_t> dw13(h13), dw2(h2);
+    moe::repack_s8tc_inplace(dw13.get(), k_e, 2 * k_i, k_h, weights::ExpertFormat::iq4_xs, stream);
+    moe::repack_s8tc_inplace(dw2.get(), k_e, k_h, k_i, weights::ExpertFormat::iq4_xs, stream);
+
+    weights::Expert ex{};
+    ex.w13 = dw13.get();
+    ex.w2 = dw2.get();
+    ex.w13_format = weights::ExpertFormat::iq4_xs;
+    ex.w2_format = weights::ExpertFormat::iq4_xs;
+    ex.w13_layout = weights::ExpertLayout::s8tc_16x256;
+    ex.w2_layout = weights::ExpertLayout::s8tc_16x256;
+    ex.gate_up = weights::GateUpLayout::split;
+
+    moe::LaunchPolicy pol_off{};
+    pol_off.cc = ctx.facts.cc();
+    pol_off.sms = ctx.facts.sms;
+    pol_off.smem_block_optin_bytes = ctx.facts.smem_block_optin_bytes;
+    pol_off.pdl = false;
+    moe::LaunchPolicy pol_on = pol_off;
+    pol_on.pdl = ctx.facts.has_pdl;
+
+    {
+        constexpr int m = 64;
+        DeviceArray<uint16_t> dx(to_bf16(randn_bf16(rng, static_cast<std::size_t>(m) * k_h, 0.5)));
+        std::vector<int32_t> idx(static_cast<std::size_t>(m) * k_k);
+        for (int t = 0; t < m; ++t) {
+            for (int k = 0; k < k_k; ++k) idx[static_cast<std::size_t>(t) * k_k + k] = (t + k * 3) % k_e;
+        }
+        DeviceArray<int32_t> didx(idx);
+        DeviceArray<float> dwts(std::vector<float>(static_cast<std::size_t>(m) * k_k, 0.25f));
+        DeviceArray<float> dout_off(static_cast<std::size_t>(m) * k_h);
+        DeviceArray<float> dout_on(static_cast<std::size_t>(m) * k_h);
+        DeviceArray<uint8_t> dws(moe::s8tc_decode_scratch_bytes(m, sh));
+        const moe::Workspace ws{dws.get(), dws.bytes(), nullptr, 0};
+
+        dws.poison(0xFF, stream);
+        dout_off.poison_nan(stream);
+        moe::up_down_s8tc(dx.get(), m, didx.get(), dwts.get(), ex, nullptr, nullptr, dout_off.get(),
+                          nullptr, nullptr, ws, pol_off, stream, sh);
+        ctx.sync();
+        const auto ref_v = dout_off.download();
+
+        for (int wave = 0; wave < 30; ++wave) {
+            dws.poison(0xFF, stream);
+            dout_on.poison_nan(stream);
+            moe::up_down_s8tc(dx.get(), m, didx.get(), dwts.get(), ex, nullptr, nullptr,
+                              dout_on.get(), nullptr, nullptr, ws, pol_on, stream, sh);
+        }
+        ctx.sync();
+        const auto got_v = dout_on.download();
+        SEPPIA_TEST_CHECK(
+            std::memcmp(ref_v.data(), got_v.data(), ref_v.size() * sizeof(float)) == 0);
+    }
+
+    {
+        constexpr int m = 4;
+        std::vector<uint8_t> qg(static_cast<std::size_t>(k_i) * k_h, 7);
+        std::vector<uint16_t> sg(static_cast<std::size_t>(k_i) * (k_h / 32), 0x3800u);
+        DeviceArray<uint8_t> dqg(qg), dqu(qg), dqd(qg);
+        DeviceArray<uint16_t> dsg(sg), dsu(sg), dsd(sg);
+        auto make_w = [](const void* q, const void* s, int r, int c) {
+            weights::Dense w{};
+            w.data = q;
+            w.scales = s;
+            w.rows = r;
+            w.cols = c;
+            w.format = weights::DenseFormat::q8_0;
+            w.layout = weights::DenseLayout::row_major;
+            return w;
+        };
+        DeviceArray<uint16_t> dx(to_bf16(randn_bf16(rng, static_cast<std::size_t>(m) * k_h, 0.5)));
+        std::vector<int32_t> idx(static_cast<std::size_t>(m) * k_k);
+        for (int t = 0; t < m; ++t) {
+            for (int k = 0; k < k_k; ++k) idx[static_cast<std::size_t>(t) * k_k + k] = (t + k) % k_e;
+        }
+        DeviceArray<int32_t> didx(idx);
+        DeviceArray<float> dwts(std::vector<float>(static_cast<std::size_t>(m) * k_k, 0.25f));
+        DeviceArray<uint16_t> dsh_off(static_cast<std::size_t>(m) * k_h);
+        DeviceArray<uint16_t> dsh_on(static_cast<std::size_t>(m) * k_h);
+        DeviceArray<uint8_t> dws(moe::s8tc_decode_scratch_bytes(m, sh, k_i));
+        const moe::Workspace ws{dws.get(), dws.bytes(), nullptr, 0};
+
+        moe::SharedExpert shared_off{
+            .gate = make_w(dqg.get(), dsg.get(), k_i, k_h),
+            .up = make_w(dqu.get(), dsu.get(), k_i, k_h),
+            .down = make_w(dqd.get(), dsd.get(), k_h, k_i),
+            .out_bf16 = dsh_off.get(),
+        };
+        moe::SharedExpert shared_on = shared_off;
+        shared_on.out_bf16 = dsh_on.get();
+
+        dws.poison(0xFF, stream);
+        dsh_off.poison(0xFF, stream);
+        (void)moe::up_down_s8tc_slots(dx.get(), m, didx.get(), dwts.get(), ex, ws, pol_off, stream,
+                                      sh, nullptr, nullptr, nullptr, &shared_off);
+        ctx.sync();
+        const auto ref_sh = dsh_off.download();
+
+        for (int wave = 0; wave < 30; ++wave) {
+            dws.poison(0xFF, stream);
+            dsh_on.poison(0xFF, stream);
+            (void)moe::up_down_s8tc_slots(dx.get(), m, didx.get(), dwts.get(), ex, ws, pol_on,
+                                          stream, sh, nullptr, nullptr, nullptr, &shared_on);
+        }
+        ctx.sync();
+        SEPPIA_TEST_CHECK(dsh_on.download() == ref_sh);
+    }
+    std::printf("PASS pdl_graph wave2a s8tc M=64 & SharedExpert 30-wave poison_nan parity\n");
+}
+
 }  // namespace
 
 int main() {
@@ -566,5 +691,6 @@ int main() {
         test_moe_chain(ctx, rng);
         test_gdn_head_chain(ctx, rng);
         test_s8tc_router_qwen4_moe_pdl_chain(ctx, rng);
+        test_wave2a_s8tc_m64_and_sh9_pdl(ctx, rng);
     });
 }

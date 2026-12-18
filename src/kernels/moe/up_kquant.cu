@@ -66,16 +66,8 @@ __device__ __forceinline__ Sb256Raw4L<k_fmt> load_sb256_raw_4l(const uint8_t* ro
         }
     } else {
         const uint8_t* blk = row_ptr + static_cast<std::size_t>(sb) * sizeof(BlockQ6_K);
-        const bool odd = (sb & 1) != 0;
-        const auto* p32 = reinterpret_cast<const uint32_t*>(odd ? (blk - 2) : blk);
-#pragma unroll
-        for (int j = 0; j < 13; ++j) {
-            raw.w[j] = l2::ld_stream_u32<E>(p32 + j * 4 + g, pol);
-        }
-        if (g == 0) {
-            raw.tail = odd ? l2::ld_stream_u32<E>(p32 + 52, pol)
-                           : static_cast<uint32_t>(l2::ld_stream_u16<E>(blk + 208, pol));
-        }
+        bool odd = false;
+        load_2b_words_4l<13, E>(blk, g, pol, raw.w, raw.tail, odd);
     }
     return raw;
 }
@@ -175,7 +167,7 @@ __device__ __forceinline__ float dot_sb256_4l_smem(
             const uint32_t next_in_j = __shfl_down_sync(0xFFFFFFFFu, raw.w[j], 1);
             const uint32_t next_j0 =
                 (j < 12) ? __shfl_sync(0xFFFFFFFFu, raw.w[j + 1], sb_base) : tail0;
-            aw[j] = odd ? prmt(raw.w[j], (g == 3) ? next_j0 : next_in_j, 0x5432u) : raw.w[j];
+            aw[j] = stitch_2b_word_4l(raw.w[j], next_in_j, next_j0, g, odd);
         }
         uint32_t sc_w[4];
 #pragma unroll

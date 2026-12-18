@@ -4,6 +4,7 @@
 #include "core/l2_window.h"
 #include "core/memory.h"
 #include "kernels/common/slot_input.h"
+#include "kernels/dense/dense.h"
 #include "kernels/gdn/gdn.h"
 #include "models/common/graph.h"
 #include "models/common/nvfp4_reorder.h"
@@ -1081,9 +1082,8 @@ bool test_hc_pre_mix_and_scale_unpad(const GpuContext& ctx, Rng& rng) {
             for (int c = 0; c < cols; ++c) cs[c] = static_cast<float>(0.5 * rng.normal());
             DeviceArray<uint16_t> d_src(src), d_dst(static_cast<std::size_t>(rows) * cols);
             DeviceArray<float> d_rs(rs), d_cs(cs);
-            q4k::scale_bf16_unpad(reinterpret_cast<const __nv_bfloat16*>(d_src.get()), src_ld,
-                                  reinterpret_cast<__nv_bfloat16*>(d_dst.get()), cols, d_rs.get(),
-                                  d_cs.get(), rows, cols, ctx.stream.get());
+            kernels::dense::scale_bf16_unpad(d_src.get(), src_ld, d_dst.get(), cols, d_rs.get(),
+                                             d_cs.get(), rows, cols, ctx.stream.get());
             ctx.sync();
             const auto got = d_dst.download();
             std::vector<float> got_f(got.size());

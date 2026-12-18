@@ -157,6 +157,20 @@ void qsa_idx_prep_slots_bf16(const __nv_bfloat16* qk_src, int src_row_stride,
                              cudaStream_t stream,
                              const kernels::TreeSpec* slot_trees_dev = nullptr);
 
+void mtp_gather_slot_hc(const __nv_bfloat16* pool, const int32_t* slot_ids_dev, int exec_slots,
+                        int hc_dim, __nv_bfloat16* out, cudaStream_t stream);
+
+void mtp_gather_step_tokens(const int32_t* draft_tokens_mat, int exec_slots, int stride,
+                            int src_step, int32_t* out_step_toks, cudaStream_t stream);
+
+void mtp_scatter_draft_step_tokens(const int32_t* step_toks, int exec_slots, int stride,
+                                   int dst_step, int32_t* draft_tokens_mat, cudaStream_t stream);
+
+void mtp_sample_batch_step_tokens(const int32_t* cand_ids, const float* cand_logits, int exec_slots,
+                                  int k_elems, const float* temp_dev, const int32_t* top_k_dev,
+                                  const float* top_p_dev, const uint64_t* seed_dev, int step_idx,
+                                  int stride, int32_t* draft_tokens_mat, cudaStream_t stream);
+
 inline constexpr int k_hc_norm_down_max_tokens = 16;
 
 struct HcWriteSpec {

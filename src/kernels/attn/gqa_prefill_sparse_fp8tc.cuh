@@ -34,21 +34,6 @@ static_assert(GqaSparseU8Fp8Smem::k_buf_bytes >= k_pf_u8_max_bm_blocks);
 static_assert(GqaSparseU8Fp8Smem::k_tile_bytes >= k_pf_u8_nw * 8 * k_gqa_d);
 static_assert(GqaSparseU8Fp8Smem::k_tile_bytes >= k_pf_u8_nw * 2 * k_gqa_d * sizeof(float));
 
-// 16B-chunk XOR swizzle spreads 8 consecutive 256B rows across all 32 banks for ldmatrix_x4.
-__device__ __forceinline__ int swz_fp8_256(int row, int chunk) {
-    return row * 256 + ((chunk ^ (row & 7)) << 4);
-}
-
-// 4-row-group XOR swizzle reduces bank conflicts when reading 4x4 byte tiles from s_v_raw.
-__device__ __forceinline__ int swz_fp8_vraw(int row, int chunk) {
-    return row * 256 + ((chunk ^ ((row >> 2) & 15)) << 4);
-}
-
-// 4-chunk XOR swizzle on (row >> 1) & 3 spreads 8 consecutive 64B rows across all 32 banks.
-__device__ __forceinline__ int swz_fp8_64(int row, int chunk) {
-    return row * 64 + ((chunk ^ ((row >> 1) & 3)) << 4);
-}
-
 __global__ void __launch_bounds__(k_pf_u8_nt, 1)
 gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
     const uint16_t* __restrict__ q, const uint16_t* __restrict__ gate, int gate_head_stride,
@@ -83,71 +68,9 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
 
     const int cr_shift = __ffs(compress_ratio) - 1;
     const int cr_mask = compress_ratio - 1;
-    const int max_bm_blks = min(k_pf_u8_max_bm_blocks, ((kv_len + cr_mask) >> cr_shift) + 1);
-    const int n_words = (max_bm_blks + 3) >> 2;
-
-    auto* const bitmap = reinterpret_cast<uint32_t*>(s_k);
-    for (int i = tid; i < n_words; i += k_pf_u8_nt) bitmap[i] = 0u;
-    if (tid == 0) s_bkt[16] = 0u;
-    __syncthreads();
-
-    if (warp < n_q) {
-        const int qi = qi_base + warp;
-        const int32_t* const row = selected_blocks + static_cast<std::size_t>(qi) * top_blocks;
-        const uint32_t bit = 1u << warp;
-        for (int b_ord = lane; b_ord < top_blocks; b_ord += 32) {
-            const int blk = row[b_ord];
-            if (blk >= 0 && blk < max_bm_blks) {
-                atomicOr(&bitmap[blk >> 2], bit << ((blk & 3) << 3));
-            }
-        }
-    }
-    __syncthreads();
-
-    for (int base = 0; base < n_words; base += k_pf_u8_nt) {
-        const int wi = base + tid;
-        const uint32_t w = (wi < n_words) ? bitmap[wi] : 0u;
-        if (!__syncthreads_or(w != 0u)) continue;
-        const uint32_t m0 = w & 0xFFu;
-        const uint32_t m1 = (w >> 8) & 0xFFu;
-        const uint32_t m2 = (w >> 16) & 0xFFu;
-        const uint32_t m3 = (w >> 24) & 0xFFu;
-        const uint32_t cnt = (m0 != 0u) + (m1 != 0u) + (m2 != 0u) + (m3 != 0u);
-        uint32_t scan = cnt;
-#pragma unroll
-        for (int off = 1; off < 32; off <<= 1) {
-            const uint32_t prev = __shfl_up_sync(0xFFFFFFFFu, scan, off);
-            if (lane >= off) scan += prev;
-        }
-        if (lane == 31) s_bkt[warp] = scan;
-        __syncthreads();
-        if (warp == 0) {
-            const uint32_t wc = (lane < k_pf_u8_nw) ? s_bkt[lane] : 0u;
-            uint32_t wscan = wc;
-#pragma unroll
-            for (int off = 1; off < k_pf_u8_nw; off <<= 1) {
-                const uint32_t prev = __shfl_up_sync(0xFFFFFFFFu, wscan, off);
-                if (lane >= off && lane < k_pf_u8_nw) wscan += prev;
-            }
-            if (lane < k_pf_u8_nw) s_bkt[8 + lane] = wscan - wc;
-            if (lane == k_pf_u8_nw - 1) {
-                s_bkt[17] = s_bkt[16];
-                s_bkt[16] += wscan;
-            }
-        }
-        __syncthreads();
-        if (w != 0u) {
-            uint32_t pos = s_bkt[17] + s_bkt[8 + warp] + (scan - cnt);
-            const uint32_t blk0 = static_cast<uint32_t>(wi) << 2;
-            if (m0 != 0u && pos < k_pf_u8_max_unique) u_list[pos++] = (blk0 << 8) | m0;
-            if (m1 != 0u && pos < k_pf_u8_max_unique) u_list[pos++] = ((blk0 + 1u) << 8) | m1;
-            if (m2 != 0u && pos < k_pf_u8_max_unique) u_list[pos++] = ((blk0 + 2u) << 8) | m2;
-            if (m3 != 0u && pos < k_pf_u8_max_unique) u_list[pos++] = ((blk0 + 3u) << 8) | m3;
-        }
-        __syncthreads();
-    }
-
-    const int n_unique = static_cast<int>(min(s_bkt[16], static_cast<uint32_t>(k_pf_u8_max_unique)));
+    const int n_unique = build_sparse_u8_union_list<k_pf_u8_max_bm_blocks, k_pf_u8_max_unique>(
+        reinterpret_cast<uint32_t*>(s_k), u_list, s_bkt, selected_blocks, nullptr, qi_offset,
+        qi_base, n_q, kv_len, top_blocks, cr_shift, cr_mask, tid, warp, lane);
 
     // Quantize each warp's 8 Q heads to E4M3 inside aliased s_k (16 KiB), then hoist into qb[8][2].
     {
@@ -170,16 +93,16 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
                 }
                 const float qsc = gqa_fp8_scale_f32(qm);
                 const float iq = gqa_fp8_inv_scale(qsc);
-                *reinterpret_cast<uint32_t*>(s_k + swz_fp8_256(row, lane >> 2) + (lane & 3) * 4) =
+                *reinterpret_cast<uint32_t*>(s_k + swz_u8_256(row, lane >> 2) + (lane & 3) * 4) =
                     fp8x::f32x4_to_e4m3x4(q0[0] * iq, q0[1] * iq, q0[2] * iq, q0[3] * iq);
-                *reinterpret_cast<uint32_t*>(s_k + swz_fp8_256(row, 8 + (lane >> 2)) +
+                *reinterpret_cast<uint32_t*>(s_k + swz_u8_256(row, 8 + (lane >> 2)) +
                                              (lane & 3) * 4) =
                     fp8x::f32x4_to_e4m3x4(q1[0] * iq, q1[1] * iq, q1[2] * iq, q1[3] * iq);
                 if (lane == 0) s_ksc[row] = qsc * scale_log2e;
             } else {
-                *reinterpret_cast<uint32_t*>(s_k + swz_fp8_256(row, lane >> 2) + (lane & 3) * 4) =
+                *reinterpret_cast<uint32_t*>(s_k + swz_u8_256(row, lane >> 2) + (lane & 3) * 4) =
                     0u;
-                *reinterpret_cast<uint32_t*>(s_k + swz_fp8_256(row, 8 + (lane >> 2)) +
+                *reinterpret_cast<uint32_t*>(s_k + swz_u8_256(row, 8 + (lane >> 2)) +
                                              (lane & 3) * 4) = 0u;
                 if (lane == 0) s_ksc[row] = 0.0f;
             }
@@ -192,7 +115,7 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
         const uint8_t* const s_q_w = s_k + warp * 8 * k_gqa_d;
 #pragma unroll
         for (int kk = 0; kk < 8; ++kk) {
-            ldmatrix_x2(qb[kk], s_q_w + swz_fp8_256(lane & 7, kk * 2 + ((lane >> 3) & 1)));
+            ldmatrix_x2(qb[kk], s_q_w + swz_u8_256(lane & 7, kk * 2 + ((lane >> 3) & 1)));
         }
     }
     const float sq0 = s_ksc[warp * 8 + 2 * t4 + 0];
@@ -231,7 +154,7 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
             const int bytes = (tok >= 0) ? 16 : 0;
             const int ptok = gqa_map_tok(block_table, max_pages, tok >= 0 ? tok : 0);
             const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
-            cp_async16(s_k + swz_fp8_256(row, c), k_cache + tok_h * k_gqa_d + c * 16, bytes);
+            cp_async16(s_k + swz_u8_256(row, c), k_cache + tok_h * k_gqa_d + c * 16, bytes);
             if (c == 0) cp_async4_z(s_ksc + row, &(aux_cache[tok_h].x), tok >= 0);
         }
         cp_async_commit();
@@ -248,7 +171,7 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
             const int bytes = (tok >= 0) ? 16 : 0;
             const int ptok = gqa_map_tok(block_table, max_pages, tok >= 0 ? tok : 0);
             const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
-            cp_async16(s_v_raw + swz_fp8_vraw(row, c), v_cache + tok_h * k_gqa_d + c * 16, bytes);
+            cp_async16(s_v_raw + swz_u8_vraw(row, c), v_cache + tok_h * k_gqa_d + c * 16, bytes);
             if (c == 0) cp_async4_z(s_vsc + row, &(aux_cache[tok_h].y), tok >= 0);
         }
         cp_async_commit();
@@ -267,13 +190,13 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
             const int v_chunk = md >> 2;
             const int v_word = (md & 3) * 4;
             const uint32_t r0 =
-                *reinterpret_cast<const uint32_t*>(s_v_raw + swz_fp8_vraw(t0 + 0, v_chunk) + v_word);
+                *reinterpret_cast<const uint32_t*>(s_v_raw + swz_u8_vraw(t0 + 0, v_chunk) + v_word);
             const uint32_t r1 =
-                *reinterpret_cast<const uint32_t*>(s_v_raw + swz_fp8_vraw(t0 + 1, v_chunk) + v_word);
+                *reinterpret_cast<const uint32_t*>(s_v_raw + swz_u8_vraw(t0 + 1, v_chunk) + v_word);
             const uint32_t r2 =
-                *reinterpret_cast<const uint32_t*>(s_v_raw + swz_fp8_vraw(t0 + 2, v_chunk) + v_word);
+                *reinterpret_cast<const uint32_t*>(s_v_raw + swz_u8_vraw(t0 + 2, v_chunk) + v_word);
             const uint32_t r3 =
-                *reinterpret_cast<const uint32_t*>(s_v_raw + swz_fp8_vraw(t0 + 3, v_chunk) + v_word);
+                *reinterpret_cast<const uint32_t*>(s_v_raw + swz_u8_vraw(t0 + 3, v_chunk) + v_word);
             const uint32_t p0 = __byte_perm(r0, r1, 0x5140u);
             const uint32_t p1 = __byte_perm(r2, r3, 0x5140u);
             const uint32_t p2 = __byte_perm(r0, r1, 0x7362u);
@@ -283,15 +206,15 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
             const uint32_t c2 = __byte_perm(p2, p3, 0x5410u);
             const uint32_t c3 = __byte_perm(p2, p3, 0x7632u);
             if (half_w == 0) {
-                *reinterpret_cast<uint32_t*>(s_vt + swz_fp8_64(d0 + 0, vt_chunk) + vt_word) = c0;
-                *reinterpret_cast<uint32_t*>(s_vt + swz_fp8_64(d0 + 1, vt_chunk) + vt_word) = c1;
-                *reinterpret_cast<uint32_t*>(s_vt + swz_fp8_64(d0 + 2, vt_chunk) + vt_word) = c2;
-                *reinterpret_cast<uint32_t*>(s_vt + swz_fp8_64(d0 + 3, vt_chunk) + vt_word) = c3;
+                *reinterpret_cast<uint32_t*>(s_vt + swz_u8_64(d0 + 0, vt_chunk) + vt_word) = c0;
+                *reinterpret_cast<uint32_t*>(s_vt + swz_u8_64(d0 + 1, vt_chunk) + vt_word) = c1;
+                *reinterpret_cast<uint32_t*>(s_vt + swz_u8_64(d0 + 2, vt_chunk) + vt_word) = c2;
+                *reinterpret_cast<uint32_t*>(s_vt + swz_u8_64(d0 + 3, vt_chunk) + vt_word) = c3;
             } else {
-                *reinterpret_cast<uint32_t*>(s_vt + swz_fp8_64(d0 + 1, vt_chunk) + vt_word) = c1;
-                *reinterpret_cast<uint32_t*>(s_vt + swz_fp8_64(d0 + 0, vt_chunk) + vt_word) = c0;
-                *reinterpret_cast<uint32_t*>(s_vt + swz_fp8_64(d0 + 3, vt_chunk) + vt_word) = c3;
-                *reinterpret_cast<uint32_t*>(s_vt + swz_fp8_64(d0 + 2, vt_chunk) + vt_word) = c2;
+                *reinterpret_cast<uint32_t*>(s_vt + swz_u8_64(d0 + 1, vt_chunk) + vt_word) = c1;
+                *reinterpret_cast<uint32_t*>(s_vt + swz_u8_64(d0 + 0, vt_chunk) + vt_word) = c0;
+                *reinterpret_cast<uint32_t*>(s_vt + swz_u8_64(d0 + 3, vt_chunk) + vt_word) = c3;
+                *reinterpret_cast<uint32_t*>(s_vt + swz_u8_64(d0 + 2, vt_chunk) + vt_word) = c2;
             }
         }
     };
@@ -338,7 +261,7 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
 #pragma unroll
                     for (int kk = 0; kk < 8; ++kk) {
                         uint32_t ka[4];
-                        ldmatrix_x4(ka, k_sub + swz_fp8_256(ka_row, kk * 2 + ka_c_lo));
+                        ldmatrix_x4(ka, k_sub + swz_u8_256(ka_row, kk * 2 + ka_c_lo));
                         mma_m16n8k32_e4m3(sc[sub], ka, qb[kk][0], qb[kk][1]);
                     }
                     const float sk_lo = s_ksc[sub * 16 + gid];
@@ -445,7 +368,7 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
 #pragma unroll
                 for (int k32 = 0; k32 < 2; ++k32) {
                     uint32_t va[4];
-                    ldmatrix_x4(va, s_vt + swz_fp8_64(dt * 16 + ka_row, k32 * 2 + ka_c_lo));
+                    ldmatrix_x4(va, s_vt + swz_u8_64(dt * 16 + ka_row, k32 * 2 + ka_c_lo));
                     mma_m16n8k32_e4m3(to, va, pb[k32][0], pb[k32][1]);
                 }
                 o[dt][0] = fmaf(to[0], psc0, o[dt][0] * a0);

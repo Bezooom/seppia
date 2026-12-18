@@ -8,7 +8,9 @@
 #include "engine/scheduler.h"
 #include "inkling2_chat_fixture.h"
 #include "kernels/common/attr_cache.h"
+#include "kernels/common/format_predicates.h"
 #include "models/common/model.h"
+#include "models/common/mtp_window.h"
 #include "models/qwen4/ple.h"
 #include "qwen4_chat_fixture.h"
 #include "serve/http.h"
@@ -1535,6 +1537,65 @@ void test_kv_l123_tier_concurrent_stress() {
     pool.verify_invariants();
 }
 
+void test_wave2a_host_predicates_and_perf_notes_stress() {
+    constexpr int k_threads = 16;
+    constexpr int k_iters = 256;
+    constexpr std::array<const char*, 6> k_notes = {
+        "gqa_i8tc_fallback",
+        "mtp_batch_graph_fallback",
+        "mtp_batch_slot_chunk_fallback",
+        "mtp_batch_observe_fallback",
+        "mtp_batch_embed_host",
+        "unpinned_host",
+    };
+
+    alignas(16) uint8_t dummy_data[64]{};
+    alignas(16) float dummy_scales[4]{1.0f, 1.0f, 1.0f, 1.0f};
+    gpu::Facts sm86{};
+    sm86.cc_major = 8;
+    sm86.cc_minor = 6;
+
+    weights::Dense w_q8{};
+    w_q8.data = dummy_data;
+    w_q8.scales = dummy_scales;
+    w_q8.rows = 2048;
+    w_q8.cols = 2048;
+    w_q8.format = weights::DenseFormat::q8_0;
+    w_q8.layout = weights::DenseLayout::row_major;
+
+    perf::RequestScope scope;
+    StartGate gate(k_threads);
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+        workers.emplace_back([&, t] {
+            gate.arrive_and_wait();
+            for (int i = 0; i < k_iters; ++i) {
+                if (!kernels::supports_q8_tc_gemm_shape(w_q8, sm86)) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (!kernels::wgemm_q8_supported_shape(
+                        kernels::ExpertFormat::q6_k, kernels::GateUpLayout::interleaved, true,
+                        (i % 64) + 1, 512, 2048)) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+                const int m = (i % 64) + 1;
+                const bool s8 = kernels::supports_s8tc_decode_shape(
+                    kernels::ExpertFormat::iq4_xs, kernels::ExpertFormat::iq4_xs,
+                    kernels::GateUpLayout::interleaved, m, 2048, 512, 256, 8);
+                if (s8 != (m > 1)) failures.fetch_add(1, std::memory_order_relaxed);
+                const int b = models::bucket_mtp_batch_slots((i % 16) + 1);
+                if (b < 1 || b > 16) failures.fetch_add(1, std::memory_order_relaxed);
+                perf::state().note(k_notes[static_cast<std::size_t>((t + i) % k_notes.size())],
+                                   "wave2a_stress");
+            }
+        });
+    }
+    join_all(workers);
+    SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
+}
+
 }  // namespace
 
 int main() {
@@ -1553,5 +1614,6 @@ int main() {
         test_request_scope_16_thread_and_overflow();
         test_os_direct_io_and_stream_parser_concurrent_stress();
         test_perf_engine_notes_and_nvml_load_stress();
+        test_wave2a_host_predicates_and_perf_notes_stress();
     });
 }

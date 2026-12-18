@@ -3381,15 +3381,479 @@ bool test_nvfp4_bf16tc_epilogues_lora_and_limits(const GpuContext& ctx, Rng& rng
     return ok;
 }
 
-int main() {
+bool test_wave2a_moe_suite(const GpuContext& ctx, Rng& rng, bool fast) {
+    using F = weights::ExpertFormat;
+    using G = weights::GateUpLayout;
+    bool ok = true;
+    const Stream stream = ctx.stream.get();
+    const moe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+
+    {
+        const moe::Shape sh_bad{256, 128, 8, 2, false};
+        SEPPIA_TEST_CHECK(!moe::wgemm_q8_supported(F::q6_k, G::nongated, true, pol, sh_bad));
+        SEPPIA_TEST_CHECK(!moe::wgemm_q8_supported(F::q8_0, G::nongated, true, pol, sh_bad));
+        const moe::Shape sh_k_bad{192, 128, 8, 2, false};
+        SEPPIA_TEST_CHECK(!moe::wgemm_q8_supported(F::q8_0, G::interleaved, true, pol, sh_k_bad));
+        SEPPIA_TEST_CHECK(!moe::wgemm_q8_supported(F::q3_k, G::interleaved, true, pol, sh_k_bad));
+        weights::Expert null_ex{};
+        null_ex.w13_format = F::q6_k;
+        null_ex.gate_up = G::split;
+        moe::RouteWork empty_w{};
+        empty_w.shape = sh_bad;
+        SEPPIA_TEST_THROWS(
+            moe::wgemm_gate_up_q8(null_ex, nullptr, nullptr, 16, empty_w, nullptr, pol, stream),
+            std::runtime_error);
+    }
+
+    for (F fmt : {F::q6_k, F::q8_0, F::iq4_nl, F::q3_k}) {
+        const moe::Shape sh{2048, 512, 256, 8, false};
+        weights::Expert ex{};
+        alignas(16) uint8_t d0[64]{};
+        ex.w13 = d0;
+        ex.w2 = d0;
+        ex.w13_format = fmt;
+        ex.w2_format = fmt;
+        ex.gate_up = G::split;
+        nn::MoE mod{};
+        mod.experts = ex;
+        mod.facts = &ctx.facts;
+        mod.paths = &ctx.paths;
+        mod.shape = sh;
+        nn::Ctx mc = nn::Ctx::measure();
+        const int tok = 64;
+        const auto wb = mod.workspace_bytes(1, tok);
+        DeviceArray<uint8_t> d_ws(std::max<std::size_t>(wb.scratch_bytes, 256));
+        const moe::Workspace ws{d_ws.get(), d_ws.bytes(), nullptr, 0};
+        const nn::Tensor<const __nv_bfloat16> tx{nullptr, tok, sh.hidden};
+        const nn::Tensor<__nv_bfloat16> tout{nullptr, tok, sh.hidden};
+        const float dummy_r = 0.0f;
+        mod.prefill(mc, tx, &dummy_r, tout, ws);
+        const std::size_t bf16_w_bytes =
+            static_cast<std::size_t>(sh.experts) * 2u * sh.inter * sh.hidden * 2u;
+        SEPPIA_TEST_CHECK(mc.peak_bytes < bf16_w_bytes / 4u);
+    }
+
+    {
+        struct Q8Case {
+            F fmt;
+            G layout;
+            int hidden;
+            int inter;
+            int tokens;
+            bool softcap;
+            bool s8tc;
+            bool subnormal;
+        };
+        const std::vector<Q8Case> cases =
+            fast ? std::vector<Q8Case>{
+                       {F::q8_0, G::interleaved, 384, 128, 17, false, false, true},
+                       {F::iq4_nl, G::split, 384, 128, 33, true, false, false},
+                       {F::q6_k, G::split, 768, 256, 64, false, false, false},
+                       {F::q3_k, G::interleaved, 768, 256, 33, true, false, false},
+                       {F::q3_k, G::split, 512, 256, 64, false, true, false},
+                       {F::q3_k, G::interleaved, 512, 256, 64, true, true, false},
+                   }
+                 : std::vector<Q8Case>{
+                       {F::q8_0, G::interleaved, 384, 128, 1, false, false, true},
+                       {F::q8_0, G::split, 2048, 512, 64, true, false, false},
+                       {F::iq4_nl, G::interleaved, 384, 128, 17, false, false, false},
+                       {F::iq4_nl, G::split, 256, 128, 137, true, false, false},
+                       {F::q6_k, G::interleaved, 768, 256, 32, false, false, true},
+                       {F::q6_k, G::split, 2048, 512, 513, true, false, false},
+                       {F::q3_k, G::interleaved, 768, 256, 33, false, false, false},
+                       {F::q3_k, G::split, 2048, 512, 64, true, false, false},
+                       {F::q3_k, G::split, 512, 256, 64, false, true, false},
+                       {F::q3_k, G::interleaved, 512, 256, 64, true, true, false},
+                   };
+        for (const Q8Case& tc : cases) {
+            const moe::Shape sh{tc.hidden, tc.inter, k_e_alloc, 4, tc.softcap};
+            SEPPIA_TEST_CHECK(moe::wgemm_q8_supported(tc.fmt, tc.layout, true, pol, sh));
+            SEPPIA_TEST_CHECK(moe::wgemm_q8_supported(tc.fmt, G::interleaved, false, pol, sh));
+            const ExpertMatrix w13 = make_expert_matrix(rng, 2 * sh.inter, sh.hidden, tc.fmt, 0.03);
+            const ExpertMatrix w2 = make_expert_matrix(rng, sh.hidden, sh.inter, tc.fmt, 0.03);
+            DeviceArray<uint8_t> w13_p, w2_p;
+            weights::Expert ex = make_expert_desc(w13, w2, tc.layout);
+            if (tc.s8tc) {
+                w13_p = DeviceArray<uint8_t>(w13.codes->download());
+                w2_p = DeviceArray<uint8_t>(w2.codes->download());
+                moe::repack_s8tc_inplace(w13_p.get(), k_e_alloc, 2 * sh.inter, sh.hidden, tc.fmt,
+                                         stream);
+                moe::repack_s8tc_inplace(w2_p.get(), k_e_alloc, sh.hidden, sh.inter, tc.fmt,
+                                         stream);
+                ex.w13 = w13_p.get();
+                ex.w2 = w2_p.get();
+                ex.w13_layout = weights::ExpertLayout::s8tc_16x256;
+                ex.w2_layout = weights::ExpertLayout::s8tc_16x256;
+            }
+            PrefillSetup pf(ctx, rng, pol, sh, tc.tokens, true);
+            if (tc.subnormal) {
+                std::vector<float> xs = pf.x;
+                for (int h = 0; h < sh.hidden; ++h) xs[h] = (h & 1) ? 0.0f : 1e-40f;
+                pf.x = xs;
+                pf.d_x = DeviceArray<uint16_t>(to_bf16(xs));
+            }
+            const int pairs = tc.tokens * sh.top_k;
+            DeviceArray<int8_t> d_xi(sz(tc.tokens, sh.hidden)), d_ai(sz(pairs, sh.inter));
+            DeviceArray<float> d_xds(sz(tc.tokens, sh.hidden / 32) * 2),
+                d_ads(sz(pairs, sh.inter / 32) * 2);
+            moe::quantize_q8(pf.d_x.get(), tc.tokens, sh.hidden, d_xi.get(), d_xds.get(), stream);
+            moe::wgemm_gate_up_q8(ex, d_xi.get(), d_xds.get(), tc.tokens, pf.work, pf.d_act.get(),
+                                  pol, stream);
+            moe::quantize_q8(pf.d_act.get(), pairs, sh.inter, d_ai.get(), d_ads.get(), stream);
+            moe::wgemm_down_q8(ex, d_ai.get(), d_ads.get(), tc.tokens, pf.work, pf.d_down.get(),
+                               pol, stream);
+            ctx.sync();
+
+            const auto idx = pf.d_idx.download(), pos = pf.pos_of();
+            const auto act_g = bf16_download(pf.d_act), down_g = bf16_download(pf.d_down);
+            const bool split = (tc.layout == G::split);
+            std::vector<double> act_ref, dn_ref;
+            std::vector<float> act_got, dn_got;
+            for (int t = 0; t < tc.tokens; t += std::max(1, tc.tokens / 8)) {
+                for (int k = 0; k < sh.top_k; ++k) {
+                    const int dst = t * sh.top_k + k, pp = pos[sz(dst)], e = idx[sz(dst)];
+                    std::vector<double> act_row(sz(sh.inter));
+                    for (int i = 0; i < sh.inter; ++i) {
+                        const int gr = split ? i : (2 * i);
+                        const int ur = split ? (sh.inter + i) : (2 * i + 1);
+                        const float* grow = &w13.decoded[sz(e * 2 * sh.inter + gr, sh.hidden)];
+                        const float* urow = &w13.decoded[sz(e * 2 * sh.inter + ur, sh.hidden)];
+                        double g = 0.0, u = 0.0;
+                        for (int h = 0; h < sh.hidden; ++h) {
+                            const double xv = pf.x[sz(t, sh.hidden) + sz(h)];
+                            g += static_cast<double>(grow[h]) * xv;
+                            u += static_cast<double>(urow[h]) * xv;
+                        }
+                        if (tc.softcap) {
+                            act_row[sz(i)] =
+                                (std::tanh(g * 0.25) * 4.0 * sigmoid_f64(g)) *
+                                (std::tanh(u * 0.04) * 25.0);
+                        } else {
+                            act_row[sz(i)] = silu_f64(g) * u;
+                        }
+                        act_ref.push_back(act_row[sz(i)]);
+                        act_got.push_back(act_g[sz(pp, sh.inter) + sz(i)]);
+                    }
+                    for (int c = 0; c < sh.hidden; c += 16) {
+                        const float* drow = &w2.decoded[sz(e * sh.hidden + c, sh.inter)];
+                        double y = 0.0;
+                        for (int i = 0; i < sh.inter; ++i) {
+                            y += static_cast<double>(drow[i]) * act_row[sz(i)];
+                        }
+                        dn_ref.push_back(y);
+                        dn_got.push_back(down_g[sz(dst, sh.hidden) + sz(c)]);
+                    }
+                }
+            }
+            const double l2_a = rel_l2(act_got, act_ref), l2_d = rel_l2(dn_got, dn_ref);
+            const double bar = (tc.fmt == F::q8_0) ? 0.015 : 0.025;
+            const bool pass = std::isfinite(l2_a) && std::isfinite(l2_d) && l2_a < bar && l2_d < bar;
+            if (!pass) {
+                std::fprintf(stderr, "FAIL wave2a wgemm_q8 fmt=%d s8tc=%d T=%d up=%.5f dn=%.5f\n",
+                             int(tc.fmt), int(tc.s8tc), tc.tokens, l2_a, l2_d);
+            }
+            ok &= pass;
+        }
+    }
+
+    {
+        const moe::Shape sh256{512, 256, 256, 8, false};
+        const moe::Shape sh512{512, 256, 512, 8, false};
+        const ExpertMatrix w13 = make_expert_matrix(rng, 2 * sh256.inter, sh256.hidden, F::iq4_xs, 0.03);
+        const ExpertMatrix w2 = make_expert_matrix(rng, sh256.hidden, sh256.inter, F::iq4_xs, 0.03);
+        DeviceArray<uint8_t> w13_p(w13.codes->download()), w2_p(w2.codes->download());
+        moe::repack_s8tc_inplace(w13_p.get(), k_e_alloc, 2 * sh256.inter, sh256.hidden, F::iq4_xs, stream);
+        moe::repack_s8tc_inplace(w2_p.get(), k_e_alloc, sh256.hidden, sh256.inter, F::iq4_xs, stream);
+        weights::Expert ex = make_expert_desc(w13, w2, G::split);
+        ex.w13 = w13_p.get();
+        ex.w2 = w2_p.get();
+        ex.w13_layout = weights::ExpertLayout::s8tc_16x256;
+        ex.w2_layout = weights::ExpertLayout::s8tc_16x256;
+
+        SEPPIA_TEST_CHECK(!moe::supports_fused_s8tc_decode(ex, 65, sh256));
+        weights::Expert ex_ng = ex;
+        ex_ng.gate_up = G::nongated;
+        SEPPIA_TEST_CHECK(!moe::supports_fused_s8tc_decode(ex_ng, 32, sh256));
+
+        for (const moe::Shape& sh : {sh256, sh512}) {
+            for (int m : {33, 48, 64}) {
+                SEPPIA_TEST_CHECK(moe::supports_fused_s8tc_decode(ex, m, sh));
+                const std::vector<float> x = randn_bf16(rng, sz(m, sh.hidden), 0.5);
+                const std::vector<float> wts = rand_uniform_vec(rng, sz(m, sh.top_k), 0.1, 0.4);
+                std::vector<int32_t> idx(sz(m, sh.top_k));
+                for (int t = 0; t < m; ++t) {
+                    for (int k = 0; k < sh.top_k; ++k) {
+                        if (k == 0) idx[sz(t, sh.top_k) + k] = 0;
+                        else if (t == m - 1 && k == sh.top_k - 1) idx[sz(t, sh.top_k) + k] = -1;
+                        else idx[sz(t, sh.top_k) + k] = (t * 3 + k) % k_e_alloc;
+                    }
+                }
+                std::vector<float2> delta(sz(m, sh.top_k, sh.inter));
+                for (auto& d : delta) d = make_float2(0.02f, -0.02f);
+
+                DeviceArray<uint16_t> dx(to_bf16(x));
+                DeviceArray<int32_t> didx(idx);
+                DeviceArray<float> dwts(wts), dout_eager(sz(m, sh.hidden)), dout_graph(sz(m, sh.hidden));
+                DeviceArray<float2> ddelta(delta);
+                const std::size_t s8_bytes = moe::s8tc_decode_scratch_bytes(m, sh);
+                DeviceArray<uint8_t> dws(s8_bytes);
+                const moe::Workspace ws{dws.get(), dws.bytes(), nullptr, 0};
+
+                if (m == 33 && sh.experts == 256) {
+                    DeviceArray<float> dcw(sz(sh.hidden, 4));
+                    SEPPIA_TEST_THROWS(
+                        moe::up_down_s8tc(dx.get(), m, didx.get(), dwts.get(), ex, dcw.get(),
+                                          dcw.get(), dout_eager.get(), nullptr, nullptr, ws, pol,
+                                          stream, sh),
+                        std::runtime_error);
+                }
+
+                moe::up_down_s8tc(dx.get(), m, didx.get(), dwts.get(), ex, nullptr, nullptr,
+                                  dout_eager.get(), nullptr, nullptr, ws, pol, stream, sh,
+                                  ddelta.get());
+                cuda::Graph gr;
+                gr.capture(stream, [&] {
+                    moe::up_down_s8tc(dx.get(), m, didx.get(), dwts.get(), ex, nullptr, nullptr,
+                                      dout_graph.get(), nullptr, nullptr, ws, pol, stream, sh,
+                                      ddelta.get());
+                });
+                gr.instantiate(stream);
+                gr.launch(stream);
+                ctx.sync();
+
+                const auto eager = dout_eager.download();
+                const auto graphed = dout_graph.download();
+                SEPPIA_TEST_CHECK(eager == graphed);
+
+                std::vector<double> ref(sz(m, sh.hidden), 0.0);
+                for (int t = 0; t < m; ++t) {
+                    for (int k = 0; k < sh.top_k; ++k) {
+                        const int e = idx[sz(t, sh.top_k) + k];
+                        if (e < 0) continue;
+                        std::vector<double> act(sz(sh.inter));
+                        for (int i = 0; i < sh.inter; ++i) {
+                            const float* gr_r = &w13.decoded[sz(e * 2 * sh.inter + i, sh.hidden)];
+                            const float* ur_r =
+                                &w13.decoded[sz(e * 2 * sh.inter + sh.inter + i, sh.hidden)];
+                            double g = delta[sz(t, sh.top_k, sh.inter) + sz(k, sh.inter) + i].x;
+                            double u = delta[sz(t, sh.top_k, sh.inter) + sz(k, sh.inter) + i].y;
+                            for (int h = 0; h < sh.hidden; ++h) {
+                                g += static_cast<double>(gr_r[h]) * x[sz(t, sh.hidden) + h];
+                                u += static_cast<double>(ur_r[h]) * x[sz(t, sh.hidden) + h];
+                            }
+                            act[sz(i)] = silu_f64(g) * u;
+                        }
+                        const double w = wts[sz(t, sh.top_k) + k];
+                        for (int h = 0; h < sh.hidden; ++h) {
+                            const float* dr_r = &w2.decoded[sz(e * sh.hidden + h, sh.inter)];
+                            double acc = 0.0;
+                            for (int i = 0; i < sh.inter; ++i) acc += static_cast<double>(dr_r[i]) * act[sz(i)];
+                            ref[sz(t, sh.hidden) + h] += acc * w;
+                        }
+                    }
+                }
+                const double err = rel_l2(eager, ref);
+                SEPPIA_TEST_CHECK(std::isfinite(err) && err < 0.02);
+            }
+        }
+    }
+
+    {
+        auto pack_split_q8_dense = [&](int rows, int cols, DeviceArray<uint8_t>& dq,
+                                       DeviceArray<uint16_t>& ds,
+                                       std::vector<float>& decoded) -> weights::Dense {
+            const ExpertMatrix em = make_expert_matrix(rng, rows, cols, F::q8_0, 0.03);
+            decoded.assign(em.decoded.begin(), em.decoded.begin() + sz(rows, cols));
+            const auto raw = em.codes->download();
+            const int nb = cols / 32;
+            std::vector<uint8_t> q(sz(rows, cols));
+            std::vector<uint16_t> sc(sz(rows, nb));
+            for (int r = 0; r < rows; ++r) {
+                for (int b = 0; b < nb; ++b) {
+                    const uint8_t* blk = raw.data() + (sz(r, nb) + sz(b)) * std::size_t{34};
+                    std::memcpy(&sc[sz(r, nb) + sz(b)], blk, 2);
+                    std::memcpy(&q[sz(r, cols) + sz(b) * 32u], blk + 2, 32);
+                }
+            }
+            dq = DeviceArray<uint8_t>(q);
+            ds = DeviceArray<uint16_t>(sc);
+            weights::Dense w{};
+            w.data = dq.get();
+            w.scales = ds.get();
+            w.rows = rows;
+            w.cols = cols;
+            w.format = weights::DenseFormat::q8_0;
+            w.layout = weights::DenseLayout::row_major;
+            return w;
+        };
+
+        const moe::Shape sh{512, 512, 64, 4, false};
+        for (F rfmt : {F::iq4_xs, F::q4_k, F::q2_k, F::q3_k}) {
+            const ExpertMatrix rw13 = make_expert_matrix(rng, 2 * sh.inter, sh.hidden, rfmt, 0.03);
+            const ExpertMatrix rw2 = make_expert_matrix(rng, sh.hidden, sh.inter, rfmt, 0.03);
+            DeviceArray<uint8_t> rw13_p(rw13.codes->download()), rw2_p(rw2.codes->download());
+            moe::repack_s8tc_inplace(rw13_p.get(), k_e_alloc, 2 * sh.inter, sh.hidden, rfmt, stream);
+            moe::repack_s8tc_inplace(rw2_p.get(), k_e_alloc, sh.hidden, sh.inter, rfmt, stream);
+            weights::Expert ex = make_expert_desc(rw13, rw2, G::split);
+            ex.w13 = rw13_p.get();
+            ex.w2 = rw2_p.get();
+            ex.w13_layout = weights::ExpertLayout::s8tc_16x256;
+            ex.w2_layout = weights::ExpertLayout::s8tc_16x256;
+
+            const std::vector<int> sh_inters =
+                (rfmt == F::iq4_xs) ? std::vector<int>{256, 512, 768} : std::vector<int>{512};
+            for (int sh_inter : sh_inters) {
+                DeviceArray<uint8_t> dq_g, dq_u, dq_d;
+                DeviceArray<uint16_t> ds_g, ds_u, ds_d;
+                std::vector<float> dec_g, dec_u, dec_d;
+                const weights::Dense wg = pack_split_q8_dense(sh_inter, sh.hidden, dq_g, ds_g, dec_g);
+                const weights::Dense wu = pack_split_q8_dense(sh_inter, sh.hidden, dq_u, ds_u, dec_u);
+                const weights::Dense wd = pack_split_q8_dense(sh.hidden, sh_inter, dq_d, ds_d, dec_d);
+
+                const std::vector<int> ms =
+                    (rfmt == F::iq4_xs && sh_inter == 512) ? std::vector<int>{1, 2, 4, 7, 8}
+                                                           : std::vector<int>{1, 4};
+                for (int m : ms) {
+                    const std::vector<float> x = randn_bf16(rng, sz(m, sh.hidden), 0.5);
+                    const std::vector<float> wts = rand_uniform_vec(rng, sz(m, sh.top_k), 0.1, 0.3);
+                    for (bool all_inactive : {false, true}) {
+                        if (all_inactive && !(rfmt == F::iq4_xs && m == 4 && sh_inter == 512)) {
+                            continue;
+                        }
+                        std::vector<int32_t> idx =
+                            all_inactive ? std::vector<int32_t>(sz(m, sh.top_k), -1)
+                                         : make_routing(rng, m, sh.top_k, k_e_alloc);
+                        DeviceArray<uint16_t> dx(to_bf16(x));
+                        DeviceArray<int32_t> didx(idx);
+                        DeviceArray<float> dwts(wts);
+                        DeviceArray<uint16_t> d_sh_out(sz(m, sh.hidden));
+
+                        const std::size_t n_part = sz(m, sh.top_k, sh.hidden);
+                        const std::size_t ws_b = moe::s8tc_decode_scratch_bytes(m, sh, sh_inter);
+                        DeviceArray<uint8_t> ws_ref(ws_b), ws_sh(ws_b);
+                        ws_ref.zero(stream);
+                        ws_sh.zero(stream);
+                        const moe::Workspace wv_ref{ws_ref.get(), ws_ref.bytes(), nullptr, 0};
+                        const moe::Workspace wv_sh{ws_sh.get(), ws_sh.bytes(), nullptr, 0};
+
+                        moe::SharedExpert shared{
+                            .gate = wg, .up = wu, .down = wd, .out_bf16 = d_sh_out.get()};
+                        const float* p_sh = moe::up_down_s8tc_slots(
+                            dx.get(), m, didx.get(), dwts.get(), ex, wv_sh, pol, stream, sh,
+                            nullptr, nullptr, nullptr, &shared);
+                        if (m >= 2) {
+                            const float* p_ref = moe::up_down_s8tc_slots(
+                                dx.get(), m, didx.get(), dwts.get(), ex, wv_ref, pol, stream, sh,
+                                nullptr, nullptr, nullptr, nullptr);
+                            ctx.sync();
+                            std::vector<float> h_ref(n_part), h_sh(n_part);
+                            CUDA_CHECK(cudaMemcpy(h_ref.data(), p_ref, n_part * sizeof(float),
+                                                  cudaMemcpyDeviceToHost));
+                            CUDA_CHECK(cudaMemcpy(h_sh.data(), p_sh, n_part * sizeof(float),
+                                                  cudaMemcpyDeviceToHost));
+                            SEPPIA_TEST_CHECK(
+                                std::memcmp(h_ref.data(), h_sh.data(), n_part * sizeof(float)) == 0);
+                        } else {
+                            ctx.sync();
+                            std::vector<float> h_sh(n_part);
+                            CUDA_CHECK(cudaMemcpy(h_sh.data(), p_sh, n_part * sizeof(float),
+                                                  cudaMemcpyDeviceToHost));
+                            std::vector<float> routed_sum(sz(sh.hidden), 0.0f);
+                            for (int k = 0; k < sh.top_k; ++k) {
+                                for (int h = 0; h < sh.hidden; ++h) {
+                                    routed_sum[sz(h)] += h_sh[sz(k, sh.hidden) + h];
+                                }
+                            }
+                            std::vector<double> r_ref(sz(sh.hidden), 0.0);
+                            for (int k = 0; k < sh.top_k; ++k) {
+                                const int e = idx[sz(k)];
+                                if (e < 0) continue;
+                                std::vector<double> act(sz(sh.inter));
+                                for (int i = 0; i < sh.inter; ++i) {
+                                    const float* gr_r =
+                                        &rw13.decoded[sz(e * 2 * sh.inter + i, sh.hidden)];
+                                    const float* ur_r =
+                                        &rw13.decoded[sz(e * 2 * sh.inter + sh.inter + i, sh.hidden)];
+                                    double g = 0.0, u = 0.0;
+                                    for (int h = 0; h < sh.hidden; ++h) {
+                                        g += static_cast<double>(gr_r[h]) * x[sz(h)];
+                                        u += static_cast<double>(ur_r[h]) * x[sz(h)];
+                                    }
+                                    act[sz(i)] = silu_f64(g) * u;
+                                }
+                                for (int h = 0; h < sh.hidden; ++h) {
+                                    const float* dr_r = &rw2.decoded[sz(e * sh.hidden + h, sh.inter)];
+                                    double acc = 0.0;
+                                    for (int i = 0; i < sh.inter; ++i) {
+                                        acc += static_cast<double>(dr_r[i]) * act[sz(i)];
+                                    }
+                                    r_ref[sz(h)] += acc * wts[sz(k)];
+                                }
+                            }
+                            const double r_err = rel_l2(routed_sum, r_ref);
+                            SEPPIA_TEST_CHECK(std::isfinite(r_err) && r_err < 0.05);
+                        }
+
+                        const auto got_sh = bf16_download(d_sh_out);
+                        std::vector<double> sh_ref(sz(m, sh.hidden), 0.0);
+                        for (int t = 0; t < m; ++t) {
+                            std::vector<double> act(sz(sh_inter));
+                            for (int i = 0; i < sh_inter; ++i) {
+                                double g = 0.0, u = 0.0;
+                                for (int h = 0; h < sh.hidden; ++h) {
+                                    const double xv = x[sz(t, sh.hidden) + h];
+                                    g += static_cast<double>(dec_g[sz(i, sh.hidden) + h]) * xv;
+                                    u += static_cast<double>(dec_u[sz(i, sh.hidden) + h]) * xv;
+                                }
+                                act[sz(i)] = silu_f64(g) * u;
+                            }
+                            for (int h = 0; h < sh.hidden; ++h) {
+                                double acc = 0.0;
+                                for (int i = 0; i < sh_inter; ++i) {
+                                    acc += static_cast<double>(dec_d[sz(h, sh_inter) + i]) * act[sz(i)];
+                                }
+                                sh_ref[sz(t, sh.hidden) + h] = acc;
+                            }
+                        }
+                        const double sh_err = rel_l2(got_sh, sh_ref);
+                        SEPPIA_TEST_CHECK(std::isfinite(sh_err) && sh_err < 0.015);
+
+                        if (rfmt == F::iq4_xs && m == 4 && sh_inter == 512 && !all_inactive) {
+                            cuda::Graph gr;
+                            gr.capture(stream, [&] {
+                                (void)moe::up_down_s8tc_slots(dx.get(), m, didx.get(), dwts.get(),
+                                                              ex, wv_sh, pol, stream, sh, nullptr,
+                                                              nullptr, nullptr, &shared);
+                            });
+                            gr.instantiate(stream);
+                            for (int rep = 0; rep < 5; ++rep) gr.launch(stream);
+                            ctx.sync();
+                            SEPPIA_TEST_CHECK(bf16_download(d_sh_out) == got_sh);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::printf("PASS test_wave2a_moe_suite (fast=%d)\n", int(fast));
+    return ok;
+}
+
+int main(int argc, char** argv) {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
-    return seppia::test::run("kernels_moe_experts", [] {
+    const bool fast = (argc > 1 && std::strcmp(argv[1], "--fast") == 0);
+    return seppia::test::run("kernels_moe_experts", [&] {
         using F = weights::ExpertFormat;
         using G = weights::GateUpLayout;
         GpuContext ctx;
         if (env_enabled("SEPPIA_MOE_PREFILL_BENCH")) { run_prefill_wgemm_bench(ctx); return; }
         if (env_enabled("SEPPIA_MOE_BENCH")) { run_moe_bench(ctx); return; }
         if (env_enabled("SEPPIA_MOE_WAVE4_BENCH")) { run_wave4_bench(ctx); return; }
+        if (fast) {
+            Rng w2a_rng(202612182ULL);
+            SEPPIA_TEST_CHECK(test_wave2a_moe_suite(ctx, w2a_rng, true));
+            return;
+        }
         auto run_nvfp4_suite = [&]() {
             Rng nv_rng(20261215);
             return test_nvfp4_mma_atom_120a(ctx) && test_quantize_nvfp4_120a(ctx, nv_rng) &&
@@ -3406,7 +3870,9 @@ int main() {
         }
 
         Rng rng(1152);
-        bool ok = run_nvfp4_suite();
+        Rng wave2a_rng(202612182ULL);
+        bool ok = test_wave2a_moe_suite(ctx, wave2a_rng, false);
+        ok &= run_nvfp4_suite();
 
         const ExpertMatrix w13_nv = make_expert_matrix(rng, 2 * k_i, k_h, F::nvfp4, 0.03),
                            w2_nv = make_expert_matrix(rng, k_h, k_i, F::nvfp4, 0.03),

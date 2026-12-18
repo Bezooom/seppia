@@ -25,14 +25,14 @@ DEFAULT_RULES: tuple[tuple[str, str, str, str], ...] = (
 )
 
 _CAT_RULES: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
-    ("dflash2", ("seppia::dflash2::",), ("dflash2", "block_attention_", "int4_g32_gemv", "int4_gemv_swiglu", "grouped_conv", "q4_topk_mma", "q4_hot_tail", "selector_tree", "selector_walk", "topk_stage2", "fused_qkv_norm_rope", "fused_kv_norm_rope_store", "gather_pred_rows", "override_draft_tokens", "set_params_kernel", "set_commit_pos_kernel")),
+    ("dflash2", ("seppia::dflash2::",), ("dflash2", "block_attention_", "int4_g32_gemv", "int4_gemv_swiglu", "grouped_conv", "q4_topk_mma", "q4_hot_tail", "selector_tree", "selector_walk", "topk_stage2", "fused_qkv_norm_rope", "fused_kv_norm_rope_store", "gather_pred_rows", "override_draft_tokens", "set_params_kernel", "set_commit_pos_kernel", "mtp_gather_slot_hc", "mtp_gather_step", "mtp_scatter_draft", "mtp_sample_batch")),
     ("moe_up", (), ("moe_up", "wgemm_q8", "router_softmax", "route_smem", "topk_generic")),
     ("moe_down", (), ("moe_down", "combine_vec_")),
     ("lm_head", ("seppia::kernels::head::",), ("s8tc_q6k_argmax", "s8tc_q6k_topk", "s8tc_argmax_merge", "quantize_x_q8_topk_s8tc", "pruned_head", "pruned_unembed", "argmax_fast", "sample_slots", "apply_bitmask", "greedy_accept", "verify_accept", "verify_coupled")),
     ("gdn", ("seppia::kernels::gdn::",), ("gdn_", "conv1d_", "recurrent_step_", "prefill_scan_wy", "prefill_prep_wy", "prefill_chunk32", "commit_rec_", "commit_conv_", "rms_norm_gated_sigmoid")),
     ("qsa_attn", ("seppia::kernels::attn::",), ("qsa_", "gqa_", "pack_gqa_", "patch_block_tables", "flash_attn")),
     ("hc_norm", ("seppia::kernels::norm::",), ("hc_post_combine", "hc_pre_mix", "hc_silu_", "broadcast_hc_", "grouped_rms_norm", "row_norm", "rms_norm", "layer_norm", "ple_dilated_conv", "ple_gate_value", "ple_uva_gather", "compact_rows_", "compact_batch_rows_", "bf16_to_f32")),
-    ("dense", ("seppia::kernels::dense::", "cublasLt::", "cutlass::"), ("s8tc_gemv_", "s8tc_silu_", "s8tc_gated_mix", "s8tc_swiglu_", "small_gemm_", "gemv_", "w8a8_gemm", "dequant_", "quantize_x_q8", "quantize_act_", "quantize_q8", "pad_bf16_n", "ampere_", "splitKreduce", "bf16_row1_dot", "int8_rows", "repack_s8tc", "Kernel2")),
+    ("dense", ("seppia::kernels::dense::", "cublasLt::", "cutlass::"), ("s8tc_gemv_", "s8tc_silu_", "s8tc_gated_mix", "s8tc_swiglu_", "small_gemm_", "gemv_", "w8a8_gemm", "q8_tc_gemm", "dequant_", "quantize_x_q8", "quantize_act_", "quantize_q8", "pad_bf16_n", "ampere_", "splitKreduce", "bf16_row1_dot", "int8_rows", "repack_s8tc", "Kernel2")),
 )
 _DECODE_START = ("moe_up", "moe_down", "conv1d_recurrent", "gqa_decode")
 

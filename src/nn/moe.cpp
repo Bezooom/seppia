@@ -432,12 +432,18 @@ void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
     const bool wide_nvfp4 =
         conv_w == nullptr && tree_mask == nullptr && !has_lora_down &&
         kernels::moe::supports_nvfp4_bf16tc_decode(experts, x.rows, shape);
+    const bool wide_s8tc =
+        conv_w == nullptr && tree_mask == nullptr && !has_lora_down &&
+        kernels::moe::supports_fused_s8tc_decode(experts, x.rows, shape);
     const bool use_exl3_v2 =
         conv_w == nullptr && tree_mask == nullptr && !has_lora_up && !has_lora_down &&
         kernels::moe::exl3_supports_v2(experts, x.rows, shape);
     const int max_decode_rows =
-        wide_nvfp4 ? kernels::moe::k_nvfp4_max_decode_m
-                   : (use_exl3_v2 ? kernels::moe::k_exl3_moe_max_m : kernels::dense::k_max_decode_m);
+        wide_nvfp4
+            ? kernels::moe::k_nvfp4_max_decode_m
+            : (wide_s8tc ? kernels::moe::k_s8tc_max_decode_m
+                         : (use_exl3_v2 ? kernels::moe::k_exl3_moe_max_m
+                                        : kernels::dense::k_max_decode_m));
     if (x.rows > max_decode_rows || x.cols != shape.hidden) {
         throw std::invalid_argument("MoE::decode: shape mismatch");
     }
