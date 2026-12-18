@@ -697,7 +697,7 @@ gdp_commit_rec_slots_kernel(const GdpCommitLayerDesc* __restrict__ descs, int nu
         (slot_commits_dev != nullptr) ? slot_commits_dev[b_slot].count : slot_accepted_dev[b_slot];
     if (acc <= 0) return;
 
-    const GdpCommitLayerDesc d = descs[layer];
+    const GdpCommitLayerDesc& d = descs[layer];
     if (d.rec_state == nullptr || d.conv_in_stash == nullptr || d.a_stash == nullptr ||
         d.b_stash == nullptr) {
         return;
@@ -738,30 +738,39 @@ gdp_commit_rec_slots_kernel(const GdpCommitLayerDesc* __restrict__ descs, int nu
 
     const float neg_exp_a_val = kernels::ld_ro_weight_f32(d.neg_exp_a + hi);
     const float dt_bias_val = kernels::ld_ro_weight_f32(d.dt_bias + hi);
-    float* const st_head =
-        d.rec_state + static_cast<int64_t>(slot.slot_id) * d.rec_slot_stride_elems +
-        (static_cast<int64_t>(hi) * k_gdp_dv + static_cast<int64_t>(v_base)) * k_gdp_dk;
     float4 s[2];
-    s[0] = *reinterpret_cast<const float4*>(st_head + 4 * lane);
-    s[1] = *reinterpret_cast<const float4*>(st_head + k_gdp_dk + 4 * lane);
-
-    const auto* const cin_st = static_cast<const __nv_bfloat16*>(d.conv_in_stash);
-    const auto* const a_st = static_cast<const __nv_bfloat16*>(d.a_stash);
-    const auto* const b_st = static_cast<const __nv_bfloat16*>(d.b_stash);
-
-    for (int step = 0; step < acc; ++step) {
-        const int row = (slot_commits_dev != nullptr)
-                            ? (slot.offset_rows + static_cast<int>(slot_commits_dev[b_slot].path[step]))
-                            : (slot.offset_rows + step);
-        gdp_commit_step_warp32(
-            s, s_kh, s_vh, s_k, s_v, cin_st + static_cast<std::size_t>(row) * channels, d.conv_w,
-            a_st + static_cast<std::size_t>(row) * d.a_stride,
-            b_st + static_cast<std::size_t>(row) * d.b_stride, hi, heads, tile_v0, neg_exp_a_val,
-            dt_bias_val, decay_min, tid, warp, lane, do_conv);
+    {
+        const float* const st_in =
+            d.rec_state + static_cast<int64_t>(slot.slot_id) * d.rec_slot_stride_elems +
+            (static_cast<int64_t>(hi) * k_gdp_dv + static_cast<int64_t>(v_base)) * k_gdp_dk;
+        s[0] = *reinterpret_cast<const float4*>(st_in + 4 * lane);
+        s[1] = *reinterpret_cast<const float4*>(st_in + k_gdp_dk + 4 * lane);
     }
 
-    *reinterpret_cast<float4*>(st_head + 4 * lane) = s[0];
-    *reinterpret_cast<float4*>(st_head + k_gdp_dk + 4 * lane) = s[1];
+    const int offset_rows = slot.offset_rows;
+    const auto* const commit_path =
+        (slot_commits_dev != nullptr) ? slot_commits_dev[b_slot].path : nullptr;
+    for (int step = 0; step < acc; ++step) {
+        const int row =
+            (commit_path != nullptr) ? (offset_rows + static_cast<int>(commit_path[step]))
+                                     : (offset_rows + step);
+        gdp_commit_step_warp32(
+            s, s_kh, s_vh, s_k, s_v,
+            static_cast<const __nv_bfloat16*>(d.conv_in_stash) +
+                static_cast<std::size_t>(row) * channels,
+            d.conv_w,
+            static_cast<const __nv_bfloat16*>(d.a_stash) +
+                static_cast<std::size_t>(row) * d.a_stride,
+            static_cast<const __nv_bfloat16*>(d.b_stash) +
+                static_cast<std::size_t>(row) * d.b_stride,
+            hi, heads, tile_v0, neg_exp_a_val, dt_bias_val, decay_min, tid, warp, lane, do_conv);
+    }
+
+    float* const st_out =
+        d.rec_state + static_cast<int64_t>(slot.slot_id) * d.rec_slot_stride_elems +
+        (static_cast<int64_t>(hi) * k_gdp_dv + static_cast<int64_t>(v_base)) * k_gdp_dk;
+    *reinterpret_cast<float4*>(st_out + 4 * lane) = s[0];
+    *reinterpret_cast<float4*>(st_out + k_gdp_dk + 4 * lane) = s[1];
 }
 
 template <bool EmitQ8, bool NeedsSum>

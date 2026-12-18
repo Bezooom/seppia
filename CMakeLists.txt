@@ -502,7 +502,8 @@ if(SEPPIA_ENABLE_CUDA)
     src/kernels/moe/up_kquant.cu
     src/kernels/moe/wgemm.cu
     src/kernels/moe/wgemm_120a.cu
-    src/kernels/moe/wgemm_mx_120a.cu
+    src/kernels/moe/wgemm_mxfp4_120a.cu
+    src/kernels/moe/wgemm_mxfp8_120a.cu
     src/kernels/moe/wgemm_fp8.cu
     src/kernels/moe/wgemm_int8.cu
     src/kernels/moe/wgemm_q8.cu

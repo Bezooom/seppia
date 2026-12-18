@@ -325,6 +325,8 @@ __device__ __forceinline__ int qsa_find_slot_for_row(const SlotInput* __restrict
     return -1;
 }
 
+constexpr int k_slot_score_mqs = 8;
+
 __global__ void __launch_bounds__(256, 2)
 qsa_score_slots_paged_kernel(const uint16_t* __restrict__ q_idx,
                              const uint8_t* __restrict__ k_pool_fp8,
@@ -334,94 +336,110 @@ qsa_score_slots_paged_kernel(const uint16_t* __restrict__ q_idx,
                              int q_heads, int compress_ratio, int max_blocks,
                              bool read_only_verify, float* __restrict__ scores,
                              uint32_t zero_opaque) {
-    __shared__ float s_q[k_max_qsa_heads][k_qsa_head_dim];
-    __shared__ float s_w[k_max_qsa_heads];
-    __shared__ int s_meta[4];
+    __shared__ uint16_t s_q[k_slot_score_mqs][k_max_qsa_heads][k_qsa_head_dim];
+    __shared__ float s_w[k_slot_score_mqs][k_max_qsa_heads];
+    static_assert(sizeof(s_q) + sizeof(s_w) <= 40960u, "qsa_score_slots_paged SMEM > 40 KiB");
 
-    const int row_idx = static_cast<int>(blockIdx.y);
+    const int b_slot = static_cast<int>(blockIdx.y);
+    if (b_slot >= bucket_slots) return;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
     pdl_wait_fenced(zero_opaque);
-    if (tid == 0) {
-        const int b = qsa_find_slot_for_row(slots_dev, bucket_slots, row_idx);
-        if (b >= 0) {
-            const SlotInput s = slots_dev[b];
-            s_meta[0] = s.slot_id;
-            s_meta[1] = s.seq_tokens;
-            s_meta[2] = row_idx - s.offset_rows;
-        } else {
-            s_meta[0] = -1;
-            s_meta[1] = 0;
-            s_meta[2] = 0;
-        }
-    }
-    __syncthreads();
-
-    const int slot_id = s_meta[0];
-    if (slot_id < 0) {
+    const SlotInput slot = slots_dev[b_slot];
+    if (slot.slot_id < 0) {
         pdl_launch_dependents();
         return;
     }
 
-    const int n_vis = (read_only_verify ? s_meta[1] : (s_meta[1] + s_meta[2] + 1)) / compress_ratio;
-    const int n_blocks = n_vis < max_blocks ? n_vis : max_blocks;
+    const int n_rows = 1 + slot.draft_tokens;
+    const int max_n_vis =
+        (read_only_verify ? slot.seq_tokens : (slot.seq_tokens + n_rows)) / compress_ratio;
+    const int max_slot_blocks = max_n_vis < max_blocks ? max_n_vis : max_blocks;
     const int blocks_per_cta = 8 * 4;
     const int b_first = static_cast<int>(blockIdx.x) * blocks_per_cta;
-    if (b_first >= n_blocks) {
+    if (b_first >= max_slot_blocks) {
         pdl_launch_dependents();
         return;
     }
 
     const bool has_weights = (q_weights_bf16 != nullptr);
-    if (tid < q_heads) {
-        s_w[tid] = has_weights
-                       ? __bfloat162float(__ushort_as_bfloat16(pdl_load_gpu_relaxed_u16(
-                             q_weights_bf16 + static_cast<int64_t>(row_idx) * q_heads + tid)))
-                       : 1.0f;
-    }
-    const auto* const q_row = q_idx + static_cast<int64_t>(row_idx) * q_heads * k_qsa_head_dim;
-    for (int idx = tid; idx < q_heads * 32; idx += 256) {
-        const int h = idx >> 5;
-        const int l = idx & 31;
-        float qv[4];
-        load_bf16x4(q_row + static_cast<int64_t>(h) * k_qsa_head_dim + 4 * l, qv);
-        *reinterpret_cast<float4*>(&s_q[h][4 * l]) = make_float4(qv[0], qv[1], qv[2], qv[3]);
-    }
-    __syncthreads();
-
     const int32_t* const bt =
-        block_tables + static_cast<int64_t>(slot_id) * max_pages_per_slot;
-    float* const score_row = scores + static_cast<int64_t>(row_idx) * max_blocks;
+        block_tables + static_cast<int64_t>(slot.slot_id) * max_pages_per_slot;
     const int blocks_per_page = k_kv_page_tokens / compress_ratio;
     const int grid_stride = static_cast<int>(gridDim.x) * blocks_per_cta;
 
-    for (int b_base = b_first; b_base < n_blocks; b_base += grid_stride) {
+    for (int q0 = 0; q0 < n_rows; q0 += k_slot_score_mqs) {
+        const int n_sub = (n_rows - q0 < k_slot_score_mqs) ? (n_rows - q0) : k_slot_score_mqs;
+        for (int idx = tid; idx < n_sub * q_heads; idx += 256) {
+            const int rq = idx / q_heads;
+            const int h = idx - rq * q_heads;
+            const int row_idx = slot.offset_rows + q0 + rq;
+            s_w[rq][h] = has_weights
+                             ? __bfloat162float(__ushort_as_bfloat16(pdl_load_gpu_relaxed_u16(
+                                   q_weights_bf16 + static_cast<int64_t>(row_idx) * q_heads + h)))
+                             : 1.0f;
+        }
+        const int total_q_vecs = n_sub * q_heads * 32;
+        for (int idx = tid; idx < total_q_vecs; idx += 256) {
+            const int l = idx & 31;
+            const int rh = idx >> 5;
+            const int rq = rh / q_heads;
+            const int h = rh - rq * q_heads;
+            const int row_idx = slot.offset_rows + q0 + rq;
+            const uint2 v = pdl_load_gpu_relaxed_u2(
+                q_idx + (static_cast<int64_t>(row_idx) * q_heads + h) * k_qsa_head_dim + 4 * l);
+            *reinterpret_cast<uint2*>(&s_q[rq][h][4 * l]) = v;
+        }
+        __syncthreads();
+
+        const int sub_max_vis =
+            (read_only_verify ? slot.seq_tokens : (slot.seq_tokens + q0 + n_sub)) / compress_ratio;
+        const int sub_blocks = sub_max_vis < max_blocks ? sub_max_vis : max_blocks;
+
+        for (int b_base = b_first; b_base < sub_blocks; b_base += grid_stride) {
 #pragma unroll
-        for (int step = 0; step < 4; ++step) {
-            const int b = b_base + step * 8 + warp;
-            if (b >= n_blocks) break;
-            const int lp = b / blocks_per_page;
-            const int phys_page = (lp >= 0 && lp < max_pages_per_slot) ? bt[lp] : 0;
-            const int64_t phys_b =
-                static_cast<int64_t>(phys_page) * blocks_per_page + (b % blocks_per_page);
-            const uint32_t pk = pdl_load_gpu_relaxed_u32(
-                reinterpret_cast<const uint32_t*>(k_pool_fp8 + phys_b * k_qsa_head_dim + 4 * lane));
-            float k4[4];
-            fp8x::unpack_e4m3x4(pk, k4);
-            float total = 0.0f;
-            for (int h = 0; h < q_heads; ++h) {
-                const float4 qv = *reinterpret_cast<const float4*>(&s_q[h][4 * lane]);
-                const float d = warp_reduce_sum(
-                    fmaf(qv.x, k4[0], fmaf(qv.y, k4[1], fmaf(qv.z, k4[2], qv.w * k4[3]))));
-                total = fmaf(s_w[h], fmaxf(d, 0.0f), total);
-            }
-            if (lane == 0) {
-                const float sc = total * eff_scale;
-                score_row[b] = has_weights ? (sc + 0.0f) : (fmaxf(sc, 0.0f) + 0.0f);
+            for (int step = 0; step < 4; ++step) {
+                const int b = b_base + step * 8 + warp;
+                if (b >= sub_blocks) break;
+                const int lp = b / blocks_per_page;
+                const int phys_page = (lp >= 0 && lp < max_pages_per_slot) ? bt[lp] : 0;
+                const int64_t phys_b =
+                    static_cast<int64_t>(phys_page) * blocks_per_page + (b % blocks_per_page);
+                const uint32_t pk = pdl_load_gpu_relaxed_u32(
+                    reinterpret_cast<const uint32_t*>(k_pool_fp8 + phys_b * k_qsa_head_dim +
+                                                      4 * lane));
+                float k4[4];
+                fp8x::unpack_e4m3x4(pk, k4);
+
+                for (int rq = 0; rq < n_sub; ++rq) {
+                    const int n_vis_r =
+                        (read_only_verify ? slot.seq_tokens
+                                          : (slot.seq_tokens + q0 + rq + 1)) /
+                        compress_ratio;
+                    if (b >= n_vis_r) continue;
+                    float total = 0.0f;
+                    for (int h = 0; h < q_heads; ++h) {
+                        const uint2 raw = *reinterpret_cast<const uint2*>(&s_q[rq][h][4 * lane]);
+                        const float2 lo = __bfloat1622float2(
+                            *reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+                        const float2 hi = __bfloat1622float2(
+                            *reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+                        const float d = warp_reduce_sum(
+                            fmaf(lo.x, k4[0], fmaf(lo.y, k4[1], fmaf(hi.x, k4[2], hi.y * k4[3]))));
+                        total = fmaf(s_w[rq][h], fmaxf(d, 0.0f), total);
+                    }
+                    if (lane == 0) {
+                        const float sc = total * eff_scale;
+                        const int row_idx = slot.offset_rows + q0 + rq;
+                        scores[static_cast<int64_t>(row_idx) * max_blocks + b] =
+                            has_weights ? (sc + 0.0f) : (fmaxf(sc, 0.0f) + 0.0f);
+                    }
+                }
             }
         }
+        __syncthreads();
     }
     pdl_launch_dependents();
 }
@@ -585,7 +603,7 @@ void qsa_index_select_slots(const QsaIndexSelectSlots& args, Stream stream) {
     auto s = static_cast<cudaStream_t>(stream);
     const bool use_pdl = pdl_device_enabled();
     const int x_ctas = std::clamp(math::ceil_div(args.max_blocks, 32), 1, 128);
-    const dim3 sgrid(static_cast<unsigned>(x_ctas), static_cast<unsigned>(args.max_rows));
+    const dim3 sgrid(static_cast<unsigned>(x_ctas), static_cast<unsigned>(args.bucket_slots));
     const float eff_scale = (args.score_scale > 0.0f) ? args.score_scale : k_rsqrt_d;
     CUDA_CHECK(pdl_launch(qsa_score_slots_paged_kernel, sgrid, dim3(256), 0, s, use_pdl,
                           static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8,

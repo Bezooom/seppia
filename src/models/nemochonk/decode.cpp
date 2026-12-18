@@ -782,8 +782,13 @@ void NemochonkRuntime::run_latent_moe_exec(nn::Ctx& c, const LatentMoeWeights& m
     };
 
     auto lat_norm = c.alloc<__nv_bfloat16>(rows, arch.moe_latent_dim);
+    const bool wide_resident_fmt =
+        (moe_w.experts.w13_format == weights::ExpertFormat::mxfp4 &&
+         moe_w.experts.w2_format == weights::ExpertFormat::mxfp4) ||
+        moe_w.experts.w13_format == weights::ExpertFormat::exl3;
+    const int max_resident_rows = wide_resident_fmt ? 16 : k_max_decode_m;
     const bool cached_dec = !is_prefill && can_use_cached_decode(moe_w, rows, model_.top_k);
-    const bool resident_dec = !is_prefill && !moe_w.cache.active() && rows <= k_max_decode_m;
+    const bool resident_dec = !is_prefill && !moe_w.cache.active() && rows <= max_resident_rows;
     const bool use_decode_path =
         (pre_idx_remapped != nullptr && pre_wts != nullptr) || resident_dec || cached_dec;
 

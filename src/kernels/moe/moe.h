@@ -15,6 +15,8 @@
 namespace seppia::kernels::moe {
 
 inline constexpr int k_max_decode_m = 8;
+inline constexpr int k_mxfp4_max_decode_m = 16;
+inline constexpr int k_mxfp4_max_slots = 160;
 inline constexpr int k_max_batch_decode_m = 32;
 inline constexpr int k_tile_rows_decode = 16;
 inline constexpr int k_down_tiles = 2304 / k_tile_rows_decode;
@@ -406,6 +408,18 @@ void wgemm_gate_up_mxfp4(const Expert& expert, const uint8_t* x_codes, const uin
 void wgemm_down_mxfp4(const Expert& expert, const uint8_t* act_codes, const uint8_t* act_scales,
                       int tokens, const RouteWork& work, uint16_t* down_bf16,
                       const LaunchPolicy& policy, cudaStream_t stream);
+
+bool wgemm_mxfp4_w4a8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
+                                const LaunchPolicy& policy, const Shape& shape = {}) noexcept;
+
+void wgemm_gate_up_mxfp4_w4a8_quant(const Expert& expert, const uint8_t* x_codes,
+                                    const uint8_t* x_scales, int tokens, const RouteWork& work,
+                                    uint8_t* act_mx_codes, uint8_t* act_mx_scales,
+                                    const LaunchPolicy& policy, cudaStream_t stream);
+
+void wgemm_down_mxfp4_w4a8(const Expert& expert, const uint8_t* act_codes,
+                           const uint8_t* act_scales, int tokens, const RouteWork& work,
+                           uint16_t* down_bf16, const LaunchPolicy& policy, cudaStream_t stream);
 
 bool wgemm_mxfp8_120a_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
                                 const LaunchPolicy& policy, const Shape& shape = {}) noexcept;

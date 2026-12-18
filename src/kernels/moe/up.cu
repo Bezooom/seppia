@@ -81,8 +81,12 @@ void validate_up_args(const uint16_t* x_bf16, int m, const int32_t* idx, const E
     const bool wide_nvfp4 = (fmt == ExpertFormat::nvfp4) &&
                             (static_cast<std::size_t>(m) * static_cast<std::size_t>(shape.top_k) <=
                              static_cast<std::size_t>(k_nvfp4_max_slots));
-    SEPPIA_CHECK(m >= 1 && m <= (wide_nvfp4 ? k_nvfp4_max_decode_m : k_max_m),
-                 "moe::up: m out of range");
+    const bool wide_mxfp4 = (fmt == ExpertFormat::mxfp4) &&
+                            (static_cast<std::size_t>(m) * static_cast<std::size_t>(shape.top_k) <=
+                             static_cast<std::size_t>(k_mxfp4_max_slots));
+    const int max_m = wide_nvfp4 ? k_nvfp4_max_decode_m
+                                 : (wide_mxfp4 ? k_mxfp4_max_decode_m : k_max_m);
+    SEPPIA_CHECK(m >= 1 && m <= max_m, "moe::up: m out of range");
     SEPPIA_CHECK(x_bf16 != nullptr && idx != nullptr && expert.w13 != nullptr &&
                      out_bf16 != nullptr,
                  "moe::up: null argument");

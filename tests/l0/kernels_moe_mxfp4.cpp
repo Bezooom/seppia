@@ -428,7 +428,7 @@ int main() {
     return seppia::test::run("kernels_moe_mxfp4", [] {
         GpuContext ctx;
         run_decode_case(ctx, 768, 512, 64, 10, weights::GateUpLayout::nongated,
-                        kmoe::MoeAct::squared_relu_tanh, 16.0f, {1, 2, 3, 4, 8}, true, true);
+                        kmoe::MoeAct::squared_relu_tanh, 16.0f, {1, 2, 3, 4, 8, 16}, true, true);
         run_decode_case(ctx, 768, 512, 16, 16, weights::GateUpLayout::nongated,
                         kmoe::MoeAct::squared_relu_tanh, 16.0f, {1, 8}, false, false);
         run_decode_case(ctx, 512, 256, 16, 4, weights::GateUpLayout::split, kmoe::MoeAct::swiglu,

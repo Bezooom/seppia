@@ -3,6 +3,7 @@
 #include "core/math.h"
 #include "kernels/common/arch.cuh"
 #include "kernels/common/convert.cuh"
+#include "kernels/common/l2.cuh"
 #include "kernels/common/nvfp4_quant.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/quant_blocks.cuh"
@@ -20,7 +21,8 @@
 namespace seppia::kernels::moe::detail {
 namespace {
 
-constexpr int k_mxfp4_max_slots = 128;
+constexpr int k_mask_words = 5;
+static_assert(k_mask_words * 32 >= k_mxfp4_max_slots);
 
 __device__ __forceinline__ uint32_t mxfp4_pack_lo(uint32_t a, uint32_t b) {
     const uint32_t t0 = (a & 0x000F000Fu) | ((a >> 4) & 0x00F000F0u);
@@ -44,6 +46,25 @@ __device__ __forceinline__ void load_mxfp4_block_words(const uint8_t* blk, const
     w4[3] = mxfp4_pack_hi(q.z, q.w);
 }
 
+__device__ __forceinline__ void load_mxfp4_block_smem(const uint8_t* blk, uint32_t (&w4)[4],
+                                                      float& scale) {
+    scale = seppia::ue8m0_to_f32(blk[0]);
+    const uint8_t* const p = blk + 1;
+    const auto u32_at = [&](int off) -> uint32_t {
+        return static_cast<uint32_t>(p[off + 0]) | (static_cast<uint32_t>(p[off + 1]) << 8) |
+               (static_cast<uint32_t>(p[off + 2]) << 16) |
+               (static_cast<uint32_t>(p[off + 3]) << 24);
+    };
+    const uint32_t qx = u32_at(0);
+    const uint32_t qy = u32_at(4);
+    const uint32_t qz = u32_at(8);
+    const uint32_t qw = u32_at(12);
+    w4[0] = mxfp4_pack_lo(qx, qy);
+    w4[1] = mxfp4_pack_lo(qz, qw);
+    w4[2] = mxfp4_pack_hi(qx, qy);
+    w4[3] = mxfp4_pack_hi(qz, qw);
+}
+
 __device__ __forceinline__ float dot_mxfp4_words_x(const uint32_t (&w4)[4], float scale,
                                                    const uint16_t* x_blk) {
     const uint4 x0 = pdl_load_gpu_relaxed_u4(x_blk + 0);
@@ -57,6 +78,16 @@ __device__ __forceinline__ float dot_mxfp4_words_x(const uint32_t (&w4)[4], floa
     return d * scale;
 }
 
+__device__ __forceinline__ float dot_mxfp4_words_smem(const uint32_t (&w4)[4], float scale,
+                                                      const uint16_t* s_blk) {
+    const auto* const sx = reinterpret_cast<const uint4*>(s_blk);
+    float d = dot_e2m1x8_bf16u4(w4[0], sx[0], 0.0f);
+    d = dot_e2m1x8_bf16u4(w4[1], sx[1], d);
+    d = dot_e2m1x8_bf16u4(w4[2], sx[2], d);
+    d = dot_e2m1x8_bf16u4(w4[3], sx[3], d);
+    return d * scale;
+}
+
 template <class T>
 __device__ __forceinline__ void set4_at(T (&arr)[4], int idx, T val) {
     if (idx == 0) arr[0] = val;
@@ -65,19 +96,36 @@ __device__ __forceinline__ void set4_at(T (&arr)[4], int idx, T val) {
     else arr[3] = val;
 }
 
-__device__ __forceinline__ bool mask128_test(uint32_t m0, uint32_t m1, uint32_t m2, uint32_t m3,
-                                             int bit) {
-    const uint32_t w = (bit < 32) ? m0 : ((bit < 64) ? m1 : ((bit < 96) ? m2 : m3));
+__device__ __forceinline__ bool mask160_test(const uint32_t (&m)[k_mask_words], int bit) {
+    const int wi = bit >> 5;
+    const uint32_t w = (wi == 0) ? m[0] : ((wi == 1) ? m[1] : ((wi == 2) ? m[2] : ((wi == 3) ? m[3] : m[4])));
     return (w & (1u << (bit & 31))) != 0u;
 }
 
-__device__ __forceinline__ void mask128_set(uint32_t& m0, uint32_t& m1, uint32_t& m2, uint32_t& m3,
-                                            int bit) {
+__device__ __forceinline__ void mask160_set(uint32_t (&m)[k_mask_words], int bit) {
     const uint32_t b = 1u << (bit & 31);
-    if (bit < 32) m0 |= b;
-    else if (bit < 64) m1 |= b;
-    else if (bit < 96) m2 |= b;
-    else m3 |= b;
+    const int wi = bit >> 5;
+    if (wi == 0) m[0] |= b;
+    else if (wi == 1) m[1] |= b;
+    else if (wi == 2) m[2] |= b;
+    else if (wi == 3) m[3] |= b;
+    else m[4] |= b;
+}
+
+__device__ __forceinline__ void cp_async16_cg(void* smem_dst, const void* gmem_src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(gmem_src) : "memory");
+#else
+    *static_cast<uint4*>(smem_dst) = *static_cast<const uint4*>(gmem_src);
+#endif
+}
+
+__device__ __forceinline__ void cp_async_commit_wait0() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+#endif
 }
 
 template <int k_n>
@@ -98,6 +146,155 @@ __device__ __forceinline__ void dot_mxfp4_words_multi(const uint32_t (&w4)[4], f
                                         x_base + static_cast<std::size_t>(toks[i]) * k_cols + off);
         }
     }
+}
+
+template <bool k_m1>
+__global__ void __launch_bounds__(256, 2)
+mxfp4_up_staged_768_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,
+                           const uint8_t* __restrict__ w, int m, int inter, int top_k,
+                           uint16_t* __restrict__ out, float act_clamp) {
+    constexpr int k_hidden = 768;
+    constexpr int k_nblocks = k_hidden / 32;
+    constexpr int k_row_bytes = k_nblocks * static_cast<int>(sizeof(BlockMXFP4));
+    constexpr int k_pair_bytes = 2 * k_row_bytes;
+    constexpr int k_pair_vecs = k_pair_bytes / 16;
+    static_assert(k_pair_bytes == 816 && (k_pair_bytes % 16) == 0);
+
+    __shared__ alignas(16) uint8_t s_w[8][k_pair_bytes];
+    __shared__ alignas(16) uint16_t s_x[k_m1 ? 1 : 4][k_hidden];
+
+    pdl_wait();
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int slot = static_cast<int>(blockIdx.y);
+    const int nslots = k_m1 ? top_k : (m * top_k);
+    const int e = pdl_load_dep_i32(idx + slot);
+
+    uint32_t match_bits[k_mask_words] = {0u, 0u, 0u, 0u, 0u};
+    if constexpr (!k_m1) {
+#pragma unroll
+        for (int w_i = 0; w_i < k_mask_words; ++w_i) {
+            const int s = w_i * 32 + lane;
+            const bool eq = (s < nslots) && (pdl_load_dep_i32(idx + s) == e);
+            match_bits[w_i] = __ballot_sync(0xFFFFFFFFu, eq);
+        }
+        int first_slot = -1;
+#pragma unroll
+        for (int w_i = 0; w_i < k_mask_words; ++w_i) {
+            if (first_slot < 0 && match_bits[w_i] != 0u) {
+                first_slot = w_i * 32 + (__ffs(static_cast<int>(match_bits[w_i])) - 1);
+            }
+        }
+        if (first_slot != slot) {
+            pdl_trigger();
+            return;
+        }
+    }
+
+    const int col_pair0 = static_cast<int>(blockIdx.x) * 16 + warp * 2;
+    const bool valid_pair = (col_pair0 + 1) < inter;
+    if (valid_pair) {
+        const uint8_t* const w_pair_src =
+            w + (static_cast<std::size_t>(e) * static_cast<std::size_t>(inter) +
+                 static_cast<std::size_t>(col_pair0)) *
+                    k_row_bytes;
+        for (int v = lane; v < k_pair_vecs; v += 32) {
+            cp_async16_cg(&s_w[warp][v * 16], w_pair_src + static_cast<std::size_t>(v) * 16u);
+        }
+    }
+
+    if constexpr (k_m1) {
+        if (tid < k_hidden / 8) {
+            reinterpret_cast<uint4*>(&s_x[0][0])[tid] =
+                pdl_load_gpu_relaxed_u4(x + static_cast<std::size_t>(tid) * 8u);
+        }
+        cp_async_commit_wait0();
+        __syncthreads();
+
+        if (valid_pair) {
+            const int half = lane >> 4;
+            const int gl = lane & 15;
+            const uint8_t* const rptr = &s_w[warp][half * k_row_bytes];
+            float acc = 0.0f;
+            for (int b = gl; b < k_nblocks; b += 16) {
+                uint32_t w4[4];
+                float sc = 0.0f;
+                load_mxfp4_block_smem(rptr + b * sizeof(BlockMXFP4), w4, sc);
+                acc += dot_mxfp4_words_smem(w4, sc, &s_x[0][b * 32]);
+            }
+            acc = group_reduce_sum<16>(acc);
+            if (gl == 0) {
+                out[static_cast<std::size_t>(slot) * inter + col_pair0 + half] =
+                    eval_up_act_bf16<UpActMode::nongated_sqrelu_tanh>(acc, 0.0f, 0.0f, act_clamp);
+            }
+        }
+        pdl_trigger();
+        return;
+    }
+
+    cp_async_commit_wait0();
+    __syncthreads();
+
+    uint32_t rem[k_mask_words];
+#pragma unroll
+    for (int i = 0; i < k_mask_words; ++i) rem[i] = match_bits[i];
+
+    while ((rem[0] | rem[1] | rem[2] | rem[3] | rem[4]) != 0u) {
+        int b_slots[4] = {0, 0, 0, 0};
+        int b_toks[4] = {0, 0, 0, 0};
+        int cnt = 0;
+#pragma unroll
+        for (int w_i = 0; w_i < k_mask_words; ++w_i) {
+            while (rem[w_i] != 0u && cnt < 4) {
+                const int bit = __ffs(static_cast<int>(rem[w_i])) - 1;
+                rem[w_i] &= (rem[w_i] - 1u);
+                const int s = w_i * 32 + bit;
+                set4_at(b_slots, cnt, s);
+                set4_at(b_toks, cnt, s / top_k);
+                ++cnt;
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if (i < cnt && tid < k_hidden / 8) {
+                reinterpret_cast<uint4*>(&s_x[i][0])[tid] = pdl_load_gpu_relaxed_u4(
+                    x + static_cast<std::size_t>(b_toks[i]) * k_hidden +
+                    static_cast<std::size_t>(tid) * 8u);
+            }
+        }
+        __syncthreads();
+
+        if (valid_pair) {
+            const int half = lane >> 4;
+            const int gl = lane & 15;
+            const uint8_t* const rptr = &s_w[warp][half * k_row_bytes];
+            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int b = gl; b < k_nblocks; b += 16) {
+                uint32_t w4[4];
+                float sc = 0.0f;
+                load_mxfp4_block_smem(rptr + b * sizeof(BlockMXFP4), w4, sc);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    if (i < cnt) acc[i] += dot_mxfp4_words_smem(w4, sc, &s_x[i][b * 32]);
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if (i < cnt) {
+                    const float sum = group_reduce_sum<16>(acc[i]);
+                    if (gl == 0) {
+                        out[static_cast<std::size_t>(b_slots[i]) * inter + col_pair0 + half] =
+                            eval_up_act_bf16<UpActMode::nongated_sqrelu_tanh>(sum, 0.0f, 0.0f,
+                                                                              act_clamp);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    pdl_trigger();
 }
 
 template <UpActMode ActMode, int Lanes, bool k_m1>
@@ -122,17 +319,17 @@ mxfp4_up_decode_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict
     const int nslots = k_m1 ? top_k : (m * top_k);
     const int e = pdl_load_dep_i32(idx + slot);
 
-    uint32_t match_bits[4] = {0u, 0u, 0u, 0u};
+    uint32_t match_bits[k_mask_words] = {0u, 0u, 0u, 0u, 0u};
     if constexpr (!k_m1) {
 #pragma unroll
-        for (int w_i = 0; w_i < 4; ++w_i) {
+        for (int w_i = 0; w_i < k_mask_words; ++w_i) {
             const int s = w_i * 32 + lane;
             const bool eq = (s < nslots) && (pdl_load_dep_i32(idx + s) == e);
             match_bits[w_i] = __ballot_sync(0xFFFFFFFFu, eq);
         }
         int first_slot = -1;
 #pragma unroll
-        for (int w_i = 0; w_i < 4; ++w_i) {
+        for (int w_i = 0; w_i < k_mask_words; ++w_i) {
             if (first_slot < 0 && match_bits[w_i] != 0u) {
                 first_slot = w_i * 32 + (__ffs(static_cast<int>(match_bits[w_i])) - 1);
             }
@@ -197,13 +394,15 @@ mxfp4_up_decode_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict
                 eval_up_act_bf16<ActMode>(acc_g, acc_u, swiglu_limit, act_clamp);
         }
     } else {
-        uint32_t rem[4] = {match_bits[0], match_bits[1], match_bits[2], match_bits[3]};
-        while ((rem[0] | rem[1] | rem[2] | rem[3]) != 0u) {
+        uint32_t rem[k_mask_words];
+#pragma unroll
+        for (int i = 0; i < k_mask_words; ++i) rem[i] = match_bits[i];
+        while ((rem[0] | rem[1] | rem[2] | rem[3] | rem[4]) != 0u) {
             int b_slots[4] = {0, 0, 0, 0};
             int b_toks[4] = {0, 0, 0, 0};
             int cnt = 0;
 #pragma unroll
-            for (int w_i = 0; w_i < 4; ++w_i) {
+            for (int w_i = 0; w_i < k_mask_words; ++w_i) {
                 while (rem[w_i] != 0u && cnt < 4) {
                     const int bit = __ffs(static_cast<int>(rem[w_i])) - 1;
                     rem[w_i] &= (rem[w_i] - 1u);
@@ -248,7 +447,7 @@ mxfp4_up_decode_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict
     pdl_trigger();
 }
 
-template <int Lanes, int SplitU, bool k_m1>
+template <int Lanes, int SplitU, bool k_m1, int kMaxM>
 __global__ void __launch_bounds__(Lanes * 16, (Lanes == 32 && !k_m1) ? 1 : 2)
 mxfp4_down_decode_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
                          const float* __restrict__ wts, const uint8_t* __restrict__ w, int m,
@@ -257,7 +456,13 @@ mxfp4_down_decode_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
     static_assert(Lanes == 16 || Lanes == 32);
     static_assert(SplitU == 1 || SplitU == 4);
     static_assert(SplitU == 1 || k_m1);
+    static_assert(kMaxM == 8 || kMaxM == 16);
     constexpr int k_rows_per_cta = 16;
+    constexpr int k_nt = Lanes * k_rows_per_cta;
+    constexpr int k_smem_act_max = 4096;
+
+    __shared__ alignas(16) uint16_t s_act[k_smem_act_max];
+    static_assert(sizeof(s_act) <= 49152u);
 
     pdl_wait();
 
@@ -269,6 +474,7 @@ mxfp4_down_decode_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
     const bool valid = ch < hidden;
     const int nblocks = inter >> 5;
     const std::size_t rb = static_cast<std::size_t>(nblocks) * sizeof(BlockMXFP4);
+    const bool stage_act = (inter <= k_smem_act_max);
 
     if constexpr (k_m1) {
         const int split = (SplitU == 4) ? static_cast<int>(blockIdx.y) : 0;
@@ -276,20 +482,29 @@ mxfp4_down_decode_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
         for (int k = split; k < top_k; k += SplitU) {
             const int e = pdl_load_dep_i32(idx + k);
             const float wk = pdl_load_dep_f32(wts + k);
+            const uint16_t* const a_row = act + static_cast<std::size_t>(k) * inter;
+            if (stage_act) {
+                for (int v = tid; v < (inter >> 3); v += k_nt) {
+                    reinterpret_cast<uint4*>(s_act)[v] =
+                        pdl_load_gpu_relaxed_u4(a_row + static_cast<std::size_t>(v) * 8u);
+                }
+                __syncthreads();
+            }
             float partial = 0.0f;
             if (valid) {
                 const uint8_t* w_row =
                     w + (static_cast<std::size_t>(e) * hidden + static_cast<std::size_t>(ch)) * rb;
                 const uint8_t* w_end = w_row + rb;
-                const uint16_t* a_row = act + static_cast<std::size_t>(k) * inter;
                 for (int b = gl; b < nblocks; b += Lanes) {
                     uint32_t w4[4];
                     float sc = 0.0f;
                     load_mxfp4_block_words(
                         w_row + static_cast<std::size_t>(b) * sizeof(BlockMXFP4), w_end, w4, sc);
-                    partial += dot_mxfp4_words_x(w4, sc, a_row + b * 32);
+                    partial += stage_act ? dot_mxfp4_words_smem(w4, sc, s_act + b * 32)
+                                         : dot_mxfp4_words_x(w4, sc, a_row + b * 32);
                 }
             }
+            if (stage_act) __syncthreads();
             const float dot = group_reduce_sum<Lanes>(partial);
             if (valid && gl == 0) acc = fmaf(wk, dot, acc);
         }
@@ -332,13 +547,13 @@ mxfp4_down_decode_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
         }
     } else {
         const int nslots = m * top_k;
-        float tok_acc[k_max_m];
+        float tok_acc[kMaxM];
 #pragma unroll
-        for (int mi = 0; mi < k_max_m; ++mi) tok_acc[mi] = 0.0f;
+        for (int mi = 0; mi < kMaxM; ++mi) tok_acc[mi] = 0.0f;
 
-        uint32_t done0 = 0u, done1 = 0u, done2 = 0u, done3 = 0u;
+        uint32_t done[k_mask_words] = {0u, 0u, 0u, 0u, 0u};
         for (int s0 = 0; s0 < nslots; ++s0) {
-            if (mask128_test(done0, done1, done2, done3, s0)) continue;
+            if (mask160_test(done, s0)) continue;
             const int e = pdl_load_dep_i32(idx + s0);
             int dup_slots[4] = {0, 0, 0, 0};
             float dup_wts[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -346,9 +561,9 @@ mxfp4_down_decode_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
             while (s_scan < nslots) {
                 int cnt = 0;
                 for (; s_scan < nslots && cnt < 4; ++s_scan) {
-                    if (mask128_test(done0, done1, done2, done3, s_scan)) continue;
+                    if (mask160_test(done, s_scan)) continue;
                     if (pdl_load_dep_i32(idx + s_scan) == e) {
-                        mask128_set(done0, done1, done2, done3, s_scan);
+                        mask160_set(done, s_scan);
                         set4_at(dup_slots, cnt, s_scan);
                         set4_at(dup_wts, cnt, pdl_load_dep_f32(wts + s_scan));
                         ++cnt;
@@ -356,6 +571,14 @@ mxfp4_down_decode_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
                 }
                 if (cnt == 0) break;
                 float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                if (cnt == 1 && stage_act) {
+                    const uint16_t* const a_row = act + static_cast<std::size_t>(dup_slots[0]) * inter;
+                    for (int v = tid; v < (inter >> 3); v += k_nt) {
+                        reinterpret_cast<uint4*>(s_act)[v] =
+                            pdl_load_gpu_relaxed_u4(a_row + static_cast<std::size_t>(v) * 8u);
+                    }
+                    __syncthreads();
+                }
                 if (valid) {
                     const uint8_t* w_row =
                         w + (static_cast<std::size_t>(e) * hidden + static_cast<std::size_t>(ch)) *
@@ -367,9 +590,14 @@ mxfp4_down_decode_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
                         load_mxfp4_block_words(
                             w_row + static_cast<std::size_t>(b) * sizeof(BlockMXFP4), w_end, w4,
                             sc);
-                        dot_mxfp4_words_multi<4>(w4, sc, act, inter, b, dup_slots, cnt, part);
+                        if (cnt == 1 && stage_act) {
+                            part[0] += dot_mxfp4_words_smem(w4, sc, s_act + b * 32);
+                        } else {
+                            dot_mxfp4_words_multi<4>(w4, sc, act, inter, b, dup_slots, cnt, part);
+                        }
                     }
                 }
+                if (cnt == 1 && stage_act) __syncthreads();
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     if (i < cnt) {
@@ -378,7 +606,7 @@ mxfp4_down_decode_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
                             const int mi = dup_slots[i] / top_k;
                             const float contrib = dup_wts[i] * dot;
 #pragma unroll
-                            for (int tm = 0; tm < k_max_m; ++tm) {
+                            for (int tm = 0; tm < kMaxM; ++tm) {
                                 if (tm == mi) tok_acc[tm] += contrib;
                             }
                         }
@@ -388,7 +616,7 @@ mxfp4_down_decode_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
         }
         if (valid && gl == 0) {
 #pragma unroll
-            for (int mi = 0; mi < k_max_m; ++mi) {
+            for (int mi = 0; mi < kMaxM; ++mi) {
                 if (mi < m) out_f32[static_cast<std::size_t>(mi) * hidden + ch] = tok_acc[mi];
             }
         }
@@ -423,17 +651,22 @@ void launch_mxfp4_down_lanes(const uint16_t* act_bf16, int m, const int32_t* idx
     const dim3 block(static_cast<unsigned>(Lanes * 16));
     if (m == 1 && use_split_u) {
         const dim3 grid(static_cast<unsigned>(n_tiles), 4u);
-        CUDA_CHECK(pdl_launch(mxfp4_down_decode_kernel<Lanes, 4, true>, grid, block, 0, stream,
+        CUDA_CHECK(pdl_launch(mxfp4_down_decode_kernel<Lanes, 4, true, 8>, grid, block, 0, stream,
                               policy.pdl, act_bf16, idx, wts, w_ptr, 1, shape.hidden, shape.inter,
                               shape.top_k, out_f32, static_cast<float*>(ws.scratch), ws.counters));
     } else if (m == 1) {
         const dim3 grid(static_cast<unsigned>(n_tiles));
-        CUDA_CHECK(pdl_launch(mxfp4_down_decode_kernel<Lanes, 1, true>, grid, block, 0, stream,
+        CUDA_CHECK(pdl_launch(mxfp4_down_decode_kernel<Lanes, 1, true, 8>, grid, block, 0, stream,
                               policy.pdl, act_bf16, idx, wts, w_ptr, 1, shape.hidden, shape.inter,
+                              shape.top_k, out_f32, nullptr, nullptr));
+    } else if (m <= 8) {
+        const dim3 grid(static_cast<unsigned>(n_tiles));
+        CUDA_CHECK(pdl_launch(mxfp4_down_decode_kernel<Lanes, 1, false, 8>, grid, block, 0, stream,
+                              policy.pdl, act_bf16, idx, wts, w_ptr, m, shape.hidden, shape.inter,
                               shape.top_k, out_f32, nullptr, nullptr));
     } else {
         const dim3 grid(static_cast<unsigned>(n_tiles));
-        CUDA_CHECK(pdl_launch(mxfp4_down_decode_kernel<Lanes, 1, false>, grid, block, 0, stream,
+        CUDA_CHECK(pdl_launch(mxfp4_down_decode_kernel<Lanes, 1, false, 16>, grid, block, 0, stream,
                               policy.pdl, act_bf16, idx, wts, w_ptr, m, shape.hidden, shape.inter,
                               shape.top_k, out_f32, nullptr, nullptr));
     }
@@ -448,7 +681,8 @@ bool supports_mxfp4_up_decode(const Expert& expert, int m, const Shape& shape,
     }
     if (!is_supported_moe_act_layout(expert.gate_up, shape.act)) return false;
     if (delta_gu != nullptr) return false;
-    if (m < 1 || m > k_max_decode_m || shape.top_k < 1 || m * shape.top_k > k_mxfp4_max_slots) {
+    if (m < 1 || m > k_mxfp4_max_decode_m || shape.top_k < 1 ||
+        m * shape.top_k > k_mxfp4_max_slots) {
         return false;
     }
     return shape.hidden > 0 && shape.inter > 0 && (shape.hidden % 32) == 0 &&
@@ -461,7 +695,8 @@ bool supports_mxfp4_down_decode(const Expert& expert, int m, const Shape& shape,
         return false;
     }
     if (conv_w != nullptr) return false;
-    if (m < 1 || m > k_max_decode_m || shape.top_k < 1 || m * shape.top_k > k_mxfp4_max_slots) {
+    if (m < 1 || m > k_mxfp4_max_decode_m || shape.top_k < 1 ||
+        m * shape.top_k > k_mxfp4_max_slots) {
         return false;
     }
     return shape.hidden > 0 && shape.inter > 0 && (shape.hidden % 32) == 0 &&
@@ -475,6 +710,20 @@ void up_mxfp4_decode(const uint16_t* x_bf16, int m, const int32_t* idx, const Ex
                  "moe::up_mxfp4_decode: unsupported shape or expert");
     const auto* w_ptr = static_cast<const uint8_t*>(expert.w13);
     const UpActMode mode = resolve_up_act_mode(expert.gate_up, shape);
+    if (mode == UpActMode::nongated_sqrelu_tanh && shape.hidden == 768 && (shape.inter % 16) == 0) {
+        const dim3 grid(static_cast<unsigned>(shape.inter / 16),
+                        static_cast<unsigned>(m * shape.top_k));
+        if (m == 1) {
+            CUDA_CHECK(pdl_launch(mxfp4_up_staged_768_kernel<true>, grid, dim3(256), 0, stream,
+                                  policy.pdl, x_bf16, idx, w_ptr, 1, shape.inter, shape.top_k,
+                                  out_bf16, shape.act_clamp));
+        } else {
+            CUDA_CHECK(pdl_launch(mxfp4_up_staged_768_kernel<false>, grid, dim3(256), 0, stream,
+                                  policy.pdl, x_bf16, idx, w_ptr, m, shape.inter, shape.top_k,
+                                  out_bf16, shape.act_clamp));
+        }
+        return;
+    }
     const int nblocks = shape.hidden >> 5;
     dispatch_up_act_mode(mode, [&](auto mode_c) {
         constexpr UpActMode k_mode = std::decay_t<decltype(mode_c)>::value;

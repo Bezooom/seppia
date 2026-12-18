@@ -1443,6 +1443,64 @@ bool test_verify_coupled_slots_tree(GpuContext& ctx) {
     return ok;
 }
 
+bool test_sample_slots_fast_65k_graph(const GpuContext& ctx) {
+    constexpr int k_slots = 4;
+    constexpr int k_v = 65536;
+    std::vector<float> h_logits(static_cast<std::size_t>(k_slots) * k_v, -5.0f);
+    h_logits[0 * k_v + 54321] = 7.5f;
+    h_logits[1 * k_v + 12345] = 4.0f;
+    h_logits[1 * k_v + 12346] = 3.9f;
+    h_logits[2 * k_v + 9999] = std::numeric_limits<float>::quiet_NaN();
+    h_logits[3 * k_v + 60000] = 9.0f;
+
+    std::vector<kernels::SlotInput> h_slots(k_slots);
+    std::vector<head::SlotSampling> h_samp(k_slots);
+    for (int b = 0; b < k_slots; ++b) {
+        h_slots[sz(b)].slot_id = b;
+        h_slots[sz(b)].offset_rows = b;
+        h_samp[sz(b)].rng_seed = 0x1234ULL + static_cast<uint64_t>(b);
+        h_samp[sz(b)].rng_counter = 17ULL;
+    }
+    h_samp[0].params = {0.0f, 0, 1.0f, 0.0f};
+    h_samp[1].params = {0.8f, 0, 1.0f, 0.0f};
+    h_samp[2].params = {0.0f, 0, 1.0f, 0.0f};
+    h_samp[3].params = {0.7f, 0, 0.5f, 0.0f};
+
+    DeviceArray<float> d_logits(h_logits);
+    DeviceArray<kernels::SlotInput> d_slots(h_slots);
+    DeviceArray<head::SlotSampling> d_samp(h_samp);
+    DeviceArray<int32_t> d_tok(k_slots);
+    DeviceArray<int32_t> d_acc(k_slots);
+    DeviceArray<kernels::SlotError> d_err(k_slots);
+    HeadWs hws(k_slots);
+    CUDA_CHECK(cudaMemsetAsync(hws.counters.get(), 0, hws.counters.bytes(), ctx.stream.get()));
+
+    cuda::Graph graph;
+    graph.capture(ctx.stream.get(), [&] {
+        head::sample_slots(d_logits.get(), k_slots, k_v, k_v, d_slots.get(), d_samp.get(), nullptr,
+                           0, d_tok.get(), d_acc.get(), d_err.get(), hws.view(), ctx.stream.get());
+    });
+    graph.instantiate(ctx.stream.get());
+
+    bool ok = true;
+    int32_t ref_tok1 = -1;
+    for (int r = 0; r < 3; ++r) {
+        graph.launch(ctx.stream.get());
+        ctx.sync();
+        const auto tok = d_tok.download();
+        const auto acc = d_acc.download();
+        const auto err = d_err.download();
+        ok &= (tok[0] == 54321 && acc[0] == 1 && err[0] == kernels::SlotError::none);
+        ok &= (acc[1] == 1 && err[1] == kernels::SlotError::none && tok[1] >= 0 && tok[1] < k_v);
+        if (r == 0) ref_tok1 = tok[1];
+        else ok &= (tok[1] == ref_tok1);
+        ok &= (tok[2] == -1 && acc[2] == 0 && err[2] == kernels::SlotError::invalid_logits);
+        ok &= (tok[3] == 60000 && acc[3] == 1 && err[3] == kernels::SlotError::none);
+    }
+    std::printf("%s sample_slots_fast_65k_graph\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1465,6 +1523,7 @@ int main() {
         ok &= test_sample_slots_and_verify_coupled(ctx);
         ok &= test_verify_coupled_argmax_and_topk_slots(ctx);
         ok &= test_verify_coupled_slots_tree(ctx);
+        ok &= test_sample_slots_fast_65k_graph(ctx);
         SEPPIA_TEST_CHECK(ok);
     });
 }

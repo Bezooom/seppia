@@ -321,32 +321,78 @@ __device__ __forceinline__ void radix_select_slice_512(
         meta[1] = 0u;
         meta[2] = static_cast<uint32_t>(k);
         meta[3] = 0u;
+        meta[7] = 0u;
     }
     __syncthreads();
 
-    for (int pass = 3; pass >= 0; --pass) {
-        const int shift = pass * 8;
-        if (tid < 256) hist[tid] = 0u;
+    const bool aligned4 = (reinterpret_cast<uintptr_t>(score_row) & 15u) == 0u;
+    const int lo4 = aligned4 ? ((lo + 3) & ~3) : hi;
+    const int hi4 = aligned4 ? (hi & ~3) : hi;
+    const int head_end = (lo4 < hi) ? lo4 : hi;
+
+    for (int pass = 0; pass < 3; ++pass) {
+        if (meta[7] != 0u) break;
+        const int shift = (pass == 0) ? 21 : ((pass == 1) ? 10 : 0);
+        const uint32_t bmask = (pass == 2) ? 0x3FFu : 0x7FFu;
+
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            hist[tid + e * k_fused_topk_nt] = 0u;
+        }
         __syncthreads();
 
         const uint32_t prefix = meta[0];
         const uint32_t mask = meta[1];
-        for (int b = lo + tid; b < hi; b += k_fused_topk_nt) {
-            const uint32_t key = ordered_radix_key(__ldg(score_row + b));
-            if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & 0xFFu], 1u);
+        const uint32_t want = meta[2];
+
+        auto count_val = [&](float val) {
+            const uint32_t key = ordered_radix_key(val);
+            if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & bmask], 1u);
+        };
+        for (int b = lo + tid; b < head_end; b += k_fused_topk_nt) {
+            count_val(__ldg(score_row + b));
+        }
+        if (hi4 > lo4) {
+            const auto* const row4 = reinterpret_cast<const float4*>(score_row + lo4);
+            const int vec_iters = (hi4 - lo4) >> 2;
+            for (int i = tid; i < vec_iters; i += k_fused_topk_nt) {
+                const float4 v = __ldg(row4 + i);
+                count_val(v.x);
+                count_val(v.y);
+                count_val(v.z);
+                count_val(v.w);
+            }
+            for (int b = hi4 + tid; b < hi; b += k_fused_topk_nt) {
+                count_val(__ldg(score_row + b));
+            }
         }
         __syncthreads();
 
-        radix_select_bin_256(hist, warp_buf, meta, 255, prefix, mask, shift, 0xFFu, tid, warp,
-                             lane);
+        find_hist_thresh_512<4>(hist, warp_buf, meta, static_cast<int>(want), tid, warp, lane);
+        if (tid == 0) {
+            const uint32_t tb = meta[0];
+            const uint32_t above = meta[1];
+            const uint32_t eq_cnt = meta[2];
+            const uint32_t new_prefix = prefix | (tb << shift);
+            const uint32_t new_mask = mask | (bmask << shift);
+            const uint32_t rem = (want > above) ? (want - above) : 0u;
+            meta[0] = new_prefix;
+            meta[1] = new_mask;
+            meta[2] = rem;
+            meta[3] = 0u;
+            meta[7] = (eq_cnt == rem && rem > 0u) ? 1u : 0u;
+        }
+        __syncthreads();
     }
 
     const uint32_t thresh = meta[0];
+    const uint32_t tmask = meta[1];
     for (int base = lo; base < hi; base += k_fused_topk_nt) {
         const int b = base + tid;
         const bool valid = (b < hi);
         const uint32_t key = valid ? ordered_radix_key(__ldg(score_row + b)) : 0u;
-        warp_emit_u64(valid && (key > thresh), pack_score_block(key, b), &meta[3], top_items,
+        const bool is_gt = valid && ((key & tmask) > thresh);
+        warp_emit_u64(is_gt, pack_score_block(key, b), &meta[3], top_items,
                       static_cast<uint32_t>(k), lane);
     }
     __syncthreads();
@@ -356,7 +402,8 @@ __device__ __forceinline__ void radix_select_slice_512(
     uint32_t eq_done = 0u;
     for (int base = lo; base < hi && eq_done < need_eq; base += k_fused_topk_nt) {
         const int b = base + tid;
-        const bool is_eq = (b < hi && ordered_radix_key(__ldg(score_row + b)) == thresh);
+        const uint32_t key = (b < hi) ? ordered_radix_key(__ldg(score_row + b)) : 0u;
+        const bool is_eq = (b < hi) && ((key & tmask) == thresh);
         const uint32_t ballot = __ballot_sync(0xFFFFFFFFu, is_eq);
         const uint32_t lane_rank = static_cast<uint32_t>(__popc(ballot & ((1u << lane) - 1u)));
         if (lane == 0) warp_buf[warp] = static_cast<uint32_t>(__popc(ballot));
@@ -371,7 +418,7 @@ __device__ __forceinline__ void radix_select_slice_512(
             chunk_total += wc;
         }
         const uint32_t eq_rank = eq_done + w_off + lane_rank;
-        if (is_eq && eq_rank < need_eq) top_items[n_gt + eq_rank] = pack_score_block(thresh, b);
+        if (is_eq && eq_rank < need_eq) top_items[n_gt + eq_rank] = pack_score_block(key, b);
         eq_done += chunk_total;
         __syncthreads();
     }

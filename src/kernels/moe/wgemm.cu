@@ -869,6 +869,22 @@ void wgemm_down_mxfp4(const Expert&, const uint8_t*, const uint8_t*, int, const 
     SEPPIA_CHECK(false, "moe::wgemm_down_mxfp4: requires sm_120a/sm_120f build");
 }
 
+bool wgemm_mxfp4_w4a8_supported(ExpertFormat, GateUpLayout, bool, const LaunchPolicy&,
+                                const Shape&) noexcept {
+    return false;
+}
+
+void wgemm_gate_up_mxfp4_w4a8_quant(const Expert&, const uint8_t*, const uint8_t*, int,
+                                    const RouteWork&, uint8_t*, uint8_t*, const LaunchPolicy&,
+                                    cudaStream_t) {
+    SEPPIA_CHECK(false, "moe::wgemm_gate_up_mxfp4_w4a8_quant: requires sm_120a/sm_120f build");
+}
+
+void wgemm_down_mxfp4_w4a8(const Expert&, const uint8_t*, const uint8_t*, int, const RouteWork&,
+                           uint16_t*, const LaunchPolicy&, cudaStream_t) {
+    SEPPIA_CHECK(false, "moe::wgemm_down_mxfp4_w4a8: requires sm_120a/sm_120f build");
+}
+
 bool wgemm_mxfp8_120a_supported(ExpertFormat, GateUpLayout, bool, const LaunchPolicy&,
                                 const Shape&) noexcept {
     return false;

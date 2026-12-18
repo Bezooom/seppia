@@ -1,0 +1,23 @@
+{
+  "rules": [
+    {
+      "name": "scalar_gdp_wy_prefill",
+      "pattern": "gdp_prefill_wy_kernel",
+      "reason": "legacy scalar GDP WY prefill kernel must remain deleted",
+      "kind": "fallback"
+    },
+    {
+      "name": "decode_prefill_gdp_wy",
+      "pattern": "gdp_wy_prepare_kernel|gdp_wy_factor_kernel|gdp_wy_store_kernel",
+      "reason": "chunked WY prefill kernel ran during decode",
+      "kind": "decode_prefill"
+    },
+    {
+      "name": "decode_prefill_mxfp4_wgemm",
+      "pattern": "wgemm_mxfp4_",
+      "reason": "prefill WGEMM ran during M<=16 decode",
+      "kind": "decode_prefill"
+    }
+  ],
+  "allow_patterns": []
+}

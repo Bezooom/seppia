@@ -216,24 +216,139 @@ __device__ void sample_one_row_device(const float* __restrict__ row, const uint3
     }
 }
 
+__device__ __forceinline__ bool is_1pass_slot(const SlotInput& si, const SlotSampling& ss) {
+    if (si.slot_id < 0 || ss.forced_token_id >= 0) return true;
+    if (ss.params.temperature <= 0.0f || ss.params.top_k == 1) return true;
+    return ss.params.top_k == 0 && ss.params.top_p >= 1.0f && ss.params.min_p <= 0.0f;
+}
+
+__global__ void __launch_bounds__(k_fast)
+sample_slots_fast_kernel(const float* __restrict__ logits, int vocab, int64_t stride, int parts,
+                         const SlotInput* __restrict__ slots,
+                         const SlotSampling* __restrict__ sampling,
+                         const uint32_t* __restrict__ bitmasks, int bitmask_stride_words,
+                         SelectPartialsView part, uint32_t* __restrict__ done_counters,
+                         int32_t* __restrict__ out_tokens, int32_t* __restrict__ out_accepted,
+                         SlotError* __restrict__ out_errors) {
+    __shared__ FastReduce red;
+    __shared__ int s_bad;
+
+    const int p = static_cast<int>(blockIdx.x);
+    const int b = static_cast<int>(blockIdx.y);
+    const SlotInput si = slots[b];
+    const SlotSampling ss = sampling[b];
+    const bool active_1pass = (si.slot_id >= 0) && is_1pass_slot(si, ss);
+
+    float* const pv = part.v + static_cast<std::size_t>(b) * k_fast_parts;
+    int32_t* const pi = part.i + static_cast<std::size_t>(b) * k_fast_parts;
+
+    if (threadIdx.x == 0) s_bad = 0;
+    __syncthreads();
+
+    float bv = -CUDART_INF_F;
+    int bi = INT_MAX;
+    if (active_1pass && ss.forced_token_id < 0) {
+        const uint32_t* const bm_row =
+            (ss.has_bitmask && bitmasks != nullptr && bitmask_stride_words > 0)
+                ? (bitmasks + static_cast<int64_t>(b) * bitmask_stride_words)
+                : nullptr;
+        const float* const row = logits + static_cast<int64_t>(si.offset_rows) * stride;
+        const bool greedy = (ss.params.temperature <= 0.0f || ss.params.top_k == 1);
+        const float softcap = ss.params.softcap;
+        const float inv_softcap = softcap > 0.0f ? (1.0f / softcap) : 0.0f;
+        const float inv_t = greedy ? 1.0f : (1.0f / ss.params.temperature);
+        const unsigned long long seed = static_cast<unsigned long long>(ss.rng_seed);
+        const unsigned long long counter = static_cast<unsigned long long>(ss.rng_counter);
+
+        const int chunk = (vocab + parts - 1) / parts;
+        const int v0 = p * chunk;
+        const int v1 = min(vocab, v0 + chunk);
+        int local_bad = 0;
+        for (int v = v0 + static_cast<int>(threadIdx.x); v < v1; v += k_fast) {
+            if (!bitmask_allows(bm_row, v)) continue;
+            const float x = row[v];
+            if (isnan(x) || (isinf(x) && x > 0.0f)) {
+                local_bad = 1;
+                continue;
+            }
+            const float z = transform_logit(x, softcap, inv_softcap, inv_t);
+            if (z > -CUDART_INF_F) {
+                const float score =
+                    greedy ? z : __fadd_rn(z, gumbel(seed, counter, 0u, static_cast<uint32_t>(v)));
+                update_best(score, v, bv, bi);
+            }
+        }
+        if (local_bad != 0) atomicExch(&s_bad, 1);
+        __syncthreads();
+        fast_argmax(bv, bi, red);
+    }
+
+    if (threadIdx.x == 0) {
+        if (active_1pass && ss.forced_token_id < 0) {
+            pv[p] = (s_bad != 0) ? CUDART_NAN_F : bv;
+            pi[p] = (s_bad != 0) ? -1 : bi;
+        }
+    }
+    __threadfence();
+
+    if (!finish_nparts(done_counters + b, parts, red)) return;
+
+    if (threadIdx.x == 0) {
+        if (si.slot_id < 0) {
+            out_accepted[b] = 0;
+            out_errors[b] = SlotError::none;
+            return;
+        }
+        if (!active_1pass) return;
+        if (ss.forced_token_id >= 0) {
+            out_errors[b] = SlotError::none;
+            out_accepted[b] = 1;
+            out_tokens[si.offset_rows] = ss.forced_token_id;
+            return;
+        }
+        bool any_bad = false;
+        float best_v = -CUDART_INF_F;
+        int best_i = INT_MAX;
+        for (int k = 0; k < parts; ++k) {
+            const float v = pv[k];
+            const int idx = pi[k];
+            if (idx < 0 || isnan(v)) {
+                any_bad = true;
+                break;
+            }
+            update_best(v, idx, best_v, best_i);
+        }
+        if (any_bad || best_i == INT_MAX) {
+            out_errors[b] = SlotError::invalid_logits;
+            out_accepted[b] = 0;
+            out_tokens[si.offset_rows] = -1;
+        } else {
+            out_errors[b] = SlotError::none;
+            out_accepted[b] = 1;
+            out_tokens[si.offset_rows] = best_i;
+        }
+    }
+}
+
 __global__ void __launch_bounds__(k_block)
 sample_slots_kernel(const float* __restrict__ logits, int vocab, int64_t stride,
                     const SlotInput* __restrict__ slots, const SlotSampling* __restrict__ sampling,
                     const uint32_t* __restrict__ bitmasks, int bitmask_stride_words,
                     int32_t* __restrict__ out_tokens, int32_t* __restrict__ out_accepted,
-                    SlotError* __restrict__ out_errors) {
+                    SlotError* __restrict__ out_errors, bool skip_1pass) {
     __shared__ Reduce red;
     __shared__ SlotSingleSelect sel;
     const int b = static_cast<int>(blockIdx.x);
     const SlotInput si = slots[b];
     if (si.slot_id < 0) {
-        if (threadIdx.x == 0) {
+        if (!skip_1pass && threadIdx.x == 0) {
             out_accepted[b] = 0;
             out_errors[b] = SlotError::none;
         }
         return;
     }
     const SlotSampling ss = sampling[b];
+    if (skip_1pass && is_1pass_slot(si, ss)) return;
     const uint32_t* bm_row = (ss.has_bitmask && bitmasks != nullptr && bitmask_stride_words > 0)
                                  ? (bitmasks + static_cast<int64_t>(b) * bitmask_stride_words)
                                  : nullptr;
@@ -792,10 +907,21 @@ void sample_slots(const float* logits_dev, int bucket_slots, int vocab, int64_t 
                      out_tokens_dev != nullptr && out_accepted_dev != nullptr &&
                      out_errors_dev != nullptr,
                  "head::sample_slots: null pointer");
-    (void)bind_workspace_view(ws, bucket_slots);
+    const WorkspaceView wv = bind_workspace_view(ws, bucket_slots);
+    const bool use_fast = (vocab >= 65536 && bucket_slots >= 1);
+    if (use_fast) {
+        const int parts =
+            std::min(k_fast_parts, std::max(1, 256 / bucket_slots));
+        const dim3 fgrid(static_cast<unsigned>(parts), static_cast<unsigned>(bucket_slots));
+        sample_slots_fast_kernel<<<fgrid, k_fast, 0, stream>>>(
+            logits_dev, vocab, logits_stride_elems, parts, slots_dev, sampling_dev, bitmasks_dev,
+            bitmask_stride_words, wv.select, wv.select_done, out_tokens_dev, out_accepted_dev,
+            out_errors_dev);
+        CUDA_CHECK(cudaGetLastError());
+    }
     sample_slots_kernel<<<static_cast<unsigned>(bucket_slots), k_block, 0, stream>>>(
         logits_dev, vocab, logits_stride_elems, slots_dev, sampling_dev, bitmasks_dev,
-        bitmask_stride_words, out_tokens_dev, out_accepted_dev, out_errors_dev);
+        bitmask_stride_words, out_tokens_dev, out_accepted_dev, out_errors_dev, use_fast);
     CUDA_CHECK(cudaGetLastError());
 }
 
