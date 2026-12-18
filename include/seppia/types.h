@@ -110,4 +110,25 @@ constexpr std::string_view name_of(PleIoPreference p) noexcept {
     return lookup_name(k_ple_io_names, p);
 }
 
+enum class SpillMode : uint8_t {
+    auto_pick = 0,
+    hybrid = 1,
+    gpu = 2,
+};
+
+inline constexpr auto k_spill_mode_names =
+    std::to_array<std::pair<std::string_view, SpillMode>>({
+        {"auto", SpillMode::auto_pick},
+        {"hybrid", SpillMode::hybrid},
+        {"gpu", SpillMode::gpu},
+    });
+
+constexpr std::string_view name_of(SpillMode m) noexcept {
+    return lookup_name(k_spill_mode_names, m);
+}
+
+constexpr std::optional<SpillMode> parse_spill_mode(std::string_view s) noexcept {
+    return lookup_value(k_spill_mode_names, s);
+}
+
 }  // namespace seppia

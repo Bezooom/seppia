@@ -183,6 +183,7 @@ seppia_static_library(seppia_core_host
   src/core/layout.cpp
   src/core/load_plan.cpp
   src/core/log.cpp
+  src/core/os/cpu.cpp
   src/core/os/direct_io.cpp
   src/core/os/fs.cpp
   src/core/os/mapped.cpp
@@ -301,8 +302,22 @@ seppia_static_library(seppia_models_common_host
   src/models/common/qcache.cpp
   src/models/common/registry.cpp
   src/models/common/spec_policy.cpp
+  src/models/common/spill_moe_avx2.cpp
+  src/models/common/spill_moe_avx512.cpp
+  src/models/common/spill_moe_host.cpp
   src/models/common/suffix.cpp
 )
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  if(MSVC)
+    set(_sep_avx512_flags /arch:AVX512 /D__F16C__=1 /D__AVX512VNNI__=1 /D__AVX512VBMI__=1 /D__AVX512BF16__=1)
+    set(_sep_avx2_flags   /arch:AVX2 /D__F16C__=1)
+  else()
+    set(_sep_avx512_flags -mavx512f -mavx512bw -mavx512vl -mavx512dq -mavx512vnni -mf16c -mfma)
+    set(_sep_avx2_flags   -mavx2 -mfma -mf16c -mno-avx512f)
+  endif()
+  set_source_files_properties(src/models/common/spill_moe_avx512.cpp PROPERTIES COMPILE_OPTIONS "${_sep_avx512_flags}")
+  set_source_files_properties(src/models/common/spill_moe_avx2.cpp   PROPERTIES COMPILE_OPTIONS "${_sep_avx2_flags}")
+endif()
 target_link_libraries(seppia_models_common_host PUBLIC seppia_core_host seppia_gpu_host seppia_edit_host seppia_weights seppia_text)
 target_link_libraries(seppia_models_common_host PRIVATE seppia_model_inkling2_host seppia_model_qwen35_host seppia_model_qwen4_host seppia_model_deepseek_host seppia_model_nemochonk_host nlohmann_json::nlohmann_json)
 
@@ -890,6 +905,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu gpu_memory_plan tests/cpu/gpu_memory_plan.cpp seppia_gpu_host seppia_engine_host seppia_models_common_host seppia_model_qwen4_host seppia_model_inkling2_host seppia_text nlohmann_json::nlohmann_json)
   target_sources(test_gpu_memory_plan PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/args.cpp" "${PROJECT_SOURCE_DIR}/src/cli/plan_core.cpp")
   seppia_add_test(cpu expert_tier_policy tests/cpu/expert_tier_policy.cpp seppia_models_common_host seppia_core_host)
+  seppia_add_test(cpu spill_moe_host tests/cpu/spill_moe_host.cpp seppia_models_common_host seppia_core_host)
   seppia_add_test(cpu kv_math tests/cpu/kv_math.cpp seppia_gpu_host)
   seppia_add_test(cpu tier_host tests/cpu/tier_host.cpp seppia_tier_host)
   seppia_add_test(cpu draft_suffix tests/cpu/draft_suffix.cpp seppia_models_common_host seppia_core_host nlohmann_json::nlohmann_json)
@@ -981,6 +997,7 @@ if(SEPPIA_BUILD_TESTS)
     core_load_plan_cpu
     core_os_memory
     expert_tier_policy
+    spill_moe_host
     serve_stats_http
     serve_openai_spec
     serve_http_torture

@@ -22,29 +22,12 @@ inline constexpr int k_tile_rows_decode = 16;
 inline constexpr int k_down_tiles = 2304 / k_tile_rows_decode;
 inline constexpr std::size_t k_workspace_align_bytes = 256;
 
-enum class TileSpec : uint8_t {
-    generic = 0,
-    h2304_i1152_e128,
-    h2048_i512_e256,
-};
-
-enum class MoeAct : uint8_t {
-    swiglu = 0,
-    squared_relu_tanh = 1,
-};
-
-enum class UpActMode : uint8_t {
-    nongated_sqrelu_tanh = 0,
-    gated_interleaved = 1,
-    gated_interleaved_softcap = 2,
-    gated_split = 3,
-    gated_split_softcap = 4,
-};
-
-constexpr bool is_supported_moe_act_layout(GateUpLayout layout, MoeAct act) noexcept {
-    return (layout == GateUpLayout::nongated && act == MoeAct::squared_relu_tanh) ||
-           (layout != GateUpLayout::nongated && act == MoeAct::swiglu);
-}
+using TileSpec = MoeTileSpec;
+using kernels::is_supported_moe_act_layout;
+using kernels::MoeAct;
+using kernels::resolve_up_act_mode;
+using Shape = MoeShape;
+using kernels::UpActMode;
 
 struct LaunchPolicy {
     int cc = 0;
@@ -58,40 +41,6 @@ struct LaunchPolicy {
     bool split_down_nvfp4 = true;
     bool split_down_mxfp8 = false;
 };
-
-struct Shape {
-    int hidden = 2304;
-    int inter = 1152;
-    int experts = 128;
-    int top_k = 8;
-    bool softcap_act = true;
-    float swiglu_limit = 0.0f;
-    MoeAct act = MoeAct::swiglu;
-    float act_clamp = 0.0f;
-
-    constexpr bool matches(int h, int i, int e, int k = 8) const noexcept {
-        return hidden == h && inter == i && experts == e && top_k == k;
-    }
-
-    constexpr TileSpec tile_spec() const noexcept {
-        if (act != MoeAct::swiglu) return TileSpec::generic;
-        if (matches(2304, 1152, 128)) return TileSpec::h2304_i1152_e128;
-        if (matches(2048, 512, 256)) return TileSpec::h2048_i512_e256;
-        return TileSpec::generic;
-    }
-
-    constexpr bool has_fast_tile() const noexcept {
-        return tile_spec() != TileSpec::generic;
-    }
-};
-
-constexpr UpActMode resolve_up_act_mode(GateUpLayout layout, const Shape& shape) noexcept {
-    if (layout == GateUpLayout::nongated) return UpActMode::nongated_sqrelu_tanh;
-    if (layout == GateUpLayout::split) {
-        return shape.softcap_act ? UpActMode::gated_split_softcap : UpActMode::gated_split;
-    }
-    return shape.softcap_act ? UpActMode::gated_interleaved_softcap : UpActMode::gated_interleaved;
-}
 
 struct WorkspaceBytes {
     std::size_t scratch_bytes = 0;

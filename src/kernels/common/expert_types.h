@@ -66,6 +66,64 @@ enum class ExpertLayout : uint8_t {
     s8tc_16x256 = 1,
 };
 
+enum class MoeAct : uint8_t {
+    swiglu = 0,
+    squared_relu_tanh = 1,
+};
+
+enum class UpActMode : uint8_t {
+    nongated_sqrelu_tanh = 0,
+    gated_interleaved = 1,
+    gated_interleaved_softcap = 2,
+    gated_split = 3,
+    gated_split_softcap = 4,
+};
+
+enum class MoeTileSpec : uint8_t {
+    generic = 0,
+    h2304_i1152_e128,
+    h2048_i512_e256,
+};
+
+constexpr bool is_supported_moe_act_layout(GateUpLayout layout, MoeAct act) noexcept {
+    return (layout == GateUpLayout::nongated && act == MoeAct::squared_relu_tanh) ||
+           (layout != GateUpLayout::nongated && act == MoeAct::swiglu);
+}
+
+struct MoeShape {
+    int hidden = 2304;
+    int inter = 1152;
+    int experts = 128;
+    int top_k = 8;
+    bool softcap_act = true;
+    float swiglu_limit = 0.0f;
+    MoeAct act = MoeAct::swiglu;
+    float act_clamp = 0.0f;
+
+    constexpr bool matches(int h, int i, int e, int k = 8) const noexcept {
+        return hidden == h && inter == i && experts == e && top_k == k;
+    }
+
+    constexpr MoeTileSpec tile_spec() const noexcept {
+        if (act != MoeAct::swiglu) return MoeTileSpec::generic;
+        if (matches(2304, 1152, 128)) return MoeTileSpec::h2304_i1152_e128;
+        if (matches(2048, 512, 256)) return MoeTileSpec::h2048_i512_e256;
+        return MoeTileSpec::generic;
+    }
+
+    constexpr bool has_fast_tile() const noexcept {
+        return tile_spec() != MoeTileSpec::generic;
+    }
+};
+
+constexpr UpActMode resolve_up_act_mode(GateUpLayout layout, const MoeShape& shape) noexcept {
+    if (layout == GateUpLayout::nongated) return UpActMode::nongated_sqrelu_tanh;
+    if (layout == GateUpLayout::split) {
+        return shape.softcap_act ? UpActMode::gated_split_softcap : UpActMode::gated_split;
+    }
+    return shape.softcap_act ? UpActMode::gated_interleaved_softcap : UpActMode::gated_interleaved;
+}
+
 struct Expert {
     const void* w13 = nullptr;
     const void* w13_scale = nullptr;
@@ -86,6 +144,14 @@ struct Expert {
     const void* w2_svh = nullptr;
 };
 
+struct PrefillMissStage {
+    Expert staged_experts{};
+    const int32_t* slot_table_dev = nullptr;
+    const int32_t* miss_slot_map_dev = nullptr;
+};
+
+static_assert(std::is_trivially_copyable_v<MoeShape>);
 static_assert(std::is_trivially_copyable_v<Expert>);
+static_assert(std::is_trivially_copyable_v<PrefillMissStage>);
 
 }  // namespace seppia::kernels

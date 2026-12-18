@@ -19,6 +19,10 @@
 #include <string_view>
 #include <vector>
 
+#if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_ARM64))
+#include <intrin.h>
+#endif
+
 namespace seppia::os {
 
 #ifdef _WIN32
@@ -378,6 +382,58 @@ struct HeadroomCheck {
 
 FdLimitInfo fd_limit_info() noexcept;
 HeadroomCheck check_fd_vma_headroom(std::size_t shard_count, const FdLimitInfo& info) noexcept;
+
+struct CpuFeatures {
+    bool has_avx2 = false;
+    bool has_f16c = false;
+    bool has_fma = false;
+    bool has_avx512f = false;
+    bool has_avx512bw = false;
+    bool has_avx512vl = false;
+    bool has_avx512dq = false;
+    bool has_avx512_vnni = false;
+    bool has_avx512_vbmi = false;
+    bool has_avx512_bf16 = false;
+};
+
+struct CpuL3Group {
+    int numa_node = 0;
+    std::vector<int> physical_cpu_ids;
+};
+
+struct CpuTopology {
+    int logical_cpus = 1;
+    int physical_cores = 1;
+    int perf_cores = 0;
+    int eff_cores = 0;
+    int usable_physical_cores = 1;
+    int cgroup_cpu_quota = 0;
+    int numa_node_count = 1;
+    std::vector<CpuL3Group> l3_groups;
+};
+
+CpuFeatures probe_cpu_features() noexcept;
+CpuTopology probe_cpu_topology() noexcept;
+int pci_device_numa_node(std::string_view pci_bus_id) noexcept;
+std::size_t numa_node_free_bytes(int numa_node) noexcept;
+bool is_numa_node_allowed(int numa_node) noexcept;
+bool pin_current_thread(std::span<const int> cpu_ids) noexcept;
+
+inline void cpu_relax() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+#if defined(_MSC_VER) && !defined(__clang__)
+    _mm_pause();
+#else
+    __builtin_ia32_pause();
+#endif
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#if defined(_MSC_VER) && !defined(__clang__)
+    __yield();
+#else
+    asm volatile("yield" ::: "memory");
+#endif
+#endif
+}
 
 struct CpuTicks {
     uint64_t total = 0;

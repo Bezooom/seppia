@@ -187,10 +187,16 @@ inline constexpr auto k_exl3_dense_names =
 using kernels::Exl3Codebook;
 using kernels::ExpertLayout;
 using kernels::GateUpLayout;
+using kernels::is_supported_moe_act_layout;
 using kernels::k_exl3_flag_moe_strips;
 using kernels::k_exl3_flag_shared_w13_suh;
 using kernels::k_exl3_flag_strips;
 using kernels::k_exl3_mcg_mult;
+using kernels::MoeAct;
+using kernels::MoeShape;
+using kernels::PrefillMissStage;
+using kernels::resolve_up_act_mode;
+using kernels::UpActMode;
 
 enum class DenseLayout : uint8_t {
     row_major = 0,

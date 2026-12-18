@@ -41,6 +41,8 @@ struct HostSnapshot {
     std::size_t page_bytes = 4096;
     bool has_pin_limit_override = false;
     bool is_windows = false;
+    bool supports_avx2 = false;
+    int usable_physical_cores = 1;
 };
 
 struct KvFormatFootprint {
@@ -55,6 +57,8 @@ struct LayerExpertFootprint {
     int top_k = 0;
     std::size_t expert_slab_bytes = 0;
     uint16_t size_class_id = 0;
+    float slot_weight = 1.0f;
+    bool is_resident_preferred = false;
 };
 
 struct ModelFootprint {
@@ -84,6 +88,7 @@ struct ModelFootprint {
     bool has_gguf_quant_dense = false;
     std::size_t dense_fp8_repack_delta_bytes = 0;
     bool supports_nvme_experts = false;
+    bool supports_cpu_miss_compute = false;
 };
 
 struct PlanRequest {
@@ -108,6 +113,8 @@ struct PlanRequest {
     std::optional<std::size_t> ple_cache_bytes;
     std::vector<int> peer_gpu_ids;
     std::vector<std::pair<int, std::size_t>> reclaim_bytes;
+    SpillMode spill_mode = SpillMode::auto_pick;
+    bool has_dynamic_moe_lora = false;
 };
 
 struct LayerExpertPlan {
@@ -153,6 +160,9 @@ struct MemoryPlan {
     int checkpoint_slots = 0;
     int recommended_max_slots = 1;
     std::size_t host_kv_budget_bytes = 0;
+    SpillMode resolved_spill_mode = SpillMode::gpu;
+    bool has_spilled_experts = false;
+    std::string spill_mode_fallback_reason;
     std::array<int, kv::k_format_count> max_startable_ctx_by_fmt{};
 };
 

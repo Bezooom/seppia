@@ -21,6 +21,7 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -1318,6 +1319,198 @@ void test_vram_budget_below_static_and_ctx_overhead() {
     }
 }
 
+void test_wave2c_hybrid_spill_mode_and_weighted_slots() {
+    const std::array<gpu::DeviceSnapshot, 1> disc_dev{make_dev(0, 24, 22, false, false, true)};
+    gpu::HostSnapshot host = make_host(128, 96, false);
+    host.supports_avx2 = true;
+    host.usable_physical_cores = 16;
+
+    {
+        const std::array<gpu::DeviceSnapshot, 1> uma_dev{make_dev(0, 24, 24, false, true, true)};
+        gpu::HostSnapshot uma_host = make_host(24, 10, false);
+        uma_host.supports_avx2 = true;
+        uma_host.usable_physical_cores = 16;
+
+        gpu::ModelFootprint res_fp = make_moe_footprint(4, 16, 2, 16 * k_mib, 2 * k_gib, 512 * k_mib);
+        res_fp.supports_cpu_miss_compute = true;
+        gpu::PlanRequest req{};
+        req.kv_format = kv::Format::fp8;
+        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 4096};
+        req.kv_grow = true;
+        const auto p_res = gpu::plan_memory(uma_dev, uma_host, res_fp, req);
+        SEPPIA_TEST_CHECK(p_res.is_feasible);
+        SEPPIA_TEST_CHECK(!p_res.has_spilled_experts);
+
+        gpu::ModelFootprint spill_fp =
+            make_moe_footprint(16, 64, 4, 32 * k_mib, 2 * k_gib, 512 * k_mib);
+        spill_fp.supports_cpu_miss_compute = true;
+        for (SpillMode sm : {SpillMode::auto_pick, SpillMode::hybrid, SpillMode::gpu}) {
+            gpu::PlanRequest r = req;
+            r.spill_mode = sm;
+            const auto p_spill = gpu::plan_memory(uma_dev, uma_host, spill_fp, r);
+            SEPPIA_TEST_CHECK(!p_spill.is_feasible);
+            SEPPIA_TEST_CHECK(p_spill.reject_reason.find("unified-memory") != std::string::npos);
+        }
+    }
+
+    {
+        gpu::ModelFootprint fp = make_moe_footprint(24, 128, 8, 8 * k_mib, 2 * k_gib, 512 * k_mib);
+        fp.supports_cpu_miss_compute = true;
+        gpu::PlanRequest req{};
+        req.kv_format = kv::Format::fp8;
+        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 4096};
+        req.kv_grow = true;
+        req.max_decode_m = 8;
+        req.spill_mode = SpillMode::auto_pick;
+
+        const auto p_hyb = gpu::plan_memory(disc_dev, host, fp, req);
+        assert_plan_conservation(p_hyb, disc_dev, fp);
+        SEPPIA_TEST_CHECK(p_hyb.has_spilled_experts);
+        SEPPIA_TEST_EQ(p_hyb.resolved_spill_mode, SpillMode::hybrid);
+        SEPPIA_TEST_CHECK(p_hyb.spill_mode_fallback_reason.empty());
+        for (const auto& lp : p_hyb.expert_layers) {
+            SEPPIA_TEST_EQ(lp.fetch_scratch_slots, 0);
+        }
+
+        std::size_t expected_reclaim = 0;
+        for (std::size_t i = 0; i < fp.moe_layers.size(); ++i) {
+            const auto& lf = fp.moe_layers[i];
+            const auto& lp = p_hyb.expert_layers[i];
+            if (lp.primary_vram_slots < lf.experts) {
+                const int floor_s = std::min(lp.primary_vram_slots, lf.top_k);
+                expected_reclaim +=
+                    static_cast<std::size_t>(lp.primary_vram_slots - floor_s) * lf.expert_slab_bytes;
+            }
+        }
+        const std::size_t gran = std::size_t{2} << 20;
+        SEPPIA_TEST_EQ(p_hyb.kv_elastic_reclaimable_bytes, (expected_reclaim / gran) * gran);
+
+        const std::array<gpu::DeviceSnapshot, 1> tight_dev{make_dev(0, 18, 17, false, false, true)};
+        gpu::PlanRequest req_nogrow = req;
+        req_nogrow.kv_grow = false;
+        req_nogrow.ctx = gpu::CtxLimit{gpu::CtxMode::auto_fit, 512000};
+        const auto p_hyb_ng = gpu::plan_memory(tight_dev, host, fp, req_nogrow);
+        assert_plan_conservation(p_hyb_ng, tight_dev, fp);
+        SEPPIA_TEST_EQ(p_hyb_ng.resolved_spill_mode, SpillMode::hybrid);
+        for (const auto& lp : p_hyb_ng.expert_layers) {
+            SEPPIA_TEST_EQ(lp.fetch_scratch_slots, 0);
+        }
+
+        gpu::PlanRequest req_gpu_ng = req_nogrow;
+        req_gpu_ng.spill_mode = SpillMode::gpu;
+        const auto p_gpu_ng = gpu::plan_memory(tight_dev, host, fp, req_gpu_ng);
+        SEPPIA_TEST_CHECK(p_gpu_ng.is_feasible);
+        SEPPIA_TEST_EQ(p_gpu_ng.resolved_spill_mode, SpillMode::gpu);
+        SEPPIA_TEST_CHECK(p_gpu_ng.spill_mode_fallback_reason.empty());
+        SEPPIA_TEST_CHECK(p_hyb_ng.fitted_ctx_tokens > p_gpu_ng.fitted_ctx_tokens);
+
+        gpu::PlanRequest req_lora = req;
+        req_lora.has_dynamic_moe_lora = true;
+        const auto p_lora_auto = gpu::plan_memory(disc_dev, host, fp, req_lora);
+        SEPPIA_TEST_CHECK(p_lora_auto.is_feasible);
+        SEPPIA_TEST_EQ(p_lora_auto.resolved_spill_mode, SpillMode::gpu);
+        SEPPIA_TEST_CHECK(!p_lora_auto.spill_mode_fallback_reason.empty());
+
+        req_lora.spill_mode = SpillMode::hybrid;
+        const auto p_lora_hyb = gpu::plan_memory(disc_dev, host, fp, req_lora);
+        SEPPIA_TEST_CHECK(!p_lora_hyb.is_feasible);
+
+        gpu::HostSnapshot no_avx2 = host;
+        no_avx2.supports_avx2 = false;
+        const auto p_noavx = gpu::plan_memory(disc_dev, no_avx2, fp, req);
+        SEPPIA_TEST_CHECK(p_noavx.is_feasible);
+        SEPPIA_TEST_EQ(p_noavx.resolved_spill_mode, SpillMode::gpu);
+        SEPPIA_TEST_CHECK(!p_noavx.spill_mode_fallback_reason.empty());
+
+        gpu::PlanRequest req_hyb_explicit = req;
+        req_hyb_explicit.spill_mode = SpillMode::hybrid;
+        SEPPIA_TEST_CHECK(!gpu::plan_memory(disc_dev, no_avx2, fp, req_hyb_explicit).is_feasible);
+
+        const auto js = nlohmann::json::parse(gpu::format_plan(p_hyb, true));
+        SEPPIA_TEST_EQ(js.at("resolved_spill_mode").get<std::string>(), std::string("hybrid"));
+        SEPPIA_TEST_CHECK(js.at("has_spilled_experts").get<bool>());
+        SEPPIA_TEST_CHECK(gpu::format_plan(p_hyb, false).find("spill_mode=hybrid") !=
+                          std::string::npos);
+    }
+
+    {
+        gpu::ModelFootprint wfp = make_moe_footprint(5, 64, 4, 32 * k_mib, 2 * k_gib, 512 * k_mib);
+        wfp.supports_cpu_miss_compute = true;
+        wfp.moe_layers[0].slot_weight = 3.0f;
+        wfp.moe_layers[1].slot_weight = 1.0f;
+        wfp.moe_layers[2].slot_weight = 3.0f;
+        wfp.moe_layers[3].slot_weight = 1.0f;
+        wfp.moe_layers[4].is_resident_preferred = true;
+
+        const std::array<gpu::DeviceSnapshot, 1> d8{make_dev(0, 10, 8, false, false, true)};
+        gpu::PlanRequest req{};
+        req.kv_format = kv::Format::fp8;
+        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 2048};
+        req.kv_grow = true;
+        req.spill_mode = SpillMode::hybrid;
+
+        const auto plan = gpu::plan_memory(d8, host, wfp, req);
+        assert_plan_conservation(plan, d8, wfp);
+        SEPPIA_TEST_EQ(plan.expert_layers[4].primary_vram_slots, 64);
+        SEPPIA_TEST_CHECK(plan.expert_layers[0].primary_vram_slots >
+                          plan.expert_layers[1].primary_vram_slots * 2);
+        SEPPIA_TEST_CHECK(plan.expert_layers[0].primary_vram_slots >=
+                          plan.expert_layers[2].primary_vram_slots);
+        SEPPIA_TEST_CHECK(plan.expert_layers[0].primary_vram_slots -
+                              plan.expert_layers[2].primary_vram_slots <=
+                          1);
+
+        wfp.moe_layers[0].slot_weight = 0.0f;
+        SEPPIA_TEST_CHECK(!gpu::plan_memory(d8, host, wfp, req).is_feasible);
+        wfp.moe_layers[0].slot_weight = std::numeric_limits<float>::quiet_NaN();
+        SEPPIA_TEST_CHECK(!gpu::plan_memory(d8, host, wfp, req).is_feasible);
+    }
+
+    {
+        for (const auto& [total_gib, free_gib, num_layers, experts, slab_kib, static_mib] :
+             std::array<std::tuple<std::size_t, std::size_t, int, int, std::size_t, std::size_t>, 2>{
+                 {{32, 31, 48, 256, 3840, 4700}, {24, 23, 48, 256, 4608, 4200}}}) {
+            const std::array<gpu::DeviceSnapshot, 1> card{
+                make_dev(0, total_gib, free_gib, false, false, true)};
+            gpu::ModelFootprint big_fp = make_moe_footprint(
+                num_layers, experts, 8, slab_kib * k_kib, static_mib * k_mib, 512 * k_mib);
+            big_fp.supports_cpu_miss_compute = true;
+            big_fp.vmm_plane_overhead_per_layer_bytes = 0;
+
+            for (SpillMode sm : {SpillMode::hybrid, SpillMode::gpu}) {
+                gpu::PlanRequest r{};
+                r.kv_format = kv::Format::fp8;
+                r.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 8192};
+                r.kv_grow = true;
+                r.spill_mode = sm;
+                const auto p = gpu::plan_memory(card, host, big_fp, r);
+                assert_plan_conservation(p, card, big_fp);
+                SEPPIA_TEST_CHECK(p.has_spilled_experts);
+                SEPPIA_TEST_CHECK(p.cards[0].vram_floor_bytes >= 1536 * k_mib);
+                SEPPIA_TEST_CHECK(p.cards[0].estimated_free_vram_bytes >= 1536 * k_mib);
+
+                std::size_t worst_case_vmm_expert_bytes = 0;
+                for (std::size_t i = 0; i < big_fp.moe_layers.size(); ++i) {
+                    const auto& lf = big_fp.moe_layers[i];
+                    const auto& lp = p.expert_layers[i];
+                    const std::size_t raw_slots_bytes =
+                        static_cast<std::size_t>(lp.fetch_scratch_slots + lp.primary_vram_slots) *
+                        lf.expert_slab_bytes;
+                    const bool spilled = lp.primary_vram_slots < lf.experts;
+                    worst_case_vmm_expert_bytes +=
+                        raw_slots_bytes + (spilled ? (std::size_t{4} * k_mib) : 0);
+                }
+                SEPPIA_TEST_CHECK(p.cards[0].expert_vram_bytes >= worst_case_vmm_expert_bytes);
+                const std::size_t phys_committed = p.cards[0].static_weights_bytes +
+                                                   worst_case_vmm_expert_bytes +
+                                                   p.cards[0].kv_initial_mapped_bytes +
+                                                   p.cards[0].scratch_and_graph_bytes;
+                SEPPIA_TEST_CHECK(phys_committed + 1536 * k_mib <= card[0].cuda_free_bytes);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1336,5 +1529,6 @@ int main() {
         test_ple_io_modes_planning();
         test_external_drafter_path_probing();
         test_vram_budget_below_static_and_ctx_overhead();
+        test_wave2c_hybrid_spill_mode_and_weighted_slots();
     });
 }

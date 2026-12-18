@@ -79,6 +79,9 @@ void advise_willneed_ptr(const std::byte* ptr, std::size_t bytes) noexcept {
     const auto raw = reinterpret_cast<std::uintptr_t>(ptr);
     const std::uintptr_t aligned = raw & ~(static_cast<std::uintptr_t>(pg) - 1u);
     const std::size_t len = bytes + static_cast<std::size_t>(raw - aligned);
+#ifdef MADV_POPULATE_READ
+    if (::madvise(reinterpret_cast<void*>(aligned), len, MADV_POPULATE_READ) == 0) return;
+#endif
     (void)::madvise(reinterpret_cast<void*>(aligned), len, MADV_WILLNEED);
 #endif
 }

@@ -55,24 +55,6 @@ constexpr std::size_t k_stream_min_bytes = std::size_t{256} << 10;
 constexpr std::size_t k_huge_page_bytes = std::size_t{2} << 20;
 
 #if defined(__x86_64__) || defined(_M_X64)
-bool detect_avx2() noexcept {
-#if defined(_MSC_VER) && !defined(__clang__)
-    int regs[4] = {};
-    __cpuid(regs, 0);
-    if (regs[0] < 7) return false;
-    __cpuid(regs, 1);
-    const bool osxsave = (regs[2] & (1 << 27)) != 0;
-    const bool avx = (regs[2] & (1 << 28)) != 0;
-    if (!osxsave || !avx) return false;
-    if ((_xgetbv(0) & 0x6ULL) != 0x6ULL) return false;
-    __cpuidex(regs, 7, 0);
-    return (regs[1] & (1 << 5)) != 0;
-#else
-    __builtin_cpu_init();
-    return __builtin_cpu_supports("avx2") != 0;
-#endif
-}
-
 #if defined(_MSC_VER) && !defined(__clang__)
 __declspec(noinline)
 #else
@@ -661,7 +643,7 @@ void copy_stream(void* dst, const void* src, std::size_t bytes) noexcept {
         return;
     }
 #if defined(__x86_64__) || defined(_M_X64)
-    static const bool has_avx2 = detect_avx2();
+    static const bool has_avx2 = probe_cpu_features().has_avx2;
     auto* d = static_cast<std::byte*>(dst);
     const auto* s = static_cast<const std::byte*>(src);
     if (has_avx2) copy_nt_avx2(d, s, bytes);

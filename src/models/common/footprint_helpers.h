@@ -155,6 +155,11 @@ inline bool is_moe_expert_tensor_name(std::string_view name) noexcept {
            name.find(".experts.") != std::string_view::npos;
 }
 
+constexpr bool supports_cpu_miss_compute_format(weights::ExpertFormat fmt,
+                                                weights::ExpertLayout layout) noexcept {
+    return fmt == weights::ExpertFormat::mxfp4 && layout == weights::ExpertLayout::row_major;
+}
+
 inline bool is_lowbit_gguf_storage(weights::Storage st) noexcept {
     switch (st) {
         case weights::Storage::q2_0:
@@ -304,6 +309,8 @@ inline gpu::ModelFootprint probe_standard_footprint(
     std::size_t embed_raw = 0;
     std::vector<std::size_t> layer_expert_total(
         static_cast<std::size_t>(std::max(0, cfg.num_layers)), 0);
+    bool has_moe_weight_tensor = false;
+    bool all_moe_mxfp4_row_major = true;
 
     for (const std::string_view name : bundle.names()) {
         const checkpoint::TensorInfo* ti = bundle.find(name);
@@ -338,6 +345,14 @@ inline gpu::ModelFootprint probe_standard_footprint(
             if (l >= 0 && static_cast<std::size_t>(l) < layer_expert_total.size()) {
                 layer_expert_total[static_cast<std::size_t>(l)] +=
                     math::align_up(ti->bytes, std::size_t{256});
+                if (!name.ends_with(".bias") && !name.ends_with("_bias")) {
+                    has_moe_weight_tensor = true;
+                    const auto fmt = model::storage_to_expert(ti->storage);
+                    if (!fmt.has_value() ||
+                        !supports_cpu_miss_compute_format(*fmt, weights::ExpertLayout::row_major)) {
+                        all_moe_mxfp4_row_major = false;
+                    }
+                }
                 continue;
             }
         }
@@ -412,6 +427,8 @@ inline gpu::ModelFootprint probe_standard_footprint(
                 .size_class_id = 0,
             });
         }
+        fp.supports_cpu_miss_compute =
+            has_moe_weight_tensor && all_moe_mxfp4_row_major && !fp.moe_layers.empty();
     }
     return fp;
 }

@@ -18,6 +18,8 @@
 
 namespace seppia::nn {
 
+using PrefillMissStage = kernels::PrefillMissStage;
+
 constexpr kernels::moe::LaunchPolicy moe_policy(const gpu::Facts& facts,
                                                 const gpu::Paths& paths = {}) noexcept {
     return kernels::moe::LaunchPolicy{
