@@ -77,8 +77,20 @@ KvPool::KvPool(const KvPoolConfig& config) : cfg_(config) {
     tier_nodes_.emplace_back();
 
     checkpoint_owner_node_.assign(static_cast<std::size_t>(cfg_.checkpoint_slots), k_invalid_node);
+    seal_checkpoints_.resize(static_cast<std::size_t>(cfg_.checkpoint_slots));
     free_checkpoint_slots_.reserve(static_cast<std::size_t>(cfg_.checkpoint_slots));
     for (int32_t c = cfg_.checkpoint_slots - 1; c >= 0; --c) free_checkpoint_slots_.push_back(c);
+}
+
+bool KvPool::images_match_prefix(int32_t prefix_tokens, std::span<const tier::ImageDigest> expected,
+                                 std::span<const tier::ImageDigest> actual) noexcept {
+    std::size_t idx = 0;
+    for (const tier::ImageDigest& img : actual) {
+        if (img.start_token >= prefix_tokens) continue;
+        if (idx >= expected.size() || !(expected[idx] == img)) return false;
+        ++idx;
+    }
+    return idx == expected.size();
 }
 
 uint64_t KvPool::effective_tenant(uint64_t tenant_ns) const noexcept {
@@ -224,6 +236,59 @@ void KvPool::release_checkpoint_locked(RadixNode& node) noexcept {
     node.is_intermediate_checkpoint = false;
 }
 
+void KvPool::release_seal_checkpoint_locked(int32_t ckpt_id) {
+    if (ckpt_id < 0 || ckpt_id >= cfg_.checkpoint_slots) return;
+    SealCheckpoint& ckpt = seal_checkpoints_[static_cast<std::size_t>(ckpt_id)];
+    if (!ckpt.is_alive) return;
+    for (int32_t pid : ckpt.tail_pages) {
+        PageSlot& ps = pages_[static_cast<std::size_t>(pid)];
+        require_logic(ps.checkpoint_slot == ckpt_id && ps.refcount == 0 &&
+                          ps.radix_node == k_invalid_node,
+                      "KvPool: invalid seal checkpoint tail page state");
+        ps.checkpoint_slot = -1;
+        --cached_unpinned_page_count_;
+        push_free_page_locked(pid);
+    }
+    ckpt = SealCheckpoint{};
+    free_checkpoint_slots_.push_back(ckpt_id);
+}
+
+void KvPool::release_seal_checkpoints_for_node_locked(int32_t node_id) {
+    if (!kv::is_sealed(cfg_.kv_format) || node_id <= 0) return;
+    for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
+        const SealCheckpoint& ckpt = seal_checkpoints_[static_cast<std::size_t>(c)];
+        if (ckpt.is_alive && ckpt.sealed_node_id == node_id) {
+            release_seal_checkpoint_locked(c);
+        }
+    }
+}
+
+int KvPool::evict_one_seal_checkpoint_locked(int32_t protected_ckpt) {
+    if (!kv::is_sealed(cfg_.kv_format)) return 0;
+    int32_t victim = -1;
+    bool victim_intermediate = false;
+    uint64_t victim_tick = std::numeric_limits<uint64_t>::max();
+    for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
+        if (c == protected_ckpt) continue;
+        const SealCheckpoint& ckpt = seal_checkpoints_[static_cast<std::size_t>(c)];
+        if (!ckpt.is_alive) continue;
+        const bool better = (victim < 0) || (ckpt.is_intermediate && !victim_intermediate) ||
+                            (ckpt.is_intermediate == victim_intermediate &&
+                             ckpt.last_used_tick < victim_tick);
+        if (better) {
+            victim = c;
+            victim_intermediate = ckpt.is_intermediate;
+            victim_tick = ckpt.last_used_tick;
+        }
+    }
+    if (victim < 0) return 0;
+    const int reclaimed =
+        static_cast<int>(seal_checkpoints_[static_cast<std::size_t>(victim)].tail_pages.size());
+    release_seal_checkpoint_locked(victim);
+    ++evictions_;
+    return reclaimed;
+}
+
 int32_t KvPool::split_node_locked(int32_t node_id, int32_t split_pages) {
     const int32_t prefix_id = alloc_node_locked();
     RadixNode& node = nodes_[static_cast<std::size_t>(node_id)];
@@ -322,14 +387,30 @@ int32_t KvPool::pop_free_page_locked() {
     ps.is_in_free_heap = false;
     ps.refcount = 1;
     ps.radix_node = k_invalid_node;
+    ps.checkpoint_slot = -1;
     --free_page_count_;
     ++active_page_count_;
     return pid;
 }
 
+int32_t KvPool::pop_free_checkpoint_page_locked(int32_t ckpt_id) {
+    require_logic(!free_pages_.empty(), "KvPool: pop_free_checkpoint_page_locked on empty heap");
+    const int32_t pid = free_pages_.top();
+    free_pages_.pop();
+    PageSlot& ps = pages_[static_cast<std::size_t>(pid)];
+    ps.is_in_free_heap = false;
+    ps.refcount = 0;
+    ps.radix_node = k_invalid_node;
+    ps.checkpoint_slot = ckpt_id;
+    --free_page_count_;
+    ++cached_unpinned_page_count_;
+    return pid;
+}
+
 void KvPool::push_free_page_locked(int32_t page_id) {
     PageSlot& ps = pages_[static_cast<std::size_t>(page_id)];
-    require_logic(!ps.is_in_free_heap && ps.refcount == 0 && ps.radix_node == k_invalid_node,
+    require_logic(!ps.is_in_free_heap && ps.refcount == 0 && ps.radix_node == k_invalid_node &&
+                      ps.checkpoint_slot < 0,
                   "KvPool: invalid page state returned to free heap");
     ps.is_in_free_heap = true;
     free_pages_.push(page_id);
@@ -343,6 +424,7 @@ void KvPool::evict_leaf_node_locked(int32_t node_id) {
     const int32_t parent_id = node.parent;
     unlink_child_locked(parent_id, node_id);
     release_checkpoint_locked(node);
+    release_seal_checkpoints_for_node_locked(node_id);
     for (int32_t pid : node.pages) {
         pages_[static_cast<std::size_t>(pid)].radix_node = k_invalid_node;
         --cached_unpinned_page_count_;
@@ -359,6 +441,7 @@ void KvPool::trim_leaf_tail_locked(int32_t node_id, int32_t trim_pages) {
     require_logic(trim_pages > 0 && trim_pages < cur_pages, "KvPool: invalid trim_pages");
     const int32_t keep_pages = cur_pages - trim_pages;
     release_checkpoint_locked(node);
+    release_seal_checkpoints_for_node_locked(node_id);
     node.tier_store_id = 0;
 
     for (int32_t i = keep_pages; i < cur_pages; ++i) {
@@ -381,8 +464,15 @@ void KvPool::trim_leaf_tail_locked(int32_t node_id, int32_t trim_pages) {
     schedule_evict_if_eligible_locked(node_id);
 }
 
-int KvPool::evict_pages_locked(int need_pages) {
+int KvPool::evict_pages_locked(int need_pages, int32_t protected_ckpt) {
     int reclaimed = 0;
+    const int32_t protected_node =
+        (kv::is_sealed(cfg_.kv_format) && protected_ckpt >= 0 &&
+         protected_ckpt < cfg_.checkpoint_slots &&
+         seal_checkpoints_[static_cast<std::size_t>(protected_ckpt)].is_alive)
+            ? seal_checkpoints_[static_cast<std::size_t>(protected_ckpt)].sealed_node_id
+            : k_invalid_node;
+    std::vector<EvictEntry> deferred;
     while (reclaimed < need_pages && !evict_heap_.empty()) {
         const EvictEntry top = evict_heap_.top();
         evict_heap_.pop();
@@ -396,15 +486,25 @@ int KvPool::evict_pages_locked(int need_pages) {
             evict_heap_.push(EvictEntry{node.last_used_tick, top.node_id});
             continue;
         }
+        if (protected_node > 0 && top.node_id == protected_node) {
+            deferred.push_back(top);
+            continue;
+        }
         const int remaining = need_pages - reclaimed;
         const int node_pages = static_cast<int>(node.pages.size());
+        const int free_before = free_page_count_;
         if (cfg_.branch_mode == models::BranchMode::any_page && remaining < node_pages) {
             trim_leaf_tail_locked(top.node_id, remaining);
-            reclaimed += remaining;
         } else {
             evict_leaf_node_locked(top.node_id);
-            reclaimed += node_pages;
         }
+        reclaimed += (free_page_count_ - free_before);
+    }
+    for (const EvictEntry& entry : deferred) evict_heap_.push(entry);
+    while (reclaimed < need_pages) {
+        const int freed = evict_one_seal_checkpoint_locked(protected_ckpt);
+        if (freed <= 0) break;
+        reclaimed += freed;
     }
     return reclaimed;
 }
@@ -443,6 +543,7 @@ KvMatchResult KvPool::match_prefix(std::span<const int32_t> prompt,
     std::vector<int32_t> path_node_end_pages;
     int32_t best_pages = 0;
     int32_t best_ckpt_slot = -1;
+    int32_t best_seal_ckpt = -1;
     uint64_t best_tier_id = 0;
 
     while (matched_pages < max_match_pages) {
@@ -480,13 +581,34 @@ KvMatchResult KvPool::match_prefix(std::span<const int32_t> prompt,
         cur = child_id;
         cur_hash = child.page_chain_hashes.back();
     }
+    if (kv::is_sealed(cfg_.kv_format) && cfg_.checkpoint_slots > 0) {
+        for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
+            const SealCheckpoint& ckpt = seal_checkpoints_[static_cast<std::size_t>(c)];
+            if (!ckpt.is_alive || ckpt.tenant_ns != eff_tenant) continue;
+            const int32_t ckpt_tokens = static_cast<int32_t>(ckpt.tokens.size());
+            const int32_t ckpt_pages = ckpt_tokens / cfg_.page_tokens;
+            if (ckpt_tokens > max_match_tokens || ckpt_pages <= best_pages) continue;
+            if ((ckpt_tokens % cfg_.min_prefix_align_tokens) != 0) continue;
+            if (ckpt.sealed_pages > 0 &&
+                (ckpt.sealed_node_id <= 0 ||
+                 !nodes_[static_cast<std::size_t>(ckpt.sealed_node_id)].is_alive)) {
+                continue;
+            }
+            if (!std::equal(ckpt.tokens.begin(), ckpt.tokens.end(), prompt.begin())) continue;
+            if (!images_match_prefix(ckpt_tokens, ckpt.images, images)) continue;
+            best_pages = ckpt_pages;
+            best_ckpt_slot = c;
+            best_seal_ckpt = c;
+            best_tier_id = 0;
+        }
+    }
     if (best_pages <= 0) {
         const auto [tier_pages, tier_id] =
             match_tier_prefix_locked(prompt, images, eff_tenant, max_match_pages);
         if (tier_id != 0 && tier_pages > 0) {
             const int reused_tokens = tier_pages * cfg_.page_tokens;
             prefix_hit_tokens_ += static_cast<uint64_t>(reused_tokens);
-            return KvMatchResult{reused_tokens, -1, tier_id, {}};
+            return KvMatchResult{reused_tokens, -1, tier_id, {}, {}};
         }
         return {};
     }
@@ -496,14 +618,28 @@ KvMatchResult KvPool::match_prefix(std::span<const int32_t> prompt,
     if (tier_id != 0 && tier_pages > best_pages) {
         const int reused_tokens = tier_pages * cfg_.page_tokens;
         prefix_hit_tokens_ += static_cast<uint64_t>(reused_tokens);
-        return KvMatchResult{reused_tokens, -1, tier_id, {}};
+        return KvMatchResult{reused_tokens, -1, tier_id, {}, {}};
     }
 
     const int reused_tokens = best_pages * cfg_.page_tokens;
     prefix_hit_tokens_ += static_cast<uint64_t>(reused_tokens);
+    if (best_seal_ckpt >= 0) {
+        SealCheckpoint& ckpt = seal_checkpoints_[static_cast<std::size_t>(best_seal_ckpt)];
+        const uint64_t tick = ++lru_clock_;
+        ckpt.last_used_tick = tick;
+        for (int32_t n = ckpt.sealed_node_id; n > 0;
+             n = nodes_[static_cast<std::size_t>(n)].parent) {
+            nodes_[static_cast<std::size_t>(n)].last_used_tick = tick;
+        }
+        std::vector<int32_t> sealed_pages =
+            ckpt.sealed_node_id > 0 ? collect_path_pages_locked(ckpt.sealed_node_id)
+                                    : std::vector<int32_t>{};
+        return KvMatchResult{reused_tokens, best_seal_ckpt, 0, std::move(sealed_pages),
+                             ckpt.tail_pages};
+    }
     if (cfg_.branch_mode == models::BranchMode::checkpointed && best_ckpt_slot < 0 &&
         best_tier_id != 0) {
-        return KvMatchResult{reused_tokens, -1, best_tier_id, {}};
+        return KvMatchResult{reused_tokens, -1, best_tier_id, {}, {}};
     }
     const uint64_t tick = ++lru_clock_;
     for (std::size_t i = 0; i < path_nodes.size(); ++i) {
@@ -511,7 +647,7 @@ KvMatchResult KvPool::match_prefix(std::span<const int32_t> prompt,
         if (path_node_end_pages[i] >= best_pages) break;
     }
     path_pages.resize(static_cast<std::size_t>(best_pages));
-    return KvMatchResult{reused_tokens, best_ckpt_slot, best_tier_id, std::move(path_pages)};
+    return KvMatchResult{reused_tokens, best_ckpt_slot, best_tier_id, std::move(path_pages), {}};
 }
 
 bool KvPool::has_free_slot_locked() const noexcept { return active_slot_count_ < cfg_.max_slots; }
@@ -546,11 +682,25 @@ int32_t KvPool::admit_slot(uint64_t request_id, const KvMatchResult& match, int 
         const PageSlot& ps = pages_[static_cast<std::size_t>(pid)];
         if (ps.is_in_free_heap || ps.radix_node == k_invalid_node) return -1;
     }
-    for (int32_t pid : match.page_ids) pin_page_locked(pid);
-    if (free_page_count_ < initial_extra_pages) {
-        evict_pages_locked(initial_extra_pages - free_page_count_);
+    const int tail_copy_pages = static_cast<int>(match.checkpoint_tail_pages.size());
+    if (tail_copy_pages > 0) {
+        if (match.checkpoint_slot < 0 || match.checkpoint_slot >= cfg_.checkpoint_slots ||
+            !seal_checkpoints_[static_cast<std::size_t>(match.checkpoint_slot)].is_alive) {
+            return -1;
+        }
+        for (int32_t pid : match.checkpoint_tail_pages) {
+            if (pid < 0 || pid >= mapped_pages_) return -1;
+            const PageSlot& ps = pages_[static_cast<std::size_t>(pid)];
+            if (ps.is_in_free_heap || ps.checkpoint_slot != match.checkpoint_slot) return -1;
+        }
     }
-    if (free_page_count_ < initial_extra_pages) {
+    const int total_extra_pages = tail_copy_pages + initial_extra_pages;
+    for (int32_t pid : match.page_ids) pin_page_locked(pid);
+    if (free_page_count_ < total_extra_pages) {
+        evict_pages_locked(total_extra_pages - free_page_count_,
+                           tail_copy_pages > 0 ? match.checkpoint_slot : -1);
+    }
+    if (free_page_count_ < total_extra_pages) {
         for (int32_t pid : match.page_ids) unpin_page_locked(pid);
         return -1;
     }
@@ -563,9 +713,9 @@ int32_t KvPool::admit_slot(uint64_t request_id, const KvMatchResult& match, int 
     slot.tenant_ns = effective_tenant(tenant_ns);
     slot.sealed_pages = static_cast<int32_t>(match.page_ids.size());
     slot.pages.clear();
-    slot.pages.reserve(match.page_ids.size() + static_cast<std::size_t>(initial_extra_pages));
+    slot.pages.reserve(match.page_ids.size() + static_cast<std::size_t>(total_extra_pages));
     slot.pages.insert(slot.pages.end(), match.page_ids.begin(), match.page_ids.end());
-    for (int i = 0; i < initial_extra_pages; ++i) slot.pages.push_back(pop_free_page_locked());
+    for (int i = 0; i < total_extra_pages; ++i) slot.pages.push_back(pop_free_page_locked());
     ++active_slot_count_;
     return slot_id;
 }
@@ -807,6 +957,132 @@ std::vector<int32_t> KvPool::collect_path_pages_locked(int32_t node_id) const {
     return pages;
 }
 
+KvCheckpointResult KvPool::attach_seal_checkpoint_locked(
+    int32_t slot_id, std::span<const int32_t> prefix_tokens,
+    std::span<const tier::ImageDigest> images, bool is_intermediate) {
+    const int32_t prefix_len = static_cast<int32_t>(prefix_tokens.size());
+    if (prefix_len <= 0 || (prefix_len % cfg_.page_tokens) != 0) return {};
+    const int32_t total_pages = prefix_len / cfg_.page_tokens;
+    const ActiveSlot& slot = slots_[static_cast<std::size_t>(slot_id)];
+    if (static_cast<int32_t>(slot.pages.size()) < total_pages) return {};
+
+    const int32_t sealable_tokens = std::max(0, prefix_len - kv::k_seal_eff_tail_tokens);
+    const int32_t sealed_pages = sealable_tokens / cfg_.page_tokens;
+    const int32_t tail_count = total_pages - sealed_pages;
+    if (tail_count <= 0) return {};
+
+    int32_t sealed_node_id = 0;
+    if (sealed_pages > 0) {
+        const std::span<const int32_t> sealed_prefix =
+            prefix_tokens.subspan(0, static_cast<std::size_t>(sealed_pages * cfg_.page_tokens));
+        sealed_node_id = find_or_split_node_at_prefix_locked(sealed_prefix, images, slot.tenant_ns);
+        if (sealed_node_id <= 0) return {};
+    }
+
+    for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
+        SealCheckpoint& existing = seal_checkpoints_[static_cast<std::size_t>(c)];
+        if (!existing.is_alive || existing.tenant_ns != slot.tenant_ns) continue;
+        if (static_cast<int32_t>(existing.tokens.size()) != prefix_len) continue;
+        if (!std::equal(existing.tokens.begin(), existing.tokens.end(), prefix_tokens.begin())) {
+            continue;
+        }
+        if (!images_match_prefix(prefix_len, existing.images, images)) continue;
+        existing.last_used_tick = ++lru_clock_;
+        existing.is_intermediate = existing.is_intermediate && is_intermediate;
+        return KvCheckpointResult{c, false, std::nullopt, {}, {}};
+    }
+
+    int32_t victim_ckpt = -1;
+    int32_t victim_tail_pages = 0;
+    if (free_checkpoint_slots_.empty()) {
+        bool victim_intermediate = false;
+        uint64_t victim_tick = std::numeric_limits<uint64_t>::max();
+        for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
+            const SealCheckpoint& owner = seal_checkpoints_[static_cast<std::size_t>(c)];
+            if (!owner.is_alive) continue;
+            const bool better = (victim_ckpt < 0) ||
+                                (owner.is_intermediate && !victim_intermediate) ||
+                                (owner.is_intermediate == victim_intermediate &&
+                                 owner.last_used_tick < victim_tick);
+            if (better) {
+                victim_ckpt = c;
+                victim_intermediate = owner.is_intermediate;
+                victim_tick = owner.last_used_tick;
+            }
+        }
+        if (victim_ckpt < 0) return {};
+        victim_tail_pages = static_cast<int32_t>(
+            seal_checkpoints_[static_cast<std::size_t>(victim_ckpt)].tail_pages.size());
+    }
+
+    if (free_page_count_ + victim_tail_pages < tail_count) {
+        evict_pages_locked(tail_count - (free_page_count_ + victim_tail_pages), victim_ckpt);
+    }
+    const int32_t live_victim_pages =
+        (victim_ckpt >= 0 && seal_checkpoints_[static_cast<std::size_t>(victim_ckpt)].is_alive)
+            ? static_cast<int32_t>(
+                  seal_checkpoints_[static_cast<std::size_t>(victim_ckpt)].tail_pages.size())
+            : 0;
+    if (free_page_count_ + live_victim_pages < tail_count) return {};
+
+    KvCheckpointResult res{};
+    int32_t ckpt_id = -1;
+    if (!free_checkpoint_slots_.empty() && free_page_count_ >= tail_count) {
+        ckpt_id = free_checkpoint_slots_.back();
+        free_checkpoint_slots_.pop_back();
+    } else if (victim_ckpt >= 0 &&
+               seal_checkpoints_[static_cast<std::size_t>(victim_ckpt)].is_alive) {
+        SealCheckpoint& victim = seal_checkpoints_[static_cast<std::size_t>(victim_ckpt)];
+        std::vector<int32_t> evicted_pages =
+            victim.sealed_node_id > 0 ? collect_path_pages_locked(victim.sealed_node_id)
+                                      : std::vector<int32_t>{};
+        evicted_pages.insert(evicted_pages.end(), victim.tail_pages.begin(),
+                             victim.tail_pages.end());
+        res.evicted = KvEvictedCheckpoint{victim_ckpt,
+                                          victim.tenant_ns,
+                                          static_cast<int>(victim.tokens.size()),
+                                          std::move(evicted_pages),
+                                          std::move(victim.tokens),
+                                          std::move(victim.images)};
+        for (int32_t pid : victim.tail_pages) {
+            PageSlot& ps = pages_[static_cast<std::size_t>(pid)];
+            ps.checkpoint_slot = -1;
+            --cached_unpinned_page_count_;
+            push_free_page_locked(pid);
+        }
+        victim = SealCheckpoint{};
+        ckpt_id = victim_ckpt;
+    } else {
+        return {};
+    }
+
+    SealCheckpoint& target = seal_checkpoints_[static_cast<std::size_t>(ckpt_id)];
+    target = SealCheckpoint{};
+    target.is_alive = true;
+    target.is_intermediate = is_intermediate;
+    target.tenant_ns = slot.tenant_ns;
+    target.last_used_tick = ++lru_clock_;
+    target.sealed_node_id = sealed_node_id;
+    target.sealed_pages = sealed_pages;
+    target.tokens.assign(prefix_tokens.begin(), prefix_tokens.end());
+    for (const tier::ImageDigest& img : images) {
+        if (img.start_token < prefix_len) target.images.push_back(img);
+    }
+    target.tail_pages.reserve(static_cast<std::size_t>(tail_count));
+    res.tail_src_pages.reserve(static_cast<std::size_t>(tail_count));
+    res.tail_dst_pages.reserve(static_cast<std::size_t>(tail_count));
+    for (int32_t k = 0; k < tail_count; ++k) {
+        const int32_t dst_pid = pop_free_checkpoint_page_locked(ckpt_id);
+        target.tail_pages.push_back(dst_pid);
+        res.tail_src_pages.push_back(slot.pages[static_cast<std::size_t>(sealed_pages + k)]);
+        res.tail_dst_pages.push_back(dst_pid);
+    }
+
+    res.checkpoint_slot = ckpt_id;
+    res.is_newly_attached = true;
+    return res;
+}
+
 KvCheckpointResult KvPool::attach_checkpoint(int32_t slot_id,
                                              std::span<const int32_t> prefix_tokens,
                                              std::span<const tier::ImageDigest> images,
@@ -814,6 +1090,9 @@ KvCheckpointResult KvPool::attach_checkpoint(int32_t slot_id,
     std::lock_guard lock(mu_);
     check_slot_active_locked(slot_id, "attach_checkpoint");
     if (cfg_.isolation == tier::CacheIsolation::off || cfg_.checkpoint_slots == 0) return {};
+    if (kv::is_sealed(cfg_.kv_format)) {
+        return attach_seal_checkpoint_locked(slot_id, prefix_tokens, images, is_intermediate);
+    }
     const ActiveSlot& slot = slots_[static_cast<std::size_t>(slot_id)];
     const int32_t target_id =
         find_or_split_node_at_prefix_locked(prefix_tokens, images, slot.tenant_ns);
@@ -823,7 +1102,7 @@ KvCheckpointResult KvPool::attach_checkpoint(int32_t slot_id,
     target.last_used_tick = ++lru_clock_;
     if (target.checkpoint_slot >= 0) {
         target.is_intermediate_checkpoint = target.is_intermediate_checkpoint && is_intermediate;
-        return KvCheckpointResult{target.checkpoint_slot, false, std::nullopt};
+        return KvCheckpointResult{target.checkpoint_slot, false, std::nullopt, {}, {}};
     }
 
     KvCheckpointResult res{};

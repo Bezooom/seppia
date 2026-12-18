@@ -247,6 +247,8 @@ class Inkling2Runtime final : public ModelRuntime {
     void set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
                             std::span<const int32_t> history_tokens) override;
     void copy_slot(SlotRef dst, SlotRef src) override;
+    void copy_kv_pages(std::span<const int32_t> dst_pages,
+                       std::span<const int32_t> src_pages) override;
     SlotSampleResult sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
                                         const uint32_t* bitmask_host = nullptr,
                                         int bitmask_stride_words = 0) override;

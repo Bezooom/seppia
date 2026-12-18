@@ -36,6 +36,7 @@ struct KvMatchResult {
     int32_t checkpoint_slot = -1;
     uint64_t tier_store_id = 0;
     std::vector<int32_t> page_ids;
+    std::vector<int32_t> checkpoint_tail_pages;
 };
 
 struct KvStepReserveRequest {
@@ -83,6 +84,8 @@ struct KvCheckpointResult {
     int32_t checkpoint_slot = -1;
     bool is_newly_attached = false;
     std::optional<KvEvictedCheckpoint> evicted;
+    std::vector<int32_t> tail_src_pages;
+    std::vector<int32_t> tail_dst_pages;
 };
 
 struct KvPreemptedSlot {
@@ -203,7 +206,20 @@ class KvPool {
     struct PageSlot {
         int32_t refcount = 0;
         int32_t radix_node = k_invalid_node;
+        int32_t checkpoint_slot = -1;
         bool is_in_free_heap = false;
+    };
+
+    struct SealCheckpoint {
+        bool is_alive = false;
+        bool is_intermediate = false;
+        uint64_t tenant_ns = 0;
+        uint64_t last_used_tick = 0;
+        int32_t sealed_node_id = k_invalid_node;
+        int32_t sealed_pages = 0;
+        std::vector<int32_t> tokens;
+        std::vector<tier::ImageDigest> images;
+        std::vector<int32_t> tail_pages;
     };
 
     struct RadixNode {
@@ -272,14 +288,25 @@ class KvPool {
     int32_t match_edge_pages_locked(const RadixNode& child, int32_t tok_off, int32_t edge_limit,
                                     std::span<const int32_t> tokens,
                                     std::span<const tier::ImageDigest> images) const noexcept;
+    static bool images_match_prefix(int32_t prefix_tokens,
+                                    std::span<const tier::ImageDigest> expected,
+                                    std::span<const tier::ImageDigest> actual) noexcept;
     void release_checkpoint_locked(RadixNode& node) noexcept;
+    void release_seal_checkpoint_locked(int32_t ckpt_id);
+    void release_seal_checkpoints_for_node_locked(int32_t node_id);
+    int evict_one_seal_checkpoint_locked(int32_t protected_ckpt);
+    KvCheckpointResult attach_seal_checkpoint_locked(int32_t slot_id,
+                                                     std::span<const int32_t> prefix_tokens,
+                                                     std::span<const tier::ImageDigest> images,
+                                                     bool is_intermediate);
     int32_t split_node_locked(int32_t node_id, int32_t split_pages);
     void schedule_evict_if_eligible_locked(int32_t node_id);
     void pin_page_locked(int32_t page_id);
     void unpin_page_locked(int32_t page_id);
     int32_t pop_free_page_locked();
+    int32_t pop_free_checkpoint_page_locked(int32_t ckpt_id);
     void push_free_page_locked(int32_t page_id);
-    int evict_pages_locked(int need_pages);
+    int evict_pages_locked(int need_pages, int32_t protected_ckpt = -1);
     void evict_leaf_node_locked(int32_t node_id);
     void trim_leaf_tail_locked(int32_t node_id, int32_t trim_pages);
     void rebuild_free_heap_locked();
@@ -323,6 +350,7 @@ class KvPool {
     std::priority_queue<EvictEntry, std::vector<EvictEntry>, std::greater<EvictEntry>> evict_heap_;
     std::vector<int32_t> free_checkpoint_slots_;
     std::vector<int32_t> checkpoint_owner_node_;
+    std::vector<SealCheckpoint> seal_checkpoints_;
     std::vector<TierNode> tier_nodes_;
 };
 

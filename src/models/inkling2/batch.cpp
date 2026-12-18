@@ -386,6 +386,45 @@ void Inkling2Runtime::copy_slot(SlotRef dst_ref, SlotRef src_ref) {
     }
 }
 
+void Inkling2Runtime::copy_kv_pages(std::span<const int32_t> dst_pages,
+                                    std::span<const int32_t> src_pages) {
+    SEPPIA_CHECK(dst_pages.size() == src_pages.size(), "inkling2::copy_kv_pages: size mismatch");
+    if (dst_pages.empty()) return;
+    const auto kp = static_cast<std::size_t>(state_->k_page_stride_bytes);
+    const auto vp = static_cast<std::size_t>(state_->v_page_stride_bytes);
+    const auto ap = static_cast<std::size_t>(state_->aux_page_stride_bytes);
+    Stream s = stream_.get();
+    for (std::size_t i = 0; i < dst_pages.size(); ++i) {
+        const int32_t dst_pid = dst_pages[i];
+        const int32_t src_pid = src_pages[i];
+        SEPPIA_CHECK(dst_pid >= 0 && dst_pid < state_->mapped_kv_pages && src_pid >= 0 &&
+                         src_pid < state_->mapped_kv_pages,
+                     "inkling2::copy_kv_pages: page_id out of range");
+        if (dst_pid == src_pid) continue;
+        const auto du = static_cast<std::size_t>(dst_pid);
+        const auto su = static_cast<std::size_t>(src_pid);
+        for (int f = 0; f < k_full_visits; ++f) {
+            const auto fi = static_cast<std::size_t>(f);
+            if (kp > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(state_->k_full[fi]) + du * kp,
+                                           static_cast<const std::byte*>(state_->k_full[fi]) + su * kp,
+                                           kp, cudaMemcpyDeviceToDevice, s));
+            }
+            if (vp > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(state_->v_full[fi]) + du * vp,
+                                           static_cast<const std::byte*>(state_->v_full[fi]) + su * vp,
+                                           vp, cudaMemcpyDeviceToDevice, s));
+            }
+            if (ap > 0 && state_->aux_full[fi] != nullptr) {
+                CUDA_CHECK(
+                    cudaMemcpyAsync(static_cast<std::byte*>(state_->aux_full[fi]) + du * ap,
+                                    static_cast<const std::byte*>(state_->aux_full[fi]) + su * ap,
+                                    ap, cudaMemcpyDeviceToDevice, s));
+            }
+        }
+    }
+}
+
 SlotSampleResult Inkling2Runtime::sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
                                                      const uint32_t* bitmask_host,
                                                      int bitmask_stride_words) {

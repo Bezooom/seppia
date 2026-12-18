@@ -200,6 +200,8 @@ class ModelRuntime {
     virtual void set_slot_modifiers(int32_t /*slot_id*/, const Sampling& /*sampling*/,
                                     std::span<const int32_t> /*history_tokens*/) {}
     virtual void copy_slot(SlotRef /*dst*/, SlotRef /*src*/) {}
+    virtual void copy_kv_pages(std::span<const int32_t> /*dst_pages*/,
+                               std::span<const int32_t> /*src_pages*/) {}
     virtual SlotSampleResult sample_slot_logits(int32_t /*slot_id*/,
                                                 const SlotSampling& /*sampling*/,
                                                 const uint32_t* /*bitmask_host*/ = nullptr,

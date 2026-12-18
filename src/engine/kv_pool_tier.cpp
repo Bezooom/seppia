@@ -117,6 +117,19 @@ int32_t KvPool::find_checkpoint_slot(std::span<const int32_t> prefix_tokens,
         return -1;
     }
     const uint64_t eff_tenant = effective_tenant(tenant_ns);
+    if (kv::is_sealed(cfg_.kv_format)) {
+        for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
+            const SealCheckpoint& ckpt = seal_checkpoints_[static_cast<std::size_t>(c)];
+            if (!ckpt.is_alive || ckpt.tenant_ns != eff_tenant) continue;
+            if (static_cast<int32_t>(ckpt.tokens.size()) != prefix_len) continue;
+            if (!std::equal(ckpt.tokens.begin(), ckpt.tokens.end(), prefix_tokens.begin())) {
+                continue;
+            }
+            if (!images_match_prefix(prefix_len, ckpt.images, images)) continue;
+            return c;
+        }
+        return -1;
+    }
     const int32_t total_pages = prefix_len / cfg_.page_tokens;
     int32_t cur = 0;
     uint64_t cur_hash = 0;
@@ -216,25 +229,50 @@ std::vector<KvCachedBranch> KvPool::recent_unparked_branches(int min_tokens,
     if (cfg_.isolation == tier::CacheIsolation::off || max_branches == 0) return out;
 
     const int floor_tokens = std::max(cfg_.min_prefix_align_tokens, min_tokens);
-    for (int32_t nid = 1; nid < static_cast<int32_t>(nodes_.size()); ++nid) {
-        const RadixNode& node = nodes_[static_cast<std::size_t>(nid)];
-        if (!node.is_alive || node.tier_store_id != 0) continue;
-        if (cfg_.branch_mode == models::BranchMode::checkpointed) {
-            if (node.checkpoint_slot < 0) continue;
-        } else {
-            if (node.child_count > 0) continue;
+    if (kv::is_sealed(cfg_.kv_format) && cfg_.branch_mode == models::BranchMode::checkpointed) {
+        for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
+            const SealCheckpoint& ckpt = seal_checkpoints_[static_cast<std::size_t>(c)];
+            if (!ckpt.is_alive) continue;
+            const int tok_count = static_cast<int>(ckpt.tokens.size());
+            if (tok_count < floor_tokens) continue;
+            const int32_t need_pages = tok_count / cfg_.page_tokens;
+            const auto [matched_pages, tier_id] =
+                match_tier_prefix_locked(ckpt.tokens, ckpt.images, ckpt.tenant_ns, need_pages);
+            if (matched_pages == need_pages && tier_id != 0) continue;
+            std::vector<int32_t> pages = ckpt.sealed_node_id > 0
+                                             ? collect_path_pages_locked(ckpt.sealed_node_id)
+                                             : std::vector<int32_t>{};
+            pages.insert(pages.end(), ckpt.tail_pages.begin(), ckpt.tail_pages.end());
+            KvCachedBranch branch{};
+            branch.checkpoint_slot = c;
+            branch.tenant_ns = ckpt.tenant_ns;
+            branch.last_used_tick = ckpt.last_used_tick;
+            branch.page_ids = std::move(pages);
+            branch.tokens = ckpt.tokens;
+            branch.image_digests = ckpt.images;
+            out.push_back(std::move(branch));
         }
-        std::vector<int32_t> pages = collect_path_pages_locked(nid);
-        const int tok_count = static_cast<int>(pages.size()) * cfg_.page_tokens;
-        if (tok_count < floor_tokens) continue;
-        KvCachedBranch branch{};
-        branch.checkpoint_slot = node.checkpoint_slot;
-        branch.tenant_ns = node.tenant_ns;
-        branch.last_used_tick = node.last_used_tick;
-        branch.page_ids = std::move(pages);
-        branch.tokens = collect_path_tokens_locked(nid);
-        branch.image_digests = node.checkpoint_images;
-        out.push_back(std::move(branch));
+    } else {
+        for (int32_t nid = 1; nid < static_cast<int32_t>(nodes_.size()); ++nid) {
+            const RadixNode& node = nodes_[static_cast<std::size_t>(nid)];
+            if (!node.is_alive || node.tier_store_id != 0) continue;
+            if (cfg_.branch_mode == models::BranchMode::checkpointed) {
+                if (node.checkpoint_slot < 0) continue;
+            } else {
+                if (node.child_count > 0) continue;
+            }
+            std::vector<int32_t> pages = collect_path_pages_locked(nid);
+            const int tok_count = static_cast<int>(pages.size()) * cfg_.page_tokens;
+            if (tok_count < floor_tokens) continue;
+            KvCachedBranch branch{};
+            branch.checkpoint_slot = node.checkpoint_slot;
+            branch.tenant_ns = node.tenant_ns;
+            branch.last_used_tick = node.last_used_tick;
+            branch.page_ids = std::move(pages);
+            branch.tokens = collect_path_tokens_locked(nid);
+            branch.image_digests = node.checkpoint_images;
+            out.push_back(std::move(branch));
+        }
     }
     std::sort(out.begin(), out.end(), [](const KvCachedBranch& a, const KvCachedBranch& b) noexcept {
         return a.last_used_tick > b.last_used_tick;

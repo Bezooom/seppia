@@ -83,6 +83,8 @@ All `v0.8.0` runs use CUDA Graphs + Mega-Graph on, `0` register spills across `s
 
 Pass `--vram-budget auto` (`kv=seal2`, `--ctx 131072`) to spill excess MoE experts to pinned host RAM via the in-graph GPU LRU cache ([`src/kernels/moe/cache.cu`](src/kernels/moe/cache.cu)): **16 GiB** hits **`470.9 tok/s`** (`95–98%` hit rate, `15.2 GiB` peak), **12 GiB** hits **`280.9 tok/s`** (`83–91%` hit rate, `11.2 GiB` peak) on RTX 3090 with bit-exact logits.
 
+> **Host RAM floor:** The GPU expert LRU cache + PLE table pin ~16 GiB of host RAM (`32+ GiB` system RAM recommended on Linux, `48–64 GiB` on Windows due to stricter WDDM pin limits). On tighter hosts, cap pinned memory with `SEPPIA_HOST_PIN_LIMIT_MB` to avoid unexpected zero-copy PCIe fallback.
+
 ### Inkling-2-Mini (`NVFP4 + MXFP8`, `kv=seal2`, `dense=int8`, `ctx=262K`)
 
 | GPU | Plain Short | `DSpark` Short | `DFlash2` Short | `DFlash2` Code | `DFlash2` Math | 4K Prefill |
@@ -132,7 +134,7 @@ Elastic CUDA VMM (`--kv-grow`, on by default) maps only active context pages phy
 | `bf16` | 16.00 | 32.00 GiB | `0.000000` | `100.00%` | 0 | Exact reference |
 | `fp8` | 8.00 | 16.00 GiB | `0.003400` | `94.12%` | — | Blackwell / Ada FP8-TC prefill (scaled FP8 on Qwen4) |
 | `int8` | 8.13 | 16.25 GiB | `0.006289` | `97.06%` | — | RTX 3090 / 4090 high-precision default |
-| `k8v4` | 6.06 | 12.13 GiB | `0.003474` | `94.12%` | — | Balanced 24 GiB mixed precision |
+| `k8v4` | 6.06 | 12.13 GiB | `0.003474` | `94.12%` | — | Balanced 24 GiB mixed precision (Inkling-2-Mini only; Qwen4 uses `int8`/`fp8`/`seal*`) |
 | `tq4` | 4.06 | 8.13 GiB | `0.002057` | `97.06%` | 1 | TurboQuant 4-bit |
 | `tq3` | 3.06 | 6.13 GiB | `0.011500` | `97.06%` | 2 | TurboQuant 3-bit |
 | `seal4` | 4.41 | 8.82 GiB | `0.001062` | `100.00%` | 0 | Lossless-grade 4-bit [SealKV](docs/sealkv.md) |

@@ -840,6 +840,48 @@ void Qwen4Runtime::copy_slot(SlotRef dst_ref, SlotRef src_ref) {
     }
 }
 
+void Qwen4Runtime::copy_kv_pages(std::span<const int32_t> dst_pages,
+                                 std::span<const int32_t> src_pages) {
+    SEPPIA_CHECK(dst_pages.size() == src_pages.size(), "qwen4::copy_kv_pages: size mismatch");
+    if (dst_pages.empty()) return;
+    const KvLayerBytes pb =
+        single_layer_kv_bytes(state_->kv_fmt, kernels::attn::k_kv_page_tokens, model_);
+    Stream s = stream_.get();
+    for (std::size_t i = 0; i < dst_pages.size(); ++i) {
+        const int32_t dst_pid = dst_pages[i];
+        const int32_t src_pid = src_pages[i];
+        SEPPIA_CHECK(dst_pid >= 0 && dst_pid < state_->mapped_kv_pages && src_pid >= 0 &&
+                         src_pid < state_->mapped_kv_pages,
+                     "qwen4::copy_kv_pages: page_id out of range");
+        if (dst_pid == src_pid) continue;
+        const auto du = static_cast<std::size_t>(dst_pid);
+        const auto su = static_cast<std::size_t>(src_pid);
+        for (int f = 0; f < state_->num_full; ++f) {
+            if (pb.k > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(state_->kv_k[f]) + du * pb.k,
+                                           static_cast<const std::byte*>(state_->kv_k[f]) + su * pb.k,
+                                           pb.k, cudaMemcpyDeviceToDevice, s));
+            }
+            if (pb.v > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(state_->kv_v[f]) + du * pb.v,
+                                           static_cast<const std::byte*>(state_->kv_v[f]) + su * pb.v,
+                                           pb.v, cudaMemcpyDeviceToDevice, s));
+            }
+            if (pb.aux > 0 && state_->kv_aux[f] != nullptr) {
+                CUDA_CHECK(
+                    cudaMemcpyAsync(static_cast<std::byte*>(state_->kv_aux[f]) + du * pb.aux,
+                                    static_cast<const std::byte*>(state_->kv_aux[f]) + su * pb.aux,
+                                    pb.aux, cudaMemcpyDeviceToDevice, s));
+            }
+            if (pb.pool > 0 && state_->qsa_k_pool[f] != nullptr) {
+                CUDA_CHECK(cudaMemcpyAsync(state_->qsa_k_pool[f] + du * pb.pool,
+                                           state_->qsa_k_pool[f] + su * pb.pool, pb.pool,
+                                           cudaMemcpyDeviceToDevice, s));
+            }
+        }
+    }
+}
+
 SlotSampleResult Qwen4Runtime::sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
                                                   const uint32_t* bitmask_host,
                                                   int bitmask_stride_words) {

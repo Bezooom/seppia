@@ -397,7 +397,7 @@ bool Loop::commit_tokens(ActiveReq& active_req, std::span<const int32_t> tokens,
         if (!valid_logprobs.empty() && active_req.req->on_token_logprobs) {
             active_req.req->on_token_logprobs(valid_logprobs);
         }
-        if (active_req.req->on_tokens && !active_req.req->on_tokens(valid_tokens)) {
+        if (active_req.req->on_tokens && !active_req.req->on_tokens(valid_tokens) && keep_going) {
             out_reason = FinishReason::cancelled;
             keep_going = false;
         }
@@ -973,7 +973,8 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
                 if (!emit.logprobs.empty() && active_req.req->on_token_logprobs) {
                     active_req.req->on_token_logprobs(emit.logprobs);
                 }
-                if (active_req.req->on_tokens && !active_req.req->on_tokens(emit.tokens)) {
+                if (active_req.req->on_tokens && !active_req.req->on_tokens(emit.tokens) &&
+                    emit.keep_going) {
                     emit.reason = FinishReason::cancelled;
                     emit.keep_going = false;
                 }
@@ -1023,7 +1024,8 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
         const KvMatchResult match =
             kv_pool_.match_prefix(target->all_tokens, req->image_digests, req->tenant_ns);
         const bool use_l1_match =
-            !match.page_ids.empty() && match.reused_tokens > 0 &&
+            (!match.page_ids.empty() || !match.checkpoint_tail_pages.empty()) &&
+            match.reused_tokens > 0 &&
             match.reused_tokens < static_cast<int>(target->all_tokens.size());
         const KvMatchResult admit_match = use_l1_match ? match : KvMatchResult{};
         const int32_t new_slot_id =
@@ -1051,6 +1053,13 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
         if (use_l1_match && match.checkpoint_slot >= 0) {
             runtime_.copy_slot(models::SlotRef{new_slot_id, models::SlotKind::active},
                                models::SlotRef{match.checkpoint_slot, models::SlotKind::checkpoint});
+            if (!match.checkpoint_tail_pages.empty()) {
+                const std::vector<int32_t> slot_pids = kv_pool_.slot_pages(new_slot_id);
+                runtime_.copy_kv_pages(
+                    std::span<const int32_t>(slot_pids.data() + match.page_ids.size(),
+                                             match.checkpoint_tail_pages.size()),
+                    match.checkpoint_tail_pages);
+            }
         } else if (start_pos_tokens == 0) {
             runtime_.reset_slot(new_slot_id);
         }

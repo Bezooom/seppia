@@ -2927,12 +2927,13 @@ const int32_t* Qwen4Runtime::slot0_block_table() const noexcept {
     return state_->dev_block_tables;
 }
 
-void Qwen4Runtime::seal_step_all_layers(int m, cudaStream_t stream) const {
+void Qwen4Runtime::seal_step_all_layers(int m, const int32_t* block_table,
+                                        cudaStream_t stream) const {
     if (!kv::is_sealed(state_->kv_fmt) || state_->num_full <= 0) return;
     const int n_full = state_->num_full;
     kernels::attn::GqaSealStep st{
         .format = state_->kv_fmt, .pos = state_->step_in_dev ? state_->step_in_dev->pos : nullptr,
-        .m = m, .layers = n_full, .block_table = slot0_block_table(),
+        .m = m, .layers = n_full, .block_table = block_table,
         .max_pages = state_->max_pages_per_slot, .shape = gqa_shape_of(model_)};
     std::copy_n(state_->kv_k, n_full, st.k_cache);
     std::copy_n(state_->kv_v, n_full, st.v_cache);
@@ -3104,7 +3105,7 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
         }
     }
 
-    if (!is_batch && !c.is_measuring()) seal_step_all_layers(rows, c.stream);
+    if (!is_batch && !c.is_measuring()) seal_step_all_layers(rows, bt0, c.stream);
 
     const int last_slot = tap_slot_[static_cast<std::size_t>(model_.num_layers - 1)];
     uint16_t* const head_taps = (last_slot >= 0) ? taps_out : nullptr;

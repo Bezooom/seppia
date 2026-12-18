@@ -929,6 +929,113 @@ void test_tier_index_longest_prefix_isolation_and_tsan_hammer() {
     }
 }
 
+void test_checkpoint_lifecycle_all_kv_formats() {
+    for (const auto& [name, fmt] : kv::k_format_names) {
+        (void)name;
+        KvPoolConfig cfg{};
+        cfg.page_tokens = 16;
+        cfg.min_prefix_align_tokens = 16;
+        cfg.max_slots = 4;
+        cfg.reserved_max_pages = 512;
+        cfg.mapped_pages = 512;
+        cfg.grow_step_pages = 64;
+        cfg.checkpoint_slots = 2;
+        cfg.branch_mode = models::BranchMode::checkpointed;
+        cfg.kv_format = fmt;
+        KvPool pool(cfg);
+
+        const int initial_free = pool.stats().free_pages;
+        SEPPIA_TEST_EQ(initial_free, 512);
+
+        const auto short_p = make_tokens(64, 100);
+        const int32_t s_short = pool.admit_slot(1, {}, 4, 0);
+        SEPPIA_TEST_CHECK(s_short >= 0);
+        (void)pool.seal_pages(s_short, short_p);
+        const auto ck_short = pool.attach_checkpoint(s_short, short_p, {}, true);
+        SEPPIA_TEST_CHECK(ck_short.checkpoint_slot >= 0);
+        SEPPIA_TEST_CHECK(ck_short.is_newly_attached);
+        if (kv::is_sealed(fmt)) {
+            SEPPIA_TEST_EQ(ck_short.tail_src_pages.size(), std::size_t{4});
+            SEPPIA_TEST_EQ(ck_short.tail_dst_pages.size(), std::size_t{4});
+        } else {
+            SEPPIA_TEST_CHECK(ck_short.tail_dst_pages.empty());
+        }
+        pool.release_slot(s_short);
+        pool.verify_invariants();
+
+        auto q_short = short_p;
+        q_short.push_back(999);
+        const KvMatchResult m_short = pool.match_prefix(q_short);
+        SEPPIA_TEST_EQ(m_short.reused_tokens, 64);
+        SEPPIA_TEST_EQ(m_short.checkpoint_slot, ck_short.checkpoint_slot);
+        SEPPIA_TEST_EQ(m_short.page_ids.size() + m_short.checkpoint_tail_pages.size(),
+                       std::size_t{4});
+
+        const auto long_p = make_tokens(1024, 2000);
+        const int32_t s_long = pool.admit_slot(2, {}, 64, 0);
+        SEPPIA_TEST_CHECK(s_long >= 0);
+        (void)pool.seal_pages(s_long, long_p);
+        const auto ck_long = pool.attach_checkpoint(s_long, long_p, {}, false);
+        SEPPIA_TEST_CHECK(ck_long.checkpoint_slot >= 0);
+        SEPPIA_TEST_CHECK(ck_long.checkpoint_slot != ck_short.checkpoint_slot);
+        SEPPIA_TEST_EQ(pool.stats().checkpoint_slots_used, 2);
+        if (kv::is_sealed(fmt)) {
+            SEPPIA_TEST_EQ(ck_long.tail_dst_pages.size(), std::size_t{15});
+        }
+        pool.release_slot(s_long);
+        pool.verify_invariants();
+
+        auto q_long = long_p;
+        q_long.push_back(777);
+        const KvMatchResult m_long = pool.match_prefix(q_long);
+        SEPPIA_TEST_EQ(m_long.reused_tokens, 1024);
+        SEPPIA_TEST_EQ(m_long.checkpoint_slot, ck_long.checkpoint_slot);
+        SEPPIA_TEST_EQ(m_long.page_ids.size() + m_long.checkpoint_tail_pages.size(),
+                       std::size_t{64});
+
+        const int32_t c1 = pool.admit_slot(3, m_long, 2, 0);
+        const int32_t c2 = pool.admit_slot(4, m_long, 2, 0);
+        SEPPIA_TEST_CHECK(c1 >= 0 && c2 >= 0 && c1 != c2);
+        const auto p_c1 = pool.slot_pages(c1);
+        const auto p_c2 = pool.slot_pages(c2);
+        SEPPIA_TEST_EQ(p_c1.size(), std::size_t{66});
+        SEPPIA_TEST_EQ(p_c2.size(), std::size_t{66});
+        for (std::size_t i = 0; i < m_long.page_ids.size(); ++i) {
+            SEPPIA_TEST_EQ(p_c1[i], p_c2[i]);
+        }
+        if (kv::is_sealed(fmt)) {
+            for (std::size_t i = m_long.page_ids.size(); i < 64; ++i) {
+                SEPPIA_TEST_CHECK(p_c1[i] != p_c2[i]);
+                SEPPIA_TEST_EQ(pool.page_refcount(p_c1[i]), 1);
+                SEPPIA_TEST_EQ(pool.page_refcount(p_c2[i]), 1);
+            }
+        }
+        pool.release_slot(c1);
+        pool.release_slot(c2);
+        pool.verify_invariants();
+
+        const auto third_p = make_tokens(512, 9000);
+        const int32_t s3 = pool.admit_slot(5, {}, 32, 0);
+        SEPPIA_TEST_CHECK(s3 >= 0);
+        (void)pool.seal_pages(s3, third_p);
+        const auto ck_third = pool.attach_checkpoint(s3, third_p, {}, false);
+        SEPPIA_TEST_EQ(ck_third.checkpoint_slot, ck_short.checkpoint_slot);
+        SEPPIA_TEST_CHECK(ck_third.evicted.has_value());
+        SEPPIA_TEST_EQ(ck_third.evicted->matched_tokens, 64);
+        SEPPIA_TEST_EQ(ck_third.evicted->page_ids.size(), std::size_t{4});
+        pool.release_slot(s3);
+        pool.verify_invariants();
+
+        (void)pool.evict_cached_above(0);
+        const KvPoolStats cleared = pool.stats();
+        SEPPIA_TEST_EQ(cleared.free_pages, initial_free);
+        SEPPIA_TEST_EQ(cleared.active_pages, 0);
+        SEPPIA_TEST_EQ(cleared.cached_unpinned_pages, 0);
+        SEPPIA_TEST_EQ(cleared.checkpoint_slots_used, 0);
+        pool.verify_invariants();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -946,5 +1053,6 @@ int main() {
         test_concurrent_readers_and_writers_tsan();
         test_cold_tier_radix_index_and_recent_branches();
         test_tier_index_longest_prefix_isolation_and_tsan_hammer();
+        test_checkpoint_lifecycle_all_kv_formats();
     });
 }

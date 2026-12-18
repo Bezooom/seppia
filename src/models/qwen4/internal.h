@@ -805,6 +805,8 @@ class Qwen4Runtime final : public ModelRuntime {
     void set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
                             std::span<const int32_t> history_tokens) override;
     void copy_slot(SlotRef dst, SlotRef src) override;
+    void copy_kv_pages(std::span<const int32_t> dst_pages,
+                       std::span<const int32_t> src_pages) override;
     SlotSampleResult sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
                                         const uint32_t* bitmask_host = nullptr,
                                         int bitmask_stride_words = 0) override;
@@ -1018,7 +1020,7 @@ class Qwen4Runtime final : public ModelRuntime {
     std::size_t measure_spec_verify_row_bytes() const noexcept;
     std::size_t kv_page_bytes_total() const noexcept;
     void allocate_batch_state(const PoolConfig& cfg);
-    void seal_step_all_layers(int m, cudaStream_t stream) const;
+    void seal_step_all_layers(int m, const int32_t* block_table, cudaStream_t stream) const;
     const int32_t* slot0_block_table() const noexcept;
     bool wants_sparse_qsa(int max_kv_tokens) const noexcept;
     bool can_overlap_draft_ctx_proj(int rows) const noexcept;

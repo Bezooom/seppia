@@ -173,12 +173,14 @@ When `--profile auto` (the default) is active, `seppia` detects RTX 3090 (`sm_86
 
 | Profile | `dense` | `kv` | `ctx` | `prefill_chunk` | `drafter` | `embed_host` | `vision` | Notable Kernel Paths |
 |---|---|---|---|---:|---|---|---|---|
-| `3090` | `int8` | `k8v4` | `auto` (`<= 512K`) | `2048` | `dspark` | `on` | `off` | `moe_down_nvfp4=split_k`, `moe_down_mxfp8=fused_persistent`, `prefill_gemm=heuristic`, `sliding_prefill=whole_chunk` |
-| `4090` | `int8` | `k8v4` | `auto` (`<= 512K`) | `2048` | `dspark` | `on` | `off` | `moe_down_nvfp4=split_k`, `moe_down_mxfp8=split_k`, `prefill_gemm=pinned_algo`, `sliding_prefill=split_1024_l2` |
+| `3090` | `int8` | `k8v4` *(Inkling2)* / `int8` *(Qwen4)* | `auto` (`<= 512K`) | `2048` | `dspark` | `on` | `off` | `moe_down_nvfp4=split_k`, `moe_down_mxfp8=fused_persistent`, `prefill_gemm=heuristic`, `sliding_prefill=whole_chunk` |
+| `4090` | `int8` | `k8v4` *(Inkling2)* / `int8` *(Qwen4)* | `auto` (`<= 512K`) | `2048` | `dspark` | `on` | `off` | `moe_down_nvfp4=split_k`, `moe_down_mxfp8=split_k`, `prefill_gemm=pinned_algo`, `sliding_prefill=split_1024_l2` |
 | `5090` | `fp8` | `fp8` | `262144` | `4096` | `dspark` | `off` | `on` | `moe_down_*=fused_persistent`, `moe_mma=block_scaled_120a` (on `sm_120a`), `pdl=on`, `sliding_prefill=split_1024_l2` |
 | `auto` (`>= 30 GiB`) | `fp8` *(or `bf16`)* | `fp8` *(or `int8`)* | `65536` | `2048` on `30–47 GiB` / `4096` on `>= 48 GiB` | `dspark` | `off` | `on` | Auto-selected from GPU `Facts` (`has_fp8`, `has_clusters`, `has_pdl`, `l2_bytes`) |
-| `auto` (`< 30 GiB`) | `int8` | `k8v4` | `auto` (`<= 512K`) | `2048` | `dspark` | `on` | `off` | Auto-selected from GPU `Facts` |
+| `auto` (`< 30 GiB`) | `int8` | `k8v4` *(Inkling2)* / `int8` *(Qwen4)* | `auto` (`<= 512K`) | `2048` | `dspark` | `on` | `off` | Auto-selected from GPU `Facts` |
 | `none` | `bf16` | `fp8` *(or `int8`)* | `65536` | `2048` | `none` | `off` | `on` | Unoptimized baseline (`gates_router=non_coop`, `l2_hints` if supported) |
+
+> **Per-model KV support:** `k8v4`, `int4`, `fp4`, `tq4`, and `tq3` are Inkling-2-Mini only. Qwen4 rejects `--quant kv=k8v4` and supports `bf16`, `fp8`, `int8`, `seal4`, `seal42`, `seal3`, and `seal2` (defaulting to `int8` on `3090`/`4090` when `--quant kv=...` is not passed).
 
 ### Warmup Prefix Presets (`seppia warmup --preset`)
 

@@ -37,6 +37,41 @@ Json convert_responses_content(const Json& content) {
     return parts;
 }
 
+std::string extract_reasoning_blocks(const Json& field) {
+    if (field.is_string()) return field.get<std::string>();
+    if (!field.is_array()) return {};
+    std::string out;
+    for (const Json& part : field) {
+        if (part.is_string()) {
+            out += part.get<std::string>();
+            continue;
+        }
+        if (!part.is_object()) continue;
+        const std::string* type = str_at(part, "type");
+        if (type && *type != "reasoning_text" && *type != "summary_text" && *type != "text" &&
+            *type != "output_text" && *type != "input_text") {
+            continue;
+        }
+        if (const std::string* text = str_at(part, "text")) out += *text;
+    }
+    return out;
+}
+
+std::string extract_responses_reasoning(const Json& item) {
+    if (const auto content_it = item.find("content");
+        content_it != item.end() && !content_it->is_null()) {
+        std::string raw = extract_reasoning_blocks(*content_it);
+        if (!raw.empty()) return raw;
+    }
+    if (const auto summary_it = item.find("summary");
+        summary_it != item.end() && !summary_it->is_null()) {
+        std::string summary = extract_reasoning_blocks(*summary_it);
+        if (!summary.empty()) return summary;
+    }
+    if (const std::string* text = str_at(item, "text")) return *text;
+    return {};
+}
+
 class ResponsesSseWriter final : public SseWriter {
   public:
     ResponsesSseWriter(SseSink& sink, std::string_view job_id, int64_t created,
@@ -345,6 +380,27 @@ Json responses_to_chat_body(const Json& body) {
     } else if (input_it->is_array()) {
         Json pending_calls = Json::array();
         Json pending_tool_images = Json::array();
+        std::string pending_reasoning;
+        auto flush_pending_turn = [&] {
+            if (pending_calls.empty() && pending_reasoning.empty()) return;
+            if (!pending_calls.empty()) {
+                flush_pending_assistant(pending_calls, messages);
+                if (!pending_reasoning.empty()) {
+                    Json& prev = messages.back();
+                    if (const std::string* existing = str_at(prev, "reasoning_content")) {
+                        prev["reasoning_content"] = *existing + pending_reasoning;
+                    } else {
+                        prev["reasoning_content"] = std::move(pending_reasoning);
+                    }
+                    pending_reasoning.clear();
+                }
+                return;
+            }
+            messages.push_back(Json{{"role", "assistant"},
+                                    {"content", ""},
+                                    {"reasoning_content", std::move(pending_reasoning)}});
+            pending_reasoning.clear();
+        };
         auto flush_tool_images = [&] {
             if (!pending_tool_images.empty()) {
                 messages.push_back(
@@ -354,7 +410,7 @@ Json responses_to_chat_body(const Json& body) {
         };
         for (const Json& item : *input_it) {
             if (item.is_string()) {
-                flush_pending_assistant(pending_calls, messages);
+                flush_pending_turn();
                 flush_tool_images();
                 messages.push_back(Json{{"role", "user"}, {"content", item}});
                 continue;
@@ -364,14 +420,24 @@ Json responses_to_chat_body(const Json& body) {
             const std::string* role = str_at(item, "role");
 
             if ((!type || *type == "message") && role) {
-                flush_pending_assistant(pending_calls, messages);
-                flush_tool_images();
                 const std::string mapped_role = (*role == "developer") ? "system" : *role;
+                if (mapped_role == "assistant") {
+                    if (!pending_calls.empty()) flush_pending_turn();
+                    flush_tool_images();
+                } else {
+                    flush_pending_turn();
+                    flush_tool_images();
+                }
                 const auto content_it = item.find("content");
                 Json content = (content_it == item.end() || content_it->is_null())
                                    ? Json("")
                                    : convert_responses_content(*content_it);
-                messages.push_back(Json{{"role", mapped_role}, {"content", std::move(content)}});
+                Json msg{{"role", mapped_role}, {"content", std::move(content)}};
+                if (mapped_role == "assistant" && !pending_reasoning.empty()) {
+                    msg["reasoning_content"] = std::move(pending_reasoning);
+                    pending_reasoning.clear();
+                }
+                messages.push_back(std::move(msg));
             } else if (type && *type == "function_call") {
                 flush_tool_images();
                 const std::string* call_id = str_at(item, "call_id");
@@ -389,7 +455,7 @@ Json responses_to_chat_body(const Json& body) {
                                              {"type", "function"},
                                              {"function", {{"name", *name}, {"arguments", args}}}});
             } else if (type && *type == "function_call_output") {
-                flush_pending_assistant(pending_calls, messages);
+                flush_pending_turn();
                 const std::string* call_id = str_at(item, "call_id");
                 if (!call_id) throw BadRequest("function_call_output requires 'call_id'", "input");
                 const auto out_it = item.find("output");
@@ -419,14 +485,16 @@ Json responses_to_chat_body(const Json& body) {
                     }
                 }
             } else if (type && *type == "reasoning") {
-                continue;
+                flush_tool_images();
+                std::string text = extract_responses_reasoning(item);
+                if (!text.empty()) pending_reasoning += text;
             } else {
                 throw BadRequest(
                     "unsupported input item type: " + (type ? *type : std::string("<missing>")),
                     "input");
             }
         }
-        flush_pending_assistant(pending_calls, messages);
+        flush_pending_turn();
         flush_tool_images();
     } else {
         throw BadRequest("'input' must be a string or an array", "input");

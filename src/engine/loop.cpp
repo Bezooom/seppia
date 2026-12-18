@@ -433,7 +433,8 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
 
     const int page_tokens = kv_pool_.config().page_tokens;
     KvMatchResult match = kv_pool_.match_prefix(full_tokens, req->image_digests, req->tenant_ns);
-    bool radix_tier_hit = match.page_ids.empty() && match.tier_store_id != 0;
+    bool radix_tier_hit =
+        match.page_ids.empty() && match.checkpoint_tail_pages.empty() && match.tier_store_id != 0;
 
     const uint64_t eff_tenant = tier::effective_tenant_ns(cfg_.cache_isolation, req->tenant_ns);
     std::optional<tier::PrefixMatch> tier_hit;
@@ -447,7 +448,8 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
             }
             kv_pool_.detach_tier_entry(match.tier_store_id);
             match = kv_pool_.match_prefix(full_tokens, req->image_digests, req->tenant_ns);
-            radix_tier_hit = match.page_ids.empty() && match.tier_store_id != 0;
+            radix_tier_hit = match.page_ids.empty() && match.checkpoint_tail_pages.empty() &&
+                             match.tier_store_id != 0;
         }
         if (!tier_hit) {
             const int l1_toks = radix_tier_hit ? 0 : match.reused_tokens;
@@ -471,14 +473,17 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
                           ? (match.checkpoint_slot >= 0 ? ReuseMode::checkpoint : ReuseMode::extend)
                           : ReuseMode::none;
     const int target_reused = tier_hit ? tier_hit->matched_tokens : l1_reused;
+    const int tail_copy_tokens =
+        tier_hit ? 0 : (static_cast<int>(match.checkpoint_tail_pages.size()) * page_tokens);
     const int unmatched = static_cast<int>(full_tokens.size()) - target_reused;
+    const int admit_need_tokens = unmatched + tail_copy_tokens;
     const int initial_extra_pages =
         tier_hit ? math::ceil_div(target_reused, page_tokens) : 1;
 
     KvPoolStats ks = kv_pool_.stats();
-    if (!plan::can_admit(ks, page_tokens, unmatched)) {
+    if (!plan::can_admit(ks, page_tokens, admit_need_tokens)) {
         if (ks.active_slots < ks.max_slots && ks.mapped_pages < ks.reserved_max_pages) {
-            const int need_pages = math::ceil_div(unmatched + 256, page_tokens);
+            const int need_pages = math::ceil_div(admit_need_tokens + 256, page_tokens);
             const int want = std::min(
                 ks.reserved_max_pages,
                 ks.mapped_pages + std::max(need_pages, kv_pool_.config().grow_step_pages));
@@ -486,7 +491,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
             if (grown > ks.mapped_pages) kv_pool_.grow_mapped(grown);
             ks = kv_pool_.stats();
         }
-        if (!plan::can_admit(ks, page_tokens, unmatched)) return false;
+        if (!plan::can_admit(ks, page_tokens, admit_need_tokens)) return false;
     }
 
     std::array<bool, models::k_max_active_slots> occupied{};
@@ -536,6 +541,13 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     } else if (match.checkpoint_slot >= 0) {
         runtime_.copy_slot(models::SlotRef{slot_id, models::SlotKind::active},
                            models::SlotRef{match.checkpoint_slot, models::SlotKind::checkpoint});
+        if (!match.checkpoint_tail_pages.empty()) {
+            const std::vector<int32_t> slot_pids = kv_pool_.slot_pages(slot_id);
+            runtime_.copy_kv_pages(
+                std::span<const int32_t>(slot_pids.data() + match.page_ids.size(),
+                                         match.checkpoint_tail_pages.size()),
+                match.checkpoint_tail_pages);
+        }
     } else if (start_pos == 0) {
         runtime_.reset_slot(slot_id);
     }
@@ -686,6 +698,19 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
     }
 
     if (split.split_to_save > 0 && batch_spec_.checkpoint_slots > 0) {
+        if (kv::is_sealed(runtime_.kv_format())) {
+            const int tail_pages_max =
+                math::ceil_div(kv::k_seal_eff_tail_tokens, kv_pool_.config().page_tokens);
+            const KvPoolStats ks = kv_pool_.stats();
+            if (ks.free_pages + ks.cached_unpinned_pages < tail_pages_max &&
+                ks.mapped_pages < ks.reserved_max_pages) {
+                const int want = std::min(
+                    ks.reserved_max_pages,
+                    ks.mapped_pages + std::max(tail_pages_max, kv_pool_.config().grow_step_pages));
+                const int grown = runtime_.grow_kv_pages(want);
+                if (grown > ks.mapped_pages) kv_pool_.grow_mapped(grown);
+            }
+        }
         const std::span<const int32_t> split_prefix(
             active_req.all_tokens.data(), static_cast<std::size_t>(split.split_to_save));
         const auto ck = kv_pool_.attach_checkpoint(
@@ -707,6 +732,9 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
         if (ck.checkpoint_slot >= 0) {
             runtime_.copy_slot(models::SlotRef{ck.checkpoint_slot, models::SlotKind::checkpoint},
                                models::SlotRef{active_req.slot_id, models::SlotKind::active});
+            if (!ck.tail_dst_pages.empty()) {
+                runtime_.copy_kv_pages(ck.tail_dst_pages, ck.tail_src_pages);
+            }
             active_req.highest_saved_split =
                 std::max(active_req.highest_saved_split, split.split_to_save);
         }
@@ -820,7 +848,7 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
     if (!keep_going) {
         for (std::size_t i = 0; i < active_.size(); ++i) {
             if (active_[i].get() == &active_req) {
-                finish_active(i, reason, true);
+                finish_active(i, reason, reason != FinishReason::cancelled);
                 return;
             }
         }
