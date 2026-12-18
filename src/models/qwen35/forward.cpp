@@ -1499,6 +1499,7 @@ void Qwen35Runtime::ensure_decode_scratch() {
     std::size_t peak = 0;
     const int max_rows = std::max(k_max_decode_m, state_->batch_logits_rows);
     const auto probe = [&](int rows, StepHeadKind hk, StepKind mode) {
+        if (rows <= 0 || rows > max_rows) return;
         nn::Ctx m = nn::Ctx::measure();
         const bool is_batch = (mode == StepKind::batch_verify);
         const StepGraphKey key{
@@ -1513,13 +1514,29 @@ void Qwen35Runtime::ensure_decode_scratch() {
         forward_step(m, key, is_batch ? &dummy_bs : nullptr);
         peak = std::max(peak, m.total_bytes());
     };
-    probe(max_rows, StepHeadKind::dense_logits, StepKind::batch_verify);
-    probe(max_rows, StepHeadKind::dense_logits, StepKind::solo_verify_only);
-    if (state_->pruned_unembed.ready) {
-        const int pruned_max = std::min(max_rows, kernels::head::pruned::k_max_batch_rows);
-        probe(pruned_max, StepHeadKind::pruned_topk, StepKind::batch_verify);
-        probe(pruned_max, StepHeadKind::pruned_topk, StepKind::solo_verify_only);
-    }
+    const bool has_fast_head =
+        state_->pruned_unembed.ready ||
+        kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
+    const auto probe_row = [&](int rows) {
+        if (rows <= 0 || rows > max_rows) return;
+        if (rows <= k_max_decode_m) {
+            probe(rows, StepHeadKind::dense_logits, StepKind::linear_decode);
+            probe(rows, StepHeadKind::prefill_last, StepKind::linear_decode);
+            if (has_fast_head) {
+                probe(rows, StepHeadKind::pruned_topk, StepKind::linear_decode);
+                probe(rows, StepHeadKind::pruned_topk, StepKind::solo_drafter_mega);
+            }
+        }
+        probe(rows, StepHeadKind::dense_logits, StepKind::batch_verify);
+        probe(rows, StepHeadKind::dense_logits, StepKind::solo_verify_only);
+        if (has_fast_head && rows <= kernels::head::pruned::k_max_batch_rows) {
+            probe(rows, StepHeadKind::pruned_topk, StepKind::batch_verify);
+            probe(rows, StepHeadKind::pruned_topk, StepKind::solo_verify_only);
+        }
+    };
+    for (uint8_t b : k_step_row_buckets) probe_row(static_cast<int>(b));
+    probe_row(k_max_decode_m);
+    probe_row(max_rows);
     const std::size_t need = math::align_up(peak, model::k_align_bytes);
     if (state_->decode_scratch.capacity_bytes() < need) {
         state_->decode_scratch = cuda::Arena(need);
