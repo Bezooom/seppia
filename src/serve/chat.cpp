@@ -25,11 +25,25 @@ constexpr auto k_sync_poll_interval = std::chrono::milliseconds(20);
 
 double elapsed_s(Clock::duration d) noexcept { return std::chrono::duration<double>(d).count(); }
 
+ImageOptions effective_image_options(const ImageOptions& base, const Engine& engine) {
+    ImageOptions opts = base;
+    opts.enabled = opts.enabled && engine.has_vision();
+    if (!opts.enabled) return opts;
+    const image::GridSpec grid = engine.vision_grid();
+    opts.limits.grid = grid;
+    opts.limits.tile_px = grid.tile_px;
+    const int chunk_cap = engine.live_stats().prefill_chunk_tokens;
+    if (chunk_cap > 0) {
+        opts.limits.max_tokens = std::min(opts.limits.max_tokens, chunk_cap);
+    }
+    return opts;
+}
+
 void feed_job_batch(JobBatch& batch, Job& job, text::StreamParser& parser, Metrics& metrics,
                     std::optional<Clock::time_point>& first_token_at,
                     std::optional<Clock::time_point>& last_token_at,
                     std::vector<TokenLogprob>& lp_rows, std::vector<text::Delta>& deltas,
-                    std::optional<std::string>& failure) {
+                    std::optional<std::string>& failure, int& failure_status) {
     std::size_t lp_idx = 0;
     deltas.clear();
     for (const int32_t tok : batch.tokens) {
@@ -55,7 +69,10 @@ void feed_job_batch(JobBatch& batch, Job& job, text::StreamParser& parser, Metri
         if (have_lp) ++lp_idx;
         if (parser.finished()) job.cancel(CancelReason::stop_sequence);
     }
-    if (batch.failure.has_value()) failure = std::move(batch.failure);
+    if (batch.failure.has_value()) {
+        failure = std::move(batch.failure);
+        failure_status = batch.failure_status;
+    }
     if (parser.finished() || batch.end) parser.finish(deltas);
 }
 
@@ -510,8 +527,7 @@ void ChatService::handle_count_tokens(
         }
         try {
             const Json chat_body = anthropic_to_chat_body(body, false);
-            ImageOptions img_opts = image_options_;
-            img_opts.enabled = img_opts.enabled && acq.lease->engine->has_vision();
+            const ImageOptions img_opts = effective_image_options(image_options_, *acq.lease->engine);
             const ParseOptions opts{.structured_outputs = structured_outputs_, .check_room = false};
             const ChatRequest parsed = parse_request(
                 chat_body, acq.lease->fmt, acq.lease->max_model_len, sampling_defaults_, img_opts,
@@ -529,6 +545,11 @@ void ChatService::handle_count_tokens(
             send_protocol_error(handle, ApiProtocol::anthropic_messages, 400,
                                 zdr_ ? log::sanitize_error_for_log(e.what()) : std::string(e.what()),
                                 std::move(base_headers), e.param);
+        } catch (const std::invalid_argument& e) {
+            metrics_.record_rejection(400, RejectReason::bad_request);
+            send_protocol_error(handle, ApiProtocol::anthropic_messages, 400,
+                                zdr_ ? log::sanitize_error_for_log(e.what()) : std::string(e.what()),
+                                std::move(base_headers));
         } catch (const std::exception& e) {
             metrics_.record_rejection(500, RejectReason::internal_error);
             send_protocol_error(handle, ApiProtocol::anthropic_messages, 500,
@@ -606,8 +627,7 @@ bool ChatService::parse_protocol_request(
             : protocol == ApiProtocol::openai_responses ? responses_to_chat_body(body)
                                                         : Json();
         const Json& chat_body = needs_xlate ? translated : body;
-        ImageOptions img_opts = image_options_;
-        img_opts.enabled = img_opts.enabled && lease->engine->has_vision();
+        const ImageOptions img_opts = effective_image_options(image_options_, *lease->engine);
         const ParseOptions opts{
             .structured_outputs = structured_outputs_,
             .check_room = true,
@@ -656,6 +676,11 @@ bool ChatService::parse_protocol_request(
         send_protocol_error(handle, protocol, 400,
                             zdr_ ? log::sanitize_error_for_log(e.what()) : std::string(e.what()),
                             std::move(base_headers), param);
+    } catch (const std::invalid_argument& e) {
+        metrics_.record_rejection(400, RejectReason::bad_request);
+        send_protocol_error(handle, protocol, 400,
+                            zdr_ ? log::sanitize_error_for_log(e.what()) : std::string(e.what()),
+                            std::move(base_headers));
     } catch (const std::exception& e) {
         metrics_.record_rejection(500, RejectReason::internal_error);
         log::error(std::string("completions error: ") + e.what());
@@ -754,6 +779,7 @@ void ChatService::complete_sync(ModelLease lease, std::shared_ptr<Job> job,
     std::optional<Clock::time_point> first_token_at;
     std::optional<Clock::time_point> last_token_at;
     std::optional<std::string> failure;
+    int failure_status = 500;
     std::vector<text::Delta> deltas;
 
     for (;;) {
@@ -766,7 +792,7 @@ void ChatService::complete_sync(ModelLease lease, std::shared_ptr<Job> job,
         JobBatch batch = job->take(k_sync_poll_interval);
         if (batch.empty()) continue;
         feed_job_batch(batch, *job, parser, metrics_, first_token_at, last_token_at, lp_rows,
-                       deltas, failure);
+                       deltas, failure, failure_status);
         if (parser.finish_reason().has_value()) break;
     }
     if (handle.is_closed()) {
@@ -791,8 +817,11 @@ void ChatService::complete_sync(ModelLease lease, std::shared_ptr<Job> job,
         return;
     }
     if (failure.has_value()) {
-        metrics_.record_rejection(500, RejectReason::internal_error);
-        send_protocol_error(handle, protocol, 500,
+        const int status = (failure_status == 400) ? 400 : 500;
+        const RejectReason reason =
+            status == 400 ? RejectReason::bad_request : RejectReason::internal_error;
+        metrics_.record_rejection(status, reason);
+        send_protocol_error(handle, protocol, status,
                             zdr_ ? log::sanitize_error_for_log(*failure) : *failure,
                             std::move(base_headers));
         return;
@@ -824,6 +853,7 @@ struct ChatService::SseSession {
     std::optional<Clock::time_point> first_token_at;
     std::optional<Clock::time_point> last_token_at;
     std::optional<std::string> failure;
+    int failure_status = 500;
     bool want_logprobs = false;
     bool has_explicit_cache_control = false;
     bool prefill_notified = false;
@@ -855,7 +885,10 @@ struct ChatService::SseSession {
             recorded = true;
             writer->fail("request cancelled by admin", out_tok);
         } else if (failure.has_value()) {
-            svc->metrics_.record_rejection(500, RejectReason::internal_error);
+            const int status = (failure_status == 400) ? 400 : 500;
+            const RejectReason reason =
+                status == 400 ? RejectReason::bad_request : RejectReason::internal_error;
+            svc->metrics_.record_rejection(status, reason);
             writer->fail(svc->zdr_ ? log::sanitize_error_for_log(*failure) : *failure, out_tok);
             recorded = true;
         } else {
@@ -889,7 +922,7 @@ struct ChatService::SseSession {
         }
         if (JobBatch batch = job->try_take(); !batch.empty()) {
             feed_job_batch(batch, *job, parser, svc->metrics_, first_token_at, last_token_at,
-                           lp_rows, deltas, failure);
+                           lp_rows, deltas, failure, failure_status);
             if (!deltas.empty()) {
                 const int created = has_explicit_cache_control ? job->cache_created_tokens() : 0;
                 writer->set_cache_usage(job->reused_tokens(), created);

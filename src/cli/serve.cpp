@@ -328,6 +328,7 @@ int serve(int argc, char** argv) {
             if (!lr.ok()) throw std::runtime_error("failed to load initial model: " + lr.detail);
             if (auto snap = router->find(specs[0].id); snap && snap->live) {
                 initial_stats = *snap->live;
+                vision_grid = snap->vision_grid;
                 has_vision = snap->has_vision;
             }
         }
@@ -349,7 +350,10 @@ int serve(int argc, char** argv) {
         srv_opts.model_id = specs[0].id;
         srv_opts.sampling = default_sampling;
         srv_opts.images.enabled = has_vision;
-        srv_opts.images.limits.max_tokens = f.image_max_tokens;
+        srv_opts.images.limits.max_tokens =
+            initial_stats.prefill_chunk_tokens > 0
+                ? std::min(f.image_max_tokens, initial_stats.prefill_chunk_tokens)
+                : f.image_max_tokens;
         srv_opts.images.limits.tile_px = vision_grid.tile_px;
         srv_opts.images.limits.grid = vision_grid;
         srv_opts.images.max_images = f.max_images;

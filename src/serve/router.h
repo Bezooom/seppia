@@ -142,6 +142,7 @@ struct ModelSnapshot {
     int max_model_len = 0;
     int64_t created = 0;
     bool has_vision = false;
+    image::GridSpec vision_grid{};
     int active_leases = 0;
     std::size_t parked_bytes = 0;
     SchedulerStats queue{};

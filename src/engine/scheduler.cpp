@@ -107,6 +107,7 @@ JobBatch Job::drain_locked() {
                           std::make_move_iterator(logprobs_.end()));
     logprobs_.clear();
     batch.failure = std::exchange(failure_, std::nullopt);
+    batch.failure_status = std::exchange(failure_status_, 500);
     batch.end = std::exchange(end_, false);
     return batch;
 }
@@ -194,11 +195,12 @@ bool Job::push_bounded(std::span<const int32_t> tokens, std::span<TokenLogprob> 
     return !overflow;
 }
 
-void Job::fail(std::string message) {
+void Job::fail(std::string message, int status) {
     std::function<void()> cb;
     {
         std::lock_guard lock(mu_);
         failure_ = std::move(message);
+        failure_status_ = status;
         cb = wake_cb_;
     }
     cv_.notify_all();
@@ -555,12 +557,15 @@ void Scheduler::run_job(Job& job) {
                       safe_reused, safe_prompt - safe_reused, st.generated_tokens,
                       st.prefill_s, st.decode_s);
         log::emit("request", fields);
+    } catch (const std::invalid_argument& e) {
+        log::warn(std::string("invalid generation request: ") + e.what());
+        job.fail(e.what(), 400);
     } catch (const std::exception& e) {
         log::error(std::string("generation failed: ") + e.what());
-        job.fail(std::string("generation failed: ") + e.what());
+        job.fail(std::string("generation failed: ") + e.what(), 500);
     } catch (...) {
         log::error("generation failed: unknown exception");
-        job.fail("generation failed: unknown exception");
+        job.fail("generation failed: unknown exception", 500);
     }
 }
 

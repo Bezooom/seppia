@@ -62,6 +62,7 @@ struct SlotSampling {
     bool has_bitmask = false;
     bool has_modifiers = false;
     bool has_gumbel_coupling = false;
+    bool want_logprobs = false;
 };
 
 struct AcceptResult {

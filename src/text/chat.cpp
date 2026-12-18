@@ -626,6 +626,9 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
     context["tools"] = std::move(tool_schemas);
     context["documents"] = nullptr;
     context["add_generation_prompt"] = d.add_generation_prompt;
+    const bool effort_is_none =
+        effort.is_string() && effort.get_ref<const std::string&>() == "none";
+    const bool passthrough_thinking_on = py::truthy(options.enable_thinking) && !effort_is_none;
     context["reasoning_effort"] =
         (!quant_effort && !py::truthy(options.enable_thinking) && effort.is_null()) ? Json("none")
                                                                                     : effort;
@@ -642,6 +645,8 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
         tier_level = quantized_effort(effort, py::truthy(options.enable_thinking));
         context["enable_thinking"] = tier_level != "off";
         context["reasoning_effort"] = std::string(tier_level);
+    } else {
+        context["enable_thinking"] = passthrough_thinking_on;
     }
     try {
         prompt.text = data_->chat_template.render(context);
@@ -652,11 +657,11 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
     if (data_->is_inline_tags()) {
         if (data_->think_open_id >= 0 && data_->think_close_id >= 0) {
             const bool thinking_off =
-                quant_effort ? (tier_level == "off") : !py::truthy(options.enable_thinking);
+                quant_effort ? (tier_level == "off") : !passthrough_thinking_on;
             prompt.prefill_ids =
                 thinking_off ? no_thinking_prefill() : std::vector<int32_t>{data_->think_open_id};
         }
-    } else if (!py::truthy(options.enable_thinking) && !options.force_tool_call && !has_tools) {
+    } else if (!passthrough_thinking_on && !options.force_tool_call && !has_tools) {
         prompt.text += d.turn_open;
         prompt.text += d.text_channel;
         prompt.prefill_ids = no_thinking_prefill();

@@ -482,12 +482,13 @@ SamplerGraphKey Sampler::select_graph_key(const BatchRequest& req, bool has_prun
         const SlotSampling& sampling = req.sampling[static_cast<std::size_t>(slot_idx)];
         const int slot_id = req.slots[static_cast<std::size_t>(slot_idx)].slot_id;
         const bool has_slot_modifiers = sampling.has_modifiers || slot_has_modifiers(slot_id);
+        const bool slot_wants_lp = sampling.want_logprobs || (sampling.logprobs_top_k > 0);
         key.has_bitmask = key.has_bitmask || sampling.has_bitmask;
         key.has_modifiers = key.has_modifiers || has_slot_modifiers;
-        key.has_logprobs = key.has_logprobs || (sampling.logprobs_top_k > 0);
+        key.has_logprobs = key.has_logprobs || slot_wants_lp;
         key.has_gumbel =
             key.has_gumbel || sampling.has_gumbel_coupling || (sampling.params.temperature > 0.0f);
-        if (sampling.has_bitmask || has_slot_modifiers || sampling.logprobs_top_k > 0) {
+        if (sampling.has_bitmask || has_slot_modifiers || slot_wants_lp) {
             can_fast_head = false;
             continue;
         }
@@ -723,7 +724,8 @@ BatchResult Sampler::download_and_commit(const BatchRequest& req, Stream stream,
 
     bool any_logprobs = false;
     for (int b = 0; b < req.active_slots; ++b) {
-        if (req.sampling[static_cast<std::size_t>(b)].logprobs_top_k > 0) {
+        const auto& s = req.sampling[static_cast<std::size_t>(b)];
+        if (s.want_logprobs || s.logprobs_top_k > 0) {
             any_logprobs = true;
             break;
         }
@@ -733,9 +735,11 @@ BatchResult Sampler::download_and_commit(const BatchRequest& req, Stream stream,
         host_logprobs_.resize(static_cast<std::size_t>(req.active_slots));
         host_logprob_row_.resize(static_cast<std::size_t>(vocab_size_));
         for (int b = 0; b < req.active_slots; ++b) {
-            const int top_k = req.sampling[static_cast<std::size_t>(b)].logprobs_top_k;
+            const auto& s = req.sampling[static_cast<std::size_t>(b)];
+            const bool wants_lp = s.want_logprobs || s.logprobs_top_k > 0;
+            const int top_k = std::max(0, s.logprobs_top_k);
             const auto& slot = req.slots[static_cast<std::size_t>(b)];
-            if (top_k <= 0 || slot.slot_id < 0 || host_slot_errors_[b] != SlotError::none ||
+            if (!wants_lp || slot.slot_id < 0 || host_slot_errors_[b] != SlotError::none ||
                 host_slot_accepted_tokens_[b] <= 0) {
                 continue;
             }
@@ -819,7 +823,8 @@ SlotSampleResult Sampler::sample_single_logits(int slot_id, const float* logits_
     out.error = br.slot_errors.empty() ? SlotError::none : br.slot_errors[0];
     out.token_id =
         (out.error == SlotError::none && !br.sampled_tokens.empty()) ? br.sampled_tokens[0] : -1;
-    if (out.error == SlotError::none && sampling.logprobs_top_k > 0 && !br.logprobs.empty()) {
+    if (out.error == SlotError::none && (sampling.want_logprobs || sampling.logprobs_top_k > 0) &&
+        !br.logprobs.empty()) {
         out.logprob = br.logprobs[0];
     }
     return out;

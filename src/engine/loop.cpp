@@ -263,6 +263,7 @@ models::SlotSampling Loop::build_slot_sampling(const ActiveReq& ar, bool has_gum
     out.has_bitmask = (s.constraint != nullptr && s.constraint->is_active());
     out.has_modifiers = s.has_logit_modifiers();
     out.has_gumbel_coupling = has_gumbel && (s.temperature > 0.0f) && (out.forced_token_id < 0);
+    out.want_logprobs = s.logprobs;
     return out;
 }
 

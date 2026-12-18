@@ -414,11 +414,12 @@ void Qwen35Runtime::run_full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int 
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
         if (is_prefill) {
             if (pf_slices.empty()) {
+                const int64_t rope_pos0 = pos0 + state_->rope_pos_delta[0];
                 hybrid_ops::qsa_qkv_prep_bf16(
                     qg_ptr, qg_stride, k_src, k_stride, v_src, v_stride, aw.q_norm, aw.k_norm,
                     q_out.data, k_out.data, v_out.data, tokens, q_heads, kv_heads, head_dim,
-                    rotary_dim, model_.rms_norm_eps, model_.rope_theta, pos0, nullptr, !use_mrope,
-                    c.stream);
+                    rotary_dim, model_.rms_norm_eps, model_.rope_theta, rope_pos0, nullptr,
+                    !use_mrope, c.stream);
                 if (use_mrope) {
                     hybrid_ops::apply_imrope_neox_bf16(q_out.data, k_out.data, mrope_thw_dev,
                                                        tokens, q_heads, kv_heads, head_dim,
@@ -485,11 +486,14 @@ void Qwen35Runtime::run_full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int 
                     __nv_bfloat16* dv = v_out.data + static_cast<std::size_t>(sl.offset) * kv_rows;
                     __nv_bfloat16* dout =
                         attn_out.data + static_cast<std::size_t>(sl.offset) * (q_heads * head_dim);
+                    const int64_t slice_rope_pos0 =
+                        static_cast<int64_t>(sl.start_pos) +
+                        state_->rope_pos_delta[static_cast<std::size_t>(sl.slot_id)];
                     hybrid_ops::qsa_qkv_prep_bf16(
                         sqg, qg_stride, sk, k_stride, sv, v_stride, aw.q_norm, aw.k_norm, dq, dk,
                         dv, sl.tokens, q_heads, kv_heads, head_dim, rotary_dim,
-                        model_.rms_norm_eps, model_.rope_theta, sl.start_pos, nullptr, !use_mrope,
-                        c.stream);
+                        model_.rms_norm_eps, model_.rope_theta, slice_rope_pos0, nullptr,
+                        !use_mrope, c.stream);
                     if (use_mrope) {
                         hybrid_ops::apply_imrope_neox_bf16(
                             dq, dk, mrope_thw_dev + static_cast<std::size_t>(sl.offset) * 3u,
@@ -578,7 +582,8 @@ void Qwen35Runtime::run_full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int 
                 qg_ptr, qg_stride, k_src, k_stride, v_src, v_stride, aw.q_norm, aw.k_norm,
                 q_out.data, k_out.data, v_out.data, bs->slots_dev, bs->bucket_slots, tokens,
                 q_heads, kv_heads, head_dim, rotary_dim, model_.rms_norm_eps, model_.rope_theta,
-                true, c.stream, direct_store ? &dks : nullptr, bs->slot_trees_dev);
+                true, c.stream, direct_store ? &dks : nullptr, bs->slot_trees_dev,
+                bs->slot_rope_deltas_dev);
             if (!direct_store) {
                 kernels::attn::gqa_pack_kv_slots(
                     {.format = fmt,
@@ -657,10 +662,12 @@ void Qwen35Runtime::run_full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int 
                     .aux_page_stride_bytes = state_->aux_page_stride_bytes,
                 };
             }
+            const int64_t rope_pos0 = pos_dev != nullptr ? int64_t{0} : (pos0 + state_->rope_pos_delta[0]);
             hybrid_ops::qsa_qkv_prep_bf16(
                 qg_ptr, qg_stride, k_src, k_stride, v_src, v_stride, aw.q_norm, aw.k_norm,
                 q_out.data, k_out.data, v_out.data, tokens, q_heads, kv_heads, head_dim, rotary_dim,
-                model_.rms_norm_eps, model_.rope_theta, pos0, pos_dev, true, c.stream,
+                model_.rms_norm_eps, model_.rope_theta, rope_pos0,
+                pos_dev != nullptr ? (pos_dev + 1) : nullptr, true, c.stream,
                 solo_tree_spec != nullptr ? solo_tree_spec->depth : nullptr,
                 direct_store ? &dks : nullptr);
             if (!direct_store) {
@@ -1355,16 +1362,31 @@ void Qwen35Runtime::run_prefill_chunk(std::span<const int32_t> tokens,
         CUDA_CHECK(cudaMemcpyAsync(h.data, stage, total_b, cudaMemcpyHostToDevice, stream));
         cuda::sync_setup(stream);
     } else {
-        const int32_t* src_tok = tokens.data();
-        if (state_->host_prefill_tokens != nullptr && n_tok <= state_->prefill_tok_cap) {
-            std::memcpy(state_->host_prefill_tokens, tokens.data(),
+        const auto ring_idx = static_cast<std::size_t>(state_->prefill_tok_ring_slot & 1);
+        int32_t* const host_toks = state_->host_prefill_tokens[ring_idx];
+        if (host_toks != nullptr && n_tok <= state_->prefill_tok_cap) {
+            state_->prefill_tok_ring_slot ^= 1;
+            if (state_->prefill_tok_in_flight[ring_idx] && state_->ev_prefill_tok_done[ring_idx]) {
+                cuda::sync_stage(state_->ev_prefill_tok_done[ring_idx]);
+                state_->prefill_tok_in_flight[ring_idx] = false;
+            }
+            std::memcpy(host_toks, tokens.data(),
                         static_cast<std::size_t>(n_tok) * sizeof(int32_t));
-            src_tok = state_->host_prefill_tokens;
+            CUDA_CHECK(cudaMemcpyAsync(tok_dev.data, host_toks,
+                                       static_cast<std::size_t>(n_tok) * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, stream));
+            if (state_->ev_prefill_tok_done[ring_idx]) {
+                state_->ev_prefill_tok_done[ring_idx].record(stream);
+                state_->prefill_tok_in_flight[ring_idx] = true;
+            }
+        } else {
+            perf::state().note("pageable_h2d",
+                               "qwen35::prefill: token upload fell back to pageable H2D");
+            CUDA_CHECK(cudaMemcpyAsync(tok_dev.data, tokens.data(),
+                                       static_cast<std::size_t>(n_tok) * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, stream));
+            cuda::sync_setup(stream);
         }
-        CUDA_CHECK(cudaMemcpyAsync(tok_dev.data, src_tok,
-                                   static_cast<std::size_t>(n_tok) * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, stream));
-        if (src_tok != state_->host_prefill_tokens) cuda::sync_setup(stream);
         const nn::Embedding emb{weights_->embed, nullptr, &cfg_.profile.precision.paths};
         emb.forward(c, tok_dev.data, n_tok, h);
     }
@@ -1510,7 +1532,7 @@ void Qwen35Runtime::ensure_decode_scratch() {
             .bucket_slots = static_cast<uint8_t>(is_batch ? std::min(state_->max_slots, rows) : 1),
         };
         const BatchStepSlots dummy_bs{state_->dev_batch_slots, static_cast<int>(key.bucket_slots),
-                                      nullptr};
+                                      nullptr, state_->dev_step_in->slot_rope_deltas};
         forward_step(m, key, is_batch ? &dummy_bs : nullptr);
         peak = std::max(peak, m.total_bytes());
     };

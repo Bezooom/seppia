@@ -50,6 +50,7 @@
 namespace seppia::models::qwen35 {
 
 inline constexpr int k_max_checkpoint_slots = 32;
+inline constexpr int k_max_total_slots = k_max_active_slots + k_max_checkpoint_slots;
 inline constexpr int k_max_prefill_chunk_tokens = 16384;
 inline constexpr int k_max_step_rows = 64;
 inline constexpr int k_evict_tree_m = draft::DraftPolicy::k_evict_tree_rows;
@@ -128,6 +129,7 @@ struct StepInDev {
     const kernels::TreeSpec* dev_draft_slot_trees = nullptr;
     int32_t dev_draft_stride = 0;
     int8_t draft_src_idx[k_max_active_slots]{};
+    int64_t slot_rope_deltas[k_max_active_slots]{};
 };
 static_assert(std::is_trivially_copyable_v<StepInDev>);
 static_assert(!std::is_polymorphic_v<StepInDev>);
@@ -201,6 +203,7 @@ struct BatchStepSlots {
     const kernels::SlotInput* slots_dev = nullptr;
     int bucket_slots = 0;
     const kernels::TreeSpec* slot_trees_dev = nullptr;
+    const int64_t* slot_rope_deltas_dev = nullptr;
 };
 
 struct PendingGdnState {
@@ -415,7 +418,10 @@ struct State {
 
     StepIoBuffer step_io{};
     cuda::PinnedHost prefill_tok_pinned;
-    int32_t* host_prefill_tokens = nullptr;
+    std::array<int32_t*, 2> host_prefill_tokens{nullptr, nullptr};
+    std::array<cuda::Event, 2> ev_prefill_tok_done;
+    std::array<bool, 2> prefill_tok_in_flight{false, false};
+    int prefill_tok_ring_slot = 0;
     int prefill_tok_cap = 0;
     cuda::PinnedHost prefill_embed_pinned;
     std::size_t prefill_embed_cap_bytes = 0;
@@ -431,7 +437,7 @@ struct State {
     int32_t* host_page_updates = nullptr;
     std::vector<uint32_t> host_spec_bitmask;
     std::vector<std::vector<int32_t>> host_block_tables;
-    int64_t rope_pos_delta = 0;
+    std::array<int64_t, k_max_total_slots> rope_pos_delta{};
     int32_t solo_linear_token = 0;
     int32_t solo_linear_accepted = 0;
     SlotError solo_linear_error = SlotError::none;

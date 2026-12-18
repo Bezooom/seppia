@@ -127,6 +127,7 @@ void Qwen35Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
             .slots_dev = state_->sampler.slot_inputs_dev(),
             .bucket_slots = static_cast<int>(key.bucket_slots),
             .slot_trees_dev = key.batch_tree() ? state_->dev_batch_trees : nullptr,
+            .slot_rope_deltas_dev = state_->dev_step_in->slot_rope_deltas,
         };
         const BatchStepSlots* bs_ptr = (key.mode == StepKind::batch_verify) ? &bs : nullptr;
         const auto replay = model::capture_only(step_graphs_, key, stream, [&] {
@@ -268,7 +269,7 @@ BatchResult Qwen35Runtime::step_batch(const BatchRequest& req) {
         StepInDev in{};
         in.tokens[0] = slot0.token_id;
         in.pos[0] = static_cast<int64_t>(slot0.seq_tokens);
-        in.pos[1] = static_cast<int64_t>(slot0.seq_tokens) + state_->rope_pos_delta;
+        in.pos[1] = static_cast<int64_t>(slot0.seq_tokens) + state_->rope_pos_delta[0];
         in.cur_gdn_bank = state_->pending_gdn.cur_bank & 1;
         in.active_rows = 1;
         in.active_slots = 1;
@@ -468,6 +469,10 @@ BatchResult Qwen35Runtime::step_batch(const BatchRequest& req) {
 
     for (int slot_idx = 0; slot_idx < req.active_slots; ++slot_idx) {
         const SlotInput& slot = req.slots[static_cast<std::size_t>(slot_idx)];
+        if (slot.slot_id >= 0 && slot.slot_id < k_max_active_slots) {
+            in.slot_rope_deltas[slot.slot_id] =
+                state_->rope_pos_delta[static_cast<std::size_t>(slot.slot_id)];
+        }
         if (slot.slot_id < 0 || slot.offset_rows < 0 || slot.offset_rows >= exec_rows) continue;
         in.tokens[slot.offset_rows] = slot.token_id;
         const int draft_base = slot.offset_rows - slot_idx;
@@ -548,6 +553,7 @@ BatchResult Qwen35Runtime::step_batch(const BatchRequest& req) {
         .slots_dev = state_->sampler.slot_inputs_dev(),
         .bucket_slots = capture_slots,
         .slot_trees_dev = use_batch_tree ? state_->dev_batch_trees : nullptr,
+        .slot_rope_deltas_dev = state_->dev_step_in->slot_rope_deltas,
     };
 
     const model::GraphCaptureResult replay =
@@ -1003,7 +1009,7 @@ SpecStats Qwen35Runtime::run_spec_decode(
 
             StepInDev in{};
             in.pos[0] = static_cast<int64_t>(round_pos);
-            in.pos[1] = static_cast<int64_t>(round_pos) + state_->rope_pos_delta;
+            in.pos[1] = static_cast<int64_t>(round_pos) + state_->rope_pos_delta[0];
             in.cur_gdn_bank = next_gdn_bank;
             in.active_rows = tree_m;
             in.active_slots = 1;
@@ -1097,7 +1103,7 @@ SpecStats Qwen35Runtime::run_spec_decode(
             in.tokens[0] = anchor;
             for (int i = 0; i < k_draft; ++i) in.tokens[i + 1] = wide_draft[static_cast<std::size_t>(i)];
             in.pos[0] = static_cast<int64_t>(round_pos);
-            in.pos[1] = static_cast<int64_t>(round_pos) + state_->rope_pos_delta;
+            in.pos[1] = static_cast<int64_t>(round_pos) + state_->rope_pos_delta[0];
             in.cur_gdn_bank = next_gdn_bank;
             in.active_rows = m;
             in.active_slots = 1;
@@ -1214,7 +1220,7 @@ SpecStats Qwen35Runtime::run_spec_decode(
                 in.tokens[0] = anchor;
                 for (int i = 0; i < k_draft; ++i) in.tokens[i + 1] = state_->host_draft_tokens[i];
                 in.pos[0] = static_cast<int64_t>(round_pos);
-                in.pos[1] = static_cast<int64_t>(round_pos) + state_->rope_pos_delta;
+                in.pos[1] = static_cast<int64_t>(round_pos) + state_->rope_pos_delta[0];
                 in.cur_gdn_bank = next_gdn_bank;
                 in.active_rows = m;
                 in.active_slots = 1;

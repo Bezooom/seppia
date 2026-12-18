@@ -865,6 +865,72 @@ void test_tool_call_inside_thinking(const ChatFormat& qwen) {
     }
 }
 
+void test_passthrough_inline_enable_thinking_and_effort_none() {
+    static constexpr ChatDialect k_qwen35_like{
+        .name = "qwen35-like",
+        .framing = ChatFraming::inline_tags,
+        .effort_policy = EffortPolicy::passthrough,
+        .strip_generation_tags = true,
+        .require_template = true,
+        .add_generation_prompt = true,
+        .normalize_content_parts = true,
+        .trim_stream_text = true,
+        .probe_token = "<|im_start|>",
+        .probe_token_alt = "<|im_end|>",
+        .think_open = "<think>",
+        .think_close = "</think>",
+        .required_stops = {"<|im_end|>"},
+        .image_placeholder = "<|image_pad|>",
+    };
+    static constexpr std::array<std::string_view, 5> k_specials = {
+        "<|im_start|>", "<|im_end|>", "<think>", "</think>", "<|image_pad|>",
+    };
+    constexpr std::string_view k_tmpl =
+        "{%- for m in messages -%}{{- '<|im_start|>' ~ m.role ~ '\n' ~ m.content ~ '<|im_end|>\n' -}}{%- endfor -%}"
+        "{%- if add_generation_prompt -%}"
+        "{{- '<|im_start|>assistant\n' -}}"
+        "{%- if enable_thinking is defined and enable_thinking is false -%}"
+        "{{- '<think>\n\n</think>\n\n' -}}"
+        "{%- else -%}"
+        "{{- '<think>\n' -}}"
+        "{%- endif -%}"
+        "{%- endif -%}";
+    const ChatFormat fmt = seppia::test::make_chat_format(k_specials, k_tmpl, k_qwen35_like);
+    const OJson msgs = OJson::array({{{"role", "user"}, {"content", "2+2?"}}});
+    const int32_t think_open_id = *fmt.tokenizer().token_id("<think>");
+
+    {
+        ChatOptions opts;
+        opts.enable_thinking = true;
+        const RenderedPrompt p = fmt.render(msgs, nullptr, opts);
+        SEPPIA_TEST_CHECK(p.text.ends_with("<|im_start|>assistant\n<think>\n"));
+        SEPPIA_TEST_CHECK(p.prefill_ids == std::vector<int32_t>{think_open_id});
+    }
+    {
+        ChatOptions opts;
+        opts.enable_thinking = false;
+        const RenderedPrompt p = fmt.render(msgs, nullptr, opts);
+        SEPPIA_TEST_CHECK(p.text.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+        SEPPIA_TEST_CHECK(p.prefill_ids == fmt.no_thinking_prefill());
+    }
+    {
+        ChatOptions opts;
+        opts.enable_thinking = true;
+        opts.reasoning_effort = "none";
+        const RenderedPrompt p = fmt.render(msgs, nullptr, opts);
+        SEPPIA_TEST_CHECK(p.text.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+        SEPPIA_TEST_CHECK(p.prefill_ids == fmt.no_thinking_prefill());
+    }
+    {
+        ChatOptions opts;
+        opts.enable_thinking = true;
+        opts.reasoning_effort = "low";
+        const RenderedPrompt p = fmt.render(msgs, nullptr, opts);
+        SEPPIA_TEST_CHECK(p.text.ends_with("<|im_start|>assistant\n<think>\n"));
+        SEPPIA_TEST_CHECK(p.prefill_ids == std::vector<int32_t>{think_open_id});
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -889,5 +955,6 @@ int main() {
         test_tool_call_inside_thinking(qwen);
         test_turn_boundary_gen_prompt(qwen, fmt);
         test_custom_chat_dialect();
+        test_passthrough_inline_enable_thinking_and_effort_none();
     });
 }

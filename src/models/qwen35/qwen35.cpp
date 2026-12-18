@@ -171,6 +171,8 @@ Qwen35Runtime::Qwen35Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     state_->draft_join_event = cuda::Event::create();
     state_->ev_in_consumed = cuda::Event::create();
     state_->ev_flush_gdn_h2d_done = cuda::Event::create();
+    state_->ev_prefill_tok_done[0] = cuda::Event::create();
+    state_->ev_prefill_tok_done[1] = cuda::Event::create();
     state_->num_full = full_layer_count(model_);
     state_->num_gdn = gdn_layer_count(model_);
     verify_widths_ = {1, 2, 3, 4, 5, 6, 7, 8};
@@ -221,6 +223,14 @@ Qwen35Runtime::~Qwen35Runtime() noexcept {
     if (state_ && state_->flush_gdn_h2d_in_flight && state_->ev_flush_gdn_h2d_done) {
         cuda::drain_teardown(state_->ev_flush_gdn_h2d_done);
         state_->flush_gdn_h2d_in_flight = false;
+    }
+    if (state_) {
+        for (std::size_t i = 0; i < state_->ev_prefill_tok_done.size(); ++i) {
+            if (state_->prefill_tok_in_flight[i] && state_->ev_prefill_tok_done[i]) {
+                cuda::drain_teardown(state_->ev_prefill_tok_done[i]);
+                state_->prefill_tok_in_flight[i] = false;
+            }
+        }
     }
     if (state_ && state_->draft_bg_stream) cuda::drain_teardown(state_->draft_bg_stream.get());
     if (state_ && state_->aux_stream) cuda::drain_teardown(state_->aux_stream.get());
@@ -474,7 +484,7 @@ const float* Qwen35Runtime::run_step(int m) {
     StepInDev in{};
     for (int i = 0; i < m; ++i) in.tokens[i] = last_input_tokens_[static_cast<std::size_t>(i)];
     in.pos[0] = static_cast<int64_t>(last_input_pos_);
-    in.pos[1] = static_cast<int64_t>(last_input_pos_) + state_->rope_pos_delta;
+    in.pos[1] = static_cast<int64_t>(last_input_pos_) + state_->rope_pos_delta[0];
     in.cur_gdn_bank = state_->pending_gdn.cur_bank & 1;
     in.active_rows = m;
     in.active_slots = 1;
@@ -509,7 +519,7 @@ void Qwen35Runtime::run_greedy_step1() {
     StepInDev in{};
     in.tokens[0] = last_input_tokens_[0];
     in.pos[0] = static_cast<int64_t>(last_input_pos_);
-    in.pos[1] = static_cast<int64_t>(last_input_pos_) + state_->rope_pos_delta;
+    in.pos[1] = static_cast<int64_t>(last_input_pos_) + state_->rope_pos_delta[0];
     in.cur_gdn_bank = state_->pending_gdn.cur_bank & 1;
     in.active_rows = 1;
     in.active_slots = 1;
@@ -598,11 +608,10 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
                 ++c_pos;
             }
         }
-        if (slot_id == 0) {
-            state_->rope_pos_delta = static_cast<int64_t>(p) - static_cast<int64_t>(full_len);
-        }
-    } else if (req.start_pos == 0 && slot_id == 0) {
-        state_->rope_pos_delta = 0;
+        state_->rope_pos_delta[static_cast<std::size_t>(slot_id)] =
+            static_cast<int64_t>(p) - static_cast<int64_t>(full_len);
+    } else if (req.start_pos == 0) {
+        state_->rope_pos_delta[static_cast<std::size_t>(slot_id)] = 0;
     }
 
     std::vector<int32_t> sanitized;

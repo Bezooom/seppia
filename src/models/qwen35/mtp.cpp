@@ -268,7 +268,10 @@ void MtpDrafter::stage_step_inputs(int32_t anchor_token, std::span<const int32_t
     SEPPIA_CHECK(steps >= 0 && steps <= k_max_mtp_steps,
                  "qwen35::mtp: steps exceeds staging cap");
 
-    const int64_t rope_delta = (active_slot_ == 0) ? rt_.runtime_state().rope_pos_delta : 0;
+    const int64_t rope_delta =
+        (active_slot_ >= 0 && active_slot_ < k_max_total_slots)
+            ? rt_.runtime_state().rope_pos_delta[static_cast<std::size_t>(active_slot_)]
+            : 0;
     for (int i = 0; i < n_kv; ++i) {
         host_step_stage_->kv_toks[i] =
             draft::sanitize_token_id(kv_tokens[static_cast<std::size_t>(i)], image_token_id());
@@ -653,7 +656,10 @@ void MtpDrafter::run_kv_pairs(std::span<const int32_t> tokens, const __nv_bfloat
                  "qwen35::mtp: KV pairs exceed max_ctx");
     const int hidden = rt_.config().hidden;
     const int rope_delta =
-        (active_slot_ == 0) ? static_cast<int>(rt_.runtime_state().rope_pos_delta) : 0;
+        (active_slot_ >= 0 && active_slot_ < k_max_total_slots)
+            ? static_cast<int>(
+                  rt_.runtime_state().rope_pos_delta[static_cast<std::size_t>(active_slot_)])
+            : 0;
     auto s = static_cast<cudaStream_t>(stream);
 
     int done = 0;

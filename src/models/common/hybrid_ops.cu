@@ -933,7 +933,8 @@ qsa_qkv_prep_slots_kernel(const __nv_bfloat16* qg, int qg_row_stride, const __nv
                           const float* __restrict__ q_norm_w, const float* __restrict__ k_norm_w,
                           __nv_bfloat16* q_out, __nv_bfloat16* k_out, __nv_bfloat16* v_out,
                           const kernels::SlotInput* __restrict__ slots_dev,
-                          const kernels::TreeSpec* __restrict__ slot_trees_dev, int bucket_slots,
+                          const kernels::TreeSpec* __restrict__ slot_trees_dev,
+                          const int64_t* __restrict__ slot_rope_deltas_dev, int bucket_slots,
                           int q_heads, int kv_heads, int total_slots, int head_dim, int rotary_dim,
                           float eps, float neg_2_log_theta_over_d, bool apply_rope,
                           QsaDirectKvStore kv_store, uint32_t zero_opaque) {
@@ -959,7 +960,11 @@ qsa_qkv_prep_slots_kernel(const __nv_bfloat16* qg, int qg_row_stride, const __nv
                 (slot_trees_dev != nullptr && dt >= 0 && dt < kernels::k_max_tree_nodes)
                     ? static_cast<int>(slot_trees_dev[b].depth[dt])
                     : dt;
-            s_pos = static_cast<int64_t>(slot.seq_tokens) + pos_off;
+            const int64_t rope_delta =
+                (slot_rope_deltas_dev != nullptr && slot.slot_id >= 0)
+                    ? slot_rope_deltas_dev[slot.slot_id]
+                    : 0;
+            s_pos = static_cast<int64_t>(slot.seq_tokens) + rope_delta + pos_off;
             if (direct_kv) {
                 const int64_t kv_pos = static_cast<int64_t>(slot.seq_tokens) + dt;
                 const int lp = static_cast<int>(kv_pos >> 4);
@@ -1449,7 +1454,8 @@ void qsa_qkv_prep_slots_bf16(const __nv_bfloat16* qg, int qg_row_stride,
                              int head_dim, int rotary_dim, float eps, float rope_theta,
                              bool apply_rope, cudaStream_t stream,
                              const QsaDirectKvStore* kv_store,
-                             const kernels::TreeSpec* slot_trees_dev) {
+                             const kernels::TreeSpec* slot_trees_dev,
+                             const int64_t* slot_rope_deltas_dev) {
     if (bucket_slots <= 0 || max_rows <= 0) return;
     QsaDirectKvStore kv = kv_store != nullptr ? *kv_store : QsaDirectKvStore{};
     if (kv.k_cache != nullptr && kv.v_cache != nullptr) {
@@ -1480,9 +1486,9 @@ void qsa_qkv_prep_slots_bf16(const __nv_bfloat16* qg, int qg_row_stride,
     CUDA_CHECK(kernels::pdl_launch(qsa_qkv_prep_slots_kernel, grid, dim3(k_threads), 0, stream,
                                    kernels::pdl_device_enabled(), qg, qg_row_stride, k_src,
                                    k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w, q_out,
-                                   k_out, v_out, slots_dev, slot_trees_dev, bucket_slots, q_heads,
-                                   kv_heads, total_slots, head_dim, rotary_dim, eps,
-                                   neg_2_log_theta_over_d, apply_rope, kv, 0u));
+                                   k_out, v_out, slots_dev, slot_trees_dev, slot_rope_deltas_dev,
+                                   bucket_slots, q_heads, kv_heads, total_slots, head_dim,
+                                   rotary_dim, eps, neg_2_log_theta_over_d, apply_rope, kv, 0u));
 }
 
 __global__ void __launch_bounds__(k_threads)

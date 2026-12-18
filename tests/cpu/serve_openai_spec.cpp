@@ -949,8 +949,9 @@ void test_thinking_answer_reserve_and_loop_guard() {
     struct BudgetCase { int max_tok; std::optional<int> req; int reserve; int expect; };
     for (const BudgetCase& tc : {
              BudgetCase{0, std::nullopt, 512, 0}, {1, std::nullopt, 512, 0}, {2, std::nullopt, 512, 0},
-             {32, std::nullopt, 512, 0}, {64, std::nullopt, 512, 0}, {128, std::nullopt, 512, 0},
-             {256, std::nullopt, 512, 0}, {512, std::nullopt, 512, 0},
+             {7, std::nullopt, 512, 0}, {8, std::nullopt, 512, 4}, {16, std::nullopt, 512, 8},
+             {32, std::nullopt, 512, 16}, {64, std::nullopt, 512, 32}, {128, std::nullopt, 512, 64},
+             {256, std::nullopt, 512, 171}, {512, std::nullopt, 512, 342}, {600, std::nullopt, 512, 400},
              {1024, std::nullopt, 256, 768}, {1024, std::nullopt, 512, 683},
              {2048, std::nullopt, 512, 1536}, {2048, std::nullopt, 0, 0},
              {4096, std::nullopt, 512, 3584}, {4096, std::nullopt, 2000, 2731}, {4096, std::nullopt, 0, 0},
@@ -1012,10 +1013,15 @@ void test_thinking_answer_reserve_and_loop_guard() {
         for (const ReqCase& tc : {
                  ReqCase{"/v1/chat/completions", chat_req("qwen4-guard", "hi", {{"max_tokens", 2048}}), 1536},
                  ReqCase{"/v1/chat/completions", chat_req("qwen4-guard", "hi", {{"max_tokens", 1024}}), 683},
+                 ReqCase{"/v1/chat/completions", chat_req("qwen4-guard", "hi", {{"max_tokens", 512}}), 342},
+                 ReqCase{"/v1/chat/completions", chat_req("qwen4-guard", "hi", {{"max_tokens", 64}}), 32},
+                 ReqCase{"/v1/chat/completions", chat_req("qwen4-guard", "hi", {{"max_tokens", 16}}), 8},
                  ReqCase{"/v1/chat/completions",
                          chat_req("qwen4-guard", "hi", {{"max_completion_tokens", 256}, {"thinking_budget_tokens", 5}}), 5},
                  ReqCase{"/v1/chat/completions",
                          chat_req("qwen4-guard", "hi", {{"max_tokens", 256}, {"enable_thinking", false}}), 0},
+                 ReqCase{"/v1/chat/completions",
+                         chat_req("qwen4-guard", "hi", {{"max_tokens", 256}, {"reasoning_effort", "none"}}), 0},
                  ReqCase{"/v1/messages", chat_req("qwen4-guard", "hi", {{"max_tokens", 1024}}), 683},
                  ReqCase{"/v1/messages",
                          chat_req("qwen4-guard", "hi", {{"max_tokens", 128}, {"thinking", {{"type", "enabled"}, {"budget_tokens", 6}}}}), 6},
@@ -1039,9 +1045,15 @@ void test_thinking_answer_reserve_and_loop_guard() {
                         chat_req("qwen4-guard", "hi", {{"max_tokens", 256}}));
         const auto c_short = ts.engine.calls().back().sampling.constraint;
         SEPPIA_TEST_CHECK(c_short != nullptr && !c_short->is_active());
-        SEPPIA_TEST_EQ(c_short->remaining_before_forced_close(), -1);
+        SEPPIA_TEST_EQ(c_short->remaining_before_forced_close(), 171);
         const auto g_short = models::eval_solo_constraint_gate(c_short.get(), 256, 8, 15, 16);
         SEPPIA_TEST_CHECK(g_short.allow_mega && g_short.allow_wide && g_short.allow_cascade);
+
+        (void)post_json(ts.cli, "/v1/chat/completions",
+                        chat_req("qwen4-guard", "hi", {{"max_tokens", 4}}));
+        const auto c_tiny = ts.engine.calls().back().sampling.constraint;
+        SEPPIA_TEST_CHECK(c_tiny != nullptr && !c_tiny->is_active());
+        SEPPIA_TEST_EQ(c_tiny->remaining_before_forced_close(), -1);
 
         (void)post_json(ts.cli, "/v1/chat/completions",
                         chat_req("qwen4-guard", "hi", {{"max_completion_tokens", 32}, {"thinking_budget_tokens", 32}}));
@@ -1297,6 +1309,96 @@ void test_api_key_cache_isolation_modes() {
     }
 }
 
+std::string make_solid_bmp_data_uri(int width, int height) {
+    const int row_stride = ((width * 3 + 3) / 4) * 4;
+    const uint32_t pixel_bytes = static_cast<uint32_t>(row_stride * height);
+    const uint32_t file_bytes = 54u + pixel_bytes;
+    std::vector<uint8_t> bmp(file_bytes, 0u);
+    auto put_u16 = [&](std::size_t off, uint16_t v) {
+        bmp[off] = static_cast<uint8_t>(v & 0xFFu);
+        bmp[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    };
+    auto put_u32 = [&](std::size_t off, uint32_t v) {
+        bmp[off] = static_cast<uint8_t>(v & 0xFFu);
+        bmp[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        bmp[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        bmp[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+    };
+    bmp[0] = 'B';
+    bmp[1] = 'M';
+    put_u32(2, file_bytes);
+    put_u32(10, 54u);
+    put_u32(14, 40u);
+    put_u32(18, static_cast<uint32_t>(width));
+    put_u32(22, static_cast<uint32_t>(height));
+    put_u16(26, 1u);
+    put_u16(28, 24u);
+    put_u32(34, pixel_bytes);
+    static constexpr char k_b64[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out = "data:image/bmp;base64,";
+    out.reserve(out.size() + ((bmp.size() + 2u) / 3u) * 4u);
+    std::size_t i = 0;
+    for (; i + 2u < bmp.size(); i += 3u) {
+        const unsigned v = (unsigned(bmp[i]) << 16) | (unsigned(bmp[i + 1]) << 8) | unsigned(bmp[i + 2]);
+        out += {k_b64[v >> 18], k_b64[(v >> 12) & 63], k_b64[(v >> 6) & 63], k_b64[v & 63]};
+    }
+    if (i + 1u == bmp.size()) {
+        const unsigned v = unsigned(bmp[i]) << 16;
+        out += {k_b64[v >> 18], k_b64[(v >> 12) & 63], '=', '='};
+    } else if (i + 2u == bmp.size()) {
+        const unsigned v = (unsigned(bmp[i]) << 16) | (unsigned(bmp[i + 1]) << 8);
+        out += {k_b64[v >> 18], k_b64[(v >> 12) & 63], k_b64[(v >> 6) & 63], '='};
+    }
+    return out;
+}
+
+void test_vision_chunk_clamp_and_invalid_arg_http400() {
+    const text::ChatFormat fmt = make_qwen4_chat_format();
+    {
+        FakeConfig cfg = make_reply_cfg("vision-clamp", fmt, "</think>ok<|im_end|>", 4096);
+        cfg.has_vision = true;
+        cfg.vision_grid = image::GridSpec{.tile_px = 32};
+        cfg.initial_stats.prefill_chunk_tokens = 16;
+        serve::ServerOptions opts;
+        opts.images.enabled = true;
+        opts.images.limits.max_tokens = 4096;
+        TestServer ts(std::move(cfg), fmt, opts);
+
+        const auto snap = ts.router->find("vision-clamp");
+        SEPPIA_TEST_CHECK(snap.has_value());
+        SEPPIA_TEST_EQ(snap->vision_grid.tile_px, 32);
+
+        const Json body = {
+            {"model", "vision-clamp"},
+            {"max_tokens", 16},
+            {"messages", Json::array({{{"role", "user"},
+                {"content", Json::array({
+                    {{"type", "text"}, {"text", "describe"}},
+                    {{"type", "image_url"}, {"image_url", {{"url", make_solid_bmp_data_uri(256, 256)}}}},
+                })}}})},
+        };
+        const Json resp = post_json(ts.cli, "/v1/chat/completions", body, 200);
+        SEPPIA_TEST_EQ(resp.at("choices").at(0).at("message").at("content").get<std::string>(), "ok");
+        SEPPIA_TEST_CHECK(!ts.engine.calls().empty());
+        SEPPIA_TEST_EQ(ts.engine.calls().back().image_count, 1);
+        const int img_toks = ts.engine.calls().back().image_tokens;
+        SEPPIA_TEST_CHECK(img_toks > 0 && img_toks <= 16);
+    }
+    {
+        FakeConfig cfg = make_reply_cfg("plan-invalid-arg", fmt, "");
+        cfg.responder = [](const Prompt&) -> std::vector<int32_t> {
+            throw std::invalid_argument("plan::validate: single prompt image exceeds prefill_chunk_tokens");
+        };
+        TestServer ts(std::move(cfg), fmt);
+        const Json err = post_json(ts.cli, "/v1/chat/completions",
+                                   chat_req("plan-invalid-arg", "hi", {{"max_tokens", 8}}), 400);
+        SEPPIA_TEST_EQ(err.at("error").at("type").get<std::string>(), "invalid_request_error");
+        SEPPIA_TEST_CHECK(err.at("error").at("message").get<std::string>().find("prefill_chunk_tokens") !=
+                          std::string::npos);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1313,5 +1415,6 @@ int main() {
         test_thinking_answer_reserve_and_loop_guard();
         test_legacy_completions_and_openrouter_compliance();
         test_api_key_cache_isolation_modes();
+        test_vision_chunk_clamp_and_invalid_arg_http400();
     });
 }

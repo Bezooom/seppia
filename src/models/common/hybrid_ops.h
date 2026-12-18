@@ -105,7 +105,8 @@ void qsa_qkv_prep_slots_bf16(const __nv_bfloat16* qg, int qg_row_stride,
                              int head_dim, int rotary_dim, float eps, float rope_theta,
                              bool apply_rope, cudaStream_t stream,
                              const QsaDirectKvStore* kv_store = nullptr,
-                             const kernels::TreeSpec* slot_trees_dev = nullptr);
+                             const kernels::TreeSpec* slot_trees_dev = nullptr,
+                             const int64_t* slot_rope_deltas_dev = nullptr);
 
 void gdn_compute_gates_strided(const __nv_bfloat16* ba, int ba_row_stride, const float* a_log,
                                const float* dt_bias, int tokens, int v_heads, float* g_out,

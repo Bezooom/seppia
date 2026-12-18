@@ -548,6 +548,8 @@ std::vector<ModelSnapshot> ModelRouter::list() const {
         snap.max_model_len = r.handle ? r.handle->max_model_len : r.slot->spec.max_model_len;
         snap.created = r.slot->created;
         snap.has_vision = r.handle && r.handle->engine ? r.handle->engine->has_vision() : false;
+        snap.vision_grid = r.handle && r.handle->engine ? r.handle->engine->vision_grid()
+                                                        : image::GridSpec{};
         snap.parked_bytes = r.parked_bytes;
         {
             std::lock_guard slk(r.slot->mu);

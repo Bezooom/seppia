@@ -578,6 +578,10 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
             throw BadRequest("'enable_thinking' must be a boolean", "enable_thinking");
         }
         enable_thinking = et->get<bool>();
+    } else if (effort.is_string()) {
+        const std::string lowered =
+            parse::ascii_lower(parse::trim_ascii(effort.get_ref<const std::string&>()));
+        if (lowered == "none" || lowered == "off") enable_thinking = false;
     }
     kwargs.erase("enable_thinking");
 

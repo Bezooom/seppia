@@ -129,7 +129,7 @@ BatchSpec Qwen35Runtime::batch_spec() const noexcept {
     s.spec_verify_row_bytes = measure_spec_verify_row_bytes();
     if (state_ != nullptr && state_->batch_pool_initialized && state_->max_slots >= 2 &&
         state_->dev_block_tables != nullptr && state_->dev_batch_logits != nullptr &&
-        state_->host_prefill_tokens != nullptr) {
+        state_->host_prefill_tokens[0] != nullptr && state_->host_prefill_tokens[1] != nullptr) {
         s.packed_prefill_cap_tokens = std::min(prefill_chunk_cap(), state_->prefill_tok_cap);
     }
     s.has_offloaded_experts = (weights_ != nullptr && weights_->moe_host_layers > 0);
@@ -714,13 +714,28 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
 
     state_->step_io.allocate();
 
+    for (std::size_t i = 0; i < state_->ev_prefill_tok_done.size(); ++i) {
+        if (state_->prefill_tok_in_flight[i] && state_->ev_prefill_tok_done[i]) {
+            cuda::sync_stage(state_->ev_prefill_tok_done[i]);
+            state_->prefill_tok_in_flight[i] = false;
+        }
+    }
+    state_->prefill_tok_ring_slot = 0;
+    state_->host_prefill_tokens = {nullptr, nullptr};
+    state_->prefill_tok_cap = 0;
+    state_->rope_pos_delta.fill(0);
+
     const int tok_cap = k_max_prefill_chunk_tokens;
-    if (auto p = cuda::try_pin(static_cast<std::size_t>(tok_cap) * sizeof(int32_t),
-                               cuda::k_default_pin_headroom_bytes)) {
+    const std::size_t slot_bytes =
+        math::align_up(static_cast<std::size_t>(tok_cap) * sizeof(int32_t), k_align);
+    if (auto p = cuda::try_pin(2u * slot_bytes, cuda::k_default_pin_headroom_bytes)) {
         state_->prefill_tok_pinned = std::move(*p);
-        state_->host_prefill_tokens = reinterpret_cast<int32_t*>(state_->prefill_tok_pinned.data());
+        auto* tok_base = state_->prefill_tok_pinned.data();
+        state_->host_prefill_tokens[0] = reinterpret_cast<int32_t*>(tok_base);
+        state_->host_prefill_tokens[1] = reinterpret_cast<int32_t*>(tok_base + slot_bytes);
         state_->prefill_tok_cap = tok_cap;
     } else {
+        state_->prefill_tok_pinned.reset();
         perf::state().note("unpinned_host", "qwen35: prefill token staging fell back to pageable");
     }
 
@@ -876,6 +891,14 @@ void Qwen35Runtime::reset_state() {
         CUDA_CHECK(cudaMemsetAsync(state_->seal_arena.data(), 0,
                                    state_->seal_arena.capacity_bytes(), stream));
     }
+    for (std::size_t i = 0; i < state_->ev_prefill_tok_done.size(); ++i) {
+        if (state_->prefill_tok_in_flight[i] && state_->ev_prefill_tok_done[i]) {
+            cuda::sync_stage(state_->ev_prefill_tok_done[i]);
+            state_->prefill_tok_in_flight[i] = false;
+        }
+    }
+    state_->prefill_tok_ring_slot = 0;
+    state_->rope_pos_delta.fill(0);
     state_->pending_gdn = {};
     for (int s = 0; s < state_->max_slots; ++s) state_->sampler.reset_slot(s, stream);
 }
@@ -921,6 +944,7 @@ void Qwen35Runtime::reset_slot(int32_t slot_id) {
                 stream));
         }
     }
+    state_->rope_pos_delta[static_cast<std::size_t>(slot_id)] = 0;
     state_->sampler.reset_slot(slot_id, stream);
 }
 
@@ -997,6 +1021,8 @@ void Qwen35Runtime::copy_slot(SlotRef dst, SlotRef src) {
                 byte_off_const(state_->v_win[fi], s_phys, state_->win_slot_stride_bytes), win_b});
         }
     }
+    state_->rope_pos_delta[static_cast<std::size_t>(d_phys)] =
+        state_->rope_pos_delta[static_cast<std::size_t>(s_phys)];
     state_->dma_batch.copy_async(ops, stream);
 }
 
