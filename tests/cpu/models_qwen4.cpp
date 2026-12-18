@@ -3,7 +3,7 @@
 #include "models/common/registry.h"
 #include "models/common/weight_helpers.h"
 #include "models/qwen4/arch.h"
-#include "models/qwen4/mtp_window.h"
+#include "models/common/mtp_window.h"
 #include "models/qwen4/ple.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
@@ -702,7 +702,7 @@ void test_ple_direct_cache_dedup_collision_and_concurrency() {
 }
 
 void test_mtp_window() {
-    using q4::MtpWindow;
+    using models::MtpWindow;
     MtpWindow w{32768, 0};
 
     SEPPIA_TEST_EQ(w.reanchor_for_prompt(0, 2048), 0);
@@ -765,13 +765,13 @@ void test_mtp_window() {
     SEPPIA_TEST_EQ(tiny.remaining_from(200000), 64);
 
     constexpr int k_chunk = 128;
-    const auto probes = q4::mtp_kv_scratch_probe_tokens(k_chunk);
+    const auto probes = models::mtp_kv_scratch_probe_tokens(k_chunk);
     const std::vector<int> widths(probes.begin(), probes.end());
     SEPPIA_TEST_EQ(widths.size(), static_cast<std::size_t>(k_chunk));
     for (int n = 1; n <= k_chunk; ++n) {
         SEPPIA_TEST_EQ(widths[static_cast<std::size_t>(n - 1)], n);
     }
-    SEPPIA_TEST_CHECK(q4::mtp_kv_scratch_probe_tokens(0).empty());
+    SEPPIA_TEST_CHECK(models::mtp_kv_scratch_probe_tokens(0).empty());
     auto fp8_kv_scratch_bytes = [](int m) -> std::size_t {
         const std::size_t k_blas_ws = std::size_t{32} << 20;
         const std::size_t m_pad = static_cast<std::size_t>((m + 15) & ~15);

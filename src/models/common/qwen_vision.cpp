@@ -1,10 +1,10 @@
-#include "models/qwen4/vision.h"
+#include "models/common/qwen_vision.h"
 
-#include "core/cuda_check.h"
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/checkpoint.h"
 #include "core/convert.h"
+#include "core/cuda_check.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "core/parse.h"
@@ -21,15 +21,26 @@
 #include <string_view>
 #include <vector>
 
-namespace seppia::models::qwen4 {
+namespace seppia::models::qwen_vision {
 namespace {
 
 namespace vh = vision_host;
+namespace vk = qwen_vk;
 
-constexpr const char* k_log_pfx = "qwen4 vision weights";
+constexpr const char* k_log_pfx = "qwen vision weights";
 
 int group_size_for(gpu::VisionFormat fmt) noexcept {
     return fmt == gpu::VisionFormat::int4 ? vk::k_int4_group : vk::k_weight_group;
+}
+
+void validate_config(const QwenVisionConfig& cfg) {
+    SEPPIA_CHECK(cfg.layers == vk::k_layers && cfg.hidden == vk::k_hidden &&
+                     cfg.heads == vk::k_heads && cfg.head_dim == vk::k_head_dim &&
+                     cfg.patch_px == vk::k_patch_px &&
+                     cfg.merge_size * cfg.patch_px == vk::k_tile_px &&
+                     cfg.mlp_dim == vk::k_mlp_dim && cfg.llm_hidden == vk::k_llm_hidden &&
+                     cfg.pos_grid == vk::k_pos_grid,
+                 "qwen vision: unsupported vision geometry");
 }
 
 void pack_patch_embed(const checkpoint::Bundle& b, std::byte* dst) {
@@ -38,20 +49,21 @@ void pack_patch_embed(const checkpoint::Bundle& b, std::byte* dst) {
     auto* out = reinterpret_cast<uint16_t*>(dst);
     if (const auto* t0 = b.find("v.patch_embd.weight")) {
         const std::vector<float> w0 = b.read_f32(t0->name);
-        SEPPIA_CHECK(w0.size() == k_elems, "qwen4 vision: v.patch_embd.weight numel mismatch");
+        SEPPIA_CHECK(w0.size() == k_elems, "qwen vision: v.patch_embd.weight numel mismatch");
         if (const auto* t1 = b.find("v.patch_embd.weight.1")) {
             const std::vector<float> w1 = b.read_f32(t1->name);
-            SEPPIA_CHECK(w1.size() == k_elems, "qwen4 vision: v.patch_embd.weight.1 numel mismatch");
+            SEPPIA_CHECK(w1.size() == k_elems, "qwen vision: v.patch_embd.weight.1 numel mismatch");
             for (std::size_t i = 0; i < k_elems; ++i) out[i] = f32_to_bf16(w0[i] + w1[i]);
         } else {
             for (std::size_t i = 0; i < k_elems; ++i) out[i] = f32_to_bf16(w0[i]);
         }
         return;
     }
-    const auto& st = vh::require_first(b, {"model.visual.patch_embed.proj.weight"}, k_log_pfx);
+    const auto& st = vh::require_first(
+        b, {"model.visual.patch_embed.proj.weight", "visual.patch_embed.proj.weight"}, k_log_pfx);
     const std::vector<float> w = b.read_f32(st.name);
     SEPPIA_CHECK(w.size() == 2 * k_elems,
-                 "qwen4 vision: patch_embed.proj.weight temporal numel mismatch");
+                 "qwen vision: patch_embed.proj.weight temporal numel mismatch");
     constexpr std::size_t k_hw = static_cast<std::size_t>(vk::k_patch_px) * vk::k_patch_px;
     for (std::size_t o = 0; o < static_cast<std::size_t>(vk::k_hidden); ++o) {
         for (std::size_t c = 0; c < 3; ++c) {
@@ -130,23 +142,35 @@ void plan_weight_offsets(VisionWeights& w) noexcept {
     w.total_bytes = total.used_bytes(vh::k_align_bytes);
 }
 
+std::string detect_hf_visual_prefix(const checkpoint::Bundle& bundle) {
+    if (bundle.contains("model.visual.merger.linear_fc2.weight") ||
+        bundle.contains("model.visual.patch_embed.proj.weight")) {
+        return "model.visual.";
+    }
+    return "visual.";
+}
+
 VisionWeights load_vision_weights(const std::filesystem::path& path, gpu::VisionFormat fmt,
-                                  bool allow_resident, Stream stream) {
+                                  bool allow_resident, Stream stream,
+                                  const QwenVisionConfig& cfg) {
+    validate_config(cfg);
     SEPPIA_CHECK(fmt != gpu::VisionFormat::auto_pick,
-                 "qwen4 vision weights: format must be resolved before loading");
+                 "qwen vision weights: format must be resolved before loading");
     const checkpoint::Bundle bundle(path);
+    const std::string vp = detect_hf_visual_prefix(bundle);
 
     VisionWeights w{};
     w.format = fmt;
+    w.config = cfg;
     for (int i = 0; i < vk::k_rope_freqs; ++i) {
         w.inv_freq[static_cast<std::size_t>(i)] = static_cast<float>(
-            1.0 / std::pow(static_cast<double>(vk::k_rope_theta),
+            1.0 / std::pow(static_cast<double>(cfg.rope_theta),
                            static_cast<double>(2 * i) / static_cast<double>(vk::k_head_dim / 2)));
     }
     plan_weight_offsets(w);
 
     std::byte* base = w.storage.alloc_host(
-        w.total_bytes, "qwen4 vision: host weights fell back to pageable", true);
+        w.total_bytes, "qwen vision: host weights fell back to pageable", true);
 
     const bool has_scales = (w.format != gpu::VisionFormat::bf16);
     const bool has_row_scales = (w.format == gpu::VisionFormat::int4);
@@ -169,15 +193,14 @@ VisionWeights load_vision_weights(const std::filesystem::path& path, gpu::Vision
 
     std::byte* pb = base + w.prologue_off;
     pack_patch_embed(bundle, pb + w.prologue.patch_w);
-    put_vec(pb, w.prologue.patch_b, {"model.visual.patch_embed.proj.bias", "v.patch_embd.bias"},
-            k_h, k_h);
+    put_vec(pb, w.prologue.patch_b, {vp + "patch_embed.proj.bias", "v.patch_embd.bias"}, k_h, k_h);
     const std::size_t pos_elems = static_cast<std::size_t>(vk::k_pos_grid) * vk::k_pos_grid * k_h;
-    put_vec(pb, w.prologue.pos, {"model.visual.pos_embed.weight", "v.position_embd.weight"},
-            pos_elems, pos_elems);
+    put_vec(pb, w.prologue.pos, {vp + "pos_embed.weight", "v.position_embd.weight"}, pos_elems,
+            pos_elems);
 
     auto load_layer = [&](int i) {
         std::byte* lb = base + w.layers_off + static_cast<std::size_t>(i) * w.layer_stride_bytes;
-        const std::string sp = "model.visual.blocks." + std::to_string(i) + ".";
+        const std::string sp = vp + "blocks." + std::to_string(i) + ".";
         const std::string gp = "v.blk." + std::to_string(i) + ".";
         put_vec(lb, w.layer.ln1_w, {sp + "norm1.weight", gp + "ln1.weight"}, k_h, k_h);
         put_vec(lb, w.layer.ln1_b, {sp + "norm1.bias", gp + "ln1.bias"}, k_h, k_h);
@@ -203,23 +226,20 @@ VisionWeights load_vision_weights(const std::filesystem::path& path, gpu::Vision
 
     auto load_epilogue = [&]() {
         std::byte* eb = base + w.epilogue_off;
-        put_vec(eb, w.epilogue.post_ln_w, {"model.visual.merger.norm.weight", "v.post_ln.weight"},
-                k_h, k_h);
-        put_vec(eb, w.epilogue.post_ln_b, {"model.visual.merger.norm.bias", "v.post_ln.bias"}, k_h,
+        put_vec(eb, w.epilogue.post_ln_w, {vp + "merger.norm.weight", "v.post_ln.weight"}, k_h,
                 k_h);
-        put_mat(eb, {"model.visual.merger.linear_fc1.weight", "mm.0.weight"}, vk::k_merged,
-                vk::k_merged, vk::k_merged, vk::k_merged, w.epilogue.proj_in,
-                w.epilogue.proj_in_scale, w.epilogue.proj_in_row_scale,
-                w.epilogue.proj_in_inv_row_scale);
-        put_vec(eb, w.epilogue.proj_in_bias,
-                {"model.visual.merger.linear_fc1.bias", "mm.0.bias"}, vk::k_merged, vk::k_merged);
-        put_mat(eb, {"model.visual.merger.linear_fc2.weight", "mm.2.weight"}, vk::k_llm_hidden,
+        put_vec(eb, w.epilogue.post_ln_b, {vp + "merger.norm.bias", "v.post_ln.bias"}, k_h, k_h);
+        put_mat(eb, {vp + "merger.linear_fc1.weight", "mm.0.weight"}, vk::k_merged, vk::k_merged,
+                vk::k_merged, vk::k_merged, w.epilogue.proj_in, w.epilogue.proj_in_scale,
+                w.epilogue.proj_in_row_scale, w.epilogue.proj_in_inv_row_scale);
+        put_vec(eb, w.epilogue.proj_in_bias, {vp + "merger.linear_fc1.bias", "mm.0.bias"},
+                vk::k_merged, vk::k_merged);
+        put_mat(eb, {vp + "merger.linear_fc2.weight", "mm.2.weight"}, vk::k_llm_hidden,
                 vk::k_merged, vk::k_llm_hidden, vk::k_merged, w.epilogue.proj_out,
                 w.epilogue.proj_out_scale, w.epilogue.proj_out_row_scale,
                 w.epilogue.proj_out_inv_row_scale);
-        put_vec(eb, w.epilogue.proj_out_bias,
-                {"model.visual.merger.linear_fc2.bias", "mm.2.bias"}, vk::k_llm_hidden,
-                vk::k_llm_hidden);
+        put_vec(eb, w.epilogue.proj_out_bias, {vp + "merger.linear_fc2.bias", "mm.2.bias"},
+                vk::k_llm_hidden, vk::k_llm_hidden);
     };
 
     vh::run_parallel_load(vk::k_layers, load_layer, load_epilogue);
@@ -264,12 +284,13 @@ std::optional<std::filesystem::path> scan_dir_for_mmproj(const std::filesystem::
     return std::nullopt;
 }
 
-}
+}  // namespace
 
 bool has_vision_weights(const std::filesystem::path& path) {
     if (path.empty() || !std::filesystem::exists(path)) return false;
     const checkpoint::Bundle b(path);
-    return vh::find_first(b, {"model.visual.merger.linear_fc2.weight", "mm.2.weight"}) != nullptr;
+    return vh::find_first(b, {"model.visual.merger.linear_fc2.weight",
+                              "visual.merger.linear_fc2.weight", "mm.2.weight"}) != nullptr;
 }
 
 std::optional<std::filesystem::path> find_vision_weights(const std::filesystem::path& model_path) {
@@ -290,17 +311,17 @@ std::optional<std::filesystem::path> find_vision_weights(const std::filesystem::
 
 VisionEncoder::VisionEncoder(const std::filesystem::path& path, const gpu::Facts& facts,
                              const gpu::Paths& paths, gpu::VisionFormat fmt, Stream stream,
-                             bool allow_resident)
+                             bool allow_resident, QwenVisionConfig cfg)
     : stream_(stream),
       facts_(facts),
       paths_(paths),
       weights_(load_vision_weights(
           path, fmt == gpu::VisionFormat::auto_pick ? gpu::VisionFormat::int8 : fmt,
-          allow_resident, stream)) {}
+          allow_resident, stream, cfg)) {}
 
 cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int width_px) {
     SEPPIA_CHECK(rgb != nullptr && height_px > 0 && width_px > 0,
-                 "qwen4::VisionEncoder::encode: invalid image");
+                 "qwen_vision::VisionEncoder::encode: invalid image");
     const auto t0 = std::chrono::steady_clock::now();
     const VisionWeights& w = weights_;
     const int rows = math::ceil_div(height_px, vk::k_tile_px);
@@ -488,4 +509,4 @@ cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
     return out;
 }
 
-}
+}  // namespace seppia::models::qwen_vision

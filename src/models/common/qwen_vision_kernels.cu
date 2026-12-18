@@ -5,7 +5,7 @@
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/mma.cuh"
 #include "models/common/vision_kernels.cuh"
-#include "models/qwen4/kernels/vision/vision.h"
+#include "models/common/qwen_vision_kernels.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -15,7 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace seppia::models::qwen4::vk {
+namespace seppia::models::qwen_vk {
 namespace {
 
 using namespace seppia::kernels;
@@ -34,11 +34,11 @@ static_assert(k_row_threads * 4 == k_hidden);
 static_assert((vc::k_fa_bc * (k_head_dim_pad / 8)) % vc::k_fa_nt == 0);
 static_assert((k_fa_stride * sizeof(uint16_t)) % 16 == 0);
 
-struct Qwen4FaTraits {
-    static constexpr int k_head_dim = seppia::models::qwen4::vk::k_head_dim;
-    static constexpr int k_head_dim_pad = seppia::models::qwen4::vk::k_head_dim_pad;
-    static constexpr int k_hidden = seppia::models::qwen4::vk::k_hidden;
-    static constexpr int k_fa_stride = seppia::models::qwen4::vk::k_head_dim_pad + 8;
+struct QwenFaTraits {
+    static constexpr int k_head_dim = seppia::models::qwen_vk::k_head_dim;
+    static constexpr int k_head_dim_pad = seppia::models::qwen_vk::k_head_dim_pad;
+    static constexpr int k_hidden = seppia::models::qwen_vk::k_hidden;
+    static constexpr int k_fa_stride = seppia::models::qwen_vk::k_head_dim_pad + 8;
     static constexpr float k_scale_log2 = 0.11785113019775793f * 1.4426950408889634f;
 
     __device__ __forceinline__ static int smem_off(int row, int ch) {
@@ -502,7 +502,7 @@ void gemm_n_chunked(const uint16_t* x_bf16, const uint8_t* x_fp8, const void* w,
             const bool ok = kernels::blas::fp8_gemm(
                 x_fp8, k, w_fp8, k, y_ptr, ldy, true, m, cn, k, false, blas.workspace,
                 blas.workspace_bytes, stream, blas.gemm_path, blas.sms);
-            SEPPIA_CHECK(ok, "qwen4::vk::gemm_n_chunked: fp8_gemm failed");
+            SEPPIA_CHECK(ok, "qwen_vk::gemm_n_chunked: fp8_gemm failed");
         } else {
             const uint16_t* w_bf16 =
                 resolve_weight_bf16(w_ptr, s_ptr, cn, k, fmt, w_scratch, stream);
@@ -517,8 +517,8 @@ void patchify(const uint8_t* rgb, int height_px, int width_px, int rows, int col
               uint16_t* out_bf16, int out_rows, Stream stream) {
     SEPPIA_CHECK(height_px > 0 && width_px > 0 && rows > 0 && cols > 0 &&
                      out_rows >= 4 * rows * cols,
-                 "qwen4::vk::patchify: invalid dimensions");
-    SEPPIA_CHECK(rgb != nullptr && out_bf16 != nullptr, "qwen4::vk::patchify: null pointer");
+                 "qwen_vk::patchify: invalid dimensions");
+    SEPPIA_CHECK(rgb != nullptr && out_bf16 != nullptr, "qwen_vk::patchify: null pointer");
     patchify_kernel<<<static_cast<unsigned>(out_rows), k_vec_threads, 0, stream>>>(
         rgb, height_px, width_px, rows, cols, 4 * rows * cols, out_bf16);
     CUDA_CHECK(cudaGetLastError());
@@ -528,10 +528,10 @@ void embed_assemble(const float* patches_f32, const float* patch_bias_f32,
                     const float* pos_table_f32, int rows, int cols, float* h_f32, int out_rows,
                     Stream stream) {
     SEPPIA_CHECK(rows > 0 && cols > 0 && out_rows >= 4 * rows * cols,
-                 "qwen4::vk::embed_assemble: invalid dimensions");
+                 "qwen_vk::embed_assemble: invalid dimensions");
     SEPPIA_CHECK(patches_f32 != nullptr && patch_bias_f32 != nullptr && pos_table_f32 != nullptr &&
                      h_f32 != nullptr,
-                 "qwen4::vk::embed_assemble: null pointer");
+                 "qwen_vk::embed_assemble: null pointer");
     embed_kernel<<<static_cast<unsigned>(out_rows), k_row_threads, 0, stream>>>(
         patches_f32, patch_bias_f32, pos_table_f32, rows, cols, h_f32);
     CUDA_CHECK(cudaGetLastError());
@@ -539,10 +539,10 @@ void embed_assemble(const float* patches_f32, const float* patch_bias_f32,
 
 void layernorm(const float* x_f32, const float* w_f32, const float* b_f32, int rows, void* out,
                bool out_fp32, Stream stream) {
-    SEPPIA_CHECK(rows >= 0, "qwen4::vk::layernorm: negative rows");
+    SEPPIA_CHECK(rows >= 0, "qwen_vk::layernorm: negative rows");
     if (rows == 0) return;
     SEPPIA_CHECK(x_f32 != nullptr && w_f32 != nullptr && b_f32 != nullptr && out != nullptr,
-                 "qwen4::vk::layernorm: null pointer");
+                 "qwen_vk::layernorm: null pointer");
     vc::layernorm_kernel<k_hidden, k_row_threads><<<static_cast<unsigned>(rows), k_row_threads, 0, stream>>>(
         x_f32, w_f32, b_f32, k_ln_eps, out, out_fp32);
     CUDA_CHECK(cudaGetLastError());
@@ -550,11 +550,11 @@ void layernorm(const float* x_f32, const float* w_f32, const float* b_f32, int r
 
 void layernorm_fp8(const float* x_f32, const float* w_f32, const float* b_f32, int rows,
                    uint8_t* out_fp8, float* out_scales, Stream stream) {
-    SEPPIA_CHECK(rows >= 0, "qwen4::vk::layernorm_fp8: negative rows");
+    SEPPIA_CHECK(rows >= 0, "qwen_vk::layernorm_fp8: negative rows");
     if (rows == 0) return;
     SEPPIA_CHECK(x_f32 != nullptr && w_f32 != nullptr && b_f32 != nullptr && out_fp8 != nullptr &&
                      out_scales != nullptr,
-                 "qwen4::vk::layernorm_fp8: null pointer");
+                 "qwen_vk::layernorm_fp8: null pointer");
     layernorm_fp8_kernel<<<static_cast<unsigned>(rows), k_row_threads, 0, stream>>>(
         x_f32, w_f32, b_f32, out_fp8, out_scales);
     CUDA_CHECK(cudaGetLastError());
@@ -563,10 +563,10 @@ void layernorm_fp8(const float* x_f32, const float* w_f32, const float* b_f32, i
 void quantize_bf16_to_fp8(const uint16_t* x_bf16, int rows, int cols, uint8_t* out_fp8,
                           float* out_scales, Stream stream) {
     SEPPIA_CHECK(rows >= 0 && cols > 0 && (cols % 4) == 0,
-                 "qwen4::vk::quantize_bf16_to_fp8: invalid dimensions");
+                 "qwen_vk::quantize_bf16_to_fp8: invalid dimensions");
     if (rows == 0) return;
     SEPPIA_CHECK(x_bf16 != nullptr && out_fp8 != nullptr && out_scales != nullptr,
-                 "qwen4::vk::quantize_bf16_to_fp8: null pointer");
+                 "qwen_vk::quantize_bf16_to_fp8: null pointer");
     quantize_bf16_to_fp8_kernel<<<static_cast<unsigned>(rows), k_vec_threads, 0, stream>>>(
         x_bf16, cols, out_fp8, out_scales);
     CUDA_CHECK(cudaGetLastError());
@@ -574,12 +574,12 @@ void quantize_bf16_to_fp8(const uint16_t* x_bf16, int rows, int cols, uint8_t* o
 
 void dequant_weights(const void* w_q, const float* scales, int rows, int cols,
                      gpu::VisionFormat fmt, uint16_t* out_bf16, Stream stream) {
-    SEPPIA_CHECK(rows > 0 && cols > 0, "qwen4::vk::dequant_weights: invalid dimensions");
+    SEPPIA_CHECK(rows > 0 && cols > 0, "qwen_vk::dequant_weights: invalid dimensions");
     SEPPIA_CHECK(w_q != nullptr && scales != nullptr && out_bf16 != nullptr,
-                 "qwen4::vk::dequant_weights: null pointer");
+                 "qwen_vk::dequant_weights: null pointer");
     if (fmt == gpu::VisionFormat::int4) {
         SEPPIA_CHECK((cols % k_int4_group) == 0,
-                     "qwen4::vk::dequant_weights: cols not multiple of int4 group");
+                     "qwen_vk::dequant_weights: cols not multiple of int4 group");
         const std::size_t total_vecs = static_cast<std::size_t>(rows) * (cols >> 5);
         const unsigned grid = static_cast<unsigned>(
             std::min<std::size_t>(4096, (total_vecs + k_vec_threads - 1) / k_vec_threads));
@@ -589,9 +589,9 @@ void dequant_weights(const void* w_q, const float* scales, int rows, int cols,
         return;
     }
     SEPPIA_CHECK(fmt == gpu::VisionFormat::fp8 || fmt == gpu::VisionFormat::int8,
-                 "qwen4::vk::dequant_weights: unsupported format");
+                 "qwen_vk::dequant_weights: unsupported format");
     SEPPIA_CHECK((cols % k_weight_group) == 0,
-                 "qwen4::vk::dequant_weights: cols not multiple of group");
+                 "qwen_vk::dequant_weights: cols not multiple of group");
     const std::size_t total_vecs = static_cast<std::size_t>(rows) * (cols >> 4);
     const unsigned grid = static_cast<unsigned>(
         std::min<std::size_t>(4096, (total_vecs + k_vec_threads - 1) / k_vec_threads));
@@ -608,10 +608,10 @@ void dequant_weights(const void* w_q, const float* scales, int rows, int cols,
 void dequant_int4_to_fp8(const void* w_q4, const float* group_scales, const float* inv_row_scales,
                          int rows, int cols, uint8_t* out_fp8, Stream stream) {
     SEPPIA_CHECK(rows > 0 && cols > 0 && (cols % k_int4_group) == 0,
-                 "qwen4::vk::dequant_int4_to_fp8: invalid dimensions");
+                 "qwen_vk::dequant_int4_to_fp8: invalid dimensions");
     SEPPIA_CHECK(w_q4 != nullptr && group_scales != nullptr && inv_row_scales != nullptr &&
                      out_fp8 != nullptr,
-                 "qwen4::vk::dequant_int4_to_fp8: null pointer");
+                 "qwen_vk::dequant_int4_to_fp8: null pointer");
     const std::size_t total_vecs = static_cast<std::size_t>(rows) * (cols >> 5);
     const unsigned grid = static_cast<unsigned>(
         std::min<std::size_t>(4096, (total_vecs + k_vec_threads - 1) / k_vec_threads));
@@ -626,11 +626,11 @@ void qkv_post(const float* qkv_f32, const float* bias_f32, const float* x_scale,
               uint16_t* v_bf16, Stream stream) {
     SEPPIA_CHECK(rows > 0 && cols > 0 && token_base >= 0 && token_count >= 0 &&
                      token_base + token_count <= seq_padded,
-                 "qwen4::vk::qkv_post: invalid dimensions");
+                 "qwen_vk::qkv_post: invalid dimensions");
     if (token_count == 0) return;
     SEPPIA_CHECK(qkv_f32 != nullptr && bias_f32 != nullptr && inv_freq_f32 != nullptr &&
                      q_bf16 != nullptr && k_bf16 != nullptr && v_bf16 != nullptr,
-                 "qwen4::vk::qkv_post: null pointer");
+                 "qwen_vk::qkv_post: null pointer");
     qkv_post_kernel<<<static_cast<unsigned>(token_count), k_row_threads, 0, stream>>>(
         qkv_f32, bias_f32, x_scale, w_scale, inv_freq_f32, cols, 4 * rows * cols, token_base,
         seq_padded, q_bf16, k_bf16, v_bf16);
@@ -640,11 +640,11 @@ void qkv_post(const float* qkv_f32, const float* bias_f32, const float* x_scale,
 void flash_attention(const uint16_t* q_bf16, const uint16_t* k_bf16, const uint16_t* v_bf16,
                      int seq_valid, int seq_padded, uint16_t* out_bf16, Stream stream) {
     SEPPIA_CHECK(seq_valid > 0 && seq_padded >= seq_valid && (seq_padded % vc::k_fa_br) == 0,
-                 "qwen4::vk::flash_attention: invalid dimensions");
+                 "qwen_vk::flash_attention: invalid dimensions");
     SEPPIA_CHECK(q_bf16 != nullptr && k_bf16 != nullptr && v_bf16 != nullptr && out_bf16 != nullptr,
-                 "qwen4::vk::flash_attention: null pointer");
+                 "qwen_vk::flash_attention: null pointer");
     const dim3 grid(static_cast<unsigned>(seq_padded / vc::k_fa_br), static_cast<unsigned>(k_heads));
-    vc::flash_attention_kernel<Qwen4FaTraits><<<grid, vc::k_fa_nt, 0, stream>>>(
+    vc::flash_attention_kernel<QwenFaTraits><<<grid, vc::k_fa_nt, 0, stream>>>(
         q_bf16, k_bf16, v_bf16, seq_valid, seq_padded, out_bf16);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -652,9 +652,9 @@ void flash_attention(const uint16_t* q_bf16, const uint16_t* k_bf16, const uint1
 void bias_act(const float* x_f32, const float* bias_f32, const float* x_scale, const float* w_scale,
               int rows, int cols, int valid_cols, ActKind act, uint16_t* out_bf16, Stream stream) {
     SEPPIA_CHECK(rows >= 0 && cols > 0 && (cols % 4) == 0 && valid_cols >= 0 && valid_cols <= cols,
-                 "qwen4::vk::bias_act: invalid dimensions");
+                 "qwen_vk::bias_act: invalid dimensions");
     if (rows == 0) return;
-    SEPPIA_CHECK(x_f32 != nullptr && out_bf16 != nullptr, "qwen4::vk::bias_act: null pointer");
+    SEPPIA_CHECK(x_f32 != nullptr && out_bf16 != nullptr, "qwen_vk::bias_act: null pointer");
     bias_act_bf16_kernel<<<static_cast<unsigned>(rows), k_vec_threads, 0, stream>>>(
         x_f32, bias_f32, x_scale, w_scale, cols, valid_cols, act, out_bf16);
     CUDA_CHECK(cudaGetLastError());
@@ -664,10 +664,10 @@ void bias_act_fp8(const float* x_f32, const float* bias_f32, const float* x_scal
                   const float* w_scale, int rows, int cols, int valid_cols, ActKind act,
                   uint8_t* out_fp8, float* out_scales, Stream stream) {
     SEPPIA_CHECK(rows >= 0 && cols > 0 && (cols % 4) == 0 && valid_cols >= 0 && valid_cols <= cols,
-                 "qwen4::vk::bias_act_fp8: invalid dimensions");
+                 "qwen_vk::bias_act_fp8: invalid dimensions");
     if (rows == 0) return;
     SEPPIA_CHECK(x_f32 != nullptr && out_fp8 != nullptr && out_scales != nullptr,
-                 "qwen4::vk::bias_act_fp8: null pointer");
+                 "qwen_vk::bias_act_fp8: null pointer");
     bias_act_fp8_kernel<<<static_cast<unsigned>(rows), k_vec_threads, 0, stream>>>(
         x_f32, bias_f32, x_scale, w_scale, cols, valid_cols, act, out_fp8, out_scales);
     CUDA_CHECK(cudaGetLastError());
@@ -675,10 +675,10 @@ void bias_act_fp8(const float* x_f32, const float* bias_f32, const float* x_scal
 
 void bias_residual(const float* y_f32, const float* bias_f32, const float* x_scale,
                    const float* w_scale, int rows, float* h_f32, Stream stream) {
-    SEPPIA_CHECK(rows >= 0, "qwen4::vk::bias_residual: negative rows");
+    SEPPIA_CHECK(rows >= 0, "qwen_vk::bias_residual: negative rows");
     if (rows == 0) return;
     SEPPIA_CHECK(y_f32 != nullptr && bias_f32 != nullptr && h_f32 != nullptr,
-                 "qwen4::vk::bias_residual: null pointer");
+                 "qwen_vk::bias_residual: null pointer");
     residual_kernel<<<static_cast<unsigned>(rows), k_row_threads, 0, stream>>>(
         y_f32, bias_f32, x_scale, w_scale, h_f32);
     CUDA_CHECK(cudaGetLastError());
@@ -695,14 +695,14 @@ void attention_block(float* h_f32, int rows, int cols, int seq_padded, gpu::Visi
                      const BlasScratch& blas, Stream stream) {
     const int seq_valid = 4 * rows * cols;
     SEPPIA_CHECK(rows > 0 && cols > 0 && seq_padded >= seq_valid && (seq_padded % vc::k_fa_br) == 0,
-                 "qwen4::vk::attention_block: invalid dimensions");
+                 "qwen_vk::attention_block: invalid dimensions");
     SEPPIA_CHECK(h_f32 != nullptr && weights.ln_w != nullptr && weights.ln_b != nullptr &&
                      weights.wqkv != nullptr && weights.bqkv != nullptr && weights.wo != nullptr &&
                      weights.bo != nullptr && weights.inv_freq != nullptr &&
                      scratch.xb_bf16 != nullptr && scratch.gemm_f32 != nullptr &&
                      scratch.q_bf16 != nullptr && scratch.k_bf16 != nullptr &&
                      scratch.v_bf16 != nullptr,
-                 "qwen4::vk::attention_block: null pointer");
+                 "qwen_vk::attention_block: null pointer");
 
     const bool w4a8_qkv = use_w4a8(fmt, blas, weights.wqkv_inv_row_scale) &&
                           scratch.x_fp8 != nullptr && scratch.x_scale != nullptr;
@@ -727,7 +727,7 @@ void attention_block(float* h_f32, int rows, int cols, int seq_padded, gpu::Visi
                 scratch.x_fp8, k_hidden, wqkv_fp8, k_hidden, scratch.gemm_f32, 3 * k_hidden, true,
                 c, 3 * k_hidden, k_hidden, false, blas.workspace, blas.workspace_bytes, stream,
                 blas.gemm_path, blas.sms);
-            SEPPIA_CHECK(ok, "qwen4::vk::attention_block: qkv fp8_gemm failed");
+            SEPPIA_CHECK(ok, "qwen_vk::attention_block: qkv fp8_gemm failed");
             qkv_post(scratch.gemm_f32, weights.bqkv, scratch.x_scale, weights.wqkv_row_scale,
                      weights.inv_freq, rows, cols, t0, c, seq_padded, scratch.q_bf16,
                      scratch.k_bf16, scratch.v_bf16, stream);
@@ -768,7 +768,7 @@ void attention_block(float* h_f32, int rows, int cols, int seq_padded, gpu::Visi
                 scratch.x_fp8, k_hidden, wo_fp8, k_hidden, y_f32, k_hidden, true, c, k_hidden,
                 k_hidden, false, blas.workspace, blas.workspace_bytes, stream, blas.gemm_path,
                 blas.sms);
-            SEPPIA_CHECK(ok, "qwen4::vk::attention_block: out fp8_gemm failed");
+            SEPPIA_CHECK(ok, "qwen_vk::attention_block: out fp8_gemm failed");
             bias_residual(y_f32, weights.bo, scratch.x_scale, weights.wo_row_scale, c, h_slice,
                           stream);
         } else {
@@ -782,12 +782,12 @@ void attention_block(float* h_f32, int rows, int cols, int seq_padded, gpu::Visi
 void mlp_block(float* h_f32, int seq_padded, gpu::VisionFormat fmt, const MlpWeights& weights,
                const MlpScratch& scratch, const BlasScratch& blas, Stream stream) {
     SEPPIA_CHECK(seq_padded > 0 && (seq_padded % vc::k_fa_br) == 0,
-                 "qwen4::vk::mlp_block: invalid seq_padded");
+                 "qwen_vk::mlp_block: invalid seq_padded");
     SEPPIA_CHECK(h_f32 != nullptr && weights.ln_w != nullptr && weights.ln_b != nullptr &&
                      weights.fc != nullptr && weights.bfc != nullptr && weights.proj != nullptr &&
                      weights.bproj != nullptr && scratch.xb_bf16 != nullptr &&
                      scratch.gemm_f32 != nullptr && scratch.act_bf16 != nullptr,
-                 "qwen4::vk::mlp_block: null pointer");
+                 "qwen_vk::mlp_block: null pointer");
 
     const bool w4a8 = use_w4a8(fmt, blas, weights.fc_inv_row_scale) &&
                       use_w4a8(fmt, blas, weights.proj_inv_row_scale) &&
@@ -806,7 +806,7 @@ void mlp_block(float* h_f32, int seq_padded, gpu::VisionFormat fmt, const MlpWei
                 scratch.x_fp8, k_hidden, w_fp8, k_hidden, scratch.gemm_f32, k_mlp_dim_pad, true, c,
                 k_mlp_dim_pad, k_hidden, false, blas.workspace, blas.workspace_bytes, stream,
                 blas.gemm_path, blas.sms);
-            SEPPIA_CHECK(ok, "qwen4::vk::mlp_block: fc fp8_gemm failed");
+            SEPPIA_CHECK(ok, "qwen_vk::mlp_block: fc fp8_gemm failed");
             auto* act_fp8 = reinterpret_cast<uint8_t*>(scratch.act_bf16);
             bias_act_fp8(scratch.gemm_f32, weights.bfc, scratch.x_scale, weights.fc_row_scale, c,
                          k_mlp_dim_pad, k_mlp_dim, ActKind::gelu_tanh, act_fp8, scratch.x_scale,
@@ -817,7 +817,7 @@ void mlp_block(float* h_f32, int seq_padded, gpu::VisionFormat fmt, const MlpWei
                 act_fp8, k_mlp_dim_pad, w_fp8, k_mlp_dim_pad, scratch.gemm_f32, k_hidden, true, c,
                 k_hidden, k_mlp_dim_pad, false, blas.workspace, blas.workspace_bytes, stream,
                 blas.gemm_path, blas.sms);
-            SEPPIA_CHECK(ok, "qwen4::vk::mlp_block: proj fp8_gemm failed");
+            SEPPIA_CHECK(ok, "qwen_vk::mlp_block: proj fp8_gemm failed");
             bias_residual(scratch.gemm_f32, weights.bproj, scratch.x_scale, weights.proj_row_scale,
                           c, h_slice, stream);
         } else {
@@ -842,13 +842,13 @@ void merge_project(const float* h_f32, int tiles, int tiles_padded, gpu::VisionF
                    const MergeWeights& weights, const MergeScratch& scratch, uint16_t* out_bf16,
                    const BlasScratch& blas, Stream stream) {
     SEPPIA_CHECK(tiles > 0 && tiles_padded >= tiles && (tiles_padded % 16) == 0,
-                 "qwen4::vk::merge_project: invalid tile counts");
+                 "qwen_vk::merge_project: invalid tile counts");
     SEPPIA_CHECK(h_f32 != nullptr && weights.post_ln_w != nullptr && weights.post_ln_b != nullptr &&
                      weights.proj_in != nullptr && weights.proj_in_bias != nullptr &&
                      weights.proj_out != nullptr && weights.proj_out_bias != nullptr &&
                      scratch.in_bf16 != nullptr && scratch.gemm_f32 != nullptr &&
                      scratch.mid_bf16 != nullptr && out_bf16 != nullptr,
-                 "qwen4::vk::merge_project: null pointer");
+                 "qwen_vk::merge_project: null pointer");
 
     const bool w4a8_in = use_w4a8(fmt, blas, weights.proj_in_inv_row_scale) &&
                          scratch.x_fp8 != nullptr && scratch.x_scale != nullptr;
@@ -894,4 +894,4 @@ void merge_project(const float* h_f32, int tiles, int tiles_padded, gpu::VisionF
     }
 }
 
-}  // namespace seppia::models::qwen4::vk
+}  // namespace seppia::models::qwen_vk

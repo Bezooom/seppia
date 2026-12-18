@@ -258,6 +258,13 @@ seppia_static_library(seppia_model_inkling2_host
 target_link_libraries(seppia_model_inkling2_host PUBLIC seppia_core_host seppia_gpu_host seppia_weights seppia_text seppia_lora_host)
 target_link_libraries(seppia_model_inkling2_host PRIVATE nlohmann_json::nlohmann_json)
 
+seppia_static_library(seppia_model_qwen35_host
+  src/models/qwen35/probe.cpp
+  src/models/qwen35/prompt.cpp
+)
+target_link_libraries(seppia_model_qwen35_host PUBLIC seppia_core_host seppia_gpu_host seppia_weights seppia_text)
+target_link_libraries(seppia_model_qwen35_host PRIVATE seppia_models_common_host nlohmann_json::nlohmann_json)
+
 seppia_static_library(seppia_model_qwen4_host
   src/models/qwen4/ple.cpp
   src/models/qwen4/probe.cpp
@@ -288,7 +295,7 @@ seppia_static_library(seppia_models_common_host
   src/models/common/suffix.cpp
 )
 target_link_libraries(seppia_models_common_host PUBLIC seppia_core_host seppia_gpu_host seppia_edit_host seppia_weights seppia_text)
-target_link_libraries(seppia_models_common_host PRIVATE seppia_model_inkling2_host seppia_model_qwen4_host seppia_model_deepseek_host nlohmann_json::nlohmann_json)
+target_link_libraries(seppia_models_common_host PRIVATE seppia_model_inkling2_host seppia_model_qwen35_host seppia_model_qwen4_host seppia_model_deepseek_host nlohmann_json::nlohmann_json)
 
 seppia_library(seppia_image src/image)
 seppia_link(seppia_image PUBLIC seppia_core_host)
@@ -314,6 +321,7 @@ seppia_link(seppia_engine_host PUBLIC
   seppia_tier_host
   seppia_models_common_host
   seppia_model_inkling2_host
+  seppia_model_qwen35_host
   seppia_model_qwen4_host
   seppia_model_deepseek_host
   seppia_weights
@@ -604,7 +612,10 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/common/draft_make.cpp
     src/models/common/exl3_load.cpp
     src/models/common/expert_tier.cpp
+    src/models/common/hybrid_ops.cu
     src/models/common/logprob_capture.cpp
+    src/models/common/qwen_vision.cpp
+    src/models/common/qwen_vision_kernels.cu
     src/models/common/sampler.cpp
     src/models/common/suffix_drafter.cpp
     src/models/common/vision.cpp
@@ -661,6 +672,22 @@ if(SEPPIA_ENABLE_CUDA)
   )
   seppia_link(seppia_tier_cuda PUBLIC seppia_tier_host seppia_core_cuda)
 
+  seppia_static_library(seppia_model_qwen35
+    src/models/qwen35/batch.cpp
+    src/models/qwen35/forward.cpp
+    src/models/qwen35/load.cpp
+    src/models/qwen35/mtp.cpp
+    src/models/qwen35/qwen35.cpp
+    src/models/qwen35/state.cpp
+  )
+  target_link_libraries(seppia_model_qwen35 PUBLIC
+    seppia_model_qwen35_host
+    seppia_models_common
+    seppia_lora
+    seppia_kernels_gdn
+    seppia_kernels_control
+  )
+
   seppia_static_library(seppia_model_qwen4
     src/models/qwen4/batch.cpp
     src/models/qwen4/state.cpp
@@ -673,8 +700,6 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/qwen4/mtp_slots.cpp
     src/models/qwen4/qwen4.cpp
     src/models/qwen4/spec.cpp
-    src/models/qwen4/vision.cpp
-    src/models/qwen4/kernels/vision/vision.cu
   )
   target_link_libraries(seppia_model_qwen4 PUBLIC
     seppia_model_qwen4_host
@@ -716,6 +741,7 @@ if(SEPPIA_ENABLE_CUDA)
     seppia_gpu_cuda
     seppia_models_common
     seppia_model_inkling2
+    seppia_model_qwen35
     seppia_model_qwen4
     seppia_model_deepseek
   )
@@ -837,6 +863,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu models_registry tests/cpu/models_registry.cpp seppia_models_common_host seppia_model_deepseek_host)
   seppia_add_test(cpu models_exl3_helpers tests/cpu/models_exl3_helpers.cpp seppia_models_common_host seppia_gpu_host)
   seppia_add_test(cpu models_lora tests/cpu/models_lora.cpp seppia_lora_host)
+  seppia_add_test(cpu models_qwen35 tests/cpu/models_qwen35.cpp seppia_model_qwen35_host seppia_models_common_host seppia_gpu_host)
   seppia_add_test(cpu models_qwen4 tests/cpu/models_qwen4.cpp seppia_model_qwen4_host seppia_models_common_host seppia_gpu_host)
   seppia_add_test(cpu models_deepseek_probe tests/cpu/models_deepseek_probe.cpp seppia_model_deepseek_host seppia_models_common_host seppia_gpu_host seppia_text seppia_image nlohmann_json::nlohmann_json)
   seppia_add_test(cpu models_deepseek_engram tests/cpu/models_deepseek_engram.cpp seppia_model_deepseek_host seppia_models_common_host seppia_text)
@@ -918,6 +945,7 @@ if(SEPPIA_BUILD_TESTS)
     serve_admin
     serve_stats_history
     serve_trace
+    models_qwen35
     models_qwen4
     models_deepseek_engram
     engine_options

@@ -6,7 +6,7 @@
 #include "models/common/graph.h"
 #include "models/common/spec_helpers.h"
 #include "models/common/suffix.h"
-#include "models/qwen4/mtp_window.h"
+#include "models/common/mtp_window.h"
 #include "models/qwen4/internal.h"
 #include "seppia/draft.h"
 

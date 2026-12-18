@@ -23,7 +23,7 @@
 #include "models/qwen4/arch.h"
 #include "models/qwen4/kernels.h"
 #include "models/qwen4/ple.h"
-#include "models/qwen4/vision.h"
+#include "models/common/qwen_vision.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
 #include "nn/head.h"
@@ -782,7 +782,7 @@ class Qwen4Runtime final : public ModelRuntime {
     }
     bool has_vision() const noexcept override { return vision_ != nullptr; }
     image::GridSpec vision_grid() const noexcept override {
-        return image::GridSpec{.tile_px = vk::k_tile_px};
+        return image::GridSpec{.tile_px = qwen_vk::k_tile_px};
     }
     bool has_drafter() const noexcept override { return drafter_ != nullptr; }
     bool has_native_mtp() const noexcept override;
@@ -1042,7 +1042,7 @@ class Qwen4Runtime final : public ModelRuntime {
     cuda::OwnedStream stream_;
     std::unique_ptr<Weights> weights_;
     std::unique_ptr<State> state_;
-    std::unique_ptr<VisionEncoder> vision_;
+    std::unique_ptr<qwen_vision::VisionEncoder> vision_;
     draft::Drafter* drafter_ = nullptr;
     std::vector<int> tap_slot_;
     int num_taps_ = 0;

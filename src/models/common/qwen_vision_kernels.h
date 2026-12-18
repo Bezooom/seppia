@@ -1,6 +1,5 @@
 #pragma once
 
-#include "models/qwen4/arch.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/types.h"
 
@@ -8,7 +7,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace seppia::models::qwen4::vk {
+namespace seppia::models::qwen_vk {
 
 inline constexpr int k_layers = 27;
 inline constexpr int k_hidden = 1152;
@@ -22,7 +21,7 @@ inline constexpr int k_pos_grid = 48;
 inline constexpr int k_mlp_dim = 4304;
 inline constexpr int k_mlp_dim_pad = 4352;
 inline constexpr int k_merged = 4608;
-inline constexpr int k_llm_hidden = seppia::models::qwen4::k_hidden;
+inline constexpr int k_llm_hidden = 2048;
 inline constexpr int k_rope_freqs = 18;
 inline constexpr int k_token_chunk = 2048;
 inline constexpr int k_merge_n_chunk = 1024;
@@ -182,4 +181,4 @@ void merge_project(const float* h_f32, int tiles, int tiles_padded, gpu::VisionF
                    const MergeWeights& weights, const MergeScratch& scratch, uint16_t* out_bf16,
                    const BlasScratch& blas, Stream stream);
 
-}  // namespace seppia::models::qwen4::vk
+}  // namespace seppia::models::qwen_vk

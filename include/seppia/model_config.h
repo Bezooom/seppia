@@ -114,6 +114,42 @@ struct ModelConfig {
         return rotary_dim > 0 ? rotary_dim : head_dim;
     }
 
+    static constexpr ModelConfig qwen35_35b_a3b() noexcept {
+        return ModelConfig{
+            .hidden = 2048,
+            .num_layers = 40,
+            .num_visits = 40,
+            .full_visits = 10,
+            .sliding_visits = 0,
+            .q_heads = 16,
+            .kv_heads = 2,
+            .head_dim = 256,
+            .inter_size = 512,
+            .experts = 256,
+            .top_k = 8,
+            .vocab_size = 248320,
+            .vocab_padded = 248320,
+            .rotary_dim = 64,
+            .shared_inter_size = 512,
+            .hc_count = 1,
+            .hc_lowrank = 0,
+            .full_attn_interval = 4,
+            .gdn_k_heads = 16,
+            .gdn_v_heads = 32,
+            .gdn_head_dim = 128,
+            .gdn_conv_k = 4,
+            .ple_layer_idx = -1,
+            .ple_eos_token_id = 248044,
+            .ple_image_token_id = 248056,
+            .num_nextn_predict_layers = 1,
+            .rope_theta = 10000000.0f,
+            .rms_norm_eps = 1e-6f,
+            .rope_kind = RopeKind::neox,
+            .has_vision = true,
+            .has_mtp = true,
+        };
+    }
+
     static constexpr ModelConfig qwen4_35b_a3b() noexcept {
         return ModelConfig{
             .hidden = 2048,

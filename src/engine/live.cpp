@@ -20,6 +20,7 @@
 #include "models/common/spec_policy.h"
 #include "models/deepseek/deepseek.h"
 #include "models/inkling2/inkling2.h"
+#include "models/qwen35/qwen35.h"
 #include "models/qwen4/qwen4.h"
 #include "seppia/engine.h"
 #include "seppia/memory_plan.h"
@@ -49,6 +50,7 @@ void register_builtin_models() {
     static std::once_flag once;
     std::call_once(once, [] {
         models::inkling2::register_family();
+        models::qwen35::register_family();
         models::qwen4::register_family();
         models::deepseek::register_family();
     });

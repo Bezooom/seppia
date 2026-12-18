@@ -6,7 +6,7 @@
 #include <ranges>
 #include <span>
 
-namespace seppia::models::qwen4 {
+namespace seppia::models {
 
 struct MtpWindow {
     int max_ctx = 0;
@@ -67,4 +67,4 @@ constexpr auto mtp_kv_scratch_probe_tokens(int chunk_cap) noexcept {
     return std::views::iota(1, std::max(0, chunk_cap) + 1);
 }
 
-}
+}  // namespace seppia::models

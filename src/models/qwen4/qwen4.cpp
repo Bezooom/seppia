@@ -220,11 +220,11 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
 
     if (cfg_.vision_mode != gpu::VisionMode::off) {
         std::optional<std::filesystem::path> vpath = cfg_.vision_path;
-        if (!vpath.has_value()) vpath = find_vision_weights(cfg_.model_path);
+        if (!vpath.has_value()) vpath = qwen_vision::find_vision_weights(cfg_.model_path);
         if (vpath.has_value()) {
-            vision_ = std::make_unique<VisionEncoder>(*vpath, cfg_.facts,
-                                                      cfg_.profile.precision.paths,
-                                                      cfg_.profile.precision.vision, stream_.get());
+            vision_ = std::make_unique<qwen_vision::VisionEncoder>(
+                *vpath, cfg_.facts, cfg_.profile.precision.paths, cfg_.profile.precision.vision,
+                stream_.get());
         }
     }
 

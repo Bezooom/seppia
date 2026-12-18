@@ -1,0 +1,276 @@
+#pragma once
+
+#include "core/arena.h"
+#include "core/heap.h"
+#include "core/memory.h"
+#include "models/common/graph.h"
+#include "models/common/mtp_window.h"
+#include "models/common/spec_helpers.h"
+#include "models/common/suffix.h"
+#include "models/qwen35/internal.h"
+#include "seppia/draft.h"
+
+#include <cuda_bf16.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string_view>
+#include <type_traits>
+#include <variant>
+#include <vector>
+
+namespace seppia::models::qwen35 {
+
+inline constexpr int k_default_mtp_steps = 2;
+inline constexpr int k_max_mtp_steps = k_max_decode_m - 1;
+inline constexpr int k_mtp_kv_chunk = 128;
+inline constexpr int k_mtp_max_ctx_tokens = 32768;
+inline constexpr int k_mtp_sparse_k = kernels::head::k_max_sparse_topk;
+inline constexpr int k_default_mtp_vocab = 65536;
+inline constexpr int k_mtp_vocab_tier1 = 98304;
+inline constexpr int k_mtp_vocab_tier2 = 151648;
+inline constexpr int k_mtp_vocab_min = 1024;
+
+struct MtpWeights {
+    cuda::Heap heap;
+    const float* enorm = nullptr;
+    const float* hnorm = nullptr;
+    weights::Dense eh_proj{};
+    const float* head_norm = nullptr;
+    LayerWeights layer{};
+    uint64_t hash = 0;
+};
+
+std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const ModelConfig& model,
+                                             Stream stream);
+
+enum class MtpGraphMode : uint8_t {
+    advance_full = 0,
+    propose_full = 1,
+    commit_kv = 2,
+};
+
+struct MtpGraphKey {
+    MtpGraphMode mode = MtpGraphMode::advance_full;
+    int accepted = 0;
+    int steps = 0;
+    int draft_vocab = 0;
+    const void* taps_ptr = nullptr;
+    bool stochastic = false;
+    bool operator==(const MtpGraphKey&) const noexcept = default;
+};
+
+struct MtpStepStage {
+    int32_t kv_toks[k_max_decode_m] = {};
+    int32_t anchor_tok = 0;
+    int32_t top_k = 0;
+    float temperature = 0.0f;
+    float top_p = 1.0f;
+    uint64_t seed = 0;
+    int64_t kv_pos[2] = {};
+    int64_t step_pos[k_max_mtp_steps * 2] = {};
+};
+static_assert(std::is_trivially_copyable_v<MtpStepStage>);
+
+class MtpDrafter final : public draft::Drafter {
+  public:
+    MtpDrafter(Qwen35Runtime& rt, const draft::Settings& settings, int max_ctx_tokens);
+    ~MtpDrafter() noexcept override;
+
+    MtpDrafter(const MtpDrafter&) = delete;
+    MtpDrafter& operator=(const MtpDrafter&) = delete;
+
+    draft::Kind kind() const noexcept override { return draft::Kind::mtp; }
+    std::string_view display_name() const noexcept override { return "Qwen3.5 MTP drafter"; }
+    bool has_taps() const noexcept override { return true; }
+    std::span<const int> requested_tap_layers() const noexcept override { return {}; }
+    int max_tokens() const noexcept override { return max_steps_; }
+    uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
+    draft::Proposal proposal_buffers() const noexcept override;
+
+    void reset(Stream stream) override;
+    void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
+                     int start_token_pos, Stream stream) override;
+    draft::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
+                            Stream stream) override;
+    draft::Proposal advance(std::span<const int32_t> verified_tokens,
+                            const int32_t* verified_tokens_dev,
+                            const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
+                            float temperature, uint64_t seed, Stream stream) override;
+    void finish_round(std::span<const int32_t> accepted_tokens,
+                      const int32_t* accepted_tokens_dev, const uint16_t* verified_taps_bf16_dev,
+                      int first_accepted_pos, Stream stream) override;
+
+    void save_checkpoint(Stream stream) override;
+    void restore_checkpoint(Stream stream) override;
+    std::vector<ConstDeviceSpan> checkpoint_read_spans() const override;
+    std::vector<DeviceSpan> checkpoint_write_spans() override;
+    std::span<const int32_t> context_tokens() const noexcept override;
+    bool can_adopt_checkpoint(std::span<const int32_t> ctx_tokens) const noexcept override;
+    bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
+
+    std::size_t workspace_bytes() const noexcept override {
+        return kv_arena_.capacity_bytes() + fixed_arena_.capacity_bytes() +
+               scratch_arena_.capacity_bytes();
+    }
+    void set_sampling(int32_t top_k, float top_p) noexcept override;
+    draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream);
+    void commit_pending_kv(int32_t token, int abs_pos, Stream stream);
+    void commit_verified_kv(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
+                            int abs_pos0, Stream stream);
+
+    draft::SlotCaps slot_caps() const noexcept override;
+    void init_slots(int neural_slots, int suffix_slots, Stream stream) override;
+    void reset_slot(int32_t slot_id, Stream stream) override;
+    void observe_slot(int32_t slot_id, int start_token_pos, std::span<const int32_t> tokens,
+                      const uint16_t* taps_bf16_dev, Stream stream) override;
+    void observe_slots(std::span<const draft::ObserveSlot> slots,
+                       std::span<const int32_t> accepted_token_ids,
+                       const uint16_t* taps_bf16_dev, int tap_row_stride_elems,
+                       Stream stream) override;
+    void propose_slots(draft::Source source, std::span<const draft::ProposeSlot> slots,
+                       std::span<int32_t> out_tokens, std::span<float> out_confs,
+                       std::span<int32_t> out_counts, int slot_stride_tokens,
+                       Stream stream) override;
+
+  private:
+    int32_t image_token_id() const noexcept;
+    void ensure_allocated(int ctx_tokens);
+    void allocate_fixed_buffers();
+    void allocate_scratch();
+    void observe_tokens(std::span<const int32_t> tokens) noexcept;
+    int active_draft_vocab() const noexcept;
+    void stage_single_host_embed(int32_t token, Stream stream);
+    void stage_step_inputs(int32_t anchor_token, std::span<const int32_t> kv_tokens, int kv_pos0,
+                           int chain_pos0, int steps, float temperature, uint64_t seed,
+                           Stream stream);
+    void emit_input_proj(nn::Ctx& c, int tokens, const int32_t* tok_dev,
+                         std::span<const int32_t> host_tokens, const __nv_bfloat16* host_emb_dev,
+                         nn::Tensor<const __nv_bfloat16> h_in,
+                         nn::Tensor<__nv_bfloat16> h_out) const;
+    void emit_layer(nn::Ctx& c, nn::Tensor<__nv_bfloat16> h, int pos0, int rope_pos0,
+                    const int64_t* pos_dev, int kv_len, bool is_prefill) const;
+    void emit_kv_only(nn::Ctx& c, int tokens, const int32_t* tok_dev,
+                      std::span<const int32_t> host_tokens, nn::Tensor<const __nv_bfloat16> h_in,
+                      int pos0, int rope_pos0, const int64_t* pos_dev = nullptr) const;
+    void emit_head(nn::Ctx& c, int step_idx, nn::Tensor<const __nv_bfloat16> final_h,
+                   int draft_vocab, bool stochastic) const;
+    void emit_chain(nn::Ctx& c, int steps, nn::Tensor<const __nv_bfloat16> first_h_in,
+                    int draft_vocab, bool stochastic) const;
+    draft::Proposal make_proposal(int produced, bool stochastic, int draft_vocab) const noexcept;
+    void run_kv_pairs(std::span<const int32_t> tokens, const __nv_bfloat16* h_rows_dev,
+                      int abs_pos0, Stream stream);
+    void bind_slot_bank(int32_t slot_id) noexcept;
+
+    Qwen35Runtime& rt_;
+    std::unique_ptr<MtpWeights> weights_;
+    kv::Format kv_fmt_ = kv::Format::fp8;
+    int max_ctx_tokens_ = 0;
+    int max_steps_ = k_default_mtp_steps;
+    int vocab_override_ = 0;
+    bool graphs_enabled_ = true;
+    uint64_t fingerprint_hash_ = 0;
+
+    uint64_t obs_total_ = 0;
+    uint64_t obs_gt_t0_ = 0;
+    uint64_t obs_gt_t1_ = 0;
+    uint64_t obs_gt_t2_ = 0;
+
+    cuda::Arena kv_arena_;
+    void* kv_k_ = nullptr;
+    void* kv_v_ = nullptr;
+    void* kv_aux_ = nullptr;
+    std::size_t kv_k_bytes_ = 0;
+    std::size_t kv_v_bytes_ = 0;
+    std::size_t kv_aux_bytes_ = 0;
+
+    cuda::Arena fixed_arena_;
+    __nv_bfloat16* dev_h_cur_ = nullptr;
+    __nv_bfloat16* dev_pending_h_ = nullptr;
+    __nv_bfloat16* dev_ckpt_h_ = nullptr;
+    __nv_bfloat16* dev_embed_stage_ = nullptr;
+    int32_t* dev_tok_in_ = nullptr;
+    int32_t* dev_draft_tokens_ = nullptr;
+    int32_t* dev_override_tokens_ = nullptr;
+    int32_t* dev_sparse_ids_ = nullptr;
+    float* dev_sparse_probs_ = nullptr;
+    MtpStepStage* dev_step_stage_ = nullptr;
+
+    int32_t sampling_top_k_ = 0;
+    float sampling_top_p_ = 1.0f;
+
+    cuda::Arena scratch_arena_;
+    cuda::PinnedHost io_pinned_;
+    cuda::Event tok_stage_done_;
+    bool tok_stage_in_flight_ = false;
+    int32_t* host_tok_stage_ = nullptr;
+    MtpStepStage* host_step_stage_ = nullptr;
+    int32_t* host_override_stage_ = nullptr;
+    int32_t* host_step_tok_ = nullptr;
+    int32_t* host_sparse_ids_stage_ = nullptr;
+    float* host_sparse_probs_stage_ = nullptr;
+
+    model::GraphCache<MtpGraphKey, std::monostate, 32> draft_graphs_;
+
+    MtpWindow window_{};
+    int pending_h_pos_ = -1;
+    int ckpt_h_pos_ = -1;
+    int ckpt_pos_base_ = 0;
+    bool has_checkpoint_ = false;
+    std::vector<int32_t> ckpt_ctx_meta_;
+
+    struct SlotState {
+        void* kv_k = nullptr;
+        void* kv_v = nullptr;
+        void* kv_aux = nullptr;
+        __nv_bfloat16* pending_h = nullptr;
+        MtpWindow window{};
+        int pending_h_pos = -1;
+    };
+    int slot_count_ = 1;
+    bool slots_initialized_ = false;
+    int active_slot_ = 0;
+    int slot_max_ctx_ = 0;
+    cuda::Arena extra_slots_arena_;
+    std::vector<SlotState> slot_states_;
+};
+
+class HybridMtpDrafter final : public models::SuffixHybridMixin<MtpDrafter> {
+  public:
+    HybridMtpDrafter(Qwen35Runtime& rt, const draft::Settings& settings, int max_ctx_tokens,
+                     draft::Kind kind = draft::Kind::hybrid);
+    ~HybridMtpDrafter() noexcept override = default;
+
+    HybridMtpDrafter(const HybridMtpDrafter&) = delete;
+    HybridMtpDrafter& operator=(const HybridMtpDrafter&) = delete;
+
+    draft::Kind kind() const noexcept override { return kind_; }
+    std::string_view display_name() const noexcept override {
+        return kind_ == draft::Kind::mtp ? "Qwen3.5 MTP drafter" : "Qwen3.5 MTP + Suffix drafter";
+    }
+    int max_tokens() const noexcept override {
+        return std::max(inner_.max_tokens(), suffix_max_tokens_);
+    }
+
+    draft::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
+                            Stream stream) override;
+    draft::Proposal advance(std::span<const int32_t> verified_tokens,
+                            const int32_t* verified_tokens_dev,
+                            const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
+                            float temperature, uint64_t seed, Stream stream) override;
+    void set_sampling(int32_t top_k, float top_p) noexcept override {
+        inner_.set_sampling(top_k, top_p);
+    }
+
+  private:
+    draft::Kind kind_ = draft::Kind::hybrid;
+    int suffix_max_tokens_ = draft::k_suffix_max_tokens;
+};
+
+std::unique_ptr<draft::Drafter> make_mtp_drafter(Qwen35Runtime& rt, draft::Kind kind,
+                                                 const draft::Settings& settings,
+                                                 int max_ctx_tokens);
+
+}  // namespace seppia::models::qwen35
