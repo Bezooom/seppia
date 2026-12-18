@@ -935,33 +935,75 @@ void Qwen35Runtime::copy_slot(SlotRef dst, SlotRef src) {
     state_->dma_batch.copy_async(ops, stream);
 }
 
+void Qwen35Runtime::copy_kv_pages(std::span<const int32_t> dst_pages,
+                                  std::span<const int32_t> src_pages) {
+    SEPPIA_CHECK(state_->batch_pool_initialized, "qwen35::copy_kv_pages: pool not initialized");
+    SEPPIA_CHECK(dst_pages.size() == src_pages.size(), "qwen35::copy_kv_pages: size mismatch");
+    if (dst_pages.empty() || state_->num_full <= 0) return;
+    const KvPlaneBytes pb =
+        layer_kv_bytes(state_->kv_fmt, kernels::attn::k_kv_page_tokens, model_);
+    Stream s = stream_.get();
+    for (std::size_t i = 0; i < dst_pages.size(); ++i) {
+        const int32_t dst_pid = dst_pages[i];
+        const int32_t src_pid = src_pages[i];
+        SEPPIA_CHECK(dst_pid >= 0 && dst_pid < state_->mapped_kv_pages && src_pid >= 0 &&
+                         src_pid < state_->mapped_kv_pages,
+                     "qwen35::copy_kv_pages: page_id out of range");
+        if (dst_pid == src_pid) continue;
+        for (int f = 0; f < state_->num_full; ++f) {
+            const auto fi = static_cast<std::size_t>(f);
+            if (pb.k > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(
+                    byte_off(state_->k_cache[fi], dst_pid, state_->k_page_stride_bytes),
+                    byte_off_const(state_->k_cache[fi], src_pid, state_->k_page_stride_bytes), pb.k,
+                    cudaMemcpyDeviceToDevice, s));
+            }
+            if (pb.v > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(
+                    byte_off(state_->v_cache[fi], dst_pid, state_->v_page_stride_bytes),
+                    byte_off_const(state_->v_cache[fi], src_pid, state_->v_page_stride_bytes), pb.v,
+                    cudaMemcpyDeviceToDevice, s));
+            }
+            if (pb.aux > 0 && state_->aux_cache[fi] != nullptr) {
+                CUDA_CHECK(cudaMemcpyAsync(
+                    byte_off(state_->aux_cache[fi], dst_pid, state_->aux_page_stride_bytes),
+                    byte_off_const(state_->aux_cache[fi], src_pid, state_->aux_page_stride_bytes),
+                    pb.aux, cudaMemcpyDeviceToDevice, s));
+            }
+        }
+    }
+}
+
 std::size_t Qwen35Runtime::pack_pages(std::span<const int32_t> page_ids,
                                       std::optional<SlotRef> state_slot, void* dst_dev,
                                       std::size_t dst_cap_bytes, std::size_t byte_offset,
                                       Stream aux_stream) {
     SEPPIA_CHECK(state_->batch_pool_initialized, "qwen35::pack_pages: pool not initialized");
+    const bool measure_only = (dst_dev == nullptr || dst_cap_bytes == 0);
     Stream stream = aux_stream != nullptr ? aux_stream : stream_.get();
-    flush_pending_gdn_if_needed(stream_.get());
-    if (aux_stream != nullptr && aux_stream != stream_.get()) {
-        CUDA_CHECK(cudaEventRecord(state_->fork_event.get(), stream_.get()));
-        CUDA_CHECK(cudaStreamWaitEvent(aux_stream, state_->fork_event.get(), 0));
+    if (!measure_only) {
+        flush_pending_gdn_if_needed(stream_.get());
+        if (aux_stream != nullptr && aux_stream != stream_.get()) {
+            CUDA_CHECK(cudaEventRecord(state_->fork_event.get(), stream_.get()));
+            CUDA_CHECK(cudaStreamWaitEvent(aux_stream, state_->fork_event.get(), 0));
+        }
     }
 
     auto* out = static_cast<std::byte*>(dst_dev);
     std::vector<cuda::DmaCopy> ops;
     std::size_t cursor = 0;
+    std::size_t wrote = 0;
     auto emit_copy = [&](const void* src_ptr, std::size_t len) {
         if (len == 0) return;
         const std::size_t end = cursor + len;
-        if (end > byte_offset && cursor < byte_offset + dst_cap_bytes) {
+        if (!measure_only && end > byte_offset && cursor < byte_offset + dst_cap_bytes) {
             const std::size_t lo = std::max(cursor, byte_offset);
             const std::size_t hi = std::min(end, byte_offset + dst_cap_bytes);
             const std::size_t chunk = hi - lo;
-            if (out != nullptr) {
-                ops.push_back(cuda::DmaCopy{out + (lo - byte_offset),
-                                            static_cast<const std::byte*>(src_ptr) + (lo - cursor),
-                                            chunk});
-            }
+            ops.push_back(cuda::DmaCopy{out + (lo - byte_offset),
+                                        static_cast<const std::byte*>(src_ptr) + (lo - cursor),
+                                        chunk});
+            wrote += chunk;
         }
         cursor = end;
     };
@@ -1011,8 +1053,8 @@ std::size_t Qwen35Runtime::pack_pages(std::span<const int32_t> page_ids,
             }
         }
     }
-    if (out != nullptr && !ops.empty()) state_->dma_batch.copy_async(ops, stream);
-    return cursor;
+    if (!measure_only && !ops.empty()) state_->dma_batch.copy_async(ops, stream);
+    return measure_only ? cursor : wrote;
 }
 
 void Qwen35Runtime::unpack_pages(std::span<const int32_t> page_ids,

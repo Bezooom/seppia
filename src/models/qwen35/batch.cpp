@@ -156,15 +156,27 @@ void Qwen35Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
     if (has_fast_head) {
         for (StepHeadKind hk : {StepHeadKind::pruned_argmax, StepHeadKind::pruned_topk}) {
             if (!warm_key(StepGraphKey{1, hk, StepKind::linear_decode, base_flags, 1})) return;
-            if (drafter_ != nullptr && drafter_->supports_tree_mode() &&
-                !weights_->embed_on_host && !kv::is_sealed(state_->kv_fmt) &&
+            if (drafter_ != nullptr && !weights_->embed_on_host && !kv::is_sealed(state_->kv_fmt) &&
                 state_->gdn_stash_max_rows >= k_max_decode_m) {
-                for (int solo_m : {k_evict_tree_m, k_max_decode_m}) {
-                    const uint8_t mflags = current_step_flags(
-                        true, false, false, can_overlap_draft_ctx_proj(solo_m));
-                    if (!warm_key(StepGraphKey{static_cast<uint8_t>(solo_m), hk,
-                                               StepKind::solo_drafter_mega, mflags, 1})) {
-                        return;
+                if (drafter_->supports_tree_mode()) {
+                    for (int solo_m : {k_evict_tree_m, k_max_decode_m}) {
+                        const uint8_t mflags = current_step_flags(
+                            true, false, false, can_overlap_draft_ctx_proj(solo_m));
+                        if (!warm_key(StepGraphKey{static_cast<uint8_t>(solo_m), hk,
+                                                   StepKind::solo_drafter_mega, mflags, 1})) {
+                            return;
+                        }
+                    }
+                } else {
+                    const int max_linear_m =
+                        std::clamp(drafter_->max_tokens() + 1, 2, k_max_decode_m);
+                    for (int solo_m = 2; solo_m <= max_linear_m; ++solo_m) {
+                        const uint8_t vflags = current_step_flags(
+                            true, false, false, can_overlap_draft_ctx_proj(solo_m));
+                        if (!warm_key(StepGraphKey{static_cast<uint8_t>(solo_m), hk,
+                                                   StepKind::solo_verify_only, vflags, 1})) {
+                            return;
+                        }
                     }
                 }
                 for (int wide_rows : {draft::DraftPolicy::k_cascade_bucket_rows, 32}) {
@@ -986,6 +998,7 @@ SpecStats Qwen35Runtime::run_spec_decode(
         const int wide_proposed = is_wide ? wide_k : 0;
 
         int raw_acc = 1;
+        bool used_solo_deferred = false;
         bool tree_ctx_preproj = false;
         int ctx_preproj_rows = tree_m;
         kernels::TreeCommit round_gdn_commit{};
@@ -1078,6 +1091,7 @@ SpecStats Qwen35Runtime::run_spec_decode(
             state_->pending_gdn.cur_bank = next_gdn_bank;
             state_->pending_gdn.solo_commit = round_gdn_commit;
             state_->pending_gdn.head_map = gdn_hm;
+            used_solo_deferred = true;
         } else if (use_wide_verify) {
             const int k_draft = is_wide ? wide_k : cascade_k;
             const int m = k_draft + 1;
@@ -1165,6 +1179,7 @@ SpecStats Qwen35Runtime::run_spec_decode(
             state_->pending_gdn.cur_bank = next_gdn_bank;
             state_->pending_gdn.solo_commit = round_gdn_commit;
             state_->pending_gdn.head_map = gdn_hm;
+            used_solo_deferred = true;
         } else {
             const int max_k = std::min({prop.max_tokens, max_verify - 1, remaining_ctx_tokens - 1,
                                         remaining_gen_tokens - 1});
@@ -1187,43 +1202,114 @@ SpecStats Qwen35Runtime::run_spec_decode(
                 constraint != nullptr &&
                 fill_constrained_bitmasks(constraint, draft_span, state_->host_spec_bitmask.data(),
                                           bm_words, bm_stride);
+            const bool use_solo_linear_verify =
+                k_draft > 0 && supports_fast_greedy && !has_mods && !masked &&
+                !weights_->embed_on_host && !kv::is_sealed(state_->kv_fmt) &&
+                m <= state_->gdn_stash_max_rows && m <= state_->batch_logits_rows;
 
-            const SlotInput si{
-                .slot_id = 0,
-                .token_id = anchor,
-                .seq_tokens = pos,
-                .new_page_id = -1,
-                .new_logical_page = -1,
-                .draft_tokens = k_draft,
-                .offset_rows = 0,
-            };
-            const SlotSampling ss =
-                make_slot_sampling(sampling, seed, rng_counter, has_mods, masked);
-            const BatchRequest breq{
-                .bucket_slots = 1,
-                .verify_bucket_rows = k_draft > 0 ? static_cast<int>(step_row_bucket_for(m)) : 0,
-                .active_slots = 1,
-                .total_rows = m,
-                .slots = std::span<const SlotInput>(&si, 1),
-                .sampling = std::span<const SlotSampling>(&ss, 1),
-                .draft_token_ids = draft_span,
-                .bitmasks_host = masked ? state_->host_spec_bitmask.data() : nullptr,
-                .bitmask_stride_words = masked ? bm_stride : 0,
-                .record_taps = need_taps,
-                .allow_graph = graphs_enabled_,
-            };
-            const BatchResult br = step_batch(breq);
-            harvest_tree_meta_after_sync();
-            has_prev_sync_time = false;
+            if (use_solo_linear_verify) {
+                const uint8_t bucket_rows = step_row_bucket_for(m);
+                const int exec_rows = static_cast<int>(bucket_rows);
+                if (state_->pending_gdn.batch_active) flush_pending_gdn_if_needed(stream);
+                const int next_gdn_bank = state_->pending_gdn.cur_bank ^ 1;
+                wait_step_in_consumed();
 
-            raw_acc = !br.slot_accepted_tokens.empty() ? std::clamp(br.slot_accepted_tokens[0], 1, m)
-                                                       : 1;
-            rng_counter += static_cast<uint64_t>(raw_acc);
-            for (int i = 0; i < raw_acc; ++i) {
-                committed[static_cast<std::size_t>(i)] =
-                    br.sampled_tokens[static_cast<std::size_t>(i)];
+                StepInDev in{};
+                in.tokens[0] = anchor;
+                for (int i = 0; i < k_draft; ++i) in.tokens[i + 1] = state_->host_draft_tokens[i];
+                in.pos[0] = static_cast<int64_t>(round_pos);
+                in.pos[1] = static_cast<int64_t>(round_pos) + state_->rope_pos_delta;
+                in.cur_gdn_bank = next_gdn_bank;
+                in.active_rows = m;
+                in.active_slots = 1;
+                for (int b = 0; b < k_max_active_slots; ++b) in.draft_src_idx[b] = -1;
+                if (state_->pending_gdn.solo_active) {
+                    in.prev_tree_commit = state_->pending_gdn.solo_commit;
+                }
+                stage_step_in(in, stream);
+
+                tree_ctx_preproj = need_dflash_taps && can_overlap_draft_ctx_proj(exec_rows);
+                ctx_preproj_rows = exec_rows;
+                const StepGraphKey key{
+                    bucket_rows,
+                    StepHeadKind::pruned_argmax,
+                    StepKind::solo_verify_only,
+                    current_step_flags(true, false, false, tree_ctx_preproj),
+                    1,
+                };
+                (void)run_step_graph(key, graphs_enabled_, nullptr, nullptr);
+                if (!state_->step_io.is_mapped) {
+                    CUDA_CHECK(cudaMemcpyAsync(state_->step_io.out_host()->argmax_tokens,
+                                               state_->dev_step_out->argmax_tokens,
+                                               static_cast<std::size_t>(m) * sizeof(int32_t),
+                                               cudaMemcpyDeviceToHost, stream));
+                }
+                cuda::sync_download(stream);
+                harvest_tree_meta_after_sync();
+                has_prev_sync_time = false;
+                state_->step_in_in_flight = false;
+
+                const StepOutDev& out = *state_->step_io.out_host();
+                int accepted = 0;
+                int32_t next_tok = out.argmax_tokens[0];
+                (void)match_wide_slice(
+                    std::span<const int32_t>(out.argmax_tokens, static_cast<std::size_t>(m)),
+                    std::span<const int32_t>(in.tokens, static_cast<std::size_t>(m)), 0, accepted,
+                    next_tok);
+                raw_acc = accepted + 1;
+                for (int i = 0; i < accepted; ++i) {
+                    committed[static_cast<std::size_t>(i)] = in.tokens[i + 1];
+                }
+                committed[static_cast<std::size_t>(accepted)] = next_tok;
+
+                round_gdn_commit = {};
+                round_gdn_commit.count = raw_acc;
+                for (int i = 0; i < raw_acc; ++i) round_gdn_commit.path[i] = static_cast<int16_t>(i);
+                state_->pending_gdn = {};
+                state_->pending_gdn.solo_active = (state_->num_gdn > 0);
+                state_->pending_gdn.cur_bank = next_gdn_bank;
+                state_->pending_gdn.solo_commit = round_gdn_commit;
+                state_->pending_gdn.head_map = gdn_hm;
+                used_solo_deferred = true;
+            } else {
+                const SlotInput si{
+                    .slot_id = 0,
+                    .token_id = anchor,
+                    .seq_tokens = pos,
+                    .new_page_id = -1,
+                    .new_logical_page = -1,
+                    .draft_tokens = k_draft,
+                    .offset_rows = 0,
+                };
+                const SlotSampling ss =
+                    make_slot_sampling(sampling, seed, rng_counter, has_mods, masked);
+                const BatchRequest breq{
+                    .bucket_slots = 1,
+                    .verify_bucket_rows = k_draft > 0 ? static_cast<int>(step_row_bucket_for(m)) : 0,
+                    .active_slots = 1,
+                    .total_rows = m,
+                    .slots = std::span<const SlotInput>(&si, 1),
+                    .sampling = std::span<const SlotSampling>(&ss, 1),
+                    .draft_token_ids = draft_span,
+                    .bitmasks_host = masked ? state_->host_spec_bitmask.data() : nullptr,
+                    .bitmask_stride_words = masked ? bm_stride : 0,
+                    .record_taps = need_taps,
+                    .allow_graph = graphs_enabled_,
+                };
+                const BatchResult br = step_batch(breq);
+                harvest_tree_meta_after_sync();
+                has_prev_sync_time = false;
+
+                raw_acc = !br.slot_accepted_tokens.empty()
+                              ? std::clamp(br.slot_accepted_tokens[0], 1, m)
+                              : 1;
+                rng_counter += static_cast<uint64_t>(raw_acc);
+                for (int i = 0; i < raw_acc; ++i) {
+                    committed[static_cast<std::size_t>(i)] =
+                        br.sampled_tokens[static_cast<std::size_t>(i)];
+                }
+                taps_dev = br.verified_taps_bf16_dev;
             }
-            taps_dev = br.verified_taps_bf16_dev;
         }
 
         validate_sampled_tokens(
@@ -1261,7 +1347,7 @@ SpecStats Qwen35Runtime::run_spec_decode(
         const bool pre_terminal = pre_cancel || hit_stop || hit_len || hit_ctx;
         const int keep_acc = pre_terminal ? std::max(0, emit_n - 1) : keep_round_acc;
         pos = round_pos + keep_acc + 1;
-        if ((use_mega || use_wide_verify) && state_->pending_gdn.solo_active) {
+        if (used_solo_deferred && state_->pending_gdn.solo_active) {
             state_->pending_gdn.solo_commit.count = keep_acc + 1;
         }
         if (wide_proposed > 0) drafter.on_wide_round(wide_proposed, keep_round_acc);

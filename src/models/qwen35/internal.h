@@ -567,6 +567,8 @@ class Qwen35Runtime final : public ModelRuntime {
     void set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
                             std::span<const int32_t> history_tokens) override;
     void copy_slot(SlotRef dst, SlotRef src) override;
+    void copy_kv_pages(std::span<const int32_t> dst_pages,
+                       std::span<const int32_t> src_pages) override;
     SlotSampleResult sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
                                         const uint32_t* bitmask_host = nullptr,
                                         int bitmask_stride_words = 0) override;
@@ -634,6 +636,7 @@ class Qwen35Runtime final : public ModelRuntime {
     void wait_step_in_consumed();
     void stage_embed_if_host(std::span<const int32_t> tokens, Stream stream);
     void flush_pending_gdn_if_needed(Stream stream);
+    void seal_step_all_layers(int m, const int32_t* block_table, Stream stream) const;
     void stage_step_in(const StepInDev& in, Stream stream);
     model::GraphCaptureResult run_step_graph(const StepGraphKey& key, bool allow_graph,
                                              const BatchStepSlots* bs,

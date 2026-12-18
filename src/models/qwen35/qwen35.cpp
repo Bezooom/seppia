@@ -181,9 +181,10 @@ Qwen35Runtime::Qwen35Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
         std::optional<std::filesystem::path> vpath = cfg_.vision_path;
         if (!vpath.has_value()) vpath = qwen_vision::find_vision_weights(cfg_.model_path);
         if (vpath.has_value()) {
+            const bool allow_resident = (cfg_.vision_mode == gpu::VisionMode::resident);
             vision_ = std::make_unique<qwen_vision::VisionEncoder>(
                 *vpath, cfg_.facts, cfg_.profile.precision.paths, cfg_.profile.precision.vision,
-                stream_.get());
+                stream_.get(), allow_resident);
         }
     }
 
