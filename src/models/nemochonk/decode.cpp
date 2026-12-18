@@ -199,7 +199,7 @@ void NemochonkRuntime::run_gdp_block(nn::Ctx& c, const LayerWeights& lw,
 
     const bool enable_pdl = !is_prefill && (paths().pdl == gpu::PdlMode::on);
     const bool use_fused_solo =
-        !is_prefill && slots_dev == nullptr && !defer_gdp && rows == 1;
+        !is_prefill && !defer_gdp && rows == 1 && (slots_dev == nullptr || bucket_slots == 1);
     const bool use_wo_q8 = !is_prefill && rows <= k_max_decode_m && (out_dim & 31) == 0 &&
                            kernels::dense::can_prepare_q8_1(lw.gdp.wo, rows);
 
@@ -237,8 +237,10 @@ void NemochonkRuntime::run_gdp_block(nn::Ctx& c, const LayerWeights& lw,
             kernels_nc::gdp_mamba2_norm_gate(gdp_out.data, z, lw.gdp.o_norm, gated.data, rows,
                                              gshape.heads, gshape.v_dim, gshape.rms_eps, c.stream);
         } else if (use_fused_solo) {
-            float* const cstate = state_->gdp_conv[gi] + conv_off;
-            float* const rstate = state_->gdp_rec[gi] + rec_off;
+            float* const cstate =
+                slots_dev != nullptr ? state_->gdp_conv[gi] : (state_->gdp_conv[gi] + conv_off);
+            float* const rstate =
+                slots_dev != nullptr ? state_->gdp_rec[gi] : (state_->gdp_rec[gi] + rec_off);
             const kernels_nc::GdpFusedDecodeArgs fused{
                 .z_bf16 = z,
                 .o_norm = lw.gdp.o_norm,
@@ -246,6 +248,9 @@ void NemochonkRuntime::run_gdp_block(nn::Ctx& c, const LayerWeights& lw,
                 .conv_state = cstate,
                 .q8_qs = wo_q8.qs,
                 .q8_ds = wo_q8.ds,
+                .slots_dev = slots_dev,
+                .rec_slot_stride_elems = state_->gdp_rec_slot_stride,
+                .conv_slot_stride_elems = state_->gdp_conv_slot_stride,
                 .q8_needs_sum = wo_needs_sum,
                 .enable_pdl = enable_pdl,
             };

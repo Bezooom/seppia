@@ -485,7 +485,12 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
             embed_chunk(chunk_host, pos0, emb_t);
             emb_override = emb_t.data;
         } else {
-            CUDA_CHECK(cudaMemcpyAsync(chunk_tok_dev, chunk_host.data(),
+            const int32_t* src_toks = chunk_host.data();
+            if (cur <= k_max_step_rows && state_->host_batch_tokens_pinned != nullptr) {
+                std::copy_n(chunk_host.data(), cur, state_->host_batch_tokens_pinned);
+                src_toks = state_->host_batch_tokens_pinned;
+            }
+            CUDA_CHECK(cudaMemcpyAsync(chunk_tok_dev, src_toks,
                                        static_cast<std::size_t>(cur) * sizeof(int32_t),
                                        cudaMemcpyHostToDevice, s));
         }

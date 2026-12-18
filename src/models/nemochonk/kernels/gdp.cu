@@ -137,8 +137,27 @@ gdp_decode_kernel(const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat16* __
                   const uint8_t* __restrict__ tree_parent, const __nv_bfloat16* __restrict__ z,
                   const float* __restrict__ o_norm, const float* __restrict__ conv_w,
                   float* __restrict__ conv_state, int32_t* __restrict__ q8_qs,
-                  float2* __restrict__ q8_ds) {
+                  float2* __restrict__ q8_ds, const kernels::SlotInput* __restrict__ slots_dev,
+                  int64_t rec_slot_stride_elems, int64_t conv_slot_stride_elems) {
     kernels::pdl_wait();
+
+    if constexpr (FusedNormGate) {
+        if (slots_dev != nullptr) {
+            const kernels::SlotInput slot = slots_dev[0];
+            if (slot.slot_id < 0) {
+                kernels::pdl_trigger();
+                return;
+            }
+            rec_state += static_cast<int64_t>(slot.slot_id) * rec_slot_stride_elems;
+            if constexpr (InlineConv) {
+                conv_state += static_cast<int64_t>(slot.slot_id) * conv_slot_stride_elems;
+            }
+        }
+    } else {
+        (void)slots_dev;
+        (void)rec_slot_stride_elems;
+        (void)conv_slot_stride_elems;
+    }
 
     const int hi = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
@@ -877,7 +896,8 @@ void dispatch_gdp_fused_one(dim3 grid, dim3 block, cudaStream_t s, bool enable_p
         qkv_p, a_p, b_p, neg_exp_a, dt_bias, rec_state_f32, out_p, tokens, shape.heads,
         shape.channels(), shape.decay_min, shape.rms_eps, update_state, tree_parent_dev,
         static_cast<const __nv_bfloat16*>(fused->z_bf16), fused->o_norm, fused->conv_w,
-        fused->conv_state, fused->q8_qs, reinterpret_cast<float2*>(fused->q8_ds)));
+        fused->conv_state, fused->q8_qs, reinterpret_cast<float2*>(fused->q8_ds),
+        fused->slots_dev, fused->rec_slot_stride_elems, fused->conv_slot_stride_elems));
 }
 
 }  // namespace
@@ -950,7 +970,8 @@ void gdp_decode(const void* qkv_bf16, const void* a_bf16, const void* b_bf16,
         shape.decay_min, shape.rms_eps, update_state, tree_parent_dev,
         static_cast<const __nv_bfloat16*>(nullptr), static_cast<const float*>(nullptr),
         static_cast<const float*>(nullptr), static_cast<float*>(nullptr),
-        static_cast<int32_t*>(nullptr), static_cast<float2*>(nullptr)));
+        static_cast<int32_t*>(nullptr), static_cast<float2*>(nullptr),
+        static_cast<const kernels::SlotInput*>(nullptr), int64_t{0}, int64_t{0}));
 }
 
 void gdp_decode_slots(const void* qkv_bf16, const void* a_bf16, const void* b_bf16,
@@ -1092,7 +1113,8 @@ void dispatch_gdp_fused_one(dim3 grid, dim3 block, cudaStream_t s, bool enable_p
         qkv_p, a_p, b_p, neg_exp_a, dt_bias, rec_state_f32, out_p, tokens, shape.heads,
         shape.channels(), shape.decay_min, shape.rms_eps, update_state, tree_parent_dev,
         static_cast<const __nv_bfloat16*>(fused->z_bf16), fused->o_norm, fused->conv_w,
-        fused->conv_state, fused->q8_qs, reinterpret_cast<float2*>(fused->q8_ds)));
+        fused->conv_state, fused->q8_qs, reinterpret_cast<float2*>(fused->q8_ds),
+        fused->slots_dev, fused->rec_slot_stride_elems, fused->conv_slot_stride_elems));
 }
 
 }  // namespace seppia::models::nemochonk::kernels_nc

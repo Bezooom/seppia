@@ -67,6 +67,9 @@ struct GdpFusedDecodeArgs {
     float* conv_state = nullptr;
     int32_t* q8_qs = nullptr;
     float* q8_ds = nullptr;
+    const kernels::SlotInput* slots_dev = nullptr;
+    int64_t rec_slot_stride_elems = 0;
+    int64_t conv_slot_stride_elems = 0;
     bool q8_needs_sum = false;
     bool enable_pdl = false;
 };
