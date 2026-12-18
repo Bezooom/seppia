@@ -287,6 +287,10 @@ moe_up_runtime_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
     const int slot = static_cast<int>(blockIdx.y);
     const int tok = slot / top_k;
     const int e = pdl_load_dep_i32(idx + slot);
+    if (e < 0) {
+        pdl_trigger();
+        return;
+    }
     const std::size_t rb = expert_row_bytes(k_fmt, hidden);
     const int local_g = (k_nongated || k_split) ? col : (2 * col);
     const int local_u = k_split ? (inter + col) : (2 * col + 1);

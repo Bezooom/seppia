@@ -64,6 +64,10 @@ void remap(const Table& t, const int32_t* idx, int n, int32_t* out, cudaStream_t
 void split_tiles(const Table& t, const RouteWork& work, TileDesc* hit_tiles, int32_t* hit_n,
                  TileDesc* miss_tiles, int32_t* miss_n, int32_t* miss_experts, int32_t* miss_exp_n,
                  cudaStream_t stream);
+void split_tiles_by_slot_map(const int32_t* slot_table_dev, const int32_t* miss_slot_map_dev,
+                             int experts, const RouteWork& work, TileDesc* hit_tiles,
+                             int32_t* hit_n, TileDesc* miss_tiles, int32_t* miss_n,
+                             cudaStream_t stream);
 void stage_batch(int experts, const TileDesc* miss_tiles, const int32_t* miss_n,
                  const int32_t* miss_experts, const int32_t* miss_exp_n, int start, int cap,
                  TileDesc* out_tiles, int32_t* out_n, int32_t* batch_count,

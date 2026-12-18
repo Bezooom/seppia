@@ -318,6 +318,10 @@ mxfp4_up_decode_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict
     const int slot = static_cast<int>(blockIdx.y);
     const int nslots = k_m1 ? top_k : (m * top_k);
     const int e = pdl_load_dep_i32(idx + slot);
+    if (e < 0) {
+        pdl_trigger();
+        return;
+    }
 
     uint32_t match_bits[k_mask_words] = {0u, 0u, 0u, 0u, 0u};
     if constexpr (!k_m1) {
@@ -481,6 +485,7 @@ mxfp4_down_decode_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
         float acc = 0.0f;
         for (int k = split; k < top_k; k += SplitU) {
             const int e = pdl_load_dep_i32(idx + k);
+            if (e < 0) continue;
             const float wk = pdl_load_dep_f32(wts + k);
             const uint16_t* const a_row = act + static_cast<std::size_t>(k) * inter;
             if (stage_act) {
@@ -555,6 +560,10 @@ mxfp4_down_decode_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
         for (int s0 = 0; s0 < nslots; ++s0) {
             if (mask160_test(done, s0)) continue;
             const int e = pdl_load_dep_i32(idx + s0);
+            if (e < 0) {
+                mask128_set(done0, done1, done2, done3, s0);
+                continue;
+            }
             int dup_slots[4] = {0, 0, 0, 0};
             float dup_wts[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             int s_scan = s0;

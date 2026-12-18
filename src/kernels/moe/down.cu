@@ -446,6 +446,7 @@ moe_down_runtime_kernel(const uint16_t* __restrict__ act, const int32_t* __restr
             for (int k = 0; k < top_k; ++k) {
                 const int sl = mi * top_k + k;
                 const int e = pdl_load_dep_i32(idx + sl);
+                if (e < 0) continue;
                 const float wk = pdl_load_dep_f32(wts + sl);
                 const std::size_t row = static_cast<std::size_t>(e) * hidden + ch;
                 const uint16_t* a_row = act + static_cast<std::size_t>(sl) * inter;

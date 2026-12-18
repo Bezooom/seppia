@@ -82,6 +82,28 @@ class Event {
         CUDA_CHECK(cudaEventRecord(event_, stream));
     }
 
+    void record_external(Stream stream) {
+        if (event_ == nullptr) throw std::logic_error("cuda::Event::record_external: empty event");
+        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
+        const unsigned int flags = (status == cudaStreamCaptureStatusActive)
+                                       ? cudaEventRecordExternal
+                                       : cudaEventRecordDefault;
+        CUDA_CHECK(cudaEventRecordWithFlags(event_, stream, flags));
+    }
+
+    bool is_ready() const {
+        if (event_ == nullptr) throw std::logic_error("cuda::Event::is_ready: empty event");
+        const cudaError_t err = cudaEventQuery(event_);
+        if (err == cudaSuccess) return true;
+        if (err == cudaErrorNotReady) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        CUDA_CHECK(err);
+        return false;
+    }
+
     void wait(Stream stream) const {
         if (event_ == nullptr) throw std::logic_error("cuda::Event::wait: empty event");
         CUDA_CHECK(cudaStreamWaitEvent(stream, event_, 0));

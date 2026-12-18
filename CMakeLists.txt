@@ -512,6 +512,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/kernels/moe/route.cu
     src/kernels/moe/s8tc_down.cu
     src/kernels/moe/s8tc_up.cu
+    src/kernels/moe/spill_ring.cu
     src/kernels/moe/up.cu
     src/kernels/moe/up_120a.cu
     src/kernels/moe/up_kquant.cu
@@ -1081,6 +1082,7 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 kernels_gdn tests/l0/kernels_gdn.cpp seppia_kernels_gdn seppia_gpu_cuda)
     seppia_add_test(l0 kernels_exl3 tests/l0/kernels_exl3.cpp seppia_kernels_dense seppia_kernels_moe seppia_model_qwen4 seppia_gpu_cuda)
     seppia_add_test(l0 kernels_moe_mxfp4 tests/l0/kernels_moe_mxfp4.cpp seppia_kernels_moe seppia_nn seppia_gpu_cuda)
+    seppia_add_test(l0 kernels_moe_spill_ring tests/l0/kernels_moe_spill_ring.cpp seppia_kernels_moe seppia_nn seppia_gpu_cuda seppia_models_common_host)
     seppia_add_test(l0 kernels_moe_iq_dp4a tests/l0/kernels_moe_iq_dp4a.cpp seppia_kernels_moe seppia_nn seppia_gpu_cuda)
     seppia_add_test(l0 kernels_dense_router_fused tests/l0/kernels_dense_router_fused.cpp seppia_kernels_dense seppia_kernels_moe seppia_gpu_cuda)
     seppia_add_test(l0 kernels_q8_fusion_and_pruned tests/l0/kernels_q8_fusion_and_pruned.cpp seppia_kernels_blas seppia_kernels_dense seppia_kernels_head seppia_kernels_norm seppia_nn seppia_gpu_cuda)
@@ -1118,6 +1120,7 @@ if(SEPPIA_BUILD_TESTS)
       kernels_fp8_a16_and_hc_cluster
       kernels_paged_attn
       kernels_moe_mxfp4
+      kernels_moe_spill_ring
       kernels_moe_iq_dp4a
       kernels_dense_router_fused
       kernels_q8_fusion_and_pruned
