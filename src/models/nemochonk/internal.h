@@ -97,6 +97,7 @@ enum StepFlags : uint16_t {
     k_step_has_bitmask = 1u << 5,
     k_step_defer_gdp = 1u << 6,
     k_step_mtp_q4_head = 1u << 7,
+    k_step_mtp_early_stop = 1u << 8,
 };
 
 constexpr uint8_t pick_dsa_horizon_bucket(int needed_tokens, int max_ctx) noexcept {

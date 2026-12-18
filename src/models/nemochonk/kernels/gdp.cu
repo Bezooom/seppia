@@ -415,7 +415,10 @@ gdp_decode_slots_kernel(const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat
     const int tile = static_cast<int>(blockIdx.y);
     const int b_slot = static_cast<int>(blockIdx.z);
     const kernels::SlotInput slot = slots_dev[b_slot];
-    if (slot.slot_id < 0) return;
+    if (slot.slot_id < 0) {
+        kernels::pdl_trigger();
+        return;
+    }
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -1099,22 +1102,6 @@ void reorder_updates_rows_bf16(const void* src_bf16, void* dst_bf16, int rows, i
         static_cast<const uint16_t*>(src_bf16), static_cast<uint16_t*>(dst_bf16), rows, heads,
         updates, head_dim);
     CUDA_CHECK(cudaGetLastError());
-}
-
-template <bool InlineConv, bool EmitQ8, bool NeedsSum>
-void dispatch_gdp_fused_one(dim3 grid, dim3 block, cudaStream_t s, bool enable_pdl,
-                            const __nv_bfloat16* qkv_p, const __nv_bfloat16* a_p,
-                            const __nv_bfloat16* b_p, const float* neg_exp_a, const float* dt_bias,
-                            float* rec_state_f32, __nv_bfloat16* out_p, int tokens,
-                            const GdpShape& shape, bool update_state,
-                            const uint8_t* tree_parent_dev, const GdpFusedDecodeArgs* fused) {
-    CUDA_CHECK(kernels::pdl_launch(
-        gdp_decode_kernel<true, 4, InlineConv, EmitQ8, NeedsSum>, grid, block, 0, s, enable_pdl,
-        qkv_p, a_p, b_p, neg_exp_a, dt_bias, rec_state_f32, out_p, tokens, shape.heads,
-        shape.channels(), shape.decay_min, shape.rms_eps, update_state, tree_parent_dev,
-        static_cast<const __nv_bfloat16*>(fused->z_bf16), fused->o_norm, fused->conv_w,
-        fused->conv_state, fused->q8_qs, reinterpret_cast<float2*>(fused->q8_ds),
-        fused->slots_dev, fused->rec_slot_stride_elems, fused->conv_slot_stride_elems));
 }
 
 }  // namespace seppia::models::nemochonk::kernels_nc

@@ -687,7 +687,8 @@ void MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int st
                 key.head_kind = StepHeadKind::dense_logits;
                 key.step_kind = StepKind::mtp_propose;
                 key.flags = (sparse ? static_cast<uint16_t>(k_step_mtp_sparse) : uint16_t{0}) |
-                            (is_q4_head ? static_cast<uint16_t>(k_step_mtp_q4_head) : uint16_t{0});
+                            (is_q4_head ? static_cast<uint16_t>(k_step_mtp_q4_head) : uint16_t{0}) |
+                            static_cast<uint16_t>(k_step_mtp_early_stop);
                 key.mtp_steps = static_cast<uint8_t>(1 + (d & 1));
                 key.dsa_horizon_bucket = h_bucket;
                 rt_.run_or_replay_step(key, [&](nn::Ctx& c) {

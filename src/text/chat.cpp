@@ -418,14 +418,19 @@ const ChatDialect* ChatFormat::match_dialect(const Tokenizer& tokenizer,
 
 ChatFormat ChatFormat::from_parts(Tokenizer tokenizer, const std::string& chat_template,
                                   const ChatDialect& dialect) {
-    const bool broken_tool_stub =
-        dialect.prefer_fallback_if_missing_tools && !dialect.fallback_template.empty() &&
-        !chat_template.empty() &&
-        (chat_template.find("[AVAILABLE_TOOLS]") == std::string::npos ||
-         chat_template.find("[TOOL_RESULTS]") == std::string::npos);
+    bool template_missing_required = false;
+    if (!dialect.fallback_template.empty() && !chat_template.empty()) {
+        for (const std::string_view req_tok : dialect.required_template_tokens) {
+            if (!req_tok.empty() && chat_template.find(req_tok) == std::string::npos) {
+                template_missing_required = true;
+                break;
+            }
+        }
+    }
     const std::string effective =
-        (chat_template.empty() || broken_tool_stub) ? std::string(dialect.fallback_template)
-                                                    : chat_template;
+        (chat_template.empty() || template_missing_required)
+            ? std::string(dialect.fallback_template)
+            : chat_template;
     if (dialect.require_template && effective.empty()) {
         throw std::invalid_argument("tokenizer lacks a chat template");
     }

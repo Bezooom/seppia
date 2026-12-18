@@ -574,8 +574,8 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
         bind_penalty_host(hp, st.penalty_buf);
     }
 
-    st.batch_sampler.init(model_.vocab_size, st.max_slots, st.batch_logits_rows,
-                          arch.softmax_tanh_gating, kernels::head::pruned::k_max_batch_rows,
+    st.batch_sampler.init(model_.vocab_size, st.max_slots, st.batch_logits_rows, 0.0f,
+                          kernels::head::pruned::k_max_batch_rows,
                           kernels::head::pruned::k_max_top_k);
     if (cfg_.use_pruned_unembed && model::PrunedHead::supports(weights_->lm_head)) {
         (void)st.pruned_unembed.init(weights_->lm_head, model_.vocab_size, cfg_.facts,

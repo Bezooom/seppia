@@ -292,7 +292,6 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
 
     auto tmp = c.scope();
     auto idx = c.alloc<std::int32_t>(tokens, self.shape.top_k);
-    auto act = c.alloc<__nv_bfloat16>(tokens * self.shape.top_k, self.shape.inter);
 
     kernels::moe::Workspace route_ws = ws;
     if (route_ws.scratch == nullptr) {
@@ -327,10 +326,24 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
     }
 
     const auto* x_u16 = reinterpret_cast<const std::uint16_t*>(x.data);
-    auto* act_u16 = reinterpret_cast<std::uint16_t*>(act.data);
     auto* down_u16 = reinterpret_cast<std::uint16_t*>(down_out.data);
     const bool use_exl3_v2 =
         !use_cache && !has_lora_up && kernels::moe::exl3_prefill_v2_supported(self.experts, self.shape);
+    const kernels::moe::LaunchPolicy pol = moe_policy(f, p);
+    const bool use_mxfp4_w4a8 =
+        !use_exl3_v2 && !has_lora_up && !has_lora_down &&
+        self.experts.w13_format == weights::ExpertFormat::mxfp4 &&
+        self.experts.w2_format == weights::ExpertFormat::mxfp4 &&
+        kernels::moe::wgemm_mxfp4_w4a8_supported(self.experts.w13_format, self.experts.gate_up,
+                                                 true, pol, self.shape) &&
+        kernels::moe::wgemm_mxfp4_w4a8_supported(self.experts.w2_format,
+                                                 weights::GateUpLayout::nongated, false, pol,
+                                                 self.shape);
+    Tensor<__nv_bfloat16> act{};
+    if (!use_mxfp4_w4a8) {
+        act = c.alloc<__nv_bfloat16>(tokens * self.shape.top_k, self.shape.inter);
+    }
+    auto* act_u16 = reinterpret_cast<std::uint16_t*>(act.data);
     if (use_exl3_v2) {
         auto xh_buf = c.alloc<std::uint16_t>(tokens, self.shape.hidden);
         if (!c.is_measuring()) {
@@ -380,16 +393,6 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
             }
         }
         const MissContext* miss_ptr = reserve_split ? &miss_ctx : nullptr;
-        const kernels::moe::LaunchPolicy pol = moe_policy(f, p);
-        const bool use_mxfp4_w4a8 =
-            !has_lora_up && !has_lora_down &&
-            self.experts.w13_format == weights::ExpertFormat::mxfp4 &&
-            self.experts.w2_format == weights::ExpertFormat::mxfp4 &&
-            kernels::moe::wgemm_mxfp4_w4a8_supported(self.experts.w13_format, self.experts.gate_up,
-                                                     true, pol, self.shape) &&
-            kernels::moe::wgemm_mxfp4_w4a8_supported(self.experts.w2_format,
-                                                     weights::GateUpLayout::nongated, false, pol,
-                                                     self.shape);
         if (use_mxfp4_w4a8) {
             auto w4a8_sc = c.scope();
             auto x_codes = c.alloc<std::uint8_t>(tokens, self.shape.hidden);

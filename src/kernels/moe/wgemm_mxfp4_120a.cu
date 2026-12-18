@@ -734,6 +734,10 @@ void wgemm_gate_up_mxfp4_w4a8_quant(const Expert& expert, const uint8_t* x_codes
                      act_mx_codes != nullptr && act_mx_scales != nullptr &&
                      work.tiles_n != nullptr && work.tiles != nullptr && work.pair_token != nullptr,
                  tag);
+    SEPPIA_CHECK((reinterpret_cast<std::uintptr_t>(x_codes) & 15u) == 0u &&
+                     (reinterpret_cast<std::uintptr_t>(x_scales) & 3u) == 0u &&
+                     (reinterpret_cast<std::uintptr_t>(act_mx_codes) & 15u) == 0u,
+                 tag);
     int tr = 0;
     const int grid = plan_wgemm_grid<WgemmMode::up, false>(tokens, work, tr, tag, expert.gate_up);
     const WgemmMxArgs g{static_cast<const uint8_t*>(expert.w13), nullptr, x_codes, x_scales, work,
@@ -759,6 +763,10 @@ void wgemm_down_mxfp4_w4a8(const Expert& expert, const uint8_t* act_codes,
     SEPPIA_CHECK(expert.w2 != nullptr && act_codes != nullptr && act_scales != nullptr &&
                      down_bf16 != nullptr && work.tiles_n != nullptr && work.tiles != nullptr &&
                      work.pair_dst != nullptr,
+                 tag);
+    SEPPIA_CHECK((reinterpret_cast<std::uintptr_t>(act_codes) & 15u) == 0u &&
+                     (reinterpret_cast<std::uintptr_t>(act_scales) & 3u) == 0u &&
+                     (reinterpret_cast<std::uintptr_t>(down_bf16) & 15u) == 0u,
                  tag);
     int tr = 0;
     const int grid =

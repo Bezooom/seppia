@@ -98,7 +98,27 @@ BatchResult NemochonkRuntime::step_batch(const BatchRequest& req) {
     effective_req.verify_bucket_rows = req.is_spec_verify() ? exec_rows : 0;
     effective_req.total_rows = exec_rows;
 
-    state_->batch_sampler.stage_request(effective_req, stream);
+    const bool has_pruned =
+        state_->pruned_unembed.ready && exec_rows <= kernels::head::pruned::k_max_batch_rows;
+    const SamplerGraphKey sk =
+        state_->batch_sampler.select_graph_key(effective_req, has_pruned, false);
+    const StepHeadKind head_kind = head_kind_from_sampler(sk);
+
+    std::array<SlotSampling, k_max_active_slots> softcapped_sampling{};
+    BatchRequest stage_req = effective_req;
+    const float softcap = weights_->arch.softmax_tanh_gating;
+    if (head_kind == StepHeadKind::pruned_topk && softcap > 0.0f &&
+        effective_req.active_slots > 0) {
+        for (int b = 0; b < effective_req.active_slots; ++b) {
+            SlotSampling ss = effective_req.sampling[static_cast<std::size_t>(b)];
+            if (ss.params.softcap <= 0.0f) ss.params.softcap = softcap;
+            softcapped_sampling[static_cast<std::size_t>(b)] = ss;
+        }
+        stage_req.sampling = std::span<const SlotSampling>(
+            softcapped_sampling.data(), static_cast<std::size_t>(effective_req.active_slots));
+    }
+
+    state_->batch_sampler.stage_request(stage_req, stream);
     kernels::attn::patch_block_tables(state_->dev_block_tables, state_->max_pages_per_slot,
                                       state_->batch_sampler.slot_inputs_dev(), capture_slots,
                                       stream);
@@ -131,11 +151,6 @@ BatchResult NemochonkRuntime::step_batch(const BatchRequest& req) {
         emb.forward_host(c, std::span<const int32_t>(host_toks, static_cast<std::size_t>(exec_rows)),
                          nn::Tensor<__nv_bfloat16>{state_->dev_embed_stage, exec_rows, model_.hidden});
     }
-
-    const bool has_pruned =
-        state_->pruned_unembed.ready && exec_rows <= kernels::head::pruned::k_max_batch_rows;
-    const SamplerGraphKey sk = state_->batch_sampler.select_graph_key(effective_req, has_pruned, false);
-    const StepHeadKind head_kind = head_kind_from_sampler(sk);
 
     const bool defer_gdp = any_draft;
     StepGraphKey key{};

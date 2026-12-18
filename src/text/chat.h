@@ -73,7 +73,6 @@ struct ChatDialect {
     bool normalize_content_parts = false;
     bool trim_stream_text = false;
     bool strip_leading_newline_after_think = false;
-    bool prefer_fallback_if_missing_tools = false;
 
     std::string_view probe_token;
     std::string_view probe_token_alt;
@@ -98,6 +97,7 @@ struct ChatDialect {
     std::string_view image_placeholder;
     int32_t fallback_image_placeholder_id = -1;
     std::string_view fallback_template{};
+    std::array<std::string_view, 2> required_template_tokens{};
     TagToolSpec tag_tools{};
     ToolFraming tool_framing = ToolFraming::structured_channel;
     std::string_view tool_args_sep{};
