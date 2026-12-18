@@ -2063,164 +2063,6 @@ void test_gqa_prefill_sparse_i8tc_vs_fp64_oracle(const GpuContext& gpu, bool fas
     std::printf("  gqa_prefill_sparse_i8tc_vs_fp64_oracle (fast=%d): PASS\n", int(fast));
 }
 
-void test_nemochonk_dsa_indexer_2048(const GpuContext& gpu, uint64_t seed) {
-    Rng rng(seed);
-    constexpr int k_n = 2560;
-    constexpr int k_m = 2;
-    constexpr int k_qh = 4;
-    constexpr int k_budget = 2048;
-    constexpr float k_eps = 1e-5f;
-    const float score_scale = 1.0f / std::sqrt(512.0f);
-
-    const auto k_raw = randn_bf16(rng, static_cast<std::size_t>(k_n) * k_qsa_d, 0.7);
-    const auto k_nw = randn(rng, k_qsa_d, 0.25, 1.0);
-    const auto k_nb = randn(rng, k_qsa_d, 0.25, 0.0);
-    const auto q_idx = randn_bf16(rng, static_cast<std::size_t>(k_m) * k_qh * k_qsa_d, 0.6);
-    const auto q_w = randn_bf16(rng, static_cast<std::size_t>(k_m) * k_qh, 0.5);
-
-    DeviceArray<uint16_t> d_k(to_bf16(k_raw)), d_q(to_bf16(q_idx)), d_qw(to_bf16(q_w));
-    DeviceArray<float> d_nw(k_nw), d_nb(k_nb);
-    DeviceArray<uint8_t> d_pool(static_cast<std::size_t>(k_n) * k_qsa_d);
-    DeviceArray<uint8_t> d_pool_batch(static_cast<std::size_t>(k_n) * k_qsa_d);
-
-    attn::QsaIndexAppend app{};
-    app.k_raw = d_k.get();
-    app.k_norm_weight = d_nw.get();
-    app.k_norm_bias = d_nb.get();
-    app.norm_eps = k_eps;
-    app.rotary_dim = 0;
-    app.rope_theta = 10000.0f;
-    app.head_dim = k_qsa_d;
-    app.compress_ratio = 1;
-    app.tokens = k_n;
-    app.pos0 = 0;
-    app.k_raw_tail = nullptr;
-    app.k_pool_fp8 = d_pool.get();
-    app.save_tail = false;
-    attn::qsa_index_append(app, gpu.stream.get());
-
-    attn::QsaIndexAppendBatch bapp{};
-    bapp.layers = 1;
-    bapp.k_raw[0] = d_k.get();
-    bapp.k_norm_weight[0] = d_nw.get();
-    bapp.k_norm_bias[0] = d_nb.get();
-    bapp.k_raw_tail[0] = nullptr;
-    bapp.k_pool_fp8[0] = d_pool_batch.get();
-    bapp.norm_eps = k_eps;
-    bapp.rotary_dim = 0;
-    bapp.rope_theta = 10000.0f;
-    bapp.head_dim = k_qsa_d;
-    bapp.compress_ratio = 1;
-    bapp.tokens = k_n;
-    bapp.pos0 = 0;
-    attn::qsa_index_append_batch(bapp, gpu.stream.get());
-
-    const std::size_t ws_b = attn::qsa_index_select_scratch_bytes(k_m, k_n);
-    DeviceArray<uint8_t> d_ws(ws_b);
-    DeviceArray<int32_t> d_sel_sorted(k_m * k_budget), d_sel_unsorted(k_m * k_budget);
-    DeviceArray<int32_t> d_cnt(k_m);
-
-    auto run_sel = [&](bool sort_out, DeviceArray<int32_t>& dst) {
-        attn::QsaIndexSelect sel{};
-        sel.q_idx = d_q.get();
-        sel.k_pool_fp8 = d_pool.get();
-        sel.m = k_m;
-        sel.q_heads = k_qh;
-        sel.head_dim = k_qsa_d;
-        sel.compress_ratio = 1;
-        sel.budget_tokens = k_budget;
-        sel.pos0 = k_n - k_m;
-        sel.max_blocks = k_n;
-        sel.scratch = d_ws.get();
-        sel.scratch_bytes = ws_b;
-        sel.selected_blocks = dst.get();
-        sel.selected_counts = d_cnt.get();
-        sel.sort_output = sort_out;
-        sel.q_weights_bf16 = d_qw.get();
-        sel.score_scale = score_scale;
-        attn::qsa_index_select(sel, gpu.stream.get());
-    };
-    run_sel(true, d_sel_sorted);
-    run_sel(false, d_sel_unsorted);
-    gpu.sync();
-
-    const auto got_pool = d_pool.download();
-    const auto got_pool_b = d_pool_batch.download();
-    SEPPIA_TEST_CHECK(got_pool == got_pool_b);
-
-    std::vector<std::array<double, k_qsa_d>> ref_pool(k_n);
-    double max_pool_diff = 0.0;
-    for (int t = 0; t < k_n; ++t) {
-        const std::size_t off = static_cast<std::size_t>(t) * k_qsa_d;
-        double mean = 0.0;
-        for (int d = 0; d < k_qsa_d; ++d) mean += k_raw[off + d];
-        mean /= k_qsa_d;
-        double var = 0.0;
-        for (int d = 0; d < k_qsa_d; ++d) {
-            const double diff = k_raw[off + d] - mean;
-            var += diff * diff;
-        }
-        const double inv = 1.0 / std::sqrt(var / k_qsa_d + k_eps);
-        for (int d = 0; d < k_qsa_d; ++d) {
-            const float ln_val = static_cast<float>((k_raw[off + d] - mean) * inv * k_nw[d] + k_nb[d]);
-            const float bf_val = __bfloat162float(__float2bfloat16_rn(ln_val));
-            const double ev = fp8_e4m3_to_f32(f32_to_e4m3(bf_val));
-            const double gv = fp8_e4m3_to_f32(got_pool[off + d]);
-            max_pool_diff = std::max(max_pool_diff, std::abs(gv - ev));
-            ref_pool[static_cast<std::size_t>(t)][static_cast<std::size_t>(d)] = gv;
-        }
-    }
-    SEPPIA_TEST_CHECK(max_pool_diff < 5e-2);
-
-    const auto got_cnt = d_cnt.download();
-    const auto got_sorted = d_sel_sorted.download();
-    const auto got_unsorted = d_sel_unsorted.download();
-    for (int mi = 0; mi < k_m; ++mi) {
-        const int n_vis = (k_n - k_m) + mi + 1;
-        SEPPIA_TEST_EQ(got_cnt[mi], k_budget);
-        std::vector<std::pair<double, int>> scored;
-        scored.reserve(static_cast<std::size_t>(n_vis));
-        for (int b = 0; b < n_vis; ++b) {
-            double total = 0.0;
-            for (int h = 0; h < k_qh; ++h) {
-                const std::size_t q_off = (static_cast<std::size_t>(mi) * k_qh + h) * k_qsa_d;
-                double dot = 0.0;
-                for (int d = 0; d < k_qsa_d; ++d) {
-                    dot += static_cast<double>(q_idx[q_off + d]) * ref_pool[static_cast<std::size_t>(b)][static_cast<std::size_t>(d)];
-                }
-                if (dot > 0.0) {
-                    total += dot * static_cast<double>(q_w[static_cast<std::size_t>(mi) * k_qh + h]);
-                }
-            }
-            scored.emplace_back(total * static_cast<double>(score_scale), b);
-        }
-        std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
-            return a.first != b.first ? a.first > b.first : a.second < b.second;
-        });
-        std::vector<int> ref_set(k_budget);
-        for (int i = 0; i < k_budget; ++i) ref_set[static_cast<std::size_t>(i)] = scored[static_cast<std::size_t>(i)].second;
-        std::sort(ref_set.begin(), ref_set.end());
-
-        std::vector<int> got_s(got_sorted.begin() + mi * k_budget, got_sorted.begin() + (mi + 1) * k_budget);
-        std::vector<int> got_u(got_unsorted.begin() + mi * k_budget, got_unsorted.begin() + (mi + 1) * k_budget);
-        std::sort(got_s.begin(), got_s.end());
-        std::sort(got_u.begin(), got_u.end());
-        int overlap_s = 0;
-        int overlap_u = 0;
-        for (int idx : got_s) {
-            SEPPIA_TEST_CHECK(idx >= 0 && idx < n_vis);
-            if (std::binary_search(ref_set.begin(), ref_set.end(), idx)) ++overlap_s;
-        }
-        for (int idx : got_u) {
-            SEPPIA_TEST_CHECK(idx >= 0 && idx < n_vis);
-            if (std::binary_search(ref_set.begin(), ref_set.end(), idx)) ++overlap_u;
-        }
-        SEPPIA_TEST_CHECK(overlap_s >= k_budget - 8);
-        SEPPIA_TEST_CHECK(overlap_u >= k_budget - 8);
-    }
-    std::printf("  nemochonk_dsa_indexer_2048: pool_diff=%.5f PASS\n", max_pool_diff);
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2228,23 +2070,11 @@ int main(int argc, char** argv) {
     return seppia::test::run("kernels_gqa_qsa", [&] {
         GpuContext gpu;
         if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) { run_benchmarks(gpu); return; }
-        bool fast_mode = false;
-        for (int i = 1; i < argc; ++i) {
-            if (std::strcmp(argv[i], "--fast") == 0) fast_mode = true;
-        }
-        std::printf("L0 kernels_gqa_qsa (head_dim=%d q=%d kv=%d%s)\n", k_d, k_hq, k_hkv,
-                    fast_mode ? " --fast" : "");
-        test_gqa_prefill_sparse_i8tc_vs_fp64_oracle(gpu, fast_mode);
-        if (fast_mode) {
-            test_gqa_dense_format(gpu, kv::Format::bf16, 192, 1, true, false, false, 101);
-            test_gqa_dense_format(gpu, kv::Format::fp8, 257, 4, true, true, true, 104);
-            test_qsa_indexer_and_sparse_decode(gpu, kv::Format::bf16, 4, 320, 256, 200);
-            test_qsa_indexer_and_sparse_decode(gpu, kv::Format::fp8, 1, 320, 256, 202);
-            test_qsa_tc_and_sparse_prefill(gpu, kv::Format::fp8, 333, 0, 256, true, 303);
-            run_qsa_batch_append_parity(gpu, 4, 4, 9, 8, {2, 1, 5, 3, 4}, false, 431);
-            test_nemochonk_dsa_indexer_2048(gpu, 447);
-            return;
-        }
+        const bool fast = (argc > 1 && std::strcmp(argv[1], "--fast") == 0);
+        std::printf("L0 kernels_gqa_qsa (head_dim=%d q=%d kv=%d fast=%d)\n", k_d, k_hq, k_hkv,
+                    int(fast));
+        test_gqa_prefill_sparse_i8tc_vs_fp64_oracle(gpu, fast);
+        if (fast) return;
 
         struct DenseCase { kv::Format fmt; int ctx, m; bool gate, inter, pos_dev; uint64_t seed; };
         for (const DenseCase& c : {
@@ -2358,6 +2188,5 @@ int main(int argc, char** argv) {
         run_qsa_batch_append_parity(gpu, 4, 4, 17, 32, {32, 7, 1, 32, 19, 32}, true, 445);
         test_qsa_speculative_append_save_tail_false(gpu, 446);
         test_gqa_outlier_dynamic_range(gpu);
-        test_nemochonk_dsa_indexer_2048(gpu, 447);
     });
 }

@@ -946,7 +946,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu serve_trace tests/cpu/serve_trace.cpp seppia_serve nlohmann_json::nlohmann_json)
   seppia_add_test(cpu serve_i18n tests/cpu/serve_i18n.cpp seppia_serve nlohmann_json::nlohmann_json)
   target_include_directories(test_serve_i18n PRIVATE "${CMAKE_BINARY_DIR}/generated")
-  seppia_add_test(cpu concurrency tests/cpu/concurrency.cpp seppia_serve seppia_tier_host seppia_models_common_host seppia_model_inkling2_host seppia_model_qwen4_host seppia_model_deepseek_host seppia_model_nemochonk_host seppia_image httplib::httplib nlohmann_json::nlohmann_json)
+  seppia_add_test(cpu concurrency tests/cpu/concurrency.cpp seppia_serve seppia_tier_host seppia_models_common_host seppia_model_inkling2_host seppia_model_qwen4_host seppia_model_deepseek_host httplib::httplib nlohmann_json::nlohmann_json)
   seppia_add_test(cpu quant_concurrency tests/cpu/quant_concurrency.cpp seppia_models_common_host)
   seppia_add_test(cpu stack_headroom tests/cpu/stack_headroom.cpp seppia_serve seppia_engine_host seppia_model_inkling2_host seppia_model_qwen4_host seppia_model_deepseek_host seppia_models_common_host seppia_text nlohmann_json::nlohmann_json)
   target_sources(test_stack_headroom PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/args.cpp"
@@ -985,6 +985,7 @@ if(SEPPIA_BUILD_TESTS)
     serve_trace
     models_qwen35
     models_qwen4
+    models_nemochonk
     models_deepseek_engram
     engine_options
     engine_scheduler
@@ -1062,7 +1063,7 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 kernels_mla_dual_branch tests/l0/kernels_mla_dual_branch.cpp seppia_kernels_attn seppia_kernels_rope seppia_kernels_dense seppia_nn seppia_gpu_cuda)
     seppia_add_test(l0 kernels_deepseek_engram_vision tests/l0/kernels_deepseek_engram_vision.cpp seppia_model_deepseek seppia_kernels_moe seppia_gpu_cuda)
     seppia_add_test(l0 kernels_deepseek_dspark tests/l0/kernels_deepseek_dspark.cpp seppia_model_deepseek seppia_kernels_head seppia_gpu_cuda)
-    seppia_add_test(l0 kernels_nemochonk_gdp tests/l0/kernels_nemochonk_gdp.cpp seppia_model_nemochonk seppia_gpu_cuda)
+    seppia_add_test(l0 kernels_nemochonk_gdp tests/l0/kernels_nemochonk_gdp.cpp seppia_model_nemochonk seppia_kernels_attn seppia_gpu_cuda)
     seppia_add_test(l0 kernels_nemochonk_vision tests/l0/kernels_nemochonk_vision.cpp seppia_model_nemochonk seppia_gpu_cuda)
     seppia_add_test(l0 nemochonk_step_graph_and_mtp_rollback tests/l0/nemochonk_step_graph_and_mtp_rollback.cpp seppia_model_nemochonk seppia_gpu_cuda)
 
