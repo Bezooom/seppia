@@ -99,7 +99,9 @@ void Qwen35Runtime::run_linear_layer(nn::Ctx& c, const LayerWeights& lw, int gdn
                                      nn::Tensor<const __nv_bfloat16> x_norm,
                                      nn::Tensor<__nv_bfloat16> h,
                                      nn::Tensor<__nv_bfloat16> post_norm_out, bool is_prefill,
-                                     const BatchStepSlots* bs, bool x_q8_ready, bool& post_q8_ready,
+                                     const BatchStepSlots* bs, bool is_solo_deferred,
+                                     const kernels::TreeSpec* solo_tree_spec, bool x_q8_ready,
+                                     bool& post_q8_ready,
                                      std::span<const PrefillSlotSlice> pf_slices) const {
     auto sc = c.scope();
     const int tokens = x_norm.rows;
@@ -256,8 +258,7 @@ void Qwen35Runtime::run_linear_layer(nn::Ctx& c, const LayerWeights& lw, int gdn
             banks.cur_bank_dev = &state_->dev_step_in->cur_gdn_bank;
             banks.prev_slot_offsets = state_->dev_step_in->prev_slot_offsets;
             banks.prev_slot_accepted = state_->dev_step_in->prev_slot_accepted;
-            banks.prev_slot_commits =
-                bs->slot_trees_dev != nullptr ? state_->dev_step_in->prev_slot_commits : nullptr;
+            banks.prev_slot_commits = state_->dev_step_in->prev_slot_commits;
 
             out_q8_ready = kernels::gdn::conv1d_recurrent_deferred_norm_gated_slots(
                 shape, qkv_ptr, qkv_stride, gw.conv_w, state_->gdn_conv_slot_stride_elems, a_ptr,
@@ -265,6 +266,28 @@ void Qwen35Runtime::run_linear_layer(nn::Ctx& c, const LayerWeights& lw, int gdn
                 state_->gdn_rec_slot_stride_elems, z_ptr, z_stride, gw.norm_w, gated_out.data,
                 out_q8.qs, out_q8.ds, state_->dev_gdn_head_counters, bs->slots_dev,
                 bs->bucket_slots, tokens, banks, c.stream, ba_stride, bs->slot_trees_dev);
+        }
+    } else if (is_solo_deferred) {
+        if (!c.is_measuring()) {
+            kernels::gdn::DeferredBanks banks{};
+            for (int b = 0; b < 2; ++b) {
+                const auto bu = static_cast<std::size_t>(b);
+                banks.conv_state[b] = state_->gdn_conv[bu][gi];
+                banks.qkv_conv[b] = state_->gdn_qkv_conv_stash[bu][gi];
+                banks.conv_in[b] = state_->gdn_conv_in_stash[bu][gi];
+                banks.a[b] = state_->gdn_a_stash[bu][gi];
+                banks.b[b] = state_->gdn_b_stash[bu][gi];
+            }
+            banks.qkv_stride = qkv_dim;
+            banks.ba_stride = v_heads;
+            banks.cur_bank_dev = &state_->dev_step_in->cur_gdn_bank;
+            banks.prev_tree_commit = &state_->dev_step_in->prev_tree_commit;
+
+            out_q8_ready = kernels::gdn::conv1d_recurrent_deferred_norm_gated_q8(
+                shape, qkv_ptr, qkv_stride, gw.conv_w, a_ptr, b_ptr, gw.a_log, gw.dt_bias,
+                gw.a_is_neg_exp, state_->gdn_rec[gi], z_ptr, z_stride, gw.norm_w, gated_out.data,
+                out_q8.qs, out_q8.ds, state_->dev_gdn_head_counters, tokens, solo_tree_spec, banks,
+                c.stream, ba_stride);
         }
     } else {
         auto qkv_conv = c.alloc<__nv_bfloat16>(tokens, qkv_dim);
@@ -315,6 +338,7 @@ void Qwen35Runtime::run_full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int 
                                         nn::Tensor<__nv_bfloat16> post_norm_out, bool is_prefill,
                                         int64_t pos0, const int64_t* pos_dev, int kv_len,
                                         const int32_t* block_table, const BatchStepSlots* bs,
+                                        const kernels::TreeSpec* solo_tree_spec,
                                         const int32_t* mrope_thw_dev, bool x_q8_ready,
                                         bool& post_q8_ready,
                                         std::span<const PrefillSlotSlice> pf_slices) const {
@@ -377,7 +401,7 @@ void Qwen35Runtime::run_full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int 
                                                                  gqa_shape);
     } else if (bs != nullptr) {
         attn_ws_bytes = kernels::attn::gqa_decode_paged_scratch_bytes(tokens, gqa_shape);
-    } else {
+    } else if (tokens <= kernels::attn::k_gqa_max_m) {
         attn_ws_bytes = kernels::attn::gqa_decode_scratch_bytes(tokens, gqa_shape);
     }
     auto attn_ws = c.alloc_ws(attn_ws_bytes);
@@ -636,7 +660,8 @@ void Qwen35Runtime::run_full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int 
             hybrid_ops::qsa_qkv_prep_bf16(
                 qg_ptr, qg_stride, k_src, k_stride, v_src, v_stride, aw.q_norm, aw.k_norm,
                 q_out.data, k_out.data, v_out.data, tokens, q_heads, kv_heads, head_dim, rotary_dim,
-                model_.rms_norm_eps, model_.rope_theta, pos0, pos_dev, true, c.stream, nullptr,
+                model_.rms_norm_eps, model_.rope_theta, pos0, pos_dev, true, c.stream,
+                solo_tree_spec != nullptr ? solo_tree_spec->depth : nullptr,
                 direct_store ? &dks : nullptr);
             if (!direct_store) {
                 kernels::attn::gqa_pack_kv(
@@ -658,34 +683,65 @@ void Qwen35Runtime::run_full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int 
                      .shape = gqa_shape},
                     c.stream);
             }
-            o_q8_ready = kernels::attn::gqa_decode(
-                {.q = q_out.data,
-                 .gate = qg_ptr + head_dim,
-                 .gate_head_stride = 2 * head_dim,
-                 .gate_row_stride = qg_stride,
-                 .m = tokens,
-                 .format = fmt,
-                 .k_cache = state_->k_cache[fi],
-                 .v_cache = state_->v_cache[fi],
-                 .aux_cache = state_->aux_cache[fi],
-                 .k_sink = state_->k_sink[fi],
-                 .v_sink = state_->v_sink[fi],
-                 .k_win = state_->k_win[fi],
-                 .v_win = state_->v_win[fi],
-                 .pos0 = pos0,
-                 .pos_dev = pos_dev,
-                 .max_ctx_tokens = state_->max_ctx,
-                 .scale = attn_scale,
-                 .scratch = attn_ws.data,
-                 .scratch_bytes = attn_ws.bytes,
-                 .out = attn_out.data,
-                 .q8_qs = o_q8.qs,
-                 .q8_ds = o_q8.ds,
-                 .block_table = bt,
-                 .max_pages = state_->max_pages_per_slot,
-                 .shape = gqa_shape,
-                 .sms = cfg_.facts.sms},
-                c.stream);
+            if (tokens <= kernels::attn::k_gqa_max_m) {
+                o_q8_ready = kernels::attn::gqa_decode(
+                    {.q = q_out.data,
+                     .gate = qg_ptr + head_dim,
+                     .gate_head_stride = 2 * head_dim,
+                     .gate_row_stride = qg_stride,
+                     .m = tokens,
+                     .format = fmt,
+                     .k_cache = state_->k_cache[fi],
+                     .v_cache = state_->v_cache[fi],
+                     .aux_cache = state_->aux_cache[fi],
+                     .k_sink = state_->k_sink[fi],
+                     .v_sink = state_->v_sink[fi],
+                     .k_win = state_->k_win[fi],
+                     .v_win = state_->v_win[fi],
+                     .pos0 = pos0,
+                     .pos_dev = pos_dev,
+                     .max_ctx_tokens = state_->max_ctx,
+                     .scale = attn_scale,
+                     .scratch = attn_ws.data,
+                     .scratch_bytes = attn_ws.bytes,
+                     .out = attn_out.data,
+                     .q8_qs = o_q8.qs,
+                     .q8_ds = o_q8.ds,
+                     .tree_attn_mask =
+                         solo_tree_spec != nullptr ? solo_tree_spec->attn_mask : nullptr,
+                     .block_table = bt,
+                     .max_pages = state_->max_pages_per_slot,
+                     .shape = gqa_shape,
+                     .sms = cfg_.facts.sms},
+                    c.stream);
+            } else {
+                kernels::attn::gqa_prefill(
+                    {.q = q_out.data,
+                     .gate = qg_ptr + head_dim,
+                     .gate_head_stride = 2 * head_dim,
+                     .gate_row_stride = qg_stride,
+                     .format = fmt,
+                     .k_cache = state_->k_cache[fi],
+                     .v_cache = state_->v_cache[fi],
+                     .aux_cache = state_->aux_cache[fi],
+                     .k_sink = state_->k_sink[fi],
+                     .v_sink = state_->v_sink[fi],
+                     .k_win = state_->k_win[fi],
+                     .v_win = state_->v_win[fi],
+                     .tokens = tokens,
+                     .pos0 = pos_dev != nullptr ? 0 : static_cast<int>(pos0),
+                     .pos_dev = pos_dev,
+                     .kv_len = pos_dev != nullptr ? 0 : (static_cast<int>(pos0) + tokens),
+                     .scale = attn_scale,
+                     .out = attn_out.data,
+                     .shape = gqa_shape,
+                     .block_table = bt,
+                     .max_pages = state_->max_pages_per_slot,
+                     .k_page_stride_bytes = state_->k_page_stride_bytes,
+                     .v_page_stride_bytes = state_->v_page_stride_bytes,
+                     .aux_page_stride_bytes = state_->aux_page_stride_bytes},
+                    c.stream);
+            }
         }
     }
 
@@ -726,11 +782,27 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
         if (!skip_gate_logit) {
             run_dense_proj(c, x, mw.shared_gate_inp, shared_gate_logit, false);
         }
-        run_dense_proj(c, x, mw.shared_gate, sh_g, false);
-        run_dense_proj(c, x, mw.shared_up, sh_u, false);
-        if (!c.is_measuring()) {
-            kernels::norm::swiglu_split(sh_g.data, sh_u.data, sh_g.data,
-                                        static_cast<std::size_t>(tokens) * sh_inter, c.stream);
+        const bool fused_fp8_swiglu =
+            kernels::dense::supports_fp8_a16(mw.shared_gate, tokens) &&
+            kernels::dense::supports_fp8_a16(mw.shared_up, tokens);
+        if (fused_fp8_swiglu) {
+            auto sw_sc = c.scope();
+            const std::size_t ws_b = kernels::dense::fp8_a16_scratch_bytes(
+                mw.shared_gate.rows, mw.shared_gate.cols, tokens, cfg_.facts, true);
+            auto ws = ws_b > 0 ? c.alloc_ws(ws_b) : nn::Workspace{};
+            if (!c.is_measuring()) {
+                const kernels::dense::Fp8A16Workspace fws{ws.data, ws.bytes};
+                kernels::dense::fp8_a16_swiglu_bf16(x.data, tokens, mw.shared_gate, mw.shared_up,
+                                                    sh_g.data, sh_inter, fws, cfg_.facts,
+                                                    cfg_.profile.precision.paths, c.stream);
+            }
+        } else {
+            run_dense_proj(c, x, mw.shared_gate, sh_g, false);
+            run_dense_proj(c, x, mw.shared_up, sh_u, false);
+            if (!c.is_measuring()) {
+                kernels::norm::swiglu_split(sh_g.data, sh_u.data, sh_g.data,
+                                            static_cast<std::size_t>(tokens) * sh_inter, c.stream);
+            }
         }
         run_dense_proj(c, sh_g, mw.shared_down, shared_out, false);
     };
@@ -864,6 +936,11 @@ void Qwen35Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, const Batc
     const int tokens = static_cast<int>(key.bucket_rows);
     const int hidden = model_.hidden;
     const int full_iv = effective_full_interval(model_);
+    const bool is_solo_deferred =
+        (key.mode == StepKind::solo_verify_only || key.mode == StepKind::solo_drafter_mega);
+    const bool is_solo_mega = (key.mode == StepKind::solo_drafter_mega);
+    const kernels::TreeSpec* const solo_tree_spec =
+        (is_solo_deferred && tokens <= kernels::k_max_tree_nodes) ? state_->dev_tree_spec : nullptr;
 
     auto h = c.alloc<__nv_bfloat16>(tokens, hidden);
     auto x_norm = c.alloc<__nv_bfloat16>(tokens, hidden);
@@ -890,8 +967,10 @@ void Qwen35Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, const Batc
                                            sizeof(__nv_bfloat16),
                                        cudaMemcpyDeviceToDevice, c.stream));
         } else {
+            const int32_t* const tok_dev =
+                (solo_tree_spec != nullptr) ? solo_tree_spec->tokens : state_->dev_step_in->tokens;
             const nn::Embedding emb{weights_->embed, nullptr, &cfg_.profile.precision.paths};
-            emb.forward(c, state_->dev_step_in->tokens, tokens, h);
+            emb.forward(c, tok_dev, tokens, h);
         }
         if (bs != nullptr) {
             hybrid_ops::zero_inactive_rows_bf16(h.data, bs->slots_dev, bs->bucket_slots, tokens,
@@ -910,6 +989,12 @@ void Qwen35Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, const Batc
     const int32_t* active_rows_dev =
         (key.mode == StepKind::batch_verify && bs != nullptr) ? &state_->dev_step_in->active_rows
                                                               : nullptr;
+    const int bg_proj_after_layer =
+        (!c.is_measuring() && key.draft_ctx_proj() && num_taps_ > 0 && state_->dev_taps != nullptr &&
+         can_overlap_draft_ctx_proj(tokens))
+            ? (drafter_->last_tap_layer() + 1)
+            : -1;
+    bool bg_proj_launched = false;
 
     for (int il = 0; il < model_.num_layers; ++il) {
         const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(il)];
@@ -918,10 +1003,10 @@ void Qwen35Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, const Batc
         if (lw.full_attn) {
             run_full_attn_layer(c, lw, full_layer_slot(il, full_iv), x_norm, h, post_norm_buf,
                                 false, 0, state_->dev_step_in->pos, 0, state_->dev_block_tables,
-                                bs, nullptr, x_q8_ready, post_q8_ready);
+                                bs, solo_tree_spec, nullptr, x_q8_ready, post_q8_ready);
         } else {
             run_linear_layer(c, lw, gdn_layer_slot(il, full_iv), x_norm, h, post_norm_buf, false,
-                             bs, x_q8_ready, post_q8_ready);
+                             bs, is_solo_deferred, solo_tree_spec, x_q8_ready, post_q8_ready);
         }
 
         const bool has_next = (il + 1 < model_.num_layers);
@@ -949,6 +1034,14 @@ void Qwen35Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, const Batc
                 dst_stride, h.data, row_bytes, row_bytes, static_cast<std::size_t>(tokens),
                 cudaMemcpyDeviceToDevice, c.stream));
         }
+        if (il == bg_proj_after_layer) {
+            state_->draft_fork_event.record(c.stream);
+            state_->draft_fork_event.wait(state_->draft_bg_stream.get());
+            drafter_->emit_graph_context_proj(state_->dev_taps, tokens,
+                                              state_->draft_bg_stream.get());
+            state_->draft_join_event.record(state_->draft_bg_stream.get());
+            bg_proj_launched = true;
+        }
     }
 
     if (!c.is_measuring() && state_->dev_final_h != nullptr) {
@@ -972,25 +1065,44 @@ void Qwen35Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, const Batc
         const auto hp = models::select_head_path(models::HeadQuery{
             .m = tokens,
             .top_k = want_k,
-            .pruned_max_m = kernels::head::pruned::k_max_rows,
+            .pruned_max_m = kernels::head::pruned::k_max_batch_rows,
             .pruned_max_k = k_graph_top_k,
             .has_pruned = state_->pruned_unembed.ready,
             .has_s8tc_q6k = kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, tokens,
                                                                    want_k),
         });
         if (hp == models::HeadPath::pruned_argmax || hp == models::HeadPath::pruned_topk) {
+            constexpr int k_strip_rows = kernels::head::pruned::k_max_batch_rows;
+            const int max_chunk = std::min(k_strip_rows, tokens);
+            const bool need_wide_ws = max_chunk > kernels::head::pruned::k_max_rows;
+            auto wide_ws = need_wide_ws ? c.alloc_ws(kernels::head::pruned::workspace_bytes(
+                                              max_chunk, model_.vocab_size))
+                                        : nn::Workspace{};
             if (!c.is_measuring()) {
-                if (want_k == 1) {
-                    kernels::head::pruned::argmax(
-                        x_norm.data, tokens, state_->pruned_unembed.weights,
-                        state_->pruned_unembed.index, state_->dev_step_out->argmax_tokens,
-                        state_->pruned_unembed.ws, c.stream, nullptr, 0.0f);
-                } else {
-                    kernels::head::pruned::topk(x_norm.data, tokens, want_k,
-                                                state_->pruned_unembed.weights,
-                                                state_->pruned_unembed.index, state_->dev_topk_ids,
-                                                state_->dev_topk_vals, state_->pruned_unembed.ws,
-                                                c.stream, nullptr, false);
+                if (bs != nullptr && tokens > 1) {
+                    hybrid_ops::zero_inactive_rows_bf16(x_norm.data, bs->slots_dev,
+                                                        bs->bucket_slots, tokens, hidden, c.stream);
+                }
+                const kernels::head::pruned::Workspace pws =
+                    need_wide_ws ? kernels::head::pruned::Workspace{wide_ws.data, wide_ws.bytes}
+                                 : state_->pruned_unembed.ws;
+                for (int off = 0; off < tokens; off += k_strip_rows) {
+                    const int slice_m = std::min(k_strip_rows, tokens - off);
+                    const __nv_bfloat16* const row_x =
+                        x_norm.data + static_cast<std::size_t>(off) * hidden;
+                    if (want_k == 1) {
+                        kernels::head::pruned::argmax(
+                            row_x, slice_m, state_->pruned_unembed.weights,
+                            state_->pruned_unembed.index, state_->dev_step_out->argmax_tokens + off,
+                            pws, c.stream, nullptr, 0.0f);
+                    } else {
+                        kernels::head::pruned::topk(
+                            row_x, slice_m, want_k, state_->pruned_unembed.weights,
+                            state_->pruned_unembed.index,
+                            state_->dev_topk_ids + static_cast<std::size_t>(off) * want_k,
+                            state_->dev_topk_vals + static_cast<std::size_t>(off) * want_k, pws,
+                            c.stream, nullptr, false);
+                    }
                 }
             }
         } else if (hp == models::HeadPath::s8tc_q6k_topk) {
@@ -1039,6 +1151,112 @@ void Qwen35Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, const Batc
                                                   eff_req, c.stream, key.has_modifiers(),
                                                   trees_dev);
         }
+        if (bs != nullptr && state_->num_full > 0) {
+            const int n_full = state_->num_full;
+            const kernels::attn::GqaShape gshape{model_.q_heads, model_.kv_heads, model_.head_dim};
+            const kernels::SlotTreeCommit* const commits_dev =
+                (trees_dev != nullptr) ? state_->sampler.slot_tree_commits_dev() : nullptr;
+            if (!kv::is_sealed(state_->kv_fmt)) {
+                if (commits_dev != nullptr) {
+                    kernels::attn::GqaCompactKvSlots cargs{
+                        .format = state_->kv_fmt,
+                        .layers = n_full,
+                        .slots_dev = bs->slots_dev,
+                        .slot_commits_dev = commits_dev,
+                        .bucket_slots = bs->bucket_slots,
+                        .block_tables = state_->dev_block_tables,
+                        .max_pages_per_slot = state_->max_pages_per_slot,
+                        .k_page_stride_bytes = state_->k_page_stride_bytes,
+                        .v_page_stride_bytes = state_->v_page_stride_bytes,
+                        .aux_page_stride_bytes = state_->aux_page_stride_bytes,
+                        .shape = gshape,
+                    };
+                    std::copy_n(state_->k_cache.data(), n_full, cargs.k_cache);
+                    std::copy_n(state_->v_cache.data(), n_full, cargs.v_cache);
+                    std::copy_n(state_->aux_cache.data(), n_full, cargs.aux_cache);
+                    kernels::attn::gqa_compact_kv_slots(cargs, c.stream);
+                }
+            } else {
+                kernels::attn::GqaSealCommitSlots scargs{
+                    .layers = n_full,
+                    .slots_dev = bs->slots_dev,
+                    .slot_accepted_dev = state_->sampler.slot_accepted_tokens_dev(),
+                    .slot_commits_dev = commits_dev,
+                    .bucket_slots = bs->bucket_slots,
+                    .sink_slot_stride_bytes = state_->sink_slot_stride_bytes,
+                    .win_slot_stride_bytes = state_->win_slot_stride_bytes,
+                    .shape = gshape,
+                };
+                std::copy_n(state_->seal_kv_stash.data(), n_full, scargs.seal_kv_stash);
+                std::copy_n(state_->k_sink.data(), n_full, scargs.k_sink_base);
+                std::copy_n(state_->v_sink.data(), n_full, scargs.v_sink_base);
+                std::copy_n(state_->k_win.data(), n_full, scargs.k_win_base);
+                std::copy_n(state_->v_win.data(), n_full, scargs.v_win_base);
+                kernels::attn::gqa_seal_commit_slots(scargs, c.stream);
+                kernels::attn::GqaSealStepSlots ssargs{
+                    .format = state_->kv_fmt,
+                    .layers = n_full,
+                    .slots_dev = bs->slots_dev,
+                    .slot_accepted_dev = state_->sampler.slot_accepted_tokens_dev(),
+                    .bucket_slots = bs->bucket_slots,
+                    .block_tables = state_->dev_block_tables,
+                    .max_pages_per_slot = state_->max_pages_per_slot,
+                    .k_page_stride_bytes = state_->k_page_stride_bytes,
+                    .v_page_stride_bytes = state_->v_page_stride_bytes,
+                    .aux_page_stride_bytes = state_->aux_page_stride_bytes,
+                    .win_slot_stride_bytes = state_->win_slot_stride_bytes,
+                    .shape = gshape,
+                };
+                std::copy_n(state_->k_cache.data(), n_full, ssargs.k_cache);
+                std::copy_n(state_->v_cache.data(), n_full, ssargs.v_cache);
+                std::copy_n(state_->aux_cache.data(), n_full, ssargs.aux_cache);
+                std::copy_n(state_->k_win.data(), n_full, ssargs.k_win_base);
+                std::copy_n(state_->v_win.data(), n_full, ssargs.v_win_base);
+                kernels::attn::gqa_seal_step_slots(ssargs, c.stream);
+            }
+        }
+    }
+
+    if (!c.is_measuring() && is_solo_mega && solo_tree_spec != nullptr) {
+        auto* out_dev = state_->dev_step_out;
+        if (key.head_kind == StepHeadKind::pruned_argmax) {
+            kernels::head::verify_accept_tree_greedy(
+                out_dev->argmax_tokens, solo_tree_spec, &out_dev->solo_out.accept,
+                &out_dev->tree_commit, out_dev->solo_out.emitted, c.stream);
+        } else {
+            hybrid_ops::verify_accept_tree_topk_dev(
+                state_->dev_topk_ids, state_->dev_topk_vals, k_graph_top_k, solo_tree_spec,
+                &state_->dev_step_in->solo_args, &out_dev->solo_out.accept, &out_dev->tree_commit,
+                out_dev->solo_out.emitted, c.stream);
+        }
+        if (bg_proj_launched) {
+            state_->draft_join_event.wait(c.stream);
+            bg_proj_launched = false;
+        }
+        if (num_taps_ > 0 && state_->dev_taps != nullptr) {
+            hybrid_ops::compact_rows_u16(state_->dev_taps, num_taps_ * hidden,
+                                         &out_dev->tree_commit, c.stream);
+        }
+        if (state_->num_full > 0 && !kv::is_sealed(state_->kv_fmt)) {
+            const int n_full = state_->num_full;
+            kernels::attn::GqaCompactKv ckv{
+                .format = state_->kv_fmt,
+                .pos0 = 0,
+                .pos_dev = &state_->dev_step_in->solo_args.commit_pos0,
+                .layers = n_full,
+                .block_table = state_->dev_block_tables,
+                .max_pages = state_->max_pages_per_slot,
+                .shape = kernels::attn::GqaShape{model_.q_heads, model_.kv_heads, model_.head_dim},
+            };
+            std::copy_n(state_->k_cache.data(), n_full, ckv.k_cache);
+            std::copy_n(state_->v_cache.data(), n_full, ckv.v_cache);
+            std::copy_n(state_->aux_cache.data(), n_full, ckv.aux_cache);
+            kernels::attn::gqa_compact_kv(ckv, &out_dev->tree_commit, c.stream);
+        }
+    }
+
+    if (bg_proj_launched) {
+        state_->draft_join_event.wait(c.stream);
     }
 
     if (!c.is_measuring() && state_->step_io.is_mapped && state_->dev_step_out != nullptr) {
@@ -1061,7 +1279,6 @@ void Qwen35Runtime::run_prefill_chunk(std::span<const int32_t> tokens,
         max_kv_len = std::max(max_kv_len, sl.start_pos + sl.tokens);
     }
     ensure_prefill_scratch(n_tok, max_kv_len);
-    if (record_taps && num_taps_ > 0) ensure_taps_capacity(n_tok, num_taps_);
 
     Stream stream = stream_.get();
     const int hidden = model_.hidden;
@@ -1073,6 +1290,8 @@ void Qwen35Runtime::run_prefill_chunk(std::span<const int32_t> tokens,
     auto h = c.alloc<__nv_bfloat16>(n_tok, hidden);
     auto x_norm = c.alloc<__nv_bfloat16>(n_tok, hidden);
     auto post_norm_buf = c.alloc<__nv_bfloat16>(n_tok, hidden);
+    auto prefill_taps = (record_taps && num_taps_ > 0) ? c.alloc<uint16_t>(n_tok, num_taps_ * hidden)
+                                                       : nn::Tensor<uint16_t>{};
 
     if (weights_->embed_on_host) {
         const auto* base = static_cast<const std::byte*>(weights_->embed.data);
@@ -1130,11 +1349,11 @@ void Qwen35Runtime::run_prefill_chunk(std::span<const int32_t> tokens,
             const int64_t p0 = slices.empty() ? 0 : slices[0].start_pos;
             const int32_t* bt = slices.empty() ? state_->dev_block_tables : slices[0].block_table;
             run_full_attn_layer(c, lw, full_layer_slot(il, full_iv), x_norm, h, post_norm_buf, true,
-                                p0, nullptr, max_kv_len, bt, nullptr, mrope_thw_dev, false,
+                                p0, nullptr, max_kv_len, bt, nullptr, nullptr, mrope_thw_dev, false,
                                 post_q8_ready, slices);
         } else {
             run_linear_layer(c, lw, gdn_layer_slot(il, full_iv), x_norm, h, post_norm_buf, true,
-                             nullptr, false, post_q8_ready, slices);
+                             nullptr, false, nullptr, false, post_q8_ready, slices);
         }
         const float* next_norm_w =
             (il + 1 < model_.num_layers)
@@ -1147,12 +1366,11 @@ void Qwen35Runtime::run_prefill_chunk(std::span<const int32_t> tokens,
         bool next_q8 = false;
         run_moe_block(c, lw.moe, post_norm_buf, h, next_norm_w, x_norm, true, nullptr, false,
                       next_q8, cvec_dir);
-        if (record_taps && num_taps_ > 0 && state_->dev_taps != nullptr &&
-            tap_slot_[static_cast<std::size_t>(il)] >= 0) {
+        if (prefill_taps.data != nullptr && tap_slot_[static_cast<std::size_t>(il)] >= 0) {
             const int slot = tap_slot_[static_cast<std::size_t>(il)];
             const std::size_t row_b = static_cast<std::size_t>(hidden) * sizeof(uint16_t);
             CUDA_CHECK(cudaMemcpy2DAsync(
-                reinterpret_cast<std::byte*>(state_->dev_taps) +
+                reinterpret_cast<std::byte*>(prefill_taps.data) +
                     static_cast<std::size_t>(slot) * row_b,
                 static_cast<std::size_t>(num_taps_) * row_b, h.data, row_b, row_b,
                 static_cast<std::size_t>(n_tok), cudaMemcpyDeviceToDevice, stream));
@@ -1170,8 +1388,8 @@ void Qwen35Runtime::run_prefill_chunk(std::span<const int32_t> tokens,
 
     if (active_drafter != nullptr) {
         const uint16_t* const all_taps =
-            (record_taps && num_taps_ > 0 && state_->dev_taps != nullptr)
-                ? state_->dev_taps
+            (prefill_taps.data != nullptr)
+                ? prefill_taps.data
                 : ((record_taps && wants_final_h_) ? reinterpret_cast<const uint16_t*>(h.data)
                                                    : nullptr);
         const int row_elems = (record_taps && num_taps_ > 0) ? (num_taps_ * hidden) : hidden;
@@ -1230,19 +1448,31 @@ void Qwen35Runtime::run_prefill_chunk(std::span<const int32_t> tokens,
 }
 
 void Qwen35Runtime::ensure_decode_scratch() {
-    nn::Ctx m = nn::Ctx::measure();
+    std::size_t peak = 0;
     const int max_rows = std::max(k_max_decode_m, state_->batch_logits_rows);
-    const StepGraphKey key_dense{
-        .bucket_rows = static_cast<uint8_t>(max_rows),
-        .head_kind = StepHeadKind::dense_logits,
-        .mode = StepKind::batch_verify,
-        .flags = current_step_flags(true),
-        .bucket_slots = static_cast<uint8_t>(std::min(state_->max_slots, max_rows)),
+    const auto probe = [&](int rows, StepHeadKind hk, StepKind mode) {
+        nn::Ctx m = nn::Ctx::measure();
+        const bool is_batch = (mode == StepKind::batch_verify);
+        const StepGraphKey key{
+            .bucket_rows = static_cast<uint8_t>(rows),
+            .head_kind = hk,
+            .mode = mode,
+            .flags = current_step_flags(true),
+            .bucket_slots = static_cast<uint8_t>(is_batch ? std::min(state_->max_slots, rows) : 1),
+        };
+        const BatchStepSlots dummy_bs{state_->dev_batch_slots, static_cast<int>(key.bucket_slots),
+                                      nullptr};
+        forward_step(m, key, is_batch ? &dummy_bs : nullptr);
+        peak = std::max(peak, m.total_bytes());
     };
-    const BatchStepSlots dummy_bs{state_->dev_batch_slots, static_cast<int>(key_dense.bucket_slots),
-                                  nullptr};
-    forward_step(m, key_dense, &dummy_bs);
-    const std::size_t need = math::align_up(m.total_bytes(), model::k_align_bytes);
+    probe(max_rows, StepHeadKind::dense_logits, StepKind::batch_verify);
+    probe(max_rows, StepHeadKind::dense_logits, StepKind::solo_verify_only);
+    if (state_->pruned_unembed.ready) {
+        const int pruned_max = std::min(max_rows, kernels::head::pruned::k_max_batch_rows);
+        probe(pruned_max, StepHeadKind::pruned_topk, StepKind::batch_verify);
+        probe(pruned_max, StepHeadKind::pruned_topk, StepKind::solo_verify_only);
+    }
+    const std::size_t need = math::align_up(peak, model::k_align_bytes);
     if (state_->decode_scratch.capacity_bytes() < need) {
         state_->decode_scratch = cuda::Arena(need);
     }
@@ -1256,15 +1486,17 @@ void Qwen35Runtime::ensure_prefill_scratch(int chunk_tokens, int max_kv_len) {
     auto h = m.alloc<__nv_bfloat16>(chunk_tokens, hidden);
     auto x_norm = m.alloc<__nv_bfloat16>(chunk_tokens, hidden);
     auto post_norm_buf = m.alloc<__nv_bfloat16>(chunk_tokens, hidden);
+    if (num_taps_ > 0) (void)m.alloc<uint16_t>(chunk_tokens, num_taps_ * hidden);
     for (int il = 0; il < model_.num_layers; ++il) {
         const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(il)];
         bool q8 = false;
         if (lw.full_attn) {
             run_full_attn_layer(m, lw, full_layer_slot(il, full_iv), x_norm, h, post_norm_buf, true,
-                                0, nullptr, max_kv_len, nullptr, nullptr, nullptr, false, q8);
+                                0, nullptr, max_kv_len, nullptr, nullptr, nullptr, nullptr, false,
+                                q8);
         } else {
             run_linear_layer(m, lw, gdn_layer_slot(il, full_iv), x_norm, h, post_norm_buf, true,
-                             nullptr, false, q8);
+                             nullptr, false, nullptr, false, q8);
         }
         run_moe_block(m, lw.moe, post_norm_buf, h, nullptr, x_norm, true, nullptr, false, q8);
     }

@@ -54,14 +54,14 @@ inline constexpr int k_kv_grow_step_tokens = 8192;
 inline constexpr int k_max_checkpoint_slots = 32;
 inline constexpr int k_max_prefill_chunk_tokens = 16384;
 inline constexpr int k_max_step_rows = 64;
+inline constexpr int k_evict_tree_m = draft::DraftPolicy::k_evict_tree_rows;
 inline constexpr int k_graph_top_k = kernels::head::pruned::k_max_top_k;
 inline constexpr int k_step_graph_cache_cap = 160;
 inline constexpr std::array<uint8_t, 9> k_step_row_buckets = {1, 4, 8, 16, 20, 24, 32, 48, 64};
 
 constexpr uint8_t step_row_bucket_for(int rows) noexcept {
     if (rows <= 1) return 1;
-    if (rows <= 4) return 4;
-    if (rows <= 8) return 8;
+    if (rows <= k_max_decode_m) return static_cast<uint8_t>(rows);
     if (rows <= 16) return 16;
     if (rows <= 20) return 20;
     if (rows <= 24) return 24;
@@ -80,6 +80,8 @@ enum class StepHeadKind : uint8_t {
 enum class StepKind : uint8_t {
     linear_decode = 0,
     batch_verify = 1,
+    solo_verify_only = 2,
+    solo_drafter_mega = 3,
 };
 
 inline constexpr uint8_t k_step_flag_paged = 1u << 0;
@@ -87,6 +89,7 @@ inline constexpr uint8_t k_step_flag_cvec_steer = 1u << 1;
 inline constexpr uint8_t k_step_flag_has_modifiers = 1u << 2;
 inline constexpr uint8_t k_step_flag_has_bitmask = 1u << 3;
 inline constexpr uint8_t k_step_flag_batch_tree = 1u << 4;
+inline constexpr uint8_t k_step_flag_draft_ctx_proj = 1u << 5;
 
 struct StepGraphKey {
     uint8_t bucket_rows = 1;
@@ -106,6 +109,9 @@ struct StepGraphKey {
         return (flags & k_step_flag_has_bitmask) != 0u;
     }
     constexpr bool batch_tree() const noexcept { return (flags & k_step_flag_batch_tree) != 0u; }
+    constexpr bool draft_ctx_proj() const noexcept {
+        return (flags & k_step_flag_draft_ctx_proj) != 0u;
+    }
     constexpr bool operator==(const StepGraphKey&) const noexcept = default;
 };
 
@@ -118,6 +124,8 @@ struct StepInDev {
     int32_t prev_slot_offsets[k_max_active_slots]{};
     int32_t prev_slot_accepted[k_max_active_slots]{};
     kernels::SlotTreeCommit prev_slot_commits[k_max_active_slots]{};
+    kernels::TreeCommit prev_tree_commit{};
+    hybrid_ops::SoloStepArgs solo_args{};
     const int32_t* dev_draft_tokens = nullptr;
     const kernels::TreeSpec* dev_draft_slot_trees = nullptr;
     int32_t dev_draft_stride = 0;
@@ -128,6 +136,8 @@ static_assert(!std::is_polymorphic_v<StepInDev>);
 
 struct StepOutDev {
     int32_t argmax_tokens[k_max_step_rows]{};
+    hybrid_ops::SoloStepOut solo_out{};
+    kernels::TreeCommit tree_commit{};
 };
 static_assert(std::is_trivially_copyable_v<StepOutDev>);
 static_assert(!std::is_polymorphic_v<StepOutDev>);
@@ -196,9 +206,11 @@ struct BatchStepSlots {
 };
 
 struct PendingGdnState {
+    bool solo_active = false;
     bool batch_active = false;
     bool batch_has_trees = false;
     int32_t cur_bank = 0;
+    kernels::TreeCommit solo_commit{};
     int batch_bucket_slots = 0;
     int batch_active_count = 0;
     std::array<kernels::SlotInput, k_max_active_slots> batch_slots{};
@@ -426,6 +438,11 @@ struct State {
     int32_t* dev_block_tables = nullptr;
     kernels::SlotInput* dev_batch_slots = nullptr;
     kernels::TreeSpec* dev_batch_trees = nullptr;
+    kernels::TreeSpec* dev_tree_spec = nullptr;
+    kernels::TreeCommit* dev_flush_tree_commit = nullptr;
+    kernels::SlotInput* dev_flush_gdn_slots = nullptr;
+    int32_t* dev_flush_gdn_accepted = nullptr;
+    kernels::SlotTreeCommit* dev_flush_gdn_commits = nullptr;
     int32_t* dev_gdn_head_counters = nullptr;
     void* router_scratch = nullptr;
     std::size_t router_scratch_bytes = 0;
@@ -455,6 +472,11 @@ struct State {
     int32_t* host_draft_count = nullptr;
     int32_t* host_draft_tokens = nullptr;
     kernels::TreeSpec* host_batch_trees = nullptr;
+    kernels::SlotInput* host_flush_gdn_slots = nullptr;
+    int32_t* host_flush_gdn_accepted = nullptr;
+    kernels::SlotTreeCommit* host_flush_gdn_commits = nullptr;
+    kernels::TreeCommit* host_flush_tree_commit = nullptr;
+    draft::TreeDraftMeta* host_tree_meta = nullptr;
     std::vector<uint32_t> host_spec_bitmask;
     std::vector<std::vector<int32_t>> host_block_tables;
     int64_t rope_pos_delta = 0;
@@ -472,8 +494,13 @@ struct State {
     cuda::OwnedStream aux_stream;
     cuda::Event fork_event;
     cuda::Event join_event;
+    cuda::OwnedStream draft_bg_stream;
+    cuda::Event draft_fork_event;
+    cuda::Event draft_join_event;
     cuda::Event ev_in_consumed;
+    cuda::Event ev_flush_gdn_h2d_done;
     bool step_in_in_flight = false;
+    bool flush_gdn_h2d_in_flight = false;
 
     cuda::DmaBatch dma_batch;
     cuda::VmmReservoir vmm_reservoir;
@@ -593,8 +620,9 @@ class Qwen35Runtime final : public ModelRuntime {
     std::size_t measure_slot_state_bytes() const noexcept;
     std::size_t measure_spec_verify_row_bytes() const noexcept;
     int prefill_chunk_cap() const noexcept;
-    uint8_t current_step_flags(bool paged, bool has_mods = false,
-                               bool has_mask = false) const noexcept;
+    bool can_overlap_draft_ctx_proj(int rows) const noexcept;
+    uint8_t current_step_flags(bool paged, bool has_mods = false, bool has_mask = false,
+                               bool draft_ctx_proj = false) const noexcept;
     void clear_all_graphs() noexcept;
     void allocate_gdn_stash(int max_rows);
     void upload_gdn_commit_descs(Stream stream);
@@ -613,13 +641,16 @@ class Qwen35Runtime final : public ModelRuntime {
     void run_linear_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_idx,
                           nn::Tensor<const __nv_bfloat16> x_norm, nn::Tensor<__nv_bfloat16> h,
                           nn::Tensor<__nv_bfloat16> post_norm_out, bool is_prefill,
-                          const BatchStepSlots* bs, bool x_q8_ready, bool& post_q8_ready,
+                          const BatchStepSlots* bs, bool is_solo_deferred,
+                          const kernels::TreeSpec* solo_tree_spec, bool x_q8_ready,
+                          bool& post_q8_ready,
                           std::span<const PrefillSlotSlice> pf_slices = {}) const;
     void run_full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int full_idx,
                              nn::Tensor<const __nv_bfloat16> x_norm, nn::Tensor<__nv_bfloat16> h,
                              nn::Tensor<__nv_bfloat16> post_norm_out, bool is_prefill,
                              int64_t pos0, const int64_t* pos_dev, int kv_len,
                              const int32_t* block_table, const BatchStepSlots* bs,
+                             const kernels::TreeSpec* solo_tree_spec,
                              const int32_t* mrope_thw_dev, bool x_q8_ready, bool& post_q8_ready,
                              std::span<const PrefillSlotSlice> pf_slices = {}) const;
     void forward_step(nn::Ctx& c, const StepGraphKey& key, const BatchStepSlots* bs);
@@ -645,6 +676,7 @@ class Qwen35Runtime final : public ModelRuntime {
     int last_input_pos_ = 0;
     int last_input_m_ = 1;
     std::array<int32_t, k_max_step_rows> last_input_tokens_{};
+    draft::DraftPolicy solo_draft_policy_{};
     model::GraphCache<StepGraphKey, std::monostate, k_step_graph_cache_cap> step_graphs_;
 };
 

@@ -165,7 +165,11 @@ Qwen35Runtime::Qwen35Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     state_->aux_stream = cuda::OwnedStream::create(false);
     state_->fork_event = cuda::Event::create();
     state_->join_event = cuda::Event::create();
+    state_->draft_bg_stream = cuda::OwnedStream::create(false);
+    state_->draft_fork_event = cuda::Event::create();
+    state_->draft_join_event = cuda::Event::create();
     state_->ev_in_consumed = cuda::Event::create();
+    state_->ev_flush_gdn_h2d_done = cuda::Event::create();
     state_->num_full = full_layer_count(model_);
     state_->num_gdn = gdn_layer_count(model_);
     verify_widths_ = {1, 2, 3, 4, 5, 6, 7, 8};
@@ -212,6 +216,11 @@ Qwen35Runtime::~Qwen35Runtime() noexcept {
         cuda::drain_teardown(state_->ev_in_consumed);
         state_->step_in_in_flight = false;
     }
+    if (state_ && state_->flush_gdn_h2d_in_flight && state_->ev_flush_gdn_h2d_done) {
+        cuda::drain_teardown(state_->ev_flush_gdn_h2d_done);
+        state_->flush_gdn_h2d_in_flight = false;
+    }
+    if (state_ && state_->draft_bg_stream) cuda::drain_teardown(state_->draft_bg_stream.get());
     if (state_ && state_->aux_stream) cuda::drain_teardown(state_->aux_stream.get());
     cuda::drain_teardown(stream_.get());
     if (weights_ != nullptr) report_cache(*weights_, stream_.get());
@@ -271,12 +280,21 @@ int Qwen35Runtime::prefill_chunk_cap() const noexcept {
     return state_->max_ctx > 0 ? std::min(base, state_->max_ctx) : base;
 }
 
-uint8_t Qwen35Runtime::current_step_flags(bool paged, bool has_mods, bool has_mask) const noexcept {
+bool Qwen35Runtime::can_overlap_draft_ctx_proj(int rows) const noexcept {
+    if (drafter_ == nullptr || num_taps_ <= 0 || !state_ || !state_->draft_bg_stream) return false;
+    const int last_tap = drafter_->last_tap_layer();
+    return last_tap >= 0 && last_tap + 1 < model_.num_layers &&
+           drafter_->supports_bg_context_proj(rows);
+}
+
+uint8_t Qwen35Runtime::current_step_flags(bool paged, bool has_mods, bool has_mask,
+                                          bool draft_ctx_proj) const noexcept {
     uint8_t f = 0;
     if (paged) f |= k_step_flag_paged;
     if (state_->has_cvec_steer) f |= k_step_flag_cvec_steer;
     if (has_mods) f |= k_step_flag_has_modifiers;
     if (has_mask) f |= k_step_flag_has_bitmask;
+    if (draft_ctx_proj) f |= k_step_flag_draft_ctx_proj;
     return f;
 }
 
@@ -298,6 +316,7 @@ void Qwen35Runtime::ensure_taps_capacity(int rows, int slots) {
     const std::size_t bytes =
         static_cast<std::size_t>(new_rows) * static_cast<std::size_t>(new_slots) *
         static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
+    clear_all_graphs();
     state_->taps_arena = cuda::Arena(math::align_up(bytes, model::k_align_bytes));
     state_->dev_taps = reinterpret_cast<uint16_t*>(state_->taps_arena.data());
     state_->taps_capacity_rows = new_rows;
@@ -368,13 +387,21 @@ model::GraphCaptureResult Qwen35Runtime::run_step_graph(const StepGraphKey& key,
     };
 
     const bool is_spec_metric =
-        (key.mode == StepKind::batch_verify && sample_req != nullptr &&
-         sample_req->is_spec_verify());
+        (key.mode == StepKind::solo_verify_only || key.mode == StepKind::solo_drafter_mega ||
+         (key.mode == StepKind::batch_verify && sample_req != nullptr &&
+          sample_req->is_spec_verify()));
     auto& metric = is_spec_metric ? perf::state().spec_graph : perf::state().decode_graph;
 
     const bool use_graph = graphs_enabled_ && allow_graph;
     if (!use_graph) {
         if (!graphs_enabled_) metric.hit(false, "disabled by config", false);
+        const char* const off_reason = graphs_enabled_ ? "eager" : "disabled by config";
+        if (key.mode == StepKind::solo_drafter_mega) {
+            perf::state().record_mega_graph(false, off_reason, false);
+        }
+        if (key.mode == StepKind::batch_verify && key.batch_tree()) {
+            perf::state().record_batch_tree(false, off_reason, false);
+        }
         emit();
         return model::GraphCaptureResult{model::GraphReplay::fallback, nullptr};
     }
@@ -385,6 +412,14 @@ model::GraphCaptureResult Qwen35Runtime::run_step_graph(const StepGraphKey& key,
         emit();
     }
     model::record_graph_result(metric, res);
+    const bool fb = (res.status == model::GraphReplay::fallback);
+    const char* const fb_reason = res.error ? res.error : "capture_fallback";
+    if (key.mode == StepKind::solo_drafter_mega) {
+        perf::state().record_mega_graph(!fb, fb ? fb_reason : nullptr, fb);
+    }
+    if (key.mode == StepKind::batch_verify && key.batch_tree()) {
+        perf::state().record_batch_tree(!fb, fb ? fb_reason : nullptr, fb);
+    }
     return res;
 }
 
