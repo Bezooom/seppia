@@ -509,6 +509,8 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
 
         const std::size_t pinned_bytes =
             math::align_up(sizeof(int32_t) * k_max_step_rows, k_align) +
+            math::align_up(sizeof(int32_t) * k_max_step_rows, k_align) +
+            math::align_up(sizeof(int32_t) * 2u, k_align) +
             math::align_up(sizeof(kernels::head::AcceptResult), k_align) +
             math::align_up(static_cast<std::size_t>(k_max_decode_m) * st.bitmask_stride_words *
                                sizeof(uint32_t),
@@ -521,6 +523,10 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
         auto* hp = static_cast<std::byte*>(st.io_pinned.data());
         st.host_out_token_pinned = reinterpret_cast<int32_t*>(hp);
         hp += math::align_up(sizeof(int32_t) * k_max_step_rows, k_align);
+        st.host_batch_tokens_pinned = reinterpret_cast<int32_t*>(hp);
+        hp += math::align_up(sizeof(int32_t) * k_max_step_rows, k_align);
+        st.host_special_ids_pinned = reinterpret_cast<int32_t*>(hp);
+        hp += math::align_up(sizeof(int32_t) * 2u, k_align);
         st.host_accept_pinned = reinterpret_cast<kernels::head::AcceptResult*>(hp);
         hp += math::align_up(sizeof(kernels::head::AcceptResult), k_align);
         st.host_bitmask_pinned = reinterpret_cast<uint32_t*>(hp);
@@ -580,8 +586,6 @@ BatchSpec NemochonkRuntime::batch_spec() const noexcept {
         .spec_verify_row_bytes = models::Sampler::per_verify_row_bytes(model_.vocab_size),
         .packed_prefill_cap_tokens = 0,
         .has_offloaded_experts = weights_->moe_host_layers > 0,
-        .supports_device_drafts = false,
-        .supports_batch_trees = false,
     };
 }
 
@@ -712,6 +716,49 @@ void NemochonkRuntime::copy_slot(SlotRef dst, SlotRef src) {
     copy_slot_gdp_state(st, weights_->arch, dst_id, src_id, stream_.get());
     if (dst.kind != SlotKind::checkpoint && dst.id >= 0 && dst.id < st.max_slots) {
         st.prev_chunk_last_pos[static_cast<std::size_t>(dst.id)] = -1;
+    }
+}
+
+void NemochonkRuntime::copy_kv_pages(std::span<const int32_t> dst_pages,
+                                     std::span<const int32_t> src_pages) {
+    SEPPIA_CHECK(dst_pages.size() == src_pages.size(), "nemochonk::copy_kv_pages: size mismatch");
+    if (dst_pages.empty()) return;
+    State& st = *state_;
+    const KvLayerBytes pb =
+        single_layer_kv_bytes(st.kv_fmt, kernels::attn::k_kv_page_tokens, model_);
+    Stream s = stream_.get();
+    for (std::size_t i = 0; i < dst_pages.size(); ++i) {
+        const int32_t dst_pid = dst_pages[i];
+        const int32_t src_pid = src_pages[i];
+        SEPPIA_CHECK(dst_pid >= 0 && dst_pid < st.mapped_kv_pages && src_pid >= 0 &&
+                         src_pid < st.mapped_kv_pages,
+                     "nemochonk::copy_kv_pages: page_id out of range");
+        if (dst_pid == src_pid) continue;
+        const auto du = static_cast<std::size_t>(dst_pid);
+        const auto su = static_cast<std::size_t>(src_pid);
+        for (int f = 0; f < st.num_dsa; ++f) {
+            const auto fi = static_cast<std::size_t>(f);
+            if (pb.k > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(st.kv_k[fi]) + du * pb.k,
+                                           static_cast<const std::byte*>(st.kv_k[fi]) + su * pb.k,
+                                           pb.k, cudaMemcpyDeviceToDevice, s));
+            }
+            if (pb.v > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(st.kv_v[fi]) + du * pb.v,
+                                           static_cast<const std::byte*>(st.kv_v[fi]) + su * pb.v,
+                                           pb.v, cudaMemcpyDeviceToDevice, s));
+            }
+            if (pb.aux > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(st.kv_aux[fi]) + du * pb.aux,
+                                           static_cast<const std::byte*>(st.kv_aux[fi]) + su * pb.aux,
+                                           pb.aux, cudaMemcpyDeviceToDevice, s));
+            }
+            if (pb.pool > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(st.idx_k_pool[fi] + du * pb.pool,
+                                           st.idx_k_pool[fi] + su * pb.pool, pb.pool,
+                                           cudaMemcpyDeviceToDevice, s));
+            }
+        }
     }
 }
 

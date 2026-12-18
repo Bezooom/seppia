@@ -105,24 +105,24 @@ BatchResult NemochonkRuntime::step_batch(const BatchRequest& req) {
                                       state_->batch_sampler.slot_inputs_dev(), capture_slots,
                                       stream);
 
-    std::array<int32_t, k_max_step_rows> host_toks{};
+    int32_t* const host_toks = state_->host_batch_tokens_pinned;
+    std::fill_n(host_toks, exec_rows, 0);
     for (int slot_idx = 0; slot_idx < req.active_slots; ++slot_idx) {
         const SlotInput& si = req.slots[static_cast<std::size_t>(slot_idx)];
         if (si.slot_id < 0 || si.offset_rows < 0 || si.offset_rows >= exec_rows) continue;
-        host_toks[static_cast<std::size_t>(si.offset_rows)] = si.token_id;
+        host_toks[si.offset_rows] = si.token_id;
         const int draft_base = si.offset_rows - slot_idx;
         if (!req.draft_token_ids.empty()) {
             for (int d = 0; d < si.draft_tokens; ++d) {
                 const int r = si.offset_rows + 1 + d;
                 if (r < exec_rows && draft_base + d >= 0 &&
                     draft_base + d < static_cast<int>(req.draft_token_ids.size())) {
-                    host_toks[static_cast<std::size_t>(r)] =
-                        req.draft_token_ids[static_cast<std::size_t>(draft_base + d)];
+                    host_toks[r] = req.draft_token_ids[static_cast<std::size_t>(draft_base + d)];
                 }
             }
         }
     }
-    CUDA_CHECK(cudaMemcpyAsync(state_->dev_batch_tokens, host_toks.data(),
+    CUDA_CHECK(cudaMemcpyAsync(state_->dev_batch_tokens, host_toks,
                                static_cast<std::size_t>(exec_rows) * sizeof(int32_t),
                                cudaMemcpyHostToDevice, stream));
 
@@ -130,9 +130,8 @@ BatchResult NemochonkRuntime::step_batch(const BatchRequest& req) {
         nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                   state_->decode_scratch.capacity_bytes(), stream);
         nn::Embedding emb{weights_->embed, nullptr, &paths(), model_.rms_norm_eps};
-        emb.forward_host(
-            c, std::span<const int32_t>(host_toks.data(), static_cast<std::size_t>(exec_rows)),
-            nn::Tensor<__nv_bfloat16>{state_->dev_embed_stage, exec_rows, model_.hidden});
+        emb.forward_host(c, std::span<const int32_t>(host_toks, static_cast<std::size_t>(exec_rows)),
+                         nn::Tensor<__nv_bfloat16>{state_->dev_embed_stage, exec_rows, model_.hidden});
     }
 
     const bool has_pruned =

@@ -1,5 +1,6 @@
 #include "models/nemochonk/internal.h"
 
+#include "core/bump.h"
 #include "core/check.h"
 #include "core/cuda_check.h"
 #include "core/math.h"
@@ -12,6 +13,7 @@
 #include "kernels/head/pruned_unembed.h"
 #include "kernels/norm/norm.h"
 #include "models/common/graph.h"
+#include "models/common/weight_helpers.h"
 #include "models/nemochonk/kernels.h"
 #include "models/nemochonk/state.h"
 
@@ -935,7 +937,8 @@ void NemochonkRuntime::measure_and_alloc_decode_scratch() {
 }
 
 void NemochonkRuntime::ensure_prefill_scratch(int chunk_tokens) {
-    if (chunk_tokens <= state_->prefill_chunk_cap && state_->prefill_scratch.data() != nullptr) {
+    if (chunk_tokens <= state_->prefill_chunk_cap && state_->prefill_scratch.data() != nullptr &&
+        state_->prefill_io_arena.data() != nullptr) {
         return;
     }
     const int target = std::max(chunk_tokens, 64);
@@ -950,6 +953,26 @@ void NemochonkRuntime::ensure_prefill_scratch(int chunk_tokens) {
     if (state_->prefill_scratch.capacity_bytes() < need) {
         state_->prefill_scratch = cuda::Arena(need);
     }
+    const std::size_t row_bytes = static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
+    Bump pb;
+    const std::size_t tok_off =
+        model::bump_offset(pb, static_cast<std::size_t>(target) * sizeof(int32_t));
+    const std::size_t emb_off =
+        model::bump_offset(pb, static_cast<std::size_t>(target) * row_bytes);
+    const std::size_t y_off = model::bump_offset(pb, static_cast<std::size_t>(target) * row_bytes);
+    const std::size_t brk_off = model::bump_offset(pb, row_bytes);
+    const std::size_t end_off = model::bump_offset(pb, row_bytes);
+    const std::size_t st_off = model::bump_offset(pb, 2u * sizeof(int32_t));
+    if (state_->prefill_io_arena.capacity_bytes() < pb.offset) {
+        state_->prefill_io_arena = cuda::Arena(pb.offset);
+    }
+    auto* base = static_cast<std::byte*>(state_->prefill_io_arena.data());
+    state_->prefill_tok_dev = reinterpret_cast<int32_t*>(base + tok_off);
+    state_->prefill_emb_dev = reinterpret_cast<__nv_bfloat16*>(base + emb_off);
+    state_->prefill_y_dev = reinterpret_cast<__nv_bfloat16*>(base + y_off);
+    state_->vision_break_emb_dev = reinterpret_cast<__nv_bfloat16*>(base + brk_off);
+    state_->vision_end_emb_dev = reinterpret_cast<__nv_bfloat16*>(base + end_off);
+    state_->vision_special_tok_dev = reinterpret_cast<int32_t*>(base + st_off);
     state_->prefill_chunk_cap = target;
 }
 
@@ -1127,9 +1150,10 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
             : nullptr;
     const int max_pages = block_table != nullptr ? state_->max_pages_per_slot : 0;
 
+    const int chunk_cap = std::max(64, cfg_.profile.prefill_chunk_tokens);
+    ensure_prefill_scratch(std::min(n_tok, chunk_cap));
+
     std::vector<EncodedVisionImage> enc_imgs;
-    cuda::DeviceBuffer break_emb_buf;
-    cuda::DeviceBuffer end_emb_buf;
     if (!req.images.empty()) {
         SEPPIA_CHECK(vision_ != nullptr,
                      "nemochonk::prefill: image supplied but vision encoder is not loaded");
@@ -1139,53 +1163,32 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
                          "nemochonk::prefill: empty image payload");
             enc_imgs.push_back(vision_->encode(img.rgb->data(), img.height_px, img.width_px));
         }
-        const std::size_t row_bytes = static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
-        break_emb_buf = cuda::DeviceBuffer(row_bytes);
-        end_emb_buf = cuda::DeviceBuffer(row_bytes);
-        const std::array<int32_t, 2> special_ids{weights_->arch.vision.image_break_id,
-                                                 weights_->arch.vision.image_end_id};
-        auto tmp_tok = cuda::DeviceBuffer(2 * sizeof(int32_t));
-        CUDA_CHECK(cudaMemcpyAsync(tmp_tok.data(), special_ids.data(), 2 * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, s));
+        state_->host_special_ids_pinned[0] = weights_->arch.vision.image_break_id;
+        state_->host_special_ids_pinned[1] = weights_->arch.vision.image_end_id;
+        CUDA_CHECK(cudaMemcpyAsync(state_->vision_special_tok_dev, state_->host_special_ids_pinned,
+                                   2u * sizeof(int32_t), cudaMemcpyHostToDevice, s));
         nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                   state_->decode_scratch.capacity_bytes(), s);
         nn::Embedding emb{weights_->embed, nullptr, &paths(), model_.rms_norm_eps};
         if (weights_->embed_on_host) {
-            emb.forward_host(c, std::span<const int32_t>(&special_ids[0], 1),
-                             nn::Tensor<__nv_bfloat16>{
-                                 static_cast<__nv_bfloat16*>(break_emb_buf.data()), 1, model_.hidden});
-            emb.forward_host(c, std::span<const int32_t>(&special_ids[1], 1),
-                             nn::Tensor<__nv_bfloat16>{
-                                 static_cast<__nv_bfloat16*>(end_emb_buf.data()), 1, model_.hidden});
+            emb.forward_host(
+                c, std::span<const int32_t>(state_->host_special_ids_pinned, 1),
+                nn::Tensor<__nv_bfloat16>{state_->vision_break_emb_dev, 1, model_.hidden});
+            emb.forward_host(
+                c, std::span<const int32_t>(state_->host_special_ids_pinned + 1, 1),
+                nn::Tensor<__nv_bfloat16>{state_->vision_end_emb_dev, 1, model_.hidden});
         } else {
-            emb.forward(c, static_cast<const int32_t*>(tmp_tok.data()), 1,
-                        nn::Tensor<__nv_bfloat16>{
-                            static_cast<__nv_bfloat16*>(break_emb_buf.data()), 1, model_.hidden});
-            emb.forward(c, static_cast<const int32_t*>(tmp_tok.data()) + 1, 1,
-                        nn::Tensor<__nv_bfloat16>{
-                            static_cast<__nv_bfloat16*>(end_emb_buf.data()), 1, model_.hidden});
+            emb.forward(c, state_->vision_special_tok_dev, 1,
+                        nn::Tensor<__nv_bfloat16>{state_->vision_break_emb_dev, 1, model_.hidden});
+            emb.forward(c, state_->vision_special_tok_dev + 1, 1,
+                        nn::Tensor<__nv_bfloat16>{state_->vision_end_emb_dev, 1, model_.hidden});
         }
     }
 
-    const int chunk_cap = std::max(64, cfg_.profile.prefill_chunk_tokens);
-    ensure_prefill_scratch(std::min(n_tok, chunk_cap));
-
-    const int max_chunk = std::min(n_tok, chunk_cap);
-    cuda::DeviceBuffer chunk_tok_dev(static_cast<std::size_t>(max_chunk) * sizeof(int32_t));
-    cuda::DeviceBuffer chunk_emb_dev;
-    if (!req.images.empty() || weights_->embed_on_host) {
-        chunk_emb_dev = cuda::DeviceBuffer(static_cast<std::size_t>(max_chunk) *
-                                           static_cast<std::size_t>(model_.hidden) *
-                                           sizeof(uint16_t));
-    }
-
     const bool capture_mtp_h = (drafter != nullptr && drafter->has_taps()) || req.record_taps;
-    cuda::DeviceBuffer chunk_y_buf;
-    if (capture_mtp_h) {
-        chunk_y_buf = cuda::DeviceBuffer(static_cast<std::size_t>(max_chunk) *
-                                         static_cast<std::size_t>(model_.hidden) *
-                                         sizeof(uint16_t));
-    }
+    int32_t* const chunk_tok_dev = state_->prefill_tok_dev;
+    __nv_bfloat16* const chunk_emb_dev = state_->prefill_emb_dev;
+    __nv_bfloat16* const chunk_y_dev = state_->prefill_y_dev;
 
     float* const slot_logits_dst =
         (slot_id > 0 && state_->dev_batch_logits != nullptr)
@@ -1211,16 +1214,14 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
         if (!req.images.empty() || weights_->embed_on_host) {
             nn::Ctx ec = nn::Ctx::over(state_->prefill_scratch.data(),
                                        state_->prefill_scratch.capacity_bytes(), s);
-            nn::Tensor<__nv_bfloat16> emb_t{static_cast<__nv_bfloat16*>(chunk_emb_dev.data()), cur,
-                                            model_.hidden};
+            nn::Tensor<__nv_bfloat16> emb_t{chunk_emb_dev, cur, model_.hidden};
             if (weights_->embed_on_host) {
                 embed_tokens_to_bf16(ec, nullptr, chunk_host, cur, emb_t);
             } else {
-                CUDA_CHECK(cudaMemcpyAsync(chunk_tok_dev.data(), chunk_host.data(),
+                CUDA_CHECK(cudaMemcpyAsync(chunk_tok_dev, chunk_host.data(),
                                            static_cast<std::size_t>(cur) * sizeof(int32_t),
                                            cudaMemcpyHostToDevice, s));
-                embed_tokens_to_bf16(ec, static_cast<const int32_t*>(chunk_tok_dev.data()), {}, cur,
-                                     emb_t);
+                embed_tokens_to_bf16(ec, chunk_tok_dev, {}, cur, emb_t);
             }
             for (std::size_t ii = 0; ii < req.images.size(); ++ii) {
                 const PromptImage& pi = req.images[ii];
@@ -1231,14 +1232,14 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
                 const int ov_end = std::min(pos0 + cur, img_end);
                 if (ov_begin < ov_end) {
                     kernels_nc::pixtral_scatter_image_tokens(
-                        emb_t.data, ev.patch_embeddings.data(), break_emb_buf.data(),
-                        end_emb_buf.data(), ov_begin - pos0, ov_begin - img_begin,
+                        emb_t.data, ev.patch_embeddings.data(), state_->vision_break_emb_dev,
+                        state_->vision_end_emb_dev, ov_begin - pos0, ov_begin - img_begin,
                         ov_end - ov_begin, ev.merged_h, ev.merged_w, model_.hidden, s);
                 }
             }
             emb_override = emb_t.data;
         } else {
-            CUDA_CHECK(cudaMemcpyAsync(chunk_tok_dev.data(), chunk_host.data(),
+            CUDA_CHECK(cudaMemcpyAsync(chunk_tok_dev, chunk_host.data(),
                                        static_cast<std::size_t>(cur) * sizeof(int32_t),
                                        cudaMemcpyHostToDevice, s));
         }
@@ -1254,15 +1255,13 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
 
         nn::Ctx pc = nn::Ctx::over(state_->prefill_scratch.data(),
                                    state_->prefill_scratch.capacity_bytes(), s);
-        emit_step_body(pc, key, cur, pos0, nullptr,
-                       static_cast<const int32_t*>(chunk_tok_dev.data()), emb_override, nullptr, 1,
-                       true, false, block_table, max_pages,
+        emit_step_body(pc, key, cur, pos0, nullptr, chunk_tok_dev, emb_override, nullptr, 1, true,
+                       false, block_table, max_pages,
                        (is_last && req.wants_logits) ? slot_logits_dst : nullptr,
-                       capture_mtp_h ? static_cast<__nv_bfloat16*>(chunk_y_buf.data()) : nullptr,
-                       slot_id);
+                       capture_mtp_h ? chunk_y_dev : nullptr, slot_id);
 
         if (capture_mtp_h) {
-            const auto* y_u16 = static_cast<const uint16_t*>(chunk_y_buf.data());
+            const auto* y_u16 = reinterpret_cast<const uint16_t*>(chunk_y_dev);
             if (drafter != nullptr) {
                 if (slot_id == 0) {
                     drafter->note_prompt(chunk_host, y_u16, pos0, s);
@@ -1273,7 +1272,7 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
             const std::size_t row_bytes =
                 static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
             const __nv_bfloat16* last_h =
-                static_cast<const __nv_bfloat16*>(chunk_y_buf.data()) +
+                chunk_y_dev +
                 static_cast<std::size_t>(cur - 1) * static_cast<std::size_t>(model_.hidden);
             CUDA_CHECK(cudaMemcpyAsync(
                 state_->prev_chunk_last_h +

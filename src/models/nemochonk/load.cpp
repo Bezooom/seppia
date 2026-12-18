@@ -711,23 +711,23 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     w->heap = cuda::vmm_supported() ? cuda::Heap{} : cuda::Heap::make_fallback();
     if (!w->heap.is_fallback()) w->heap.reserve(reserve_bytes);
 
-    w->embed_on_host = cfg.profile.is_embed_host;
+    w->embed_residency = EmbedResidency::vram;
+    w->embed_on_host = false;
     {
         const std::string emb_raw = ctx.resolve_key("token_embd.weight");
         const checkpoint::TensorInfo* emb_ti = bundle.find(emb_raw);
         SEPPIA_CHECK(emb_ti != nullptr, "nemochonk::load: missing token_embd.weight");
-        if (w->embed_on_host) {
+        if (cfg.profile.is_embed_host) {
             const std::size_t bf16_bytes =
                 checked_mul_bytes(static_cast<std::size_t>(m.vocab_size),
                                   static_cast<std::size_t>(m.hidden) * sizeof(uint16_t),
                                   "host embed bf16");
-            if (auto pin = cuda::try_pin(bf16_bytes)) {
-                w->embed_pinned = std::move(*pin);
+            auto populate_host_bf16 = [&](void* dst_ptr) {
                 if (emb_ti->storage == weights::Storage::bf16) {
-                    bundle.read_bytes(emb_ti->name, w->embed_pinned.data(), bf16_bytes);
+                    bundle.read_bytes(emb_ti->name, dst_ptr, bf16_bytes);
                 } else if (weights::is_float_storage(emb_ti->storage)) {
                     const auto bf16 = read_tensor_bf16(bundle, emb_raw, m.vocab_size, m.hidden);
-                    std::memcpy(w->embed_pinned.data(), bf16.data(), bf16_bytes);
+                    std::memcpy(dst_ptr, bf16.data(), bf16_bytes);
                 } else {
                     const auto df = model::storage_to_dense(emb_ti->storage);
                     SEPPIA_CHECK(df.has_value(), "nemochonk::load: unsupported embed storage");
@@ -754,7 +754,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                                       256)
                             : 0);
                     cuda::DeviceBuffer bf16_dev(chunk_bf16_max);
-                    auto* dst_host = static_cast<std::byte*>(w->embed_pinned.data());
+                    auto* dst_host = static_cast<std::byte*>(dst_ptr);
                     for (int r0 = 0; r0 < m.vocab_size; r0 += k_chunk_rows) {
                         const int cur = std::min(k_chunk_rows, m.vocab_size - r0);
                         const std::size_t c_raw = static_cast<std::size_t>(cur) * row_raw_bytes;
@@ -785,15 +785,35 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                         cuda::sync_setup(stream);
                     }
                 }
-                w->embed = weights::Dense{w->embed_pinned.data(), nullptr, nullptr, nullptr,
+            };
+            if (auto mapped = cuda::try_map(bf16_bytes)) {
+                populate_host_bf16(mapped->data());
+                w->embed_mapped = std::move(*mapped);
+                w->embed_residency = EmbedResidency::mapped_host;
+                w->embed = weights::Dense{w->embed_mapped.device_ptr(), nullptr, nullptr, nullptr,
                                           m.vocab_size, m.hidden, 0, weights::DenseFormat::bf16};
+            } else if (auto pin = cuda::try_pin(bf16_bytes)) {
+                populate_host_bf16(pin->data());
+                if (void* dev_ptr = pin->device_ptr(); dev_ptr != nullptr) {
+                    w->embed_pinned = std::move(*pin);
+                    w->embed_residency = EmbedResidency::mapped_host;
+                    w->embed = weights::Dense{dev_ptr, nullptr, nullptr, nullptr, m.vocab_size,
+                                              m.hidden, 0, weights::DenseFormat::bf16};
+                } else {
+                    perf::state().note("embed_host_unmapped",
+                                       "nemochonk: embedding fell back from UVA to pinned host staging");
+                    w->embed_pinned = std::move(*pin);
+                    w->embed_residency = EmbedResidency::pinned_host;
+                    w->embed = weights::Dense{w->embed_pinned.data(), nullptr, nullptr, nullptr,
+                                              m.vocab_size, m.hidden, 0, weights::DenseFormat::bf16};
+                }
             } else {
-                perf::state().note("pageable_h2d",
-                                   "nemochonk: embed fell back to VRAM allocation");
-                w->embed_on_host = false;
+                perf::state().note("embed_host_oom",
+                                   "nemochonk: host embedding allocation failed; falling back to VRAM");
             }
+            w->embed_on_host = embed_needs_host_stage(w->embed_residency);
         }
-        if (!w->embed_on_host) {
+        if (w->embed_residency == EmbedResidency::vram) {
             w->embed = ctx.load_dense(w->heap, "token_embd.weight", m.vocab_size, m.hidden, false,
                                       true);
         }

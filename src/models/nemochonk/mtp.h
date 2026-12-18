@@ -91,6 +91,7 @@ class MtpDrafter final : public draft::Drafter {
 
   private:
     void alloc_kv_and_buffers(int max_ctx_tokens, Stream stream);
+    void ensure_prompt_tok_cap(int tokens);
     void feed_pairs(const int32_t* tok_dev, const __nv_bfloat16* h_dev, int count, int start_kv_pos,
                     bool is_prefill, Stream stream);
     void run_propose_chain(int32_t anchor_token, int base_kv_pos, int steps, float temperature,
@@ -120,6 +121,13 @@ class MtpDrafter final : public draft::Drafter {
 
     cuda::Arena ckpt_kv_arena_;
     cuda::Arena io_arena_;
+    cuda::Arena prompt_tok_arena_;
+    int32_t* dev_prompt_toks_ = nullptr;
+    int prompt_tok_cap_ = 0;
+    cuda::PinnedHost host_io_pinned_;
+    int32_t* host_step_tok_ = nullptr;
+    int32_t* host_prop_count_ = nullptr;
+    int64_t* host_step_pos_ = nullptr;
     int32_t* dev_prop_tokens_ = nullptr;
     int32_t* dev_prop_count_ = nullptr;
     __nv_bfloat16* dev_last_h_ = nullptr;

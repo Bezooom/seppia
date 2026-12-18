@@ -211,7 +211,8 @@ SpecStats NemochonkRuntime::run_spec_decode(
                                                modifier, constraint);
         } else {
             if (k_draft > 0) {
-                CUDA_CHECK(cudaMemcpyAsync(st.dev_prop_tokens, draft_host.data(),
+                std::copy_n(draft_host.data(), k_draft, st.host_batch_tokens_pinned);
+                CUDA_CHECK(cudaMemcpyAsync(st.dev_prop_tokens, st.host_batch_tokens_pinned,
                                            static_cast<std::size_t>(k_draft) * sizeof(int32_t),
                                            cudaMemcpyHostToDevice, s));
             }

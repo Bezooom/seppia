@@ -17,6 +17,7 @@
 #include "models/common/graph.h"
 #include "models/common/model.h"
 #include "models/common/pruned_head.h"
+#include "models/common/registry.h"
 #include "models/common/sampler.h"
 #include "models/common/spec_helpers.h"
 #include "models/nemochonk/arch.h"
@@ -274,7 +275,9 @@ struct MoeCachePlane {
 struct Weights {
     ArchConfig arch{};
     cuda::Heap heap;
+    cuda::MappedHost embed_mapped;
     cuda::PinnedHost embed_pinned;
+    EmbedResidency embed_residency = EmbedResidency::vram;
     std::vector<cuda::PinnedHost> moe_pinned;
     std::vector<MoeCachePlane> moe_cache_planes;
     int moe_cache_max_slots = 0;
@@ -411,10 +414,19 @@ struct State {
 
     cuda::Arena decode_scratch;
     cuda::Arena prefill_scratch;
+    cuda::Arena prefill_io_arena;
+    int32_t* prefill_tok_dev = nullptr;
+    __nv_bfloat16* prefill_emb_dev = nullptr;
+    __nv_bfloat16* prefill_y_dev = nullptr;
+    __nv_bfloat16* vision_break_emb_dev = nullptr;
+    __nv_bfloat16* vision_end_emb_dev = nullptr;
+    int32_t* vision_special_tok_dev = nullptr;
     int prefill_chunk_cap = 0;
 
     cuda::PinnedHost io_pinned;
     int32_t* host_out_token_pinned = nullptr;
+    int32_t* host_batch_tokens_pinned = nullptr;
+    int32_t* host_special_ids_pinned = nullptr;
     kernels::head::AcceptResult* host_accept_pinned = nullptr;
     uint32_t* host_bitmask_pinned = nullptr;
 
@@ -483,6 +495,8 @@ class NemochonkRuntime final : public ModelRuntime {
     void set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
                             std::span<const int32_t> history_tokens) override;
     void copy_slot(SlotRef dst, SlotRef src) override;
+    void copy_kv_pages(std::span<const int32_t> dst_pages,
+                       std::span<const int32_t> src_pages) override;
     SlotSampleResult sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
                                         const uint32_t* bitmask_host = nullptr,
                                         int bitmask_stride_words = 0) override;
