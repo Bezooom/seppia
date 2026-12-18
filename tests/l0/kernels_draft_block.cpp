@@ -1,6 +1,6 @@
 #include "l0_common.h"
 
-#include "models/inkling2/state.h"
+#include "models/inkling2/internal.h"
 #include "models/inkling2/kernels/draft/draft.h"
 
 #include <algorithm>

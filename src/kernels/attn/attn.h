@@ -261,7 +261,9 @@ struct DecodePaged {
     void* k_win_base = nullptr;
     void* v_win_base = nullptr;
     int64_t win_slot_stride_bytes = 0;
-    void* seal_kv_stash = nullptr;
+    void* kv_stash = nullptr;
+    float* conv_k_stash = nullptr;
+    float* conv_v_stash = nullptr;
     const int32_t* block_tables = nullptr;
     int max_pages_per_slot = 0;
     kv::Format format = kv::Format::bf16;
@@ -277,6 +279,69 @@ static_assert(!std::is_polymorphic_v<DecodePaged>);
 
 void decode_paged(const DecodePaged& args, const gpu::Facts& facts, const gpu::Paths& paths,
                   Stream stream);
+
+struct CommitConvKvSlots {
+    int num_visits = 48;
+    int max_rows = 0;
+    const SlotInput* slots_dev = nullptr;
+    const int32_t* slot_accepted_dev = nullptr;
+    int bucket_slots = 0;
+    const float* conv_k_stash_base = nullptr;
+    const float* conv_v_stash_base = nullptr;
+    float* conv_k_state_base = nullptr;
+    float* conv_v_state_base = nullptr;
+    int64_t conv_slot_stride_elems = 0;
+    Shape shape{};
+};
+static_assert(std::is_trivially_copyable_v<CommitConvKvSlots>);
+static_assert(!std::is_polymorphic_v<CommitConvKvSlots>);
+
+void commit_conv_kv_slots(const CommitConvKvSlots& args, Stream stream);
+
+struct CommitSlidingSlots {
+    int num_rings = 40;
+    int max_rows = 0;
+    const SlotInput* slots_dev = nullptr;
+    const int32_t* slot_accepted_dev = nullptr;
+    int bucket_slots = 0;
+    const void* kv_stash_base = nullptr;
+    void* k_ring_base = nullptr;
+    void* v_ring_base = nullptr;
+    int64_t* kpos_base = nullptr;
+    int64_t ring_slot_stride_bytes = 0;
+    Shape shape{};
+};
+static_assert(std::is_trivially_copyable_v<CommitSlidingSlots>);
+static_assert(!std::is_polymorphic_v<CommitSlidingSlots>);
+
+void commit_sliding_slots(const CommitSlidingSlots& args, Stream stream);
+
+struct CommitFullKvSlots {
+    kv::Format format = kv::Format::bf16;
+    int full_visits = 8;
+    int max_rows = 0;
+    const SlotInput* slots_dev = nullptr;
+    const int32_t* slot_accepted_dev = nullptr;
+    int bucket_slots = 0;
+    const int32_t* block_tables = nullptr;
+    int max_pages_per_slot = 0;
+    const void* kv_stash_base = nullptr;
+    void* k_cache[kv::k_max_full_visits]{};
+    void* v_cache[kv::k_max_full_visits]{};
+    int64_t k_page_stride_bytes = 0;
+    int64_t v_page_stride_bytes = 0;
+    void* k_sink_base[kv::k_max_full_visits]{};
+    void* v_sink_base[kv::k_max_full_visits]{};
+    int64_t sink_slot_stride_bytes = 0;
+    void* k_win_base[kv::k_max_full_visits]{};
+    void* v_win_base[kv::k_max_full_visits]{};
+    int64_t win_slot_stride_bytes = 0;
+    Shape shape{};
+};
+static_assert(std::is_trivially_copyable_v<CommitFullKvSlots>);
+static_assert(!std::is_polymorphic_v<CommitFullKvSlots>);
+
+void commit_full_kv_slots(const CommitFullKvSlots& args, Stream stream);
 
 struct PackKvPaged {
     kv::Format format = kv::Format::int8;

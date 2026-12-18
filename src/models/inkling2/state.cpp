@@ -1,4 +1,4 @@
-#include "models/inkling2/state.h"
+#include "models/inkling2/internal.h"
 
 #include "core/cuda_check.h"
 #include "core/bump.h"

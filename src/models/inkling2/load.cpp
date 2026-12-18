@@ -9,7 +9,7 @@
 #include "kernels/dense/dense.h"
 #include "kernels/moe/moe.h"
 #include "lora/lora.h"
-#include "models/inkling2/load.h"
+#include "models/inkling2/internal.h"
 #include "core/log.h"
 #include "models/inkling2/load_host.h"
 #include "models/inkling2/names.h"

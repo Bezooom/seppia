@@ -379,6 +379,242 @@ seal_step_slots_kernel(SealStepSlots args, int kv_base, uint32_t zero_opaque) {
     pdl_launch_dependents();
 }
 
+__global__ void __launch_bounds__(128)
+commit_conv_kv_slots_kernel(CommitConvKvSlots args, uint32_t zero_opaque) {
+    const int v = static_cast<int>(blockIdx.x);
+    const int g = static_cast<int>(blockIdx.y);
+    const int b = static_cast<int>(blockIdx.z);
+    const int ch = static_cast<int>(threadIdx.x);
+
+    pdl_wait_fenced(zero_opaque);
+    const SlotInput si = args.slots_dev[b];
+    const int acc = (si.slot_id >= 0) ? args.slot_accepted_dev[b] : 0;
+    const int max_n = 1 + (si.draft_tokens > 0 ? si.draft_tokens : 0);
+    const int n = acc < max_n ? acc : max_n;
+    if (si.slot_id < 0 || n <= 0 || ch >= k_d) {
+        pdl_launch_dependents();
+        return;
+    }
+    const int c = g * k_d + ch;
+    const int64_t stash_visit_off = static_cast<int64_t>(v) * args.max_rows * k_conv_c;
+    const int64_t st_off = static_cast<int64_t>(si.slot_id) * args.conv_slot_stride_elems +
+                           static_cast<int64_t>(v) * 3 * k_conv_c;
+    auto commit_one = [&](const float* stash, float* state) {
+        float s0 = state[0 * k_conv_c + c];
+        float s1 = state[1 * k_conv_c + c];
+        float s2 = state[2 * k_conv_c + c];
+        for (int dt = 0; dt < n; ++dt) {
+            const int64_t row = static_cast<int64_t>(si.offset_rows + dt);
+            s0 = s1;
+            s1 = s2;
+            s2 = stash[row * k_conv_c + c];
+        }
+        state[0 * k_conv_c + c] = s0;
+        state[1 * k_conv_c + c] = s1;
+        state[2 * k_conv_c + c] = s2;
+    };
+    commit_one(args.conv_k_stash_base + stash_visit_off, args.conv_k_state_base + st_off);
+    commit_one(args.conv_v_stash_base + stash_visit_off, args.conv_v_state_base + st_off);
+    pdl_launch_dependents();
+}
+
+__global__ void __launch_bounds__(128)
+commit_sliding_slots_kernel(CommitSlidingSlots args, uint32_t zero_opaque) {
+    const int ri = static_cast<int>(blockIdx.x);
+    const int g = static_cast<int>(blockIdx.y);
+    const int b = static_cast<int>(blockIdx.z);
+    const int d = static_cast<int>(threadIdx.x);
+
+    pdl_wait_fenced(zero_opaque);
+    const SlotInput si = args.slots_dev[b];
+    const int acc = (si.slot_id >= 0) ? args.slot_accepted_dev[b] : 0;
+    const int max_n = 1 + (si.draft_tokens > 0 ? si.draft_tokens : 0);
+    const int n = acc < max_n ? acc : max_n;
+    if (si.slot_id < 0 || n <= 0 || d >= k_d) {
+        pdl_launch_dependents();
+        return;
+    }
+    const auto* const stash = static_cast<const uint16_t*>(args.kv_stash_base) +
+                              static_cast<int64_t>(ri) * args.max_rows * 2 * k_hkv * k_d;
+    const int64_t ring_off = static_cast<int64_t>(ri) * k_window * k_hkv * k_d;
+    auto* const k_ring =
+        reinterpret_cast<uint16_t*>(static_cast<char*>(args.k_ring_base) +
+                                    static_cast<int64_t>(si.slot_id) * args.ring_slot_stride_bytes) +
+        ring_off;
+    auto* const v_ring =
+        reinterpret_cast<uint16_t*>(static_cast<char*>(args.v_ring_base) +
+                                    static_cast<int64_t>(si.slot_id) * args.ring_slot_stride_bytes) +
+        ring_off;
+    const int64_t kpos_slot_stride =
+        args.ring_slot_stride_bytes / static_cast<int64_t>(k_hkv * k_d * sizeof(uint16_t));
+    int64_t* const kpos = args.kpos_base + static_cast<int64_t>(si.slot_id) * kpos_slot_stride +
+                          static_cast<int64_t>(ri) * k_window;
+    for (int dt = 0; dt < n; ++dt) {
+        const int64_t r = static_cast<int64_t>(si.offset_rows + dt);
+        const int64_t pos = static_cast<int64_t>(si.seq_tokens) + dt;
+        const int rslot = static_cast<int>(pos & (k_window - 1));
+        const int64_t dst_off = (static_cast<int64_t>(rslot) * k_hkv + g) * k_d + d;
+        k_ring[dst_off] = stash[((r * 2 + 0) * k_hkv + g) * k_d + d];
+        v_ring[dst_off] = stash[((r * 2 + 1) * k_hkv + g) * k_d + d];
+        if (g == 0 && d == 0) kpos[rslot] = pos;
+    }
+    pdl_launch_dependents();
+}
+
+template <bool IsFp8>
+__global__ void __launch_bounds__(32)
+commit_full_std_slots_kernel(CommitFullKvSlots args, uint32_t zero_opaque) {
+    const int fi = static_cast<int>(blockIdx.x);
+    const int g = static_cast<int>(blockIdx.y);
+    const int b = static_cast<int>(blockIdx.z);
+    const int lane = static_cast<int>(threadIdx.x);
+
+    pdl_wait_fenced(zero_opaque);
+    const SlotInput si = args.slots_dev[b];
+    const int acc = (si.slot_id >= 0) ? args.slot_accepted_dev[b] : 0;
+    const int max_n = 1 + (si.draft_tokens > 0 ? si.draft_tokens : 0);
+    const int n = acc < max_n ? acc : max_n;
+    if (si.slot_id < 0 || n <= 0) {
+        pdl_launch_dependents();
+        return;
+    }
+    const auto* const stash = static_cast<const uint16_t*>(args.kv_stash_base) +
+                              static_cast<int64_t>(fi) * args.max_rows * 2 * k_hkv * k_d;
+    const int32_t* const bt =
+        args.block_tables + static_cast<int64_t>(si.slot_id) * args.max_pages_per_slot;
+    for (int dt = 0; dt < n; ++dt) {
+        const int64_t r = static_cast<int64_t>(si.offset_rows + dt);
+        const int pos = si.seq_tokens + dt;
+        const int lp = pos >> 4;
+        if (lp < 0 || lp >= args.max_pages_per_slot) continue;
+        const int phys = bt[lp];
+        if (phys < 0) continue;
+        const int64_t sub_off = (static_cast<int64_t>(pos & 15) * k_hkv + g) * k_d;
+        float kf[4], vf[4];
+        load_bf16x4(stash + ((r * 2 + 0) * k_hkv + g) * k_d + 4 * lane, kf);
+        load_bf16x4(stash + ((r * 2 + 1) * k_hkv + g) * k_d + 4 * lane, vf);
+        if constexpr (IsFp8) {
+            auto* const kd =
+                reinterpret_cast<uint8_t*>(static_cast<char*>(args.k_cache[fi]) +
+                                           static_cast<int64_t>(phys) * args.k_page_stride_bytes) +
+                sub_off;
+            auto* const vd =
+                reinterpret_cast<uint8_t*>(static_cast<char*>(args.v_cache[fi]) +
+                                           static_cast<int64_t>(phys) * args.v_page_stride_bytes) +
+                sub_off;
+            *reinterpret_cast<uint32_t*>(kd + 4 * lane) =
+                fp8x::f32x4_to_e4m3x4(kf[0], kf[1], kf[2], kf[3]);
+            *reinterpret_cast<uint32_t*>(vd + 4 * lane) =
+                fp8x::f32x4_to_e4m3x4(vf[0], vf[1], vf[2], vf[3]);
+        } else {
+            auto* const kd =
+                reinterpret_cast<uint16_t*>(static_cast<char*>(args.k_cache[fi]) +
+                                            static_cast<int64_t>(phys) * args.k_page_stride_bytes) +
+                sub_off;
+            auto* const vd =
+                reinterpret_cast<uint16_t*>(static_cast<char*>(args.v_cache[fi]) +
+                                            static_cast<int64_t>(phys) * args.v_page_stride_bytes) +
+                sub_off;
+            store_bf16x4(kd + 4 * lane, kf);
+            store_bf16x4(vd + 4 * lane, vf);
+        }
+    }
+    pdl_launch_dependents();
+}
+
+template <class Codec>
+__global__ void __launch_bounds__(32)
+commit_full_lb_slots_kernel(CommitFullKvSlots args, uint32_t zero_opaque) {
+    const int fi = static_cast<int>(blockIdx.x);
+    const int g = static_cast<int>(blockIdx.y);
+    const int b = static_cast<int>(blockIdx.z);
+    const int lane = static_cast<int>(threadIdx.x);
+
+    pdl_wait_fenced(zero_opaque);
+    const SlotInput si = args.slots_dev[b];
+    const int acc = (si.slot_id >= 0) ? args.slot_accepted_dev[b] : 0;
+    const int max_n = 1 + (si.draft_tokens > 0 ? si.draft_tokens : 0);
+    const int n = acc < max_n ? acc : max_n;
+    if (si.slot_id < 0 || n <= 0) {
+        pdl_launch_dependents();
+        return;
+    }
+    const auto* const stash = static_cast<const uint16_t*>(args.kv_stash_base) +
+                              static_cast<int64_t>(fi) * args.max_rows * 2 * k_hkv * k_d;
+    const int32_t* const bt =
+        args.block_tables + static_cast<int64_t>(si.slot_id) * args.max_pages_per_slot;
+    for (int dt = 0; dt < n; ++dt) {
+        const int64_t r = static_cast<int64_t>(si.offset_rows + dt);
+        const int pos = si.seq_tokens + dt;
+        const int lp = pos >> 4;
+        if (lp < 0 || lp >= args.max_pages_per_slot) continue;
+        const int phys = bt[lp];
+        if (phys < 0) continue;
+        const int sub = pos & 15;
+        float kf[4], vf[4];
+        load_bf16x4(stash + ((r * 2 + 0) * k_hkv + g) * k_d + 4 * lane, kf);
+        load_bf16x4(stash + ((r * 2 + 1) * k_hkv + g) * k_d + 4 * lane, vf);
+        char* const k_blk = static_cast<char*>(args.k_cache[fi]) +
+                            static_cast<int64_t>(phys) * args.k_page_stride_bytes +
+                            static_cast<int64_t>(g) * Codec::k_key_block_bytes;
+        char* const v_blk = static_cast<char*>(args.v_cache[fi]) +
+                            static_cast<int64_t>(phys) * args.v_page_stride_bytes +
+                            static_cast<int64_t>(g) * Codec::k_val_block_bytes;
+        Codec::pack_k_warp(kf, lane, sub, k_blk);
+        Codec::pack_v_warp(vf, lane, sub, v_blk);
+    }
+    pdl_launch_dependents();
+}
+
+__global__ void __launch_bounds__(128)
+commit_full_seal_slots_kernel(CommitFullKvSlots args, uint32_t zero_opaque) {
+    const int fi = static_cast<int>(blockIdx.x);
+    const int g = static_cast<int>(blockIdx.y);
+    const int b = static_cast<int>(blockIdx.z);
+    const int d = static_cast<int>(threadIdx.x);
+
+    pdl_wait_fenced(zero_opaque);
+    const SlotInput si = args.slots_dev[b];
+    const int acc = (si.slot_id >= 0) ? args.slot_accepted_dev[b] : 0;
+    const int max_n = 1 + (si.draft_tokens > 0 ? si.draft_tokens : 0);
+    const int n = acc < max_n ? acc : max_n;
+    if (si.slot_id < 0 || n <= 0 || d >= k_d) {
+        pdl_launch_dependents();
+        return;
+    }
+    const auto* const stash = static_cast<const uint16_t*>(args.kv_stash_base) +
+                              static_cast<int64_t>(fi) * args.max_rows * 2 * k_hkv * k_d;
+    auto* const k_sink = reinterpret_cast<uint16_t*>(
+        static_cast<char*>(args.k_sink_base[fi]) +
+        static_cast<int64_t>(si.slot_id) * args.sink_slot_stride_bytes);
+    auto* const v_sink = reinterpret_cast<uint16_t*>(
+        static_cast<char*>(args.v_sink_base[fi]) +
+        static_cast<int64_t>(si.slot_id) * args.sink_slot_stride_bytes);
+    auto* const k_win = reinterpret_cast<uint16_t*>(
+        static_cast<char*>(args.k_win_base[fi]) +
+        static_cast<int64_t>(si.slot_id) * args.win_slot_stride_bytes);
+    auto* const v_win = reinterpret_cast<uint16_t*>(
+        static_cast<char*>(args.v_win_base[fi]) +
+        static_cast<int64_t>(si.slot_id) * args.win_slot_stride_bytes);
+    for (int dt = 0; dt < n; ++dt) {
+        const int64_t r = static_cast<int64_t>(si.offset_rows + dt);
+        const int64_t t = static_cast<int64_t>(si.seq_tokens) + dt;
+        const uint16_t kk = stash[((r * 2 + 0) * k_hkv + g) * k_d + d];
+        const uint16_t vv = stash[((r * 2 + 1) * k_hkv + g) * k_d + d];
+        if (t < k_seal_sink) {
+            const int64_t off = (static_cast<int64_t>(g) * k_seal_sink + t) * k_d + d;
+            k_sink[off] = kk;
+            v_sink[off] = vv;
+        } else {
+            const int64_t rslot = (t - k_seal_sink) & (k_seal_ring - 1);
+            const int64_t off = (static_cast<int64_t>(g) * k_seal_ring + rslot) * k_d + d;
+            k_win[off] = kk;
+            v_win[off] = vv;
+        }
+    }
+    pdl_launch_dependents();
+}
+
 }  // namespace
 
 void pack_kv_paged_impl(const PackKvPaged& args, Stream stream) {
@@ -523,6 +759,79 @@ void seal_step_slots_impl(const SealStepSlots& args, Stream stream) {
         launch_kv(kb, 0, 1);
         launch_kv(vb, 1, 1);
     }
+}
+
+void commit_conv_kv_slots_impl(const CommitConvKvSlots& args, Stream stream) {
+    SEPPIA_CHECK(args.num_visits >= 0 && args.max_rows >= 0 &&
+                     args.bucket_slots >= 0 && args.bucket_slots <= k_max_active_slots,
+                 "attn::commit_conv_kv_slots: invalid dimensions");
+    if (args.num_visits == 0 || args.bucket_slots == 0) return;
+    SEPPIA_CHECK(args.slots_dev && args.slot_accepted_dev && args.conv_k_stash_base &&
+                     args.conv_v_stash_base && args.conv_k_state_base && args.conv_v_state_base,
+                 "attn::commit_conv_kv_slots: null pointer");
+    auto cu_stream = static_cast<cudaStream_t>(stream);
+    const dim3 grid(static_cast<unsigned>(args.num_visits), static_cast<unsigned>(k_hkv),
+                    static_cast<unsigned>(args.bucket_slots));
+    CUDA_CHECK(pdl_launch(commit_conv_kv_slots_kernel, grid, dim3(k_d), 0, cu_stream,
+                          pdl_device_enabled(), args, 0u));
+}
+
+void commit_sliding_slots_impl(const CommitSlidingSlots& args, Stream stream) {
+    SEPPIA_CHECK(args.num_rings >= 0 && args.max_rows >= 0 &&
+                     args.bucket_slots >= 0 && args.bucket_slots <= k_max_active_slots,
+                 "attn::commit_sliding_slots: invalid dimensions");
+    if (args.num_rings == 0 || args.bucket_slots == 0) return;
+    SEPPIA_CHECK(args.slots_dev && args.slot_accepted_dev && args.kv_stash_base &&
+                     args.k_ring_base && args.v_ring_base && args.kpos_base,
+                 "attn::commit_sliding_slots: null pointer");
+    CommitSlidingSlots a = args;
+    if (a.ring_slot_stride_bytes <= 0) {
+        a.ring_slot_stride_bytes = static_cast<int64_t>(k_window) * k_hkv * k_d * sizeof(uint16_t);
+    }
+    auto cu_stream = static_cast<cudaStream_t>(stream);
+    const dim3 grid(static_cast<unsigned>(a.num_rings), static_cast<unsigned>(k_hkv),
+                    static_cast<unsigned>(a.bucket_slots));
+    CUDA_CHECK(pdl_launch(commit_sliding_slots_kernel, grid, dim3(k_d), 0, cu_stream,
+                          pdl_device_enabled(), a, 0u));
+}
+
+void commit_full_kv_slots_impl(const CommitFullKvSlots& args, Stream stream) {
+    SEPPIA_CHECK(args.full_visits >= 0 && args.full_visits <= kv::k_max_full_visits &&
+                     args.max_rows >= 0 && args.bucket_slots >= 0 &&
+                     args.bucket_slots <= k_max_active_slots,
+                 "attn::commit_full_kv_slots: invalid dimensions");
+    if (args.full_visits == 0 || args.bucket_slots == 0) return;
+    SEPPIA_CHECK(args.slots_dev && args.slot_accepted_dev && args.kv_stash_base,
+                 "attn::commit_full_kv_slots: null pointer");
+    CommitFullKvSlots a = args;
+    if (a.k_page_stride_bytes <= 0) a.k_page_stride_bytes = pack_default_k_stride(a.format);
+    if (a.v_page_stride_bytes <= 0) a.v_page_stride_bytes = pack_default_v_stride(a.format);
+    auto cu_stream = static_cast<cudaStream_t>(stream);
+    const dim3 grid(static_cast<unsigned>(a.full_visits), static_cast<unsigned>(k_hkv),
+                    static_cast<unsigned>(a.bucket_slots));
+    const bool use_pdl = pdl_device_enabled();
+    if (kv::is_sealed(a.format)) {
+        CUDA_CHECK(pdl_launch(commit_full_seal_slots_kernel, grid, dim3(k_d), 0, cu_stream,
+                              use_pdl, a, 0u));
+        return;
+    }
+    SEPPIA_CHECK(a.block_tables && a.max_pages_per_slot > 0,
+                 "attn::commit_full_kv_slots: block_tables required");
+    if (a.format == kv::Format::bf16) {
+        CUDA_CHECK(pdl_launch(commit_full_std_slots_kernel<false>, grid, dim3(32), 0, cu_stream,
+                              use_pdl, a, 0u));
+        return;
+    }
+    if (a.format == kv::Format::fp8) {
+        CUDA_CHECK(pdl_launch(commit_full_std_slots_kernel<true>, grid, dim3(32), 0, cu_stream,
+                              use_pdl, a, 0u));
+        return;
+    }
+    dispatch_lb_format(a.format, [&](auto codec) {
+        using Codec = decltype(codec);
+        CUDA_CHECK(pdl_launch(commit_full_lb_slots_kernel<Codec>, grid, dim3(32), 0, cu_stream,
+                              use_pdl, a, 0u));
+    });
 }
 
 }  // namespace seppia::kernels::attn::detail

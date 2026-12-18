@@ -613,19 +613,17 @@ if(SEPPIA_ENABLE_CUDA)
 
   seppia_static_library(seppia_model_inkling2
     src/models/inkling2/batch.cpp
-    src/models/inkling2/decode.cpp
     src/models/inkling2/dspark.cpp
+    src/models/inkling2/forward.cpp
     src/models/inkling2/inkling2.cpp
-    src/models/inkling2/prefill.cpp
+    src/models/inkling2/load.cpp
     src/models/inkling2/spec.cpp
     src/models/inkling2/state.cpp
     src/models/inkling2/vision.cpp
-    src/models/inkling2/load.cpp
     src/models/inkling2/kernels/draft/attention.cu
     src/models/inkling2/kernels/draft/block.cu
     src/models/inkling2/kernels/draft/fold.cu
     src/models/inkling2/kernels/draft/markov.cu
-    src/models/inkling2/kernels/draft/shortlist.cpp
     src/models/inkling2/kernels/vision/vision.cu
   )
   target_link_libraries(seppia_model_inkling2 PUBLIC
@@ -635,17 +633,17 @@ if(SEPPIA_ENABLE_CUDA)
     seppia_lora
   )
 
-  set(DRAFT_SHORTLIST_INC "${CMAKE_BINARY_DIR}/generated/models/inkling2/kernels/draft/draft_shortlist.inc")
+  set(DRAFT_SHORTLIST_INC "${CMAKE_BINARY_DIR}/generated/models/inkling2/shortlist.inc")
   add_custom_command(
     OUTPUT "${DRAFT_SHORTLIST_INC}"
     COMMAND ${CMAKE_COMMAND}
-      -DINPUT=${CMAKE_SOURCE_DIR}/src/models/inkling2/kernels/draft/draft_shortlist.bin
+      -DINPUT=${CMAKE_SOURCE_DIR}/src/models/inkling2/shortlist.bin
       -DOUTPUT=${DRAFT_SHORTLIST_INC}
       -P ${CMAKE_SOURCE_DIR}/cmake/GenerateShortlist.cmake
     DEPENDS
-      "${CMAKE_SOURCE_DIR}/src/models/inkling2/kernels/draft/draft_shortlist.bin"
+      "${CMAKE_SOURCE_DIR}/src/models/inkling2/shortlist.bin"
       "${CMAKE_SOURCE_DIR}/cmake/GenerateShortlist.cmake"
-    COMMENT "Generating draft_shortlist.inc from draft_shortlist.bin"
+    COMMENT "Generating shortlist.inc from shortlist.bin"
     VERBATIM
   )
   target_sources(seppia_model_inkling2 PRIVATE "${DRAFT_SHORTLIST_INC}")

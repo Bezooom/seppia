@@ -30,6 +30,9 @@ void ring_update_impl(const void* k_rows_bf16, const void* v_rows_bf16, int pos0
 void key_tile_bounds_impl(const int* kpos, int kv_len, void* bounds_int4, Stream stream);
 void decode_paged_impl(const DecodePaged& args, const gpu::Facts& facts, const gpu::Paths& paths,
                        Stream stream);
+void commit_conv_kv_slots_impl(const CommitConvKvSlots& args, Stream stream);
+void commit_sliding_slots_impl(const CommitSlidingSlots& args, Stream stream);
+void commit_full_kv_slots_impl(const CommitFullKvSlots& args, Stream stream);
 void pack_kv_paged_impl(const PackKvPaged& args, Stream stream);
 void seal_commit_slots_impl(const SealCommitSlots& args, Stream stream);
 void seal_step_slots_impl(const SealStepSlots& args, Stream stream);
@@ -259,6 +262,18 @@ void key_tile_bounds(const int* kpos, int kv_len, void* bounds_int4, Stream stre
 void decode_paged(const DecodePaged& args, const gpu::Facts& facts, const gpu::Paths& paths,
                   Stream stream) {
     detail::decode_paged_impl(args, facts, paths, stream);
+}
+
+void commit_conv_kv_slots(const CommitConvKvSlots& args, Stream stream) {
+    detail::commit_conv_kv_slots_impl(args, stream);
+}
+
+void commit_sliding_slots(const CommitSlidingSlots& args, Stream stream) {
+    detail::commit_sliding_slots_impl(args, stream);
+}
+
+void commit_full_kv_slots(const CommitFullKvSlots& args, Stream stream) {
+    detail::commit_full_kv_slots_impl(args, stream);
 }
 
 void pack_kv_paged(const PackKvPaged& args, Stream stream) {

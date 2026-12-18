@@ -14,7 +14,6 @@
 #include "models/common/dflash2.h"
 #include "models/common/suffix.h"
 #include "kernels/dense/dense.h"
-#include "models/inkling2/kernels/draft/shortlist.h"
 
 #include <cuda_runtime.h>
 
@@ -32,6 +31,12 @@
 
 namespace seppia::draft {
 namespace {
+
+constexpr std::size_t k_shortlist_capacity = 65536;
+constexpr uint32_t k_shortlist_ranks[] = {
+#include "models/inkling2/shortlist.inc"
+};
+static_assert(sizeof(k_shortlist_ranks) / sizeof(k_shortlist_ranks[0]) == k_shortlist_capacity);
 
 namespace kd = kernels::draft;
 namespace kdense = kernels::dense;
@@ -596,7 +601,7 @@ void Dspark::init_scratch_and_shortlist(const std::optional<std::filesystem::pat
     int taken = 0;
     const int target_shortlist = std::min(k_shortlist_rows, vocab_);
     std::vector<uint32_t> custom_ranks;
-    std::span<const uint32_t> ranks = kd::shortlist_ranks();
+    std::span<const uint32_t> ranks = k_shortlist_ranks;
     if (shortlist_path.has_value()) {
         const std::vector<std::byte> raw = os::read_file(*shortlist_path);
         if (raw.empty() || (raw.size() % sizeof(uint32_t)) != 0) {

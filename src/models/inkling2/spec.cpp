@@ -283,61 +283,31 @@ void Inkling2Runtime::verify_dflash_tree_round(const kernels::TreeSpec* tree_spe
                                                std::array<uint8_t, 8>& round_path) {
     ensure_dflash_tree(s);
     constexpr int k_m = kernels::k_max_tree_nodes;
-    const DecodeOut& out8 = scratch_->out(k_m);
     const bool use_pruned = pruned_unembed_.ready;
     const bool copy_in_graph = is_greedy && dflash_tree_.host_pinned;
-
-    auto emit = [&] {
-        dense::widen_ids(tree_spec_dev->tokens, k_m, scratch_->token_dev,
-                         k_image_placeholder_token_id, s);
-        ctrl::verify_save(state_->control_ptrs(), scratch_->backup, scratch_->pos_dev, 0, k_m, s);
-        run_decode(k_m, scratch_->pos_dev, true, record_taps, s, tree_spec_dev->attn_mask,
-                   tree_spec_dev->depth, !use_pruned);
-        if (is_greedy) {
-            if (use_pruned) {
-                head::pruned::argmax(out8.xf, k_m, pruned_unembed_.weights,
-                                     pruned_unembed_.index, dflash_tree_.argmax_dev,
-                                     pruned_unembed_.ws, s);
-            } else {
-                argmax_logits(out8.logits, k_m, dflash_tree_.argmax_dev, s);
-            }
-            head::verify_accept_tree_greedy(dflash_tree_.argmax_dev, tree_spec_dev,
-                                            &dflash_tree_.out_dev->accept,
-                                            &dflash_tree_.out_dev->commit,
-                                            dflash_tree_.out_dev->emitted, s);
-            if (copy_in_graph) {
-                CUDA_CHECK(cudaMemcpyAsync(dflash_tree_.out_host, dflash_tree_.out_dev,
-                                           sizeof(DFlashTreeOut), cudaMemcpyDeviceToHost, s));
-            }
-        } else {
-            head::pruned::topk(out8.xf, k_m, sp.top_k, pruned_unembed_.weights,
-                               pruned_unembed_.index, dflash_tree_.topk_ids_dev,
-                               dflash_tree_.topk_vals_dev, pruned_unembed_.ws, s, nullptr, true);
-        }
+    const StepGraphKey key{
+        .kind = StepKind::dflash_tree,
+        .head = is_greedy ? (use_pruned ? StepHeadKind::pruned_argmax : StepHeadKind::dense_logits)
+                          : StepHeadKind::pruned_topk,
+        .kv_format = state_->kv_format,
+        .bucket_slots = 1,
+        .rows = k_m,
+        .top_k = is_greedy ? 0 : sp.top_k,
+        .max_ctx_tokens = state_->max_ctx_tokens,
+        .history = true,
+        .record_taps = record_taps,
+        .copy_in_graph = copy_in_graph,
+        .tree_spec_dev = tree_spec_dev,
+        .pruned_ws = use_pruned ? pruned_unembed_.ws.scratch : nullptr,
     };
 
     const bool warmed_ok = dflash_tree_.warmed && (dflash_tree_.warmed_kv == state_->kv_format);
     if (cfg_.use_cuda_graphs && warmed_ok) {
-        const DFlashTreeGraphKey key{
-            .tree_spec_dev = tree_spec_dev,
-            .pruned_ws = use_pruned ? pruned_unembed_.ws.scratch : nullptr,
-            .top_k = is_greedy ? 0 : sp.top_k,
-            .max_ctx_tokens = state_->max_ctx_tokens,
-            .kv_format = state_->kv_format,
-            .is_greedy = is_greedy,
-            .record_taps = record_taps,
-        };
-        const model::GraphCaptureResult res =
-            model::capture_or_replay(dflash_tree_.graphs, key, s, emit);
-        model::record_graph_result(perf::state().spec_graph, res,
-                                   "dflash2 tree graph capture failed");
-        if (res.status == model::GraphReplay::fallback) {
-            perf::state().note("dflash_tree_graph_fallback",
-                               res.error ? res.error : "dflash2 tree graph capture failed");
-            emit();
-        }
+        (void)run_step_graph(key, true, nullptr, nullptr, &perf::state().spec_graph,
+                             "dflash_tree_graph_fallback");
     } else {
-        emit();
+        nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s);
+        forward_step(c, key);
         dflash_tree_.warmed = true;
         dflash_tree_.warmed_kv = state_->kv_format;
     }
