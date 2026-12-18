@@ -76,6 +76,10 @@ void NemochonkRuntime::bind_drafter(draft::Drafter* drafter) {
     } else if (auto* hyb = dynamic_cast<MtpHybridDrafter*>(drafter)) {
         mtp_drafter_ = &hyb->mtp();
     }
+    if (state_ != nullptr) {
+        state_->prefill_chunk_cap = 0;
+        measure_and_alloc_decode_scratch();
+    }
 }
 
 SpecStats NemochonkRuntime::run_spec_decode(
@@ -132,6 +136,7 @@ SpecStats NemochonkRuntime::run_spec_decode(
 
     while (stats.generated_tokens < max_new_tokens && pos < st.max_ctx) {
         if (cancel.is_requested()) {
+            stats.drafter_synced = false;
             stats.finish = FinishReason::cancelled;
             break;
         }
@@ -141,6 +146,7 @@ SpecStats NemochonkRuntime::run_spec_decode(
         if (max_verify <= 0) break;
 
         if (hook != nullptr && hook->before_round && !hook->before_round(pos, max_verify)) {
+            stats.drafter_synced = false;
             stats.finish = FinishReason::cancelled;
             break;
         }
@@ -188,14 +194,20 @@ SpecStats NemochonkRuntime::run_spec_decode(
                 : nullptr;
         const bool sparse = (pos + m > model_.indexer_budget);
         const bool defer_gdp = (m > 1);
+        const bool fast_greedy_verify =
+            (sampling.temperature <= 0.0f) && !modifier.is_active() &&
+            (constraint == nullptr || !constraint->is_active()) && st.pruned_unembed.ready &&
+            m <= kernels::head::pruned::k_max_rows;
+
         StepGraphKey key{};
         key.bucket_rows = static_cast<uint8_t>(m);
         key.bucket_slots = 1;
-        key.head_kind = StepHeadKind::dense_logits;
+        key.head_kind = fast_greedy_verify ? StepHeadKind::pruned_argmax : StepHeadKind::dense_logits;
         key.step_kind = m > 1 ? StepKind::wide_verify : StepKind::linear_decode;
         key.flags = (bt != nullptr ? static_cast<uint16_t>(k_step_paged_kv) : uint16_t{0}) |
                     (sparse ? static_cast<uint16_t>(k_step_sparse_dsa) : uint16_t{0}) |
-                    (edit_plan_.is_active() ? static_cast<uint16_t>(k_step_has_edit) : uint16_t{0});
+                    (edit_plan_.is_active() ? static_cast<uint16_t>(k_step_has_edit) : uint16_t{0}) |
+                    (defer_gdp ? static_cast<uint16_t>(k_step_defer_gdp) : uint16_t{0});
 
         run_or_replay_step(key, [&](nn::Ctx& c) {
             emit_step_body(c, key, m, pos, st.step_in_dev->pos, st.step_in_dev->tokens,
@@ -206,7 +218,30 @@ SpecStats NemochonkRuntime::run_spec_decode(
 
         int accepted_drafts = 0;
         int32_t bonus_tok = 0;
-        if (k_draft == 0) {
+        if (fast_greedy_verify) {
+            if (k_draft == 0) {
+                CUDA_CHECK(cudaMemcpyAsync(st.host_out_token_pinned, st.dev_argmax,
+                                           sizeof(int32_t), cudaMemcpyDeviceToHost, s));
+                cuda::sync_download(s);
+                bonus_tok = *st.host_out_token_pinned;
+            } else {
+                std::copy_n(draft_host.data(), k_draft, st.host_batch_tokens_pinned);
+                CUDA_CHECK(cudaMemcpyAsync(st.dev_prop_tokens, st.host_batch_tokens_pinned,
+                                           static_cast<std::size_t>(k_draft) * sizeof(int32_t),
+                                           cudaMemcpyHostToDevice, s));
+                draft::Proposal ver_prop{};
+                ver_prop.tokens_dev = st.dev_prop_tokens;
+                ver_prop.max_tokens = k_draft;
+                ver_prop.host_count = k_draft;
+                kernels::head::verify_accept_greedy(st.dev_argmax, m, ver_prop, st.dev_accept, s);
+                CUDA_CHECK(cudaMemcpyAsync(st.host_accept_pinned, st.dev_accept,
+                                           sizeof(kernels::head::AcceptResult),
+                                           cudaMemcpyDeviceToHost, s));
+                cuda::sync_download(s);
+                accepted_drafts = std::clamp(st.host_accept_pinned->accepted, 0, k_draft);
+                bonus_tok = st.host_accept_pinned->next;
+            }
+        } else if (k_draft == 0) {
             bonus_tok = sample_one_from_logits(st, vocab, s, sampler, rng, hws, st.dev_logits,
                                                modifier, constraint);
         } else {
@@ -282,6 +317,7 @@ SpecStats NemochonkRuntime::run_spec_decode(
                                                      static_cast<std::size_t>(committed));
         drafter.finish_round(verified_span, nullptr,
                              reinterpret_cast<const uint16_t*>(st.dev_y_final), pos, s);
+        stats.drafter_synced = (kept == committed);
 
         pos += committed;
         st.cur_pos = pos;
@@ -293,10 +329,12 @@ SpecStats NemochonkRuntime::run_spec_decode(
         stats.generated_tokens += kept;
 
         if (!on_tokens(kept_span)) {
+            stats.drafter_synced = false;
             stats.finish = FinishReason::cancelled;
             break;
         }
         if (hook != nullptr && hook->after_round && !hook->after_round(pos, kept_span)) {
+            stats.drafter_synced = false;
             stats.finish = FinishReason::cancelled;
             break;
         }

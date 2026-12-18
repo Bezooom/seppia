@@ -127,6 +127,15 @@ NemochonkRuntime::NemochonkRuntime(const RuntimeConfig& cfg, edit::Plan edit_pla
 }
 
 NemochonkRuntime::~NemochonkRuntime() noexcept {
+    if (state_ != nullptr) {
+        if (state_->prefetch_stream_.get() != nullptr) {
+            cuda::drain_teardown(state_->prefetch_stream_.get());
+        }
+        if (stream_.get() != nullptr) {
+            cuda::clear_l2_access_window(stream_.get());
+        }
+        state_->l2_persist.reset();
+    }
     if (stream_.get() != nullptr) {
         step_graphs_.clear(stream_.get());
         if (weights_ != nullptr) {

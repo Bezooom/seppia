@@ -28,8 +28,11 @@ void gdp_neg_exp_a_log(const float* a_log, float* out, int n);
 void repack_mxfp4_even_odd_to_split_half(const uint8_t* w_u8, const uint8_t* scale_e8m0,
                                          void* dst_blocks, int rows, int cols);
 
-void quantize_bf16_qat_mxfp8(const uint16_t* w_bf16, const float* qscale_f32, uint8_t* dst_fp8,
-                             uint8_t* dst_e8m0, int rows, int cols);
+void quantize_bf16_mxfp8(const uint16_t* w_bf16, const float* qscale_f32_or_null, uint8_t* dst_fp8,
+                         uint8_t* dst_e8m0, int rows, int cols);
+
+void pack_bf16_to_q8_0_host(const uint16_t* w_bf16, int8_t* dst_qs, uint16_t* dst_ds, int rows,
+                            int cols);
 
 void dequant_f8_e4m3_to_bf16(const uint8_t* w_fp8, const float* qscale_f32, uint16_t* dst_bf16,
                              int rows, int cols);

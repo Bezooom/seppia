@@ -54,14 +54,14 @@ bool Weights::set_moe_cache_slots(int target_slots, Stream stream,
     if (target_slots < moe_cache_live_slots) {
         for (LayerWeights& lw : layers) {
             if (lw.moe.cache.is_backed()) {
-                kernels::moe::cache::resize(lw.moe.cache, target_slots,
-                                            static_cast<cudaStream_t>(stream));
+                const int lt = std::min(target_slots, lw.moe.cache.slots);
+                kernels::moe::cache::resize(lw.moe.cache, lt, static_cast<cudaStream_t>(stream));
             }
         }
         cuda::sync_setup(stream);
         for (MoeCachePlane& mp : moe_cache_planes) {
-            const std::size_t keep_slots =
-                static_cast<std::size_t>(mp.fetch_scratch_slots + target_slots);
+            const int pt = mp.max_slots > 0 ? std::min(target_slots, mp.max_slots) : target_slots;
+            const std::size_t keep_slots = static_cast<std::size_t>(mp.fetch_scratch_slots + pt);
             (void)cuda::vmm_shrink_elastic(mp.heap, keep_slots * mp.stride_bytes, nullptr,
                                            reservoir);
         }
@@ -71,24 +71,29 @@ bool Weights::set_moe_cache_slots(int target_slots, Stream stream,
         try {
             for (; grown < moe_cache_planes.size(); ++grown) {
                 MoeCachePlane& mp = moe_cache_planes[grown];
+                const int pt =
+                    mp.max_slots > 0 ? std::min(target_slots, mp.max_slots) : target_slots;
                 const std::size_t total_slots =
-                    static_cast<std::size_t>(mp.fetch_scratch_slots + target_slots);
+                    static_cast<std::size_t>(mp.fetch_scratch_slots + pt);
                 cuda::vmm_grow_elastic(mp.heap, total_slots * mp.stride_bytes, reservoir,
                                        mp.chunk_bytes);
             }
         } catch (...) {
             for (std::size_t i = 0; i < grown; ++i) {
                 MoeCachePlane& mp = moe_cache_planes[i];
+                const int prev_pt = mp.max_slots > 0
+                                        ? std::min(moe_cache_live_slots, mp.max_slots)
+                                        : moe_cache_live_slots;
                 const std::size_t prev_slots =
-                    static_cast<std::size_t>(mp.fetch_scratch_slots + moe_cache_live_slots);
+                    static_cast<std::size_t>(mp.fetch_scratch_slots + prev_pt);
                 mp.heap.shrink(prev_slots * mp.stride_bytes);
             }
             return false;
         }
         for (LayerWeights& lw : layers) {
             if (lw.moe.cache.is_backed()) {
-                kernels::moe::cache::resize(lw.moe.cache, target_slots,
-                                            static_cast<cudaStream_t>(stream));
+                const int lt = std::min(target_slots, lw.moe.cache.slots);
+                kernels::moe::cache::resize(lw.moe.cache, lt, static_cast<cudaStream_t>(stream));
             }
         }
         moe_cache_live_slots = target_slots;
@@ -112,11 +117,8 @@ void clear_slot_gdp_state(State& st, const ArchConfig& arch, int slot_id, Stream
         sizeof(float);
     for (int g = 0; g < st.num_gdp; ++g) {
         const auto gi = static_cast<std::size_t>(g);
-        for (int bank = 0; bank < 2; ++bank) {
-            float* cptr = st.gdp_conv[static_cast<std::size_t>(bank)][gi] +
-                          static_cast<int64_t>(slot_id) * st.gdp_conv_slot_stride;
-            CUDA_CHECK(cudaMemsetAsync(cptr, 0, conv_bytes, stream));
-        }
+        float* cptr = st.gdp_conv[gi] + static_cast<int64_t>(slot_id) * st.gdp_conv_slot_stride;
+        CUDA_CHECK(cudaMemsetAsync(cptr, 0, conv_bytes, stream));
         float* rptr = st.gdp_rec[gi] + static_cast<int64_t>(slot_id) * st.gdp_rec_slot_stride;
         CUDA_CHECK(cudaMemsetAsync(rptr, 0, rec_bytes, stream));
     }
@@ -132,17 +134,14 @@ void copy_slot_gdp_state(State& st, const ArchConfig& arch, int dst_slot, int sr
     const std::size_t rec_bytes =
         gdp_rec_layer_elems(arch.base.gdn_k_heads, arch.base.gdn_head_dim, arch.gdp_v_head_dim) *
         sizeof(float);
-    const int bank = st.pending_gdp.cur_bank & 1;
     for (int g = 0; g < st.num_gdp; ++g) {
         const auto gi = static_cast<std::size_t>(g);
-        const float* csrc = st.gdp_conv[static_cast<std::size_t>(bank)][gi] +
-                            static_cast<int64_t>(src_slot) * st.gdp_conv_slot_stride;
-        for (int b = 0; b < 2; ++b) {
-            float* cdst = st.gdp_conv[static_cast<std::size_t>(b)][gi] +
-                          static_cast<int64_t>(dst_slot) * st.gdp_conv_slot_stride;
-            CUDA_CHECK(cudaMemcpyAsync(cdst, csrc, conv_bytes, cudaMemcpyDeviceToDevice, stream));
-        }
-        const float* rsrc = st.gdp_rec[gi] + static_cast<int64_t>(src_slot) * st.gdp_rec_slot_stride;
+        const float* csrc =
+            st.gdp_conv[gi] + static_cast<int64_t>(src_slot) * st.gdp_conv_slot_stride;
+        float* cdst = st.gdp_conv[gi] + static_cast<int64_t>(dst_slot) * st.gdp_conv_slot_stride;
+        CUDA_CHECK(cudaMemcpyAsync(cdst, csrc, conv_bytes, cudaMemcpyDeviceToDevice, stream));
+        const float* rsrc =
+            st.gdp_rec[gi] + static_cast<int64_t>(src_slot) * st.gdp_rec_slot_stride;
         float* rdst = st.gdp_rec[gi] + static_cast<int64_t>(dst_slot) * st.gdp_rec_slot_stride;
         CUDA_CHECK(cudaMemcpyAsync(rdst, rsrc, rec_bytes, cudaMemcpyDeviceToDevice, stream));
     }
@@ -161,13 +160,11 @@ void NemochonkRuntime::flush_pending_gdp_if_needed(Stream s) {
         .rms_eps = model_.rms_norm_eps,
         .decay_min = arch.gdp_decay_min,
     };
-    const int bank = st.pending_gdp.cur_bank & 1;
     if (st.pending_gdp.solo_active) {
         CUDA_CHECK(cudaMemcpyAsync(st.dev_flush_tree_commit, &st.pending_gdp.solo_commit,
                                    sizeof(kernels::TreeCommit), cudaMemcpyHostToDevice, s));
-        kernels_nc::gdp_commit_all_layers(st.dev_gdp_commit_descs[static_cast<std::size_t>(bank)],
-                                          st.num_gdp, st.dev_flush_tree_commit, gshape, s);
-        st.pending_gdp.cur_bank = bank ^ 1;
+        kernels_nc::gdp_commit_all_layers(st.dev_gdp_commit_descs, st.num_gdp,
+                                          st.dev_flush_tree_commit, gshape, s);
         st.pending_gdp.solo_active = false;
     }
     if (st.pending_gdp.batch_active) {
@@ -181,10 +178,9 @@ void NemochonkRuntime::flush_pending_gdp_if_needed(Stream s) {
         CUDA_CHECK(cudaMemcpyAsync(st.dev_flush_commits, st.pending_gdp.batch_commits.data(),
                                    static_cast<std::size_t>(bs) * sizeof(kernels::SlotTreeCommit),
                                    cudaMemcpyHostToDevice, s));
-        kernels_nc::gdp_commit_slots_all_layers(
-            st.dev_gdp_commit_descs[static_cast<std::size_t>(bank)], st.num_gdp, st.dev_flush_slots,
-            st.dev_flush_accepted, st.dev_flush_commits, bs, gshape, s);
-        st.pending_gdp.cur_bank = bank ^ 1;
+        kernels_nc::gdp_commit_slots_all_layers(st.dev_gdp_commit_descs, st.num_gdp,
+                                                st.dev_flush_slots, st.dev_flush_accepted,
+                                                st.dev_flush_commits, bs, gshape, s);
         st.pending_gdp.batch_active = false;
     }
 }
@@ -277,45 +273,92 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
     }
 
     if (st.num_gdp > 0) {
+        cuda::clear_l2_access_window(stream_.get());
+        st.l2_persist.reset();
+        st.gdp_rec_slot0_base = nullptr;
+        st.gdp_rec_slot0_bytes = 0;
+
         const std::size_t conv_elems =
             gdp_conv_layer_elems(model_.gdn_k_heads, model_.gdn_head_dim, arch.gdp_v_head_dim,
                                  model_.gdn_conv_k, arch.num_householder);
         const std::size_t rec_elems =
             gdp_rec_layer_elems(model_.gdn_k_heads, model_.gdn_head_dim, arch.gdp_v_head_dim);
+        const std::size_t rec_layer_stride =
+            math::align_up(rec_elems * sizeof(float), k_align) / sizeof(float);
         st.gdp_conv_slot_stride =
             static_cast<int64_t>(math::align_up(conv_elems * sizeof(float), k_align) / sizeof(float));
         st.gdp_rec_slot_stride =
-            static_cast<int64_t>(math::align_up(rec_elems * sizeof(float), k_align) / sizeof(float));
+            static_cast<int64_t>(static_cast<std::size_t>(st.num_gdp) * rec_layer_stride);
 
         const std::size_t conv_layer_bytes =
             static_cast<std::size_t>(total_slots) *
             static_cast<std::size_t>(st.gdp_conv_slot_stride) * sizeof(float);
-        const std::size_t rec_layer_bytes =
-            static_cast<std::size_t>(total_slots) *
+        const std::size_t rec_slot_bytes =
             static_cast<std::size_t>(st.gdp_rec_slot_stride) * sizeof(float);
         const std::size_t gdp_total =
-            static_cast<std::size_t>(st.num_gdp) * (2u * conv_layer_bytes + rec_layer_bytes);
+            static_cast<std::size_t>(total_slots) * rec_slot_bytes +
+            static_cast<std::size_t>(st.num_gdp) * conv_layer_bytes;
         st.gdp_arena = cuda::Arena(gdp_total);
         CUDA_CHECK(cudaMemsetAsync(st.gdp_arena.data(), 0, gdp_total, stream_.get()));
 
-        st.gdp_conv[0].resize(static_cast<std::size_t>(st.num_gdp));
-        st.gdp_conv[1].resize(static_cast<std::size_t>(st.num_gdp));
         st.gdp_rec.resize(static_cast<std::size_t>(st.num_gdp));
+        st.gdp_conv.resize(static_cast<std::size_t>(st.num_gdp));
         auto* p = static_cast<std::byte*>(st.gdp_arena.data());
+        st.gdp_rec_slot0_base = p;
+        st.gdp_rec_slot0_bytes = rec_slot_bytes;
         for (int g = 0; g < st.num_gdp; ++g) {
-            const auto gi = static_cast<std::size_t>(g);
-            st.gdp_conv[0][gi] = reinterpret_cast<float*>(p);
+            st.gdp_rec[static_cast<std::size_t>(g)] =
+                reinterpret_cast<float*>(p) + static_cast<std::size_t>(g) * rec_layer_stride;
+        }
+        p += static_cast<std::size_t>(total_slots) * rec_slot_bytes;
+        for (int g = 0; g < st.num_gdp; ++g) {
+            st.gdp_conv[static_cast<std::size_t>(g)] = reinterpret_cast<float*>(p);
             p += conv_layer_bytes;
-            st.gdp_conv[1][gi] = reinterpret_cast<float*>(p);
-            p += conv_layer_bytes;
-            st.gdp_rec[gi] = reinterpret_cast<float*>(p);
-            p += rec_layer_bytes;
+        }
+
+        const std::size_t per_slot_gdp_bytes =
+            rec_slot_bytes + static_cast<std::size_t>(st.num_gdp) *
+                                 static_cast<std::size_t>(st.gdp_conv_slot_stride) * sizeof(float);
+        if (cfg_.profile.precision.paths.l2_persist == gpu::L2PersistMode::active_state &&
+            st.gdp_rec_slot0_base != nullptr && st.gdp_rec_slot0_bytes > 0 &&
+            cfg_.facts.persisting_l2_max_bytes > 0 &&
+            per_slot_gdp_bytes * 10u <= cfg_.facts.l2_bytes * 9u) {
+            const std::size_t max_win = cfg_.facts.access_policy_max_window_bytes > 0
+                                            ? cfg_.facts.access_policy_max_window_bytes
+                                            : st.gdp_rec_slot0_bytes;
+            const std::size_t win_bytes = std::min(st.gdp_rec_slot0_bytes, max_win);
+            const std::size_t part_bytes =
+                std::min(win_bytes, cfg_.facts.persisting_l2_max_bytes);
+            if (part_bytes > 0 && win_bytes > 0) {
+                st.l2_persist = cuda::L2PersistPartition(part_bytes);
+                const float hit_ratio =
+                    std::min(1.0f, static_cast<float>(part_bytes) / static_cast<float>(win_bytes));
+                const cuda::L2WindowSpec spec{
+                    .base_ptr = st.gdp_rec_slot0_base,
+                    .num_bytes = win_bytes,
+                    .hit_ratio = hit_ratio,
+                    .hit_prop = cudaAccessPropertyPersisting,
+                    .miss_prop = cudaAccessPropertyStreaming,
+                };
+                if (cuda::apply_l2_access_window(stream_.get(), spec)) {
+                    perf::state().l2_persist.hit(true);
+                } else {
+                    st.l2_persist.reset();
+                    perf::state().l2_persist.hit(false, "apply_failed", true);
+                }
+            }
+        } else if (cfg_.profile.precision.paths.l2_persist != gpu::L2PersistMode::active_state) {
+            perf::state().l2_persist.hit(false, "disabled by profile", false);
+        } else if (per_slot_gdp_bytes * 10u > cfg_.facts.l2_bytes * 9u) {
+            perf::state().l2_persist.hit(false, "state exceeds L2", false);
+        } else {
+            perf::state().l2_persist.hit(false, "unavailable", false);
         }
 
         st.gdp_stash_max_rows = k_max_step_rows;
         const int ch = gdp_channels(model_.gdn_k_heads, model_.gdn_head_dim, arch.gdp_v_head_dim,
                                     arch.num_householder);
-        const std::size_t qkv_b = math::align_up(
+        const std::size_t cin_b = math::align_up(
             static_cast<std::size_t>(st.gdp_stash_max_rows) * ch * sizeof(uint16_t), k_align);
         const std::size_t a_b = math::align_up(
             static_cast<std::size_t>(st.gdp_stash_max_rows) * model_.gdn_k_heads * sizeof(uint16_t),
@@ -327,7 +370,7 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
         const std::size_t desc_b = math::align_up(
             static_cast<std::size_t>(st.num_gdp) * sizeof(kernels_nc::GdpCommitLayerDesc), k_align);
         const std::size_t stash_total =
-            static_cast<std::size_t>(st.num_gdp) * 2u * (2u * qkv_b + a_b + b_b) + 2u * desc_b +
+            static_cast<std::size_t>(st.num_gdp) * (cin_b + a_b + b_b) + desc_b +
             math::align_up(sizeof(kernels::TreeCommit), k_align) +
             math::align_up(k_max_active_slots * sizeof(kernels::SlotInput), k_align) +
             math::align_up(k_max_active_slots * sizeof(int32_t), k_align) +
@@ -336,22 +379,17 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
         CUDA_CHECK(cudaMemsetAsync(st.gdp_stash_arena.data(), 0, stash_total, stream_.get()));
 
         auto* sp = static_cast<std::byte*>(st.gdp_stash_arena.data());
-        for (int bank = 0; bank < 2; ++bank) {
-            const auto bi = static_cast<std::size_t>(bank);
-            st.gdp_qkv_stash[bi].resize(static_cast<std::size_t>(st.num_gdp));
-            st.gdp_conv_in_stash[bi].resize(static_cast<std::size_t>(st.num_gdp));
-            st.gdp_a_stash[bi].resize(static_cast<std::size_t>(st.num_gdp));
-            st.gdp_b_stash[bi].resize(static_cast<std::size_t>(st.num_gdp));
-            for (int g = 0; g < st.num_gdp; ++g) {
-                const auto gi = static_cast<std::size_t>(g);
-                st.gdp_qkv_stash[bi][gi] = reinterpret_cast<__nv_bfloat16*>(sp); sp += qkv_b;
-                st.gdp_conv_in_stash[bi][gi] = reinterpret_cast<__nv_bfloat16*>(sp); sp += qkv_b;
-                st.gdp_a_stash[bi][gi] = reinterpret_cast<__nv_bfloat16*>(sp); sp += a_b;
-                st.gdp_b_stash[bi][gi] = reinterpret_cast<__nv_bfloat16*>(sp); sp += b_b;
-            }
-            st.dev_gdp_commit_descs[bi] = reinterpret_cast<kernels_nc::GdpCommitLayerDesc*>(sp);
-            sp += desc_b;
+        st.gdp_conv_in_stash.resize(static_cast<std::size_t>(st.num_gdp));
+        st.gdp_a_stash.resize(static_cast<std::size_t>(st.num_gdp));
+        st.gdp_b_stash.resize(static_cast<std::size_t>(st.num_gdp));
+        for (int g = 0; g < st.num_gdp; ++g) {
+            const auto gi = static_cast<std::size_t>(g);
+            st.gdp_conv_in_stash[gi] = reinterpret_cast<__nv_bfloat16*>(sp); sp += cin_b;
+            st.gdp_a_stash[gi] = reinterpret_cast<__nv_bfloat16*>(sp); sp += a_b;
+            st.gdp_b_stash[gi] = reinterpret_cast<__nv_bfloat16*>(sp); sp += b_b;
         }
+        st.dev_gdp_commit_descs = reinterpret_cast<kernels_nc::GdpCommitLayerDesc*>(sp);
+        sp += desc_b;
         st.dev_flush_tree_commit = reinterpret_cast<kernels::TreeCommit*>(sp);
         sp += math::align_up(sizeof(kernels::TreeCommit), k_align);
         st.dev_flush_slots = reinterpret_cast<kernels::SlotInput*>(sp);
@@ -360,36 +398,29 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
         sp += math::align_up(k_max_active_slots * sizeof(int32_t), k_align);
         st.dev_flush_commits = reinterpret_cast<kernels::SlotTreeCommit*>(sp);
 
-        for (int bank = 0; bank < 2; ++bank) {
-            std::vector<kernels_nc::GdpCommitLayerDesc> h_descs(
-                static_cast<std::size_t>(st.num_gdp));
-            for (const LayerWeights& lw : weights_->layers) {
-                if (lw.mixer != MixerKind::gdp) continue;
-                const auto gi = static_cast<std::size_t>(lw.gdp_index);
-                const auto bi = static_cast<std::size_t>(bank);
-                const auto bi_next = static_cast<std::size_t>(bank ^ 1);
-                h_descs[gi] = kernels_nc::GdpCommitLayerDesc{
-                    .qkv_stash = st.gdp_qkv_stash[bi][gi],
-                    .a_stash = st.gdp_a_stash[bi][gi],
-                    .b_stash = st.gdp_b_stash[bi][gi],
-                    .conv_in_stash = st.gdp_conv_in_stash[bi][gi],
-                    .conv_w = lw.gdp.conv_w,
-                    .neg_exp_a = lw.gdp.neg_exp_a,
-                    .dt_bias = lw.gdp.dt_bias,
-                    .conv_state_src = st.gdp_conv[bi][gi],
-                    .conv_state_dst = st.gdp_conv[bi_next][gi],
-                    .rec_state = st.gdp_rec[gi],
-                    .conv_slot_stride_elems = st.gdp_conv_slot_stride,
-                    .rec_slot_stride_elems = st.gdp_rec_slot_stride,
-                    .a_stride = model_.gdn_k_heads,
-                    .b_stride = arch.num_householder * model_.gdn_k_heads,
-                };
-            }
-            CUDA_CHECK(cudaMemcpyAsync(st.dev_gdp_commit_descs[static_cast<std::size_t>(bank)],
-                                       h_descs.data(),
-                                       h_descs.size() * sizeof(kernels_nc::GdpCommitLayerDesc),
-                                       cudaMemcpyHostToDevice, stream_.get()));
+        std::vector<kernels_nc::GdpCommitLayerDesc> h_descs(
+            static_cast<std::size_t>(st.num_gdp));
+        for (const LayerWeights& lw : weights_->layers) {
+            if (lw.mixer != MixerKind::gdp) continue;
+            const auto gi = static_cast<std::size_t>(lw.gdp_index);
+            h_descs[gi] = kernels_nc::GdpCommitLayerDesc{
+                .a_stash = st.gdp_a_stash[gi],
+                .b_stash = st.gdp_b_stash[gi],
+                .conv_in_stash = st.gdp_conv_in_stash[gi],
+                .conv_w = lw.gdp.conv_w,
+                .neg_exp_a = lw.gdp.neg_exp_a,
+                .dt_bias = lw.gdp.dt_bias,
+                .conv_state = st.gdp_conv[gi],
+                .rec_state = st.gdp_rec[gi],
+                .conv_slot_stride_elems = st.gdp_conv_slot_stride,
+                .rec_slot_stride_elems = st.gdp_rec_slot_stride,
+                .a_stride = model_.gdn_k_heads,
+                .b_stride = arch.num_householder * model_.gdn_k_heads,
+            };
         }
+        CUDA_CHECK(cudaMemcpyAsync(st.dev_gdp_commit_descs, h_descs.data(),
+                                   h_descs.size() * sizeof(kernels_nc::GdpCommitLayerDesc),
+                                   cudaMemcpyHostToDevice, stream_.get()));
     }
 
     {
@@ -435,13 +466,16 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
             .act = kernels::moe::MoeAct::squared_relu_tanh,
             .act_clamp = arch.act_clamp,
         };
+        const int moe_prefill_cap =
+            weights_->moe_host_layers > 0 ? (cfg_.profile.prefill_chunk_tokens * 4)
+                                          : cfg_.profile.prefill_chunk_tokens;
         const auto moe_ws = kernels::moe::workspace_bytes(
             nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths), k_max_step_rows,
-            std::max(cfg_.profile.prefill_chunk_tokens, k_max_step_rows), mshape);
+            std::max(moe_prefill_cap, k_max_step_rows), mshape);
         st.moe_scratch_bytes = std::max<std::size_t>(moe_ws.scratch_bytes, 4096);
         st.moe_counter_bytes = std::max<std::size_t>(moe_ws.counter_bytes, 256);
         const auto rws = kernels::dense::workspace_bytes(
-            cfg_.facts, cfg_.profile.precision.paths, k_max_decode_m, model_.experts);
+            cfg_.facts, cfg_.profile.precision.paths, std::max(k_max_decode_m, 16), model_.experts);
         st.router_scratch_bytes = std::max<std::size_t>(rws.scratch_bytes, 4096);
         st.router_counter_bytes = std::max<std::size_t>(rws.counter_bytes, 256);
 
@@ -541,12 +575,17 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
                           kernels::head::pruned::k_max_top_k);
     if (cfg_.use_pruned_unembed && model::PrunedHead::supports(weights_->lm_head)) {
         (void)st.pruned_unembed.init(weights_->lm_head, model_.vocab_size, cfg_.facts,
-                                     stream_.get(), std::size_t{256} << 20,
+                                     stream_.get(), std::size_t{64} << 20,
                                      "nemochonk: pruned unembed skipped (low VRAM)",
                                      cfg_.vram_floor_bytes);
     }
 
-    st.batch_pool_initialized = true;
+    if (weights_->moe_host_layers > 0 && st.prefetch_stream_.get() == nullptr) {
+        st.prefetch_stream_ = cuda::OwnedStream::create(true);
+        st.ev_pre_moe_ready_ = cuda::Event::create();
+        st.ev_prefetch_done_ = cuda::Event::create();
+    }
+
     cuda::sync_setup(stream_.get());
     measure_and_alloc_decode_scratch();
 }
@@ -568,21 +607,25 @@ BatchSpec NemochonkRuntime::batch_spec() const noexcept {
     const std::size_t page_b =
         static_cast<std::size_t>(st.num_dsa) * single_layer_kv_bytes(st.kv_fmt, pt, model_).sum();
     const std::size_t slot_b = slot_gdp_bytes(arch);
+    const int reported_max_slots = st.batch_pool_initialized ? st.max_slots : 32;
+    const int reported_ckpt_slots = st.batch_pool_initialized ? st.checkpoint_slots : 16;
+    const int reported_verify_rows =
+        (st.batch_pool_initialized && st.max_slots <= 1) ? k_max_decode_m : k_max_step_rows;
     return BatchSpec{
         .branch_mode = st.num_gdp > 0 ? BranchMode::checkpointed : BranchMode::any_page,
         .page_tokens = pt,
         .min_prefix_align_tokens = pt,
-        .max_slots = st.max_slots,
-        .recommended_max_slots = std::min(st.max_slots, 32),
+        .max_slots = reported_max_slots,
+        .recommended_max_slots = std::min(reported_max_slots, 32),
         .max_kv_pages = st.max_kv_pages,
         .mapped_kv_pages = st.mapped_kv_pages,
-        .checkpoint_slots = st.checkpoint_slots,
+        .checkpoint_slots = reported_ckpt_slots,
         .kv_page_bytes = page_b,
         .slot_state_bytes = slot_b,
         .checkpoint_bytes = slot_b,
         .max_neural_spec_slots = 0,
-        .max_suffix_spec_slots = st.max_slots,
-        .max_spec_verify_rows = st.max_slots > 1 ? k_max_step_rows : k_max_decode_m,
+        .max_suffix_spec_slots = reported_max_slots,
+        .max_spec_verify_rows = reported_verify_rows,
         .spec_verify_row_bytes = models::Sampler::per_verify_row_bytes(model_.vocab_size),
         .packed_prefill_cap_tokens = 0,
         .has_offloaded_experts = weights_->moe_host_layers > 0,
@@ -597,6 +640,7 @@ void NemochonkRuntime::init_batch_pool(const PoolConfig& cfg) {
     const int init_pages = cfg.initial_kv_pages > 0 ? cfg.initial_kv_pages : res_pages;
     allocate_state_core(res_pages * pt, std::max(1, cfg.max_slots), res_pages, init_pages,
                         cfg.checkpoint_slots);
+    state_->batch_pool_initialized = true;
 }
 
 int NemochonkRuntime::grow_kv_pages(int target_pages) {
@@ -659,6 +703,9 @@ int NemochonkRuntime::shrink_kv_pages(int target_pages) {
 
     if (weights_->moe_cache_live_slots < weights_->moe_cache_max_slots &&
         st.kv_reservoir.cached_bytes() > 0 && weights_->moe_cache_slot_bytes > 0) {
+        if (st.prefetch_stream_.get() != nullptr) {
+            cuda::sync_setup(st.prefetch_stream_.get());
+        }
         const int add_slots = static_cast<int>(st.kv_reservoir.cached_bytes() /
                                                (weights_->moe_cache_slot_bytes *
                                                 std::max<std::size_t>(1, weights_->moe_cache_planes.size() / 2)));
@@ -679,9 +726,33 @@ void NemochonkRuntime::reset_state() {
 
 void NemochonkRuntime::reset_slot(int32_t slot_id) {
     State& st = *state_;
-    flush_pending_gdp_if_needed(stream_.get());
+    Stream s = stream_.get();
+    flush_pending_gdp_if_needed(s);
     if (slot_id < 0 || slot_id >= st.max_slots + st.checkpoint_slots) return;
-    clear_slot_gdp_state(st, weights_->arch, slot_id, stream_.get());
+    clear_slot_gdp_state(st, weights_->arch, slot_id, s);
+    if (kv::is_sealed(st.kv_fmt) && st.num_dsa > 0) {
+        const std::size_t sink_b =
+            kernels::attn::gqa_seal_sink_bytes(model_.kv_heads, model_.head_dim);
+        const std::size_t win_b =
+            kernels::attn::gqa_seal_win_bytes(model_.kv_heads, model_.head_dim);
+        const int64_t so = static_cast<int64_t>(slot_id) * st.sink_slot_stride;
+        const int64_t wo = static_cast<int64_t>(slot_id) * st.win_slot_stride;
+        for (int f = 0; f < st.num_dsa; ++f) {
+            const auto fi = static_cast<std::size_t>(f);
+            if (st.kv_k_sink[fi] != nullptr && sink_b > 0) {
+                CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(st.kv_k_sink[fi]) + so, 0,
+                                           sink_b, s));
+                CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(st.kv_v_sink[fi]) + so, 0,
+                                           sink_b, s));
+            }
+            if (st.kv_k_win[fi] != nullptr && win_b > 0) {
+                CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(st.kv_k_win[fi]) + wo, 0,
+                                           win_b, s));
+                CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(st.kv_v_win[fi]) + wo, 0,
+                                           win_b, s));
+            }
+        }
+    }
     if (slot_id < st.max_slots) {
         st.host_slot_pos[static_cast<std::size_t>(slot_id)] = 0;
         st.prev_chunk_last_pos[static_cast<std::size_t>(slot_id)] = -1;
@@ -710,10 +781,40 @@ void NemochonkRuntime::set_slot_modifiers(int32_t slot_id, const Sampling& sampl
 
 void NemochonkRuntime::copy_slot(SlotRef dst, SlotRef src) {
     State& st = *state_;
-    flush_pending_gdp_if_needed(stream_.get());
+    Stream s = stream_.get();
+    flush_pending_gdp_if_needed(s);
     const int dst_id = dst.kind == SlotKind::checkpoint ? (st.max_slots + dst.id) : dst.id;
     const int src_id = src.kind == SlotKind::checkpoint ? (st.max_slots + src.id) : src.id;
-    copy_slot_gdp_state(st, weights_->arch, dst_id, src_id, stream_.get());
+    copy_slot_gdp_state(st, weights_->arch, dst_id, src_id, s);
+    if (kv::is_sealed(st.kv_fmt) && st.num_dsa > 0 && dst_id != src_id) {
+        const std::size_t sink_b =
+            kernels::attn::gqa_seal_sink_bytes(model_.kv_heads, model_.head_dim);
+        const std::size_t win_b =
+            kernels::attn::gqa_seal_win_bytes(model_.kv_heads, model_.head_dim);
+        const int64_t ds = static_cast<int64_t>(dst_id) * st.sink_slot_stride;
+        const int64_t ss = static_cast<int64_t>(src_id) * st.sink_slot_stride;
+        const int64_t dw = static_cast<int64_t>(dst_id) * st.win_slot_stride;
+        const int64_t sw = static_cast<int64_t>(src_id) * st.win_slot_stride;
+        for (int f = 0; f < st.num_dsa; ++f) {
+            const auto fi = static_cast<std::size_t>(f);
+            if (st.kv_k_sink[fi] != nullptr && sink_b > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(st.kv_k_sink[fi]) + ds,
+                                           static_cast<const std::byte*>(st.kv_k_sink[fi]) + ss,
+                                           sink_b, cudaMemcpyDeviceToDevice, s));
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(st.kv_v_sink[fi]) + ds,
+                                           static_cast<const std::byte*>(st.kv_v_sink[fi]) + ss,
+                                           sink_b, cudaMemcpyDeviceToDevice, s));
+            }
+            if (st.kv_k_win[fi] != nullptr && win_b > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(st.kv_k_win[fi]) + dw,
+                                           static_cast<const std::byte*>(st.kv_k_win[fi]) + sw,
+                                           win_b, cudaMemcpyDeviceToDevice, s));
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(st.kv_v_win[fi]) + dw,
+                                           static_cast<const std::byte*>(st.kv_v_win[fi]) + sw,
+                                           win_b, cudaMemcpyDeviceToDevice, s));
+            }
+        }
+    }
     if (dst.kind != SlotKind::checkpoint && dst.id >= 0 && dst.id < st.max_slots) {
         st.prev_chunk_last_pos[static_cast<std::size_t>(dst.id)] = -1;
     }
@@ -796,24 +897,43 @@ std::vector<cuda::DeviceSegment> build_nemochonk_pack_segments(
             }
         }
     }
-    if (state_slot.has_value() && st.num_gdp > 0) {
-        const int sid =
-            state_slot->kind == SlotKind::checkpoint ? (st.max_slots + state_slot->id) : state_slot->id;
-        const int bank = st.pending_gdp.cur_bank & 1;
-        const std::size_t conv_b =
-            gdp_conv_layer_elems(model.gdn_k_heads, model.gdn_head_dim, arch.gdp_v_head_dim,
-                                 model.gdn_conv_k, arch.num_householder) *
-            sizeof(float);
-        const std::size_t rec_b =
-            gdp_rec_layer_elems(model.gdn_k_heads, model.gdn_head_dim, arch.gdp_v_head_dim) *
-            sizeof(float);
-        for (int g = 0; g < st.num_gdp; ++g) {
-            const auto gi = static_cast<std::size_t>(g);
-            segs.push_back({st.gdp_conv[static_cast<std::size_t>(bank)][gi] +
-                                static_cast<int64_t>(sid) * st.gdp_conv_slot_stride,
-                            conv_b});
-            segs.push_back({st.gdp_rec[gi] + static_cast<int64_t>(sid) * st.gdp_rec_slot_stride,
-                            rec_b});
+    if (state_slot.has_value()) {
+        const int sid = state_slot->kind == SlotKind::checkpoint ? (st.max_slots + state_slot->id)
+                                                                 : state_slot->id;
+        if (kv::is_sealed(st.kv_fmt) && st.num_dsa > 0) {
+            const std::size_t sink_b =
+                kernels::attn::gqa_seal_sink_bytes(model.kv_heads, model.head_dim);
+            const std::size_t win_b =
+                kernels::attn::gqa_seal_win_bytes(model.kv_heads, model.head_dim);
+            const int64_t so = static_cast<int64_t>(sid) * st.sink_slot_stride;
+            const int64_t wo = static_cast<int64_t>(sid) * st.win_slot_stride;
+            for (int f = 0; f < st.num_dsa; ++f) {
+                const auto fi = static_cast<std::size_t>(f);
+                if (st.kv_k_sink[fi] != nullptr && sink_b > 0) {
+                    segs.push_back({static_cast<std::byte*>(st.kv_k_sink[fi]) + so, sink_b});
+                    segs.push_back({static_cast<std::byte*>(st.kv_v_sink[fi]) + so, sink_b});
+                }
+                if (st.kv_k_win[fi] != nullptr && win_b > 0) {
+                    segs.push_back({static_cast<std::byte*>(st.kv_k_win[fi]) + wo, win_b});
+                    segs.push_back({static_cast<std::byte*>(st.kv_v_win[fi]) + wo, win_b});
+                }
+            }
+        }
+        if (st.num_gdp > 0) {
+            const std::size_t conv_b =
+                gdp_conv_layer_elems(model.gdn_k_heads, model.gdn_head_dim, arch.gdp_v_head_dim,
+                                     model.gdn_conv_k, arch.num_householder) *
+                sizeof(float);
+            const std::size_t rec_b =
+                gdp_rec_layer_elems(model.gdn_k_heads, model.gdn_head_dim, arch.gdp_v_head_dim) *
+                sizeof(float);
+            for (int g = 0; g < st.num_gdp; ++g) {
+                const auto gi = static_cast<std::size_t>(g);
+                segs.push_back({st.gdp_conv[gi] + static_cast<int64_t>(sid) * st.gdp_conv_slot_stride,
+                                conv_b});
+                segs.push_back({st.gdp_rec[gi] + static_cast<int64_t>(sid) * st.gdp_rec_slot_stride,
+                                rec_b});
+            }
         }
     }
     return segs;
@@ -853,28 +973,9 @@ void NemochonkRuntime::unpack_pages(std::span<const int32_t> page_ids,
         }
     }
     cuda::unpack_segments_window(st.park_dma, segs, src_dev, src_bytes, byte_offset, s);
-    if (state_slot.has_value() && st.num_gdp > 0) {
-        const int sid =
-            state_slot->kind == SlotKind::checkpoint ? (st.max_slots + state_slot->id) : state_slot->id;
-        const int bank = st.pending_gdp.cur_bank & 1;
-        const int other = bank ^ 1;
-        const ArchConfig& arch = weights_->arch;
-        const std::size_t conv_b =
-            gdp_conv_layer_elems(model_.gdn_k_heads, model_.gdn_head_dim, arch.gdp_v_head_dim,
-                                 model_.gdn_conv_k, arch.num_householder) *
-            sizeof(float);
-        for (int g = 0; g < st.num_gdp; ++g) {
-            const auto gi = static_cast<std::size_t>(g);
-            const float* csrc = st.gdp_conv[static_cast<std::size_t>(bank)][gi] +
-                                static_cast<int64_t>(sid) * st.gdp_conv_slot_stride;
-            float* cdst = st.gdp_conv[static_cast<std::size_t>(other)][gi] +
-                          static_cast<int64_t>(sid) * st.gdp_conv_slot_stride;
-            CUDA_CHECK(cudaMemcpyAsync(cdst, csrc, conv_b, cudaMemcpyDeviceToDevice, s));
-        }
-        if (state_slot->kind != SlotKind::checkpoint && state_slot->id >= 0 &&
-            state_slot->id < st.max_slots) {
-            st.prev_chunk_last_pos[static_cast<std::size_t>(state_slot->id)] = -1;
-        }
+    if (state_slot.has_value() && state_slot->kind != SlotKind::checkpoint &&
+        state_slot->id >= 0 && state_slot->id < st.max_slots) {
+        st.prev_chunk_last_pos[static_cast<std::size_t>(state_slot->id)] = -1;
     }
 }
 

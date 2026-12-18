@@ -3,6 +3,7 @@
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
+#include "kernels/gdn/gdn.h"
 #include "l0_common.h"
 #include "models/nemochonk/kernels.h"
 
@@ -232,15 +233,13 @@ void test_gdp_decode_prefill_and_commit(bool fast_mode, Stream stream) {
     for (int i = 0; i < accept_n; ++i) tc.path[i] = static_cast<int16_t>(i);
     auto d_tc = upload(std::vector<kernels::TreeCommit>{tc});
     knc::GdpCommitLayerDesc desc{
-        .qkv_stash = d_qkv.data(),
         .a_stash = d_a.data(),
         .b_stash = d_b.data(),
-        .conv_in_stash = nullptr,
+        .conv_in_stash = d_qkv.data(),
         .conv_w = nullptr,
         .neg_exp_a = static_cast<const float*>(d_neg_a.data()),
         .dt_bias = static_cast<const float*>(d_dt.data()),
-        .conv_state_src = nullptr,
-        .conv_state_dst = nullptr,
+        .conv_state = nullptr,
         .rec_state = static_cast<float*>(d_st_def.data()),
         .a_stride = sh.heads,
         .b_stride = sh.num_updates * sh.heads,
@@ -253,6 +252,55 @@ void test_gdp_decode_prefill_and_commit(bool fast_mode, Stream stream) {
     const auto st_def = download<float>(d_st_def, init_state.size());
     for (std::size_t i = 0; i < st_ref.size(); ++i) {
         SEPPIA_TEST_NEAR(st_def[i], st_ref[i], 1e-4f);
+    }
+
+    const int conv_slots = sh.conv_k - 1;
+    std::vector<float> conv_w(static_cast<std::size_t>(ch) * sh.conv_k);
+    std::vector<float> init_conv(static_cast<std::size_t>(conv_slots) * ch);
+    for (float& v : conv_w) v = static_cast<float>(0.25 * rng.normal());
+    for (float& v : init_conv) v = static_cast<float>(0.3 * rng.normal());
+    auto d_cw = upload(conv_w);
+    auto d_conv_ref = upload(init_conv);
+    auto d_conv_def = upload(init_conv);
+    auto d_st_conv_ref = upload(init_state);
+    auto d_st_conv_def = upload(init_state);
+    cuda::DeviceBuffer d_qkv_conv(static_cast<std::size_t>(accept_n) * ch * sizeof(uint16_t));
+    kernels::gdn::conv1d_silu(static_cast<const __nv_bfloat16*>(d_qkv.data()),
+                              static_cast<const float*>(d_cw.data()),
+                              static_cast<const float*>(d_conv_ref.data()),
+                              static_cast<float*>(d_conv_ref.data()),
+                              static_cast<__nv_bfloat16*>(d_qkv_conv.data()), accept_n, ch,
+                              sh.conv_k, static_cast<cudaStream_t>(stream));
+    knc::gdp_decode(d_qkv_conv.data(), d_a.data(), d_b.data(),
+                    static_cast<const float*>(d_neg_a.data()),
+                    static_cast<const float*>(d_dt.data()),
+                    static_cast<float*>(d_st_conv_ref.data()), d_out_wy.data(), accept_n, sh, true,
+                    nullptr, stream);
+    knc::GdpCommitLayerDesc desc_conv{
+        .a_stash = d_a.data(),
+        .b_stash = d_b.data(),
+        .conv_in_stash = d_qkv.data(),
+        .conv_w = static_cast<const float*>(d_cw.data()),
+        .neg_exp_a = static_cast<const float*>(d_neg_a.data()),
+        .dt_bias = static_cast<const float*>(d_dt.data()),
+        .conv_state = static_cast<float*>(d_conv_def.data()),
+        .rec_state = static_cast<float*>(d_st_conv_def.data()),
+        .a_stride = sh.heads,
+        .b_stride = sh.num_updates * sh.heads,
+    };
+    auto d_desc_conv = upload(std::vector<knc::GdpCommitLayerDesc>{desc_conv});
+    knc::gdp_commit_all_layers(static_cast<const knc::GdpCommitLayerDesc*>(d_desc_conv.data()), 1,
+                               static_cast<const kernels::TreeCommit*>(d_tc.data()), sh, stream);
+    CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+    const auto st_conv_ref = download<float>(d_st_conv_ref, init_state.size());
+    const auto st_conv_def = download<float>(d_st_conv_def, init_state.size());
+    const auto conv_ref = download<float>(d_conv_ref, init_conv.size());
+    const auto conv_def = download<float>(d_conv_def, init_conv.size());
+    for (std::size_t i = 0; i < st_conv_ref.size(); ++i) {
+        SEPPIA_TEST_NEAR(st_conv_def[i], st_conv_ref[i], 2e-3f);
+    }
+    for (std::size_t i = 0; i < conv_ref.size(); ++i) {
+        SEPPIA_TEST_NEAR(conv_def[i], conv_ref[i], 1e-4f);
     }
 
     std::vector<float> z_f(static_cast<std::size_t>(tokens) * out_dim);

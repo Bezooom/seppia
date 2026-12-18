@@ -27,12 +27,21 @@ std::string map_block_rest(int bid, std::string_view rest, bool is_mtp, bool& is
     const std::string pfx = is_mtp ? "mtp.blk.0." : ("blk." + std::to_string(bid) + ".");
 
     std::string_view base = rest;
+    std::string_view exl3_suf;
     if (base.ends_with(".qscale_weight")) {
         is_scale = true;
         base.remove_suffix(std::string_view(".qscale_weight").size());
     } else if (base.ends_with(".weight_scale")) {
         is_scale = true;
         base.remove_suffix(std::string_view(".weight_scale").size());
+    } else {
+        for (std::string_view suf : {".trellis", ".suh", ".svh", ".mcg", ".mul1"}) {
+            if (base.ends_with(suf)) {
+                exl3_suf = suf;
+                base.remove_suffix(suf.size());
+                break;
+            }
+        }
     }
 
     auto map_exact = [&](std::string_view src, std::string_view dst) -> std::optional<std::string> {
@@ -76,6 +85,10 @@ std::string map_block_rest(int bid, std::string_view rest, bool is_mtp, bool& is
 
     auto map_linear = [&](std::string_view src_base,
                           std::string_view dst_base) -> std::optional<std::string> {
+        if (!exl3_suf.empty()) {
+            if (base == src_base) return pfx + std::string(dst_base) + std::string(exl3_suf);
+            return std::nullopt;
+        }
         if (is_scale) {
             if (base == src_base) return pfx + std::string(dst_base) + ".qscale";
             return std::nullopt;
@@ -121,6 +134,14 @@ std::string map_block_rest(int bid, std::string_view rest, bool is_mtp, bool& is
         if (erest == "w2.weight_scale") {
             is_scale = true;
             return pfx + "experts." + std::to_string(eidx) + ".w2.weight_scale";
+        }
+        for (std::string_view suf : {".trellis", ".suh", ".svh", ".mcg", ".mul1"}) {
+            if (erest == std::string("w1") + std::string(suf)) {
+                return pfx + "experts." + std::to_string(eidx) + ".w1" + std::string(suf);
+            }
+            if (erest == std::string("w2") + std::string(suf)) {
+                return pfx + "experts." + std::to_string(eidx) + ".w2" + std::string(suf);
+            }
         }
     }
 
@@ -174,6 +195,14 @@ std::optional<MappedKey> map_safetensors_key(std::string_view key, const Schedul
     }
     if (key == "output.qscale_weight") {
         return MappedKey{.canonical = "output.qscale", .is_scale = true};
+    }
+    for (std::string_view suf : {".trellis", ".suh", ".svh", ".mcg", ".mul1"}) {
+        if (key == std::string("output") + std::string(suf)) {
+            return MappedKey{.canonical = "output" + std::string(suf)};
+        }
+        if (key == std::string("mtp_linear") + std::string(suf)) {
+            return MappedKey{.canonical = "mtp.eh_proj" + std::string(suf), .is_mtp = true};
+        }
     }
     if (key == "norm.weight") {
         return MappedKey{.canonical = "output_norm.weight"};

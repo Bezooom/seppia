@@ -9,7 +9,10 @@
 #include "models/nemochonk/probe.h"
 #include "models/nemochonk/prompt.h"
 #include "seppia/kv.h"
+#include "test_chat_format.h"
 #include "test_support.h"
+#include "text/chat.h"
+#include "text/tokenizer.h"
 
 #include <nlohmann/json.hpp>
 
@@ -177,7 +180,7 @@ void test_load_host_conversions() {
         const float qscale = 2.0f;
         std::vector<uint8_t> fp8(32);
         uint8_t e8m0 = 0;
-        nc::quantize_bf16_qat_mxfp8(w_bf16.data(), &qscale, fp8.data(), &e8m0, 1, 32);
+        nc::quantize_bf16_mxfp8(w_bf16.data(), &qscale, fp8.data(), &e8m0, 1, 32);
         SEPPIA_TEST_CHECK(e8m0 != 0);
         std::vector<uint16_t> rt(32);
         const float eff_scale = seppia::ue8m0_to_f32(e8m0);
@@ -187,6 +190,10 @@ void test_load_host_conversions() {
             const float got = seppia::bf16_to_f32(rt[static_cast<std::size_t>(i)]);
             SEPPIA_TEST_CHECK(std::fabs(got - ref) <= 0.35f);
         }
+        std::vector<uint8_t> fp8_online(32);
+        uint8_t e8m0_online = 0;
+        nc::quantize_bf16_mxfp8(w_bf16.data(), nullptr, fp8_online.data(), &e8m0_online, 1, 32);
+        SEPPIA_TEST_CHECK(e8m0_online != 0);
     }
     {
         std::vector<uint8_t> w_u8(16, 0x21u);
@@ -348,6 +355,57 @@ void test_nemochonk_concurrent_host_paths() {
     SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
 }
 
+void test_tekken_chat_template_and_tool_fallback() {
+    const std::array<std::string_view, 22> specials = {
+        "<unk>",          "<s>",           "</s>",           "[INST]",
+        "[/INST]",        "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[TOOL_RESULTS]",
+        "[/TOOL_RESULTS]","[TOOL_CALLS]",  "[IMG]",          "<pad>",
+        "[IMG_BREAK]",    "[IMG_END]",     "[SYSTEM_PROMPT]","[/SYSTEM_PROMPT]",
+        "[ARGS]",         "[CALL_ID]",     "[THINK]",        "[/THINK]",
+        "[MODEL_SETTINGS]","[/MODEL_SETTINGS]",
+    };
+    const text::Tokenizer tok =
+        text::Tokenizer::from_json(seppia::test::make_byte_tokenizer_json(specials));
+    const text::ChatDialect& dial = nc::chat_dialect();
+
+    const std::string broken_gguf_stub =
+        R"jinja({{- bos_token -}}{%- for m in messages -%}{%- if m['role'] == 'user' -%}{{- '[INST]' + m['content'] + '[/INST]' -}}{%- else -%}{{- raise_exception('Expected text messages with user, assistant or initial system role') -}}{%- endif -%}{%- endfor -%})jinja";
+    const text::ChatFormat fmt = text::ChatFormat::from_parts(tok, broken_gguf_stub, dial);
+
+    const nlohmann::ordered_json tools = nlohmann::ordered_json::parse(
+        R"([{"type":"function","function":{"name":"get_weather","description":"Weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}])");
+    const nlohmann::ordered_json msgs = nlohmann::ordered_json::parse(R"([
+        {"role":"user","content":"Weather in Paris?"},
+        {"role":"assistant","reasoning_content":"Need weather tool","content":"Checking   ","tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},
+        {"role":"tool","tool_call_id":"call_1","content":"20C sunny"}
+    ])");
+
+    text::ChatOptions opts{};
+    const text::RenderedPrompt rendered = fmt.render(msgs, tools, opts);
+    SEPPIA_TEST_CHECK(rendered.text.find("[AVAILABLE_TOOLS]") != std::string::npos);
+    SEPPIA_TEST_CHECK(rendered.text.find("get_weather") != std::string::npos);
+    SEPPIA_TEST_CHECK(rendered.text.find("[TOOL_CALLS]get_weather[ARGS]") != std::string::npos);
+    SEPPIA_TEST_CHECK(rendered.text.find("[TOOL_RESULTS]20C sunny[/TOOL_RESULTS]") != std::string::npos);
+    SEPPIA_TEST_CHECK(rendered.text.find("Checking   ") == std::string::npos);
+    SEPPIA_TEST_CHECK(rendered.text.find("Checking") != std::string::npos);
+    SEPPIA_TEST_CHECK(rendered.text.find("[THINK]Need weather tool[/THINK]") != std::string::npos);
+
+    text::StreamParser sp = fmt.parser({});
+    std::vector<text::Delta> deltas;
+    const int32_t t_open = *tok.token_id("[THINK]");
+    const int32_t t_close = *tok.token_id("[/THINK]");
+    const auto enc_think = tok.encode("ok", false);
+    const auto enc_ans = tok.encode("\n  Hello", false);
+    sp.feed(t_open, deltas);
+    for (int32_t id : enc_think) sp.feed(id, deltas);
+    sp.feed(t_close, deltas);
+    for (int32_t id : enc_ans) sp.feed(id, deltas);
+    sp.finish(deltas);
+    const text::Completion comp = sp.result();
+    SEPPIA_TEST_EQ(comp.reasoning_content, std::string("ok"));
+    SEPPIA_TEST_EQ(comp.content, std::string("  Hello"));
+}
+
 }  // namespace
 
 int main() {
@@ -356,5 +414,6 @@ int main() {
     test_load_host_conversions();
     test_names_and_probe();
     test_nemochonk_concurrent_host_paths();
+    test_tekken_chat_template_and_tool_fallback();
     return 0;
 }

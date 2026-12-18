@@ -408,6 +408,7 @@ constexpr image::GridSpec vision_grid_spec(const VisionConfig& vc = {}) noexcept
         .max_tokens = max_toks > 0 ? max_toks : 3080,
         .max_side_px = max_side,
         .resize_policy = image::ResizePolicy::max_side_deferred_f32,
+        .alpha_bg = image::AlphaBg::white,
     };
 }
 

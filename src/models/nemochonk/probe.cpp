@@ -1,6 +1,7 @@
 #include "models/nemochonk/probe.h"
 
 #include "core/checkpoint.h"
+#include "models/common/exl3_helpers.h"
 #include "models/common/footprint_helpers.h"
 #include "models/common/probe_helpers.h"
 #include "models/nemochonk/names.h"
@@ -151,9 +152,38 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
             : (in.profile.precision.kv == kv::Format::fp8 ||
                in.profile.precision.dense == weights::DenseFormat::fp8 ||
                in.profile.precision.dense == weights::DenseFormat::mxfp8);
+    const bool has_block_scaled =
+        in.facts.cc_major > 0
+            ? in.facts.has_block_scaled_mma
+            : (in.profile.precision.dense == weights::DenseFormat::mxfp8);
     const kv::Format default_kv = has_fp8 ? kv::Format::fp8 : kv::Format::int8;
     fp.default_kv_format = default_kv;
     fp.prefer_default_kv_format = true;
+
+    if (in.use_pruned_unembed) {
+        weights::Storage head_storage = weights::Storage::bf16;
+        if (!in.model_path.empty()) {
+            try {
+                const checkpoint::Bundle hb(in.model_path, in.extra_weights);
+                for (const std::string_view nm : {"output.weight", "lm_head.weight",
+                                                  "language_model.output.weight",
+                                                  "language_model.lm_head.weight"}) {
+                    if (const auto* ti = hb.find(nm); ti != nullptr) {
+                        head_storage = ti->storage;
+                        break;
+                    }
+                }
+            } catch (...) {
+            }
+        }
+        const weights::DenseFormat head_fmt =
+            (has_block_scaled && in.profile.precision.dense == weights::DenseFormat::mxfp8)
+                ? weights::DenseFormat::mxfp8
+                : in.profile.precision.dense;
+        const std::size_t est_pruned = models::estimate_pruned_unembed_bytes(
+            cfg.vocab_size, cfg.hidden, head_storage, head_fmt, true);
+        if (est_pruned > fp.pruned_unembed_bytes) fp.pruned_unembed_bytes = est_pruned;
+    }
 
     const std::size_t dsa_layers =
         static_cast<std::size_t>(arch.schedule.num_dsa) + (has_mtp ? std::size_t{1} : std::size_t{0});
@@ -184,13 +214,51 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
     fp.bytes_per_checkpoint = std::max<std::size_t>(std::size_t{64} << 20, fp.bytes_per_slot_state * 2u);
 
     if (!in.model_path.empty() && cfg.experts > 0 && fp.moe_layers.empty()) {
+        std::size_t est_slab = 0;
         const std::size_t w1_slab =
             static_cast<std::size_t>(arch.moe_inter_size) *
             static_cast<std::size_t>(arch.moe_latent_dim) / 32u * 17u;
         const std::size_t w2_slab =
             static_cast<std::size_t>(arch.moe_latent_dim) *
             static_cast<std::size_t>(arch.moe_inter_size) / 32u * 17u;
-        const std::size_t est_slab = math::align_up(w1_slab + w2_slab, std::size_t{256});
+        est_slab = math::align_up(w1_slab + w2_slab, std::size_t{256});
+        try {
+            const checkpoint::Bundle b(in.model_path, in.extra_weights);
+            if (b.gguf() == nullptr) {
+                if (has_block_scaled &&
+                    (in.profile.precision.dense == weights::DenseFormat::fp8 ||
+                     in.profile.precision.dense == weights::DenseFormat::mxfp8)) {
+                    std::size_t qat_bf16_bytes = 0;
+                    for (std::string_view nm : b.names()) {
+                        if (!nm.ends_with(".qscale_weight")) continue;
+                        const std::string wname =
+                            std::string(nm.substr(0, nm.size() - std::string_view(".qscale_weight").size())) +
+                            ".weight";
+                        if (const auto* wti = b.find(wname); wti != nullptr &&
+                                                             wti->storage == weights::Storage::bf16) {
+                            qat_bf16_bytes += wti->bytes;
+                        }
+                    }
+                    const std::size_t saved = (qat_bf16_bytes * 15u) / 32u;
+                    if (fp.static_dense_bytes > saved) fp.static_dense_bytes -= saved;
+                }
+                for (std::string_view nm : b.names()) {
+                    if (nm.find(".experts.0.w1.trellis") != std::string_view::npos) {
+                        if (const auto* ti = b.find(nm); ti != nullptr) {
+                            const int bits = model::parse_exl3_trellis_bits(
+                                *ti, arch.moe_inter_size, arch.moe_latent_dim, "probe");
+                            const std::size_t e1 = model::exl3_trellis_bytes(
+                                arch.moe_inter_size, arch.moe_latent_dim, bits);
+                            const std::size_t e2 = model::exl3_trellis_bytes(
+                                arch.moe_latent_dim, arch.moe_inter_size, bits);
+                            est_slab = math::align_up(e1 + e2, std::size_t{256});
+                        }
+                        break;
+                    }
+                }
+            }
+        } catch (...) {
+        }
         for (int b = 0; b < arch.schedule.num_blocks(); ++b) {
             if (arch.schedule.blocks[static_cast<std::size_t>(b)].ffn != FfnKind::moe) continue;
             fp.moe_layers.push_back(gpu::LayerExpertFootprint{

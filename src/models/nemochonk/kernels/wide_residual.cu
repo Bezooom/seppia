@@ -247,6 +247,79 @@ apply_logit_softcap_kernel(float* __restrict__ logits, std::size_t elems, float 
     }
 }
 
+__global__ void __launch_bounds__(k_wr_nt, 2)
+argmax_and_max_prob_kernel(const float* __restrict__ logits, int vocab, int32_t* __restrict__ out_id,
+                           float* __restrict__ out_prob) {
+    __shared__ float s_max[k_wr_nw];
+    __shared__ int32_t s_id[k_wr_nw];
+    __shared__ float s_sum[k_wr_nw];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    float best_v = -3.402823466e+38f;
+    int32_t best_i = 0;
+    for (int i = tid; i < vocab; i += k_wr_nt) {
+        const float v = __ldg(logits + i);
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+        const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    if (lane == 0) {
+        s_max[warp] = best_v;
+        s_id[warp] = best_i;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float wv = (lane < k_wr_nw) ? s_max[lane] : -3.402823466e+38f;
+        int32_t wi = (lane < k_wr_nw) ? s_id[lane] : 0;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, wv, off);
+            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
+            if (ov > wv || (ov == wv && oi < wi)) {
+                wv = ov;
+                wi = oi;
+            }
+        }
+        if (lane == 0) {
+            s_max[0] = wv;
+            s_id[0] = wi;
+        }
+    }
+    __syncthreads();
+
+    const float gmax = s_max[0];
+    float sum_exp = 0.0f;
+    for (int i = tid; i < vocab; i += k_wr_nt) {
+        sum_exp += expf(__ldg(logits + i) - gmax);
+    }
+    sum_exp = warp_sum_wr(sum_exp);
+    if (lane == 0) s_sum[warp] = sum_exp;
+    __syncthreads();
+
+    if (warp == 0) {
+        float ws = (lane < k_wr_nw) ? s_sum[lane] : 0.0f;
+        ws = warp_sum_wr(ws);
+        if (lane == 0) {
+            *out_id = s_id[0];
+            *out_prob = ws > 0.0f ? (1.0f / ws) : 0.0f;
+        }
+    }
+}
+
 }  // namespace
 
 void wide_res_init(const void* emb_bf16, float* streams_f32, int tokens, int dim, Stream stream) {
@@ -327,6 +400,15 @@ void apply_logit_softcap_f32(float* logits_f32, std::size_t elems, float cap, St
     apply_logit_softcap_kernel<<<static_cast<unsigned>(blocks), k_wr_nt, 0,
                                  static_cast<cudaStream_t>(stream)>>>(
         logits_f32, elems, cap, 1.0f / cap);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void argmax_and_max_prob_f32(const float* logits_f32, int vocab, int32_t* out_id, float* out_prob,
+                             Stream stream) {
+    SEPPIA_CHECK(logits_f32 != nullptr && out_id != nullptr && out_prob != nullptr && vocab > 0,
+                 "argmax_and_max_prob_f32: invalid arguments");
+    argmax_and_max_prob_kernel<<<1, k_wr_nt, 0, static_cast<cudaStream_t>(stream)>>>(
+        logits_f32, vocab, out_id, out_prob);
     CUDA_CHECK(cudaGetLastError());
 }
 

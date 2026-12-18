@@ -624,6 +624,8 @@ void unpack_int8_rows(const weights::Dense& w, int8_t* out_i8, int pad_rows, Str
 
 void unpack_int8_to_fp8(const weights::Dense& w, void* out_fp8, Stream stream);
 
+void pack_dense_to_q4_0(const weights::Dense& src, void* out_q4_0, Stream stream);
+
 bool supports_s8tc_q6k_topk(const weights::Dense& w, int m, int top_k) noexcept;
 
 std::size_t s8tc_q6k_topk_scratch_bytes(int m, int cols, int valid_vocab, int top_k) noexcept;

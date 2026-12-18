@@ -300,7 +300,11 @@ void StreamParser::feed(int32_t tok, std::vector<Delta>& out) {
             header_.clear();
         }
         header_ids_.clear();
+        const bool closing_think = (fmt.think_close_id >= 0 && tok == fmt.think_close_id);
         begin_body(static_cast<Kind>(kind->second));
+        if (closing_think && fmt.dialect.strip_leading_newline_after_think) {
+            strip_post_think_newline_ = true;
+        }
         return;
     }
     if (fmt.tokenizer.is_special(tok)) {
@@ -424,6 +428,7 @@ void StreamParser::begin_body(Kind kind) {
     state_ = State::body;
     kind_ = kind;
     in_think_tag_ = false;
+    strip_post_think_newline_ = false;
     tag_buf_.clear();
     tool_tag_buf_.clear();
     trim_reasoning_ = Trim{};
@@ -541,6 +546,11 @@ void StreamParser::emit_reasoning(std::string_view text, std::vector<Delta>& out
 
 void StreamParser::emit_content(std::string_view text, std::vector<Delta>& out) {
     if (text.empty()) return;
+    if (strip_post_think_newline_) {
+        while (!text.empty() && text.front() == '\n') text.remove_prefix(1);
+        if (text.empty()) return;
+        strip_post_think_newline_ = false;
+    }
     std::string trimmed;
     if (fmt_->dialect.trim_stream_text) {
         trimmed = trim_content_.push(text);
@@ -601,7 +611,11 @@ void StreamParser::push_think_tagged(std::string_view text, std::vector<Delta>& 
                 emit_content(hold_, out);
                 hold_.clear();
             }
+            const bool was_thinking = in_think_tag_;
             in_think_tag_ = !in_think_tag_;
+            if (was_thinking && !in_think_tag_ && fmt_->dialect.strip_leading_newline_after_think) {
+                strip_post_think_newline_ = true;
+            }
             pos += hit + target.size();
             continue;
         }

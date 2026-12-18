@@ -31,15 +31,13 @@ static_assert(std::is_trivially_copyable_v<GdpShape>);
 static_assert(!std::is_polymorphic_v<GdpShape>);
 
 struct GdpCommitLayerDesc {
-    const void* qkv_stash = nullptr;
     const void* a_stash = nullptr;
     const void* b_stash = nullptr;
     const void* conv_in_stash = nullptr;
     const float* conv_w = nullptr;
     const float* neg_exp_a = nullptr;
     const float* dt_bias = nullptr;
-    float* conv_state_src = nullptr;
-    float* conv_state_dst = nullptr;
+    float* conv_state = nullptr;
     float* rec_state = nullptr;
     int64_t conv_slot_stride_elems = 0;
     int64_t rec_slot_stride_elems = 0;
@@ -62,6 +60,9 @@ void concat_bf16_rows(const void* a_bf16, const void* b_bf16, void* dst_bf16, in
                       Stream stream);
 
 void apply_logit_softcap_f32(float* logits_f32, std::size_t elems, float cap, Stream stream);
+
+void argmax_and_max_prob_f32(const float* logits_f32, int vocab, int32_t* out_id, float* out_prob,
+                             Stream stream);
 
 void gdp_decode(const void* qkv_bf16, const void* a_bf16, const void* b_bf16,
                 const float* neg_exp_a, const float* dt_bias, float* rec_state_f32, void* out_bf16,
@@ -94,6 +95,9 @@ void gdp_mamba2_norm_gate(const void* o_bf16, const void* z_bf16, const float* n
 
 void strided_slice_rows_bf16(const void* src_bf16, int src_stride_cols, void* dst_bf16,
                              int col_offset, int copy_cols, int rows, Stream stream);
+
+void reorder_updates_rows_bf16(const void* src_bf16, void* dst_bf16, int rows, int heads,
+                               int updates, int head_dim, Stream stream);
 
 void pixtral_patch_conv(const float* rgb_f32, const void* conv_w_bf16, void* out_bf16, int height,
                         int width, int patch_size, int hidden, bool apply_clip_norm,

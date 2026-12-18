@@ -30,6 +30,11 @@ enum class ResizePolicy : uint8_t {
     max_side_deferred_f32 = 1,
 };
 
+enum class AlphaBg : uint8_t {
+    checkerboard = 0,
+    white = 1,
+};
+
 struct GridDims {
     int rows = 0;
     int cols = 0;
@@ -58,6 +63,7 @@ struct GridSpec {
     int max_tokens = 4096;
     int max_side_px = 0;
     ResizePolicy resize_policy = ResizePolicy::area_u8;
+    AlphaBg alpha_bg = AlphaBg::checkerboard;
 
     constexpr GridDims dims(int height_px, int width_px) const noexcept {
         if (height_px <= 0 || width_px <= 0) return {};

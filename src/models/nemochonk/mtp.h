@@ -54,11 +54,17 @@ class MtpDrafter final : public draft::Drafter {
     bool has_taps() const noexcept override { return true; }
     std::span<const int> requested_tap_layers() const noexcept override { return {}; }
     int max_tokens() const noexcept override { return max_steps_; }
-    std::size_t workspace_bytes() const noexcept override { return kv_total_bytes_; }
+    std::size_t workspace_bytes() const noexcept override {
+        return kv_total_bytes_ + draft_head_q4_bytes_;
+    }
     uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
     draft::Proposal proposal_buffers() const noexcept override;
 
     void reset(Stream stream) override;
+    void reset_slot(int32_t slot_id, Stream stream) override;
+    void retain_slot_prefix(int32_t slot_id, int prefix_tokens, Stream stream) override;
+    void observe_slot(int32_t slot_id, int start_pos, std::span<const int32_t> tokens,
+                      const uint16_t* taps_bf16_dev, Stream stream) override;
     void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
                      int start_token_pos, Stream stream) override;
     draft::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
@@ -87,11 +93,14 @@ class MtpDrafter final : public draft::Drafter {
     void emit_single_step(nn::Ctx& c, const int32_t* tok_dev, const __nv_bfloat16* h_in_dev,
                           int rows, int pos0, const int64_t* pos_dev, bool is_prefill,
                           bool sparse_dsa, __nv_bfloat16* h_out_dev, float* logits_out,
-                          int32_t* argmax_out, bool use_pruned_argmax);
+                          int32_t* argmax_out, bool use_pruned_argmax,
+                          const weights::Dense* lm_head_override = nullptr,
+                          int dsa_horizon_blocks = 0);
 
   private:
     void alloc_kv_and_buffers(int max_ctx_tokens, Stream stream);
     void ensure_prompt_tok_cap(int tokens);
+    const weights::Dense& ensure_draft_lm_head(Stream stream);
     void feed_pairs(const int32_t* tok_dev, const __nv_bfloat16* h_dev, int count, int start_kv_pos,
                     bool is_prefill, Stream stream);
     void run_propose_chain(int32_t anchor_token, int base_kv_pos, int steps, float temperature,
@@ -103,21 +112,24 @@ class MtpDrafter final : public draft::Drafter {
     int max_steps_ = k_mtp_default_depth;
     int active_steps_ = k_mtp_default_depth;
     bool max_tokens_explicit_ = false;
+    float min_confidence_ = 0.0f;
+    bool min_confidence_explicit_ = false;
     int kv_pos_ = 0;
     int ckpt_kv_pos_ = 0;
     kv::Format kv_fmt_ = kv::Format::fp8;
     std::size_t kv_total_bytes_ = 0;
+    std::size_t draft_head_q4_bytes_ = 0;
     uint64_t fingerprint_hash_ = 0;
 
     cuda::Arena kv_arena_;
     void* kv_k_ = nullptr;
     void* kv_v_ = nullptr;
     void* kv_aux_ = nullptr;
-    void* kv_k_sink_ = nullptr;
-    void* kv_v_sink_ = nullptr;
-    void* kv_k_win_ = nullptr;
-    void* kv_v_win_ = nullptr;
     uint8_t* idx_k_pool_ = nullptr;
+
+    cuda::Arena draft_head_q4_arena_;
+    weights::Dense draft_lm_head_{};
+    bool draft_head_q4_attempted_ = false;
 
     cuda::Arena ckpt_kv_arena_;
     cuda::Arena io_arena_;
@@ -128,8 +140,10 @@ class MtpDrafter final : public draft::Drafter {
     int32_t* host_step_tok_ = nullptr;
     int32_t* host_prop_count_ = nullptr;
     int64_t* host_step_pos_ = nullptr;
+    float* host_step_prob_ = nullptr;
     int32_t* dev_prop_tokens_ = nullptr;
     int32_t* dev_prop_count_ = nullptr;
+    float* dev_step_prob_ = nullptr;
     __nv_bfloat16* dev_last_h_ = nullptr;
     __nv_bfloat16* dev_ckpt_last_h_ = nullptr;
     __nv_bfloat16* dev_step_h_[2]{};

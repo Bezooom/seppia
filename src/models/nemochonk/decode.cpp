@@ -1,6 +1,7 @@
 #include "models/nemochonk/internal.h"
+#include "models/nemochonk/mtp.h"
+#include "models/nemochonk/state.h"
 
-#include "core/bump.h"
 #include "core/check.h"
 #include "core/cuda_check.h"
 #include "core/math.h"
@@ -13,9 +14,7 @@
 #include "kernels/head/pruned_unembed.h"
 #include "kernels/norm/norm.h"
 #include "models/common/graph.h"
-#include "models/common/weight_helpers.h"
 #include "models/nemochonk/kernels.h"
-#include "models/nemochonk/state.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -26,7 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <stdexcept>
+#include <optional>
 #include <vector>
 
 namespace seppia::models::nemochonk {
@@ -65,6 +64,12 @@ const int32_t* slot0_block_table_of(const State& st) noexcept {
         return nullptr;
     }
     return st.dev_block_tables;
+}
+
+bool can_use_cached_decode(const LatentMoeWeights& moe_w, int rows, int top_k) noexcept {
+    if (!moe_w.cache.active()) return false;
+    return rows <= k_max_decode_m &&
+           rows * top_k <= moe_w.cache.live_slots + moe_w.cache.fetch_scratch_slots;
 }
 
 }  // namespace
@@ -114,23 +119,45 @@ void NemochonkRuntime::run_gdp_block(nn::Ctx& c, const LayerWeights& lw,
 
     std::array<__nv_bfloat16*, 6> sl{};
     lw.gdp.in_proj.forward(c, x, facts(), paths(), sl, 3);
-    const __nv_bfloat16* const qkv_raw = sl[0];
+    __nv_bfloat16* const qkv_raw = sl[0];
     const __nv_bfloat16* const z = sl[3];
     const __nv_bfloat16* const a = sl[4];
     const __nv_bfloat16* const b = sl[5];
+
+    if (lw.gdp.v_needs_runtime_reorder) {
+        const int v_all = gshape.v_all_dim();
+        const int v_col_off = gshape.q_dim() + gshape.k_dim();
+        auto v_tmp = c.alloc<__nv_bfloat16>(rows, v_all);
+        auto v_ord = c.alloc<__nv_bfloat16>(rows, v_all);
+        if (!c.is_measuring()) {
+            kernels_nc::strided_slice_rows_bf16(qkv_raw, ch, v_tmp.data, v_col_off, v_all, rows,
+                                                c.stream);
+            kernels_nc::reorder_updates_rows_bf16(v_tmp.data, v_ord.data, rows, gshape.heads,
+                                                  gshape.num_updates, gshape.v_dim, c.stream);
+            const std::size_t v_row_bytes = static_cast<std::size_t>(v_all) * sizeof(uint16_t);
+            const std::size_t qkv_pitch = static_cast<std::size_t>(ch) * sizeof(uint16_t);
+            if (rows == 1) {
+                CUDA_CHECK(cudaMemcpyAsync(qkv_raw + v_col_off, v_ord.data, v_row_bytes,
+                                           cudaMemcpyDeviceToDevice, c.stream));
+            } else {
+                CUDA_CHECK(cudaMemcpy2DAsync(qkv_raw + v_col_off, qkv_pitch, v_ord.data,
+                                             v_row_bytes, v_row_bytes,
+                                             static_cast<std::size_t>(rows),
+                                             cudaMemcpyDeviceToDevice, c.stream));
+            }
+        }
+    }
 
     auto qkv_conv = c.alloc<__nv_bfloat16>(rows, ch);
     auto gdp_out = c.alloc<__nv_bfloat16>(rows, out_dim);
     auto gated = c.alloc<__nv_bfloat16>(rows, out_dim);
 
     if (!c.is_measuring()) {
-        const int bank = state_->pending_gdp.cur_bank & 1;
-        const auto bi = static_cast<std::size_t>(bank);
         const int64_t conv_off = static_cast<int64_t>(slot_id) * state_->gdp_conv_slot_stride;
         const int64_t rec_off = static_cast<int64_t>(slot_id) * state_->gdp_rec_slot_stride;
 
         if (is_prefill) {
-            float* const cstate = state_->gdp_conv[bi][gi] + conv_off;
+            float* const cstate = state_->gdp_conv[gi] + conv_off;
             float* const rstate = state_->gdp_rec[gi] + rec_off;
             kernels::gdn::conv1d_silu(qkv_raw, lw.gdp.conv_w, cstate, cstate, qkv_conv.data, rows,
                                       ch, gshape.conv_k, c.stream);
@@ -138,30 +165,27 @@ void NemochonkRuntime::run_gdp_block(nn::Ctx& c, const LayerWeights& lw,
                                        rstate, gdp_out.data, rows, gshape, c.stream);
         } else if (slots_dev != nullptr) {
             if (defer_gdp) {
-                __nv_bfloat16* const qkv_st = state_->gdp_qkv_stash[bi][gi];
-                __nv_bfloat16* const cin_st = state_->gdp_conv_in_stash[bi][gi];
+                __nv_bfloat16* const cin_st = state_->gdp_conv_in_stash[gi];
                 kernels::gdn::conv1d_silu_deferred_slots(
-                    qkv_raw, ch, lw.gdp.conv_w, state_->gdp_conv[bi][gi],
-                    state_->gdp_conv_slot_stride, qkv_st, cin_st, slots_dev, bucket_slots, ch,
-                    gshape.conv_k, c.stream);
+                    qkv_raw, ch, lw.gdp.conv_w, state_->gdp_conv[gi], state_->gdp_conv_slot_stride,
+                    qkv_conv.data, cin_st, slots_dev, bucket_slots, ch, gshape.conv_k, c.stream);
                 CUDA_CHECK(cudaMemcpyAsync(
-                    state_->gdp_a_stash[bi][gi], a,
+                    state_->gdp_a_stash[gi], a,
                     static_cast<std::size_t>(rows) * static_cast<std::size_t>(gshape.heads) *
                         sizeof(uint16_t),
                     cudaMemcpyDeviceToDevice, c.stream));
                 CUDA_CHECK(cudaMemcpyAsync(
-                    state_->gdp_b_stash[bi][gi], b,
+                    state_->gdp_b_stash[gi], b,
                     static_cast<std::size_t>(rows) *
                         static_cast<std::size_t>(gshape.num_updates * gshape.heads) *
                         sizeof(uint16_t),
                     cudaMemcpyDeviceToDevice, c.stream));
-                kernels_nc::gdp_decode_slots(qkv_st, a, b, lw.gdp.neg_exp_a, lw.gdp.dt_bias,
+                kernels_nc::gdp_decode_slots(qkv_conv.data, a, b, lw.gdp.neg_exp_a, lw.gdp.dt_bias,
                                              state_->gdp_rec[gi], state_->gdp_rec_slot_stride,
                                              slots_dev, bucket_slots, gdp_out.data, gshape, false,
                                              c.stream);
             } else {
-                kernels::gdn::conv1d_silu_slots(qkv_raw, ch, lw.gdp.conv_w,
-                                                state_->gdp_conv[bi][gi],
+                kernels::gdn::conv1d_silu_slots(qkv_raw, ch, lw.gdp.conv_w, state_->gdp_conv[gi],
                                                 state_->gdp_conv_slot_stride, qkv_conv.data,
                                                 slots_dev, bucket_slots, ch, gshape.conv_k,
                                                 c.stream);
@@ -171,27 +195,27 @@ void NemochonkRuntime::run_gdp_block(nn::Ctx& c, const LayerWeights& lw,
                                              c.stream);
             }
         } else {
-            float* const cstate = state_->gdp_conv[bi][gi] + conv_off;
+            float* const cstate = state_->gdp_conv[gi] + conv_off;
             float* const rstate = state_->gdp_rec[gi] + rec_off;
             if (defer_gdp) {
-                __nv_bfloat16* const qkv_st = state_->gdp_qkv_stash[bi][gi];
-                __nv_bfloat16* const cin_st = state_->gdp_conv_in_stash[bi][gi];
-                kernels::gdn::conv1d_silu_deferred(qkv_raw, ch, lw.gdp.conv_w, cstate, qkv_st,
-                                                   cin_st, rows, ch, gshape.conv_k, nullptr,
-                                                   c.stream);
+                __nv_bfloat16* const cin_st = state_->gdp_conv_in_stash[gi];
+                kernels::gdn::conv1d_silu_deferred(qkv_raw, ch, lw.gdp.conv_w, cstate,
+                                                   qkv_conv.data, cin_st, rows, ch, gshape.conv_k,
+                                                   nullptr, c.stream);
                 CUDA_CHECK(cudaMemcpyAsync(
-                    state_->gdp_a_stash[bi][gi], a,
+                    state_->gdp_a_stash[gi], a,
                     static_cast<std::size_t>(rows) * static_cast<std::size_t>(gshape.heads) *
                         sizeof(uint16_t),
                     cudaMemcpyDeviceToDevice, c.stream));
                 CUDA_CHECK(cudaMemcpyAsync(
-                    state_->gdp_b_stash[bi][gi], b,
+                    state_->gdp_b_stash[gi], b,
                     static_cast<std::size_t>(rows) *
                         static_cast<std::size_t>(gshape.num_updates * gshape.heads) *
                         sizeof(uint16_t),
                     cudaMemcpyDeviceToDevice, c.stream));
-                kernels_nc::gdp_decode(qkv_st, a, b, lw.gdp.neg_exp_a, lw.gdp.dt_bias, rstate,
-                                       gdp_out.data, rows, gshape, false, nullptr, c.stream);
+                kernels_nc::gdp_decode(qkv_conv.data, a, b, lw.gdp.neg_exp_a, lw.gdp.dt_bias,
+                                       rstate, gdp_out.data, rows, gshape, false, nullptr,
+                                       c.stream);
             } else {
                 kernels::gdn::conv1d_silu(qkv_raw, lw.gdp.conv_w, cstate, cstate, qkv_conv.data,
                                           rows, ch, gshape.conv_k, c.stream);
@@ -610,19 +634,21 @@ void NemochonkRuntime::run_dsa_block(nn::Ctx& c, const LayerWeights& lw,
     wo.forward(c, attn_out, out);
 }
 
-void NemochonkRuntime::run_latent_moe_block(nn::Ctx& c, const LayerWeights& lw,
-                                            nn::Tensor<const __nv_bfloat16> x_shared,
-                                            nn::Tensor<const __nv_bfloat16> x_routed,
-                                            nn::Tensor<__nv_bfloat16> shared_out,
-                                            nn::Tensor<__nv_bfloat16> routed_out, int rows,
-                                            bool is_prefill) {
+void NemochonkRuntime::run_latent_moe_exec(nn::Ctx& c, const LatentMoeWeights& moe_w,
+                                           nn::Tensor<const __nv_bfloat16> x_shared,
+                                           nn::Tensor<const __nv_bfloat16> x_routed,
+                                           nn::Tensor<__nv_bfloat16> shared_out,
+                                           nn::Tensor<__nv_bfloat16> routed_out, int rows,
+                                           bool is_prefill, const int32_t* pre_idx_remapped,
+                                           const float* pre_wts,
+                                           PrefetchJoinGuard* prefetch_guard) {
     auto sc = c.scope();
     const ArchConfig& arch = weights_->arch;
 
     nn::Mlp shared_mlp{
-        .fc1 = nn::Linear{lw.moe.shared_w1, nullptr, &facts(), &paths()},
+        .fc1 = nn::Linear{moe_w.shared_w1, nullptr, &facts(), &paths()},
         .up = {},
-        .fc2 = nn::Linear{lw.moe.shared_w2, nullptr, &facts(), &paths()},
+        .fc2 = nn::Linear{moe_w.shared_w2, nullptr, &facts(), &paths()},
         .act = nn::Activation::squared_relu_tanh,
         .chunk_rows = 4096,
         .act_clamp = arch.act_clamp,
@@ -630,7 +656,7 @@ void NemochonkRuntime::run_latent_moe_block(nn::Ctx& c, const LayerWeights& lw,
     shared_mlp.forward(c, x_shared, shared_out);
 
     auto x_lat = c.alloc<__nv_bfloat16>(rows, arch.moe_latent_dim);
-    nn::Linear{lw.moe.latent_down, nullptr, &facts(), &paths()}.forward(c, x_routed, x_lat);
+    nn::Linear{moe_w.latent_down, nullptr, &facts(), &paths()}.forward(c, x_routed, x_lat);
 
     kernels::moe::Shape mshape{
         .hidden = arch.moe_latent_dim,
@@ -648,9 +674,9 @@ void NemochonkRuntime::run_latent_moe_block(nn::Ctx& c, const LayerWeights& lw,
         state_->moe_counters, state_->moe_counter_bytes};
 
     nn::MoE moe{
-        .experts = lw.moe.experts,
+        .experts = moe_w.experts,
         .router_w = nullptr,
-        .router_bias = lw.moe.router_bias,
+        .router_bias = moe_w.router_bias,
         .facts = &facts(),
         .paths = &paths(),
         .shape = mshape,
@@ -661,46 +687,70 @@ void NemochonkRuntime::run_latent_moe_block(nn::Ctx& c, const LayerWeights& lw,
         .router_bias_alt = nullptr,
     };
 
-    auto lat_out_bf16 = c.alloc<__nv_bfloat16>(rows, arch.moe_latent_dim);
-    const bool use_decode_path = !is_prefill && rows <= k_max_decode_m && !lw.moe.cache.active();
+    auto lat_norm = c.alloc<__nv_bfloat16>(rows, arch.moe_latent_dim);
+    const bool cached_dec = !is_prefill && can_use_cached_decode(moe_w, rows, model_.top_k);
+    const bool resident_dec = !is_prefill && !moe_w.cache.active() && rows <= k_max_decode_m;
+    const bool use_decode_path =
+        (pre_idx_remapped != nullptr && pre_wts != nullptr) || resident_dec || cached_dec;
 
     if (use_decode_path) {
-        auto idx = c.alloc<int32_t>(rows, model_.top_k);
-        auto wts = c.alloc<float>(rows, model_.top_k);
         auto lat_out_f32 = c.alloc<float>(rows, arch.moe_latent_dim);
-        if (!c.is_measuring()) {
-            const kernels::dense::Workspace rws{
-                state_->router_scratch, state_->router_scratch_bytes,
-                state_->router_counters, state_->router_counter_bytes};
-            kernels::dense::Router rargs{
-                .x_bf16 = x_routed.data,
-                .m = rows,
-                .w_bf16 = lw.moe.router_w,
-                .bias = lw.moe.router_bias,
-                .idx = idx.data,
-                .wts = wts.data,
-                .hidden = model_.hidden,
-                .experts = model_.experts,
-                .top_k = model_.top_k,
-                .workspace = rws,
-                .score = model_.router_score,
-                .routed_scaling_factor = model_.routed_scaling_factor,
-            };
-            kernels::dense::router(rargs, facts(), paths(), c.stream);
+        const int32_t* idx_for_decode = pre_idx_remapped;
+        const float* wts_for_decode = pre_wts;
+        if (idx_for_decode == nullptr || wts_for_decode == nullptr) {
+            auto idx = c.alloc<int32_t>(rows, model_.top_k);
+            auto wts = c.alloc<float>(rows, model_.top_k);
+            nn::Tensor<int32_t> idx_remap{};
+            if (cached_dec) {
+                idx_remap = c.alloc<int32_t>(rows, model_.top_k);
+            }
+            if (!c.is_measuring()) {
+                const kernels::dense::Workspace rws{
+                    state_->router_scratch, state_->router_scratch_bytes,
+                    state_->router_counters, state_->router_counter_bytes};
+                kernels::dense::Router rargs{
+                    .x_bf16 = x_routed.data,
+                    .m = rows,
+                    .w_bf16 = moe_w.router_w,
+                    .bias = moe_w.router_bias,
+                    .idx = idx.data,
+                    .wts = wts.data,
+                    .hidden = model_.hidden,
+                    .experts = model_.experts,
+                    .top_k = model_.top_k,
+                    .workspace = rws,
+                    .score = model_.router_score,
+                    .routed_scaling_factor = model_.routed_scaling_factor,
+                };
+                kernels::dense::router(rargs, facts(), paths(), c.stream);
+                if (cached_dec) {
+                    kernels::moe::cache::remap(moe_w.cache, idx.data, rows * model_.top_k,
+                                               idx_remap.data, static_cast<cudaStream_t>(c.stream));
+                    kernels::moe::cache::fill(moe_w.cache, facts().sms,
+                                              static_cast<cudaStream_t>(c.stream), false);
+                }
+            }
+            idx_for_decode = cached_dec ? idx_remap.data : idx.data;
+            wts_for_decode = wts.data;
         }
-        moe.decode(c, x_lat, idx.data, wts.data, nullptr, nullptr, lat_out_f32.data, nullptr,
-                   nullptr, mws);
+        if (prefetch_guard != nullptr && !c.is_measuring()) {
+            prefetch_guard->join();
+        }
+        moe.decode(c, x_lat, idx_for_decode, wts_for_decode, nullptr, nullptr, lat_out_f32.data,
+                   nullptr, nullptr, mws);
         if (!c.is_measuring()) {
-            kernels::norm::f32_to_bf16(lat_out_f32.data, lat_out_bf16.data, lat_out_bf16.numel(),
-                                       c.stream);
+            kernels::norm::rms_norm(lat_out_f32.data, moe_w.routed_norm, rows, arch.moe_latent_dim,
+                                    model_.rms_norm_eps, lat_norm.data,
+                                    static_cast<cudaStream_t>(c.stream));
         }
     } else {
+        auto lat_out_bf16 = c.alloc<__nv_bfloat16>(rows, arch.moe_latent_dim);
         auto router_logits = c.alloc<float>(rows, model_.experts);
         {
             auto bsc = c.scope();
             auto blas_ws = c.alloc_ws(kernels::blas::k_default_workspace_bytes);
             if (!c.is_measuring()) {
-                kernels::blas::bf16_gemm(x_routed.data, model_.hidden, lw.moe.router_w,
+                kernels::blas::bf16_gemm(x_routed.data, model_.hidden, moe_w.router_w,
                                          model_.hidden, router_logits.data, model_.experts, true,
                                          rows, model_.experts, model_.hidden, blas_ws.data,
                                          blas_ws.bytes, c.stream, paths().prefill_gemm,
@@ -708,15 +758,147 @@ void NemochonkRuntime::run_latent_moe_block(nn::Ctx& c, const LayerWeights& lw,
             }
         }
         const kernels::moe::cache::Table* cache_ptr =
-            lw.moe.cache.active() ? &lw.moe.cache : nullptr;
+            moe_w.cache.active() ? &moe_w.cache : nullptr;
         moe.prefill(c, x_lat, router_logits.data, lat_out_bf16, mws, cache_ptr,
                     model_.router_score);
+        nn::RmsNorm<__nv_bfloat16, float>{moe_w.routed_norm, model_.rms_norm_eps}.forward(
+            c, lat_out_bf16, lat_norm);
     }
 
-    auto lat_norm = c.alloc<__nv_bfloat16>(rows, arch.moe_latent_dim);
-    nn::RmsNorm<__nv_bfloat16, float>{lw.moe.routed_norm, model_.rms_norm_eps}.forward(
-        c, lat_out_bf16, lat_norm);
-    nn::Linear{lw.moe.latent_up, nullptr, &facts(), &paths()}.forward(c, lat_norm, routed_out);
+    nn::Linear{moe_w.latent_up, nullptr, &facts(), &paths()}.forward(c, lat_norm, routed_out);
+}
+
+void NemochonkRuntime::emit_transformer_block(
+    nn::Ctx& c, int block_idx, nn::Tensor<float> streams, nn::Tensor<__nv_bfloat16> x_mixer,
+    nn::Tensor<__nv_bfloat16> mixer_out, nn::Tensor<__nv_bfloat16> x_ffn,
+    nn::Tensor<__nv_bfloat16> x_moe_pre, nn::Tensor<__nv_bfloat16> ffn_out,
+    nn::Tensor<__nv_bfloat16> moe_routed_out, int rows, int pos0, const int64_t* pos_dev,
+    bool is_prefill, bool defer_gdp, bool sparse_dsa, const int32_t* block_table, int max_pages,
+    const kernels::SlotInput* slots_dev, int bucket_slots, int slot_id) {
+    auto bsc = c.scope();
+    const ArchConfig& arch = weights_->arch;
+    const int dim = model_.hidden;
+    const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(block_idx)];
+    const bool pre_moe_shortcut = (lw.ffn == FfnKind::moe && arch.shortcut_moe_pos1);
+
+    if (!c.is_measuring()) {
+        kernels_nc::wide_res_read_norm(streams.data, lw.hc_attn.read, lw.attn_norm, x_mixer.data,
+                                       rows, dim, model_.rms_norm_eps, c.stream);
+        if (pre_moe_shortcut) {
+            kernels_nc::wide_res_read_norm(streams.data, lw.hc_moe_read, lw.ffn_pre_exp_norm,
+                                           x_moe_pre.data, rows, dim, model_.rms_norm_eps,
+                                           c.stream);
+        }
+    }
+
+    const bool overlap_prefetch =
+        !is_prefill && pre_moe_shortcut && state_->prefetch_stream_.get() != nullptr &&
+        can_use_cached_decode(lw.moe, rows, model_.top_k);
+    nn::Tensor<int32_t> pre_idx_raw{};
+    nn::Tensor<int32_t> pre_idx_remapped{};
+    nn::Tensor<float> pre_wts{};
+    std::optional<PrefetchJoinGuard> prefetch_guard;
+    if (overlap_prefetch) {
+        pre_idx_raw = c.alloc<int32_t>(rows, model_.top_k);
+        pre_idx_remapped = c.alloc<int32_t>(rows, model_.top_k);
+        pre_wts = c.alloc<float>(rows, model_.top_k);
+        if (!c.is_measuring()) {
+            const kernels::dense::Workspace rws{
+                state_->router_scratch, state_->router_scratch_bytes,
+                state_->router_counters, state_->router_counter_bytes};
+            kernels::dense::Router rargs{
+                .x_bf16 = x_moe_pre.data,
+                .m = rows,
+                .w_bf16 = lw.moe.router_w,
+                .bias = lw.moe.router_bias,
+                .idx = pre_idx_raw.data,
+                .wts = pre_wts.data,
+                .hidden = dim,
+                .experts = model_.experts,
+                .top_k = model_.top_k,
+                .workspace = rws,
+                .score = model_.router_score,
+                .routed_scaling_factor = model_.routed_scaling_factor,
+            };
+            kernels::dense::router(rargs, facts(), paths(), c.stream);
+            kernels::moe::cache::remap(lw.moe.cache, pre_idx_raw.data, rows * model_.top_k,
+                                       pre_idx_remapped.data, static_cast<cudaStream_t>(c.stream));
+            CUDA_CHECK(
+                cudaEventRecord(state_->ev_pre_moe_ready_.get(), static_cast<cudaStream_t>(c.stream)));
+            CUDA_CHECK(cudaStreamWaitEvent(static_cast<cudaStream_t>(state_->prefetch_stream_.get()),
+                                           state_->ev_pre_moe_ready_.get(), 0));
+            kernels::moe::cache::fill(lw.moe.cache, facts().sms,
+                                      static_cast<cudaStream_t>(state_->prefetch_stream_.get()),
+                                      false);
+            CUDA_CHECK(cudaEventRecord(state_->ev_prefetch_done_.get(),
+                                       static_cast<cudaStream_t>(state_->prefetch_stream_.get())));
+            prefetch_guard.emplace(c.stream, state_->ev_prefetch_done_.get());
+        }
+    }
+
+    if (lw.mixer == MixerKind::gdp) {
+        run_gdp_block(c, lw, x_mixer, mixer_out, rows, is_prefill, defer_gdp, slots_dev,
+                      bucket_slots, slot_id);
+    } else {
+        run_dsa_block(c, lw, x_mixer, mixer_out, rows, pos0, pos_dev, is_prefill, sparse_dsa,
+                      block_table, max_pages, slots_dev, bucket_slots, slot_id);
+    }
+
+    if (!c.is_measuring()) {
+        maybe_dump(block_idx, "mixer_out", mixer_out.data, mixer_out.numel() * sizeof(uint16_t),
+                   false, c.stream);
+        kernels_nc::wide_res_write_mix(streams.data, lw.hc_attn.mix, lw.hc_attn.write,
+                                       mixer_out.data, nullptr, rows, dim, c.stream);
+    }
+
+    if (lw.ffn == FfnKind::dense) {
+        if (!c.is_measuring()) {
+            kernels_nc::wide_res_read_norm(streams.data, lw.hc_ffn.read, lw.ffn_norm, x_ffn.data,
+                                           rows, dim, model_.rms_norm_eps, c.stream);
+        }
+        nn::Mlp dense_mlp{
+            .fc1 = nn::Linear{lw.dense_ffn.w1, nullptr, &facts(), &paths()},
+            .up = {},
+            .fc2 = nn::Linear{lw.dense_ffn.w2, nullptr, &facts(), &paths()},
+            .act = nn::Activation::squared_relu_tanh,
+            .chunk_rows = 4096,
+            .act_clamp = arch.act_clamp,
+        };
+        dense_mlp.forward(c, x_ffn, ffn_out);
+        const edit::Visit mlp_edit = edit_plan_.mlp_at(block_idx);
+        const float* steer_f32 = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
+        if (!c.is_measuring()) {
+            maybe_dump(block_idx, "ffn_out", ffn_out.data, ffn_out.numel() * sizeof(uint16_t),
+                       false, c.stream);
+            kernels_nc::wide_res_write_mix(streams.data, lw.hc_ffn.mix, lw.hc_ffn.write,
+                                           ffn_out.data, nullptr, rows, dim, c.stream, steer_f32);
+        }
+    } else if (lw.ffn == FfnKind::moe) {
+        if (!c.is_measuring()) {
+            kernels_nc::wide_res_read_norm(streams.data, lw.hc_ffn.read, lw.ffn_norm, x_ffn.data,
+                                           rows, dim, model_.rms_norm_eps, c.stream);
+        }
+        nn::Tensor<const __nv_bfloat16> x_routed = pre_moe_shortcut ? x_moe_pre : x_ffn;
+        run_latent_moe_exec(c, lw.moe, x_ffn, x_routed, ffn_out, moe_routed_out, rows, is_prefill,
+                            overlap_prefetch ? pre_idx_remapped.data : nullptr,
+                            overlap_prefetch ? pre_wts.data : nullptr,
+                            prefetch_guard.has_value() ? &*prefetch_guard : nullptr);
+        const edit::Visit mlp_edit = edit_plan_.mlp_at(block_idx);
+        const float* steer_f32 = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
+        if (!c.is_measuring()) {
+            maybe_dump(block_idx, "moe_shared_out", ffn_out.data,
+                       ffn_out.numel() * sizeof(uint16_t), false, c.stream);
+            maybe_dump(block_idx, "moe_routed_out", moe_routed_out.data,
+                       moe_routed_out.numel() * sizeof(uint16_t), false, c.stream);
+            kernels_nc::wide_res_write_mix(streams.data, lw.hc_ffn.mix, lw.hc_ffn.write,
+                                           ffn_out.data, moe_routed_out.data, rows, dim, c.stream,
+                                           steer_f32);
+        }
+    }
+    if (!c.is_measuring()) {
+        maybe_dump(block_idx, "streams", streams.data, streams.numel() * sizeof(float), true,
+                   c.stream);
+    }
 }
 
 void NemochonkRuntime::emit_step_body(nn::Ctx& c, const StepGraphKey& key, int rows, int pos0,
@@ -726,6 +908,8 @@ void NemochonkRuntime::emit_step_body(nn::Ctx& c, const StepGraphKey& key, int r
                                       bool is_prefill, bool defer_gdp, const int32_t* block_table,
                                       int max_pages, float* logits_out, __nv_bfloat16* y_final_out,
                                       int slot_id) {
+    SEPPIA_CHECK(defer_gdp == ((key.flags & k_step_defer_gdp) != 0),
+                 "nemochonk::emit_step_body: defer_gdp flag mismatch");
     auto sc = c.scope();
     const ArchConfig& arch = weights_->arch;
     const int dim = model_.hidden;
@@ -760,81 +944,10 @@ void NemochonkRuntime::emit_step_body(nn::Ctx& c, const StepGraphKey& key, int r
 
     const int n_blocks = static_cast<int>(weights_->layers.size());
     for (int b = 0; b < n_blocks; ++b) {
-        const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(b)];
-        const bool pre_moe_shortcut = (lw.ffn == FfnKind::moe && arch.shortcut_moe_pos1);
-
-        if (!c.is_measuring()) {
-            kernels_nc::wide_res_read_norm(streams.data, lw.hc_attn.read, lw.attn_norm,
-                                           x_mixer.data, rows, dim, model_.rms_norm_eps, c.stream);
-            if (pre_moe_shortcut) {
-                kernels_nc::wide_res_read_norm(streams.data, lw.hc_moe_read, lw.ffn_pre_exp_norm,
-                                               x_moe_pre.data, rows, dim, model_.rms_norm_eps,
-                                               c.stream);
-            }
-        }
-
-        if (lw.mixer == MixerKind::gdp) {
-            run_gdp_block(c, lw, x_mixer, mixer_out, rows, is_prefill, defer_gdp, slots_dev,
-                          bucket_slots, slot_id);
-        } else {
-            run_dsa_block(c, lw, x_mixer, mixer_out, rows, pos0, pos_dev, is_prefill, sparse_dsa,
-                          block_table, max_pages, slots_dev, bucket_slots, slot_id);
-        }
-
-        if (!c.is_measuring()) {
-            maybe_dump(b, "mixer_out", mixer_out.data, mixer_out.numel() * sizeof(uint16_t), false,
-                       c.stream);
-            kernels_nc::wide_res_write_mix(streams.data, lw.hc_attn.mix, lw.hc_attn.write,
-                                           mixer_out.data, nullptr, rows, dim, c.stream);
-        }
-
-        if (lw.ffn == FfnKind::dense) {
-            if (!c.is_measuring()) {
-                kernels_nc::wide_res_read_norm(streams.data, lw.hc_ffn.read, lw.ffn_norm,
-                                               x_ffn.data, rows, dim, model_.rms_norm_eps,
-                                               c.stream);
-            }
-            nn::Mlp dense_mlp{
-                .fc1 = nn::Linear{lw.dense_ffn.w1, nullptr, &facts(), &paths()},
-                .up = {},
-                .fc2 = nn::Linear{lw.dense_ffn.w2, nullptr, &facts(), &paths()},
-                .act = nn::Activation::squared_relu_tanh,
-                .chunk_rows = 4096,
-                .act_clamp = arch.act_clamp,
-            };
-            dense_mlp.forward(c, x_ffn, ffn_out);
-            const edit::Visit mlp_edit = edit_plan_.mlp_at(b);
-            const float* steer_f32 = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
-            if (!c.is_measuring()) {
-                maybe_dump(b, "ffn_out", ffn_out.data, ffn_out.numel() * sizeof(uint16_t), false,
-                           c.stream);
-                kernels_nc::wide_res_write_mix(streams.data, lw.hc_ffn.mix, lw.hc_ffn.write,
-                                               ffn_out.data, nullptr, rows, dim, c.stream,
-                                               steer_f32);
-            }
-        } else if (lw.ffn == FfnKind::moe) {
-            if (!c.is_measuring()) {
-                kernels_nc::wide_res_read_norm(streams.data, lw.hc_ffn.read, lw.ffn_norm,
-                                               x_ffn.data, rows, dim, model_.rms_norm_eps,
-                                               c.stream);
-            }
-            nn::Tensor<const __nv_bfloat16> x_routed = pre_moe_shortcut ? x_moe_pre : x_ffn;
-            run_latent_moe_block(c, lw, x_ffn, x_routed, ffn_out, moe_routed_out, rows, is_prefill);
-            const edit::Visit mlp_edit = edit_plan_.mlp_at(b);
-            const float* steer_f32 = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
-            if (!c.is_measuring()) {
-                maybe_dump(b, "moe_shared_out", ffn_out.data, ffn_out.numel() * sizeof(uint16_t),
-                           false, c.stream);
-                maybe_dump(b, "moe_routed_out", moe_routed_out.data,
-                           moe_routed_out.numel() * sizeof(uint16_t), false, c.stream);
-                kernels_nc::wide_res_write_mix(streams.data, lw.hc_ffn.mix, lw.hc_ffn.write,
-                                               ffn_out.data, moe_routed_out.data, rows, dim,
-                                               c.stream, steer_f32);
-            }
-        }
-        if (!c.is_measuring()) {
-            maybe_dump(b, "streams", streams.data, streams.numel() * sizeof(float), true, c.stream);
-        }
+        emit_transformer_block(c, b, streams, x_mixer, mixer_out, x_ffn, x_moe_pre, ffn_out,
+                               moe_routed_out, rows, pos0, pos_dev, is_prefill, defer_gdp,
+                               sparse_dsa, block_table, max_pages, slots_dev, bucket_slots,
+                               slot_id);
     }
 
     if (!c.is_measuring() && kv::is_sealed(state_->kv_fmt) && !is_prefill && state_->num_dsa > 0) {
@@ -893,7 +1006,7 @@ void NemochonkRuntime::emit_step_body(nn::Ctx& c, const StepGraphKey& key, int r
     }
 
     if (key.head_kind == StepHeadKind::pruned_topk && state_->pruned_unembed.ready &&
-        rows <= kernels::head::pruned::k_max_batch_rows && softcap <= 0.0f) {
+        rows <= kernels::head::pruned::k_max_batch_rows) {
         if (!c.is_measuring()) {
             const auto h = state_->pruned_unembed.handle();
             kernels::head::pruned::topk(y_final.data, rows, k_graph_top_k, h.weights, h.index,
@@ -912,8 +1025,9 @@ void NemochonkRuntime::emit_step_body(nn::Ctx& c, const StepGraphKey& key, int r
 
 void NemochonkRuntime::measure_and_alloc_decode_scratch() {
     std::size_t peak = 0;
-    const std::array<int, 3> probe_rows{1, k_max_decode_m,
-                                        std::min(k_max_step_rows, std::max(k_max_decode_m, state_->max_slots))};
+    const std::array<int, 3> probe_rows{
+        1, k_max_decode_m,
+        std::min(k_max_step_rows, std::max(k_max_decode_m, state_->max_slots))};
     for (int r : probe_rows) {
         for (bool sp : {false, true}) {
             StepGraphKey key{};
@@ -930,50 +1044,21 @@ void NemochonkRuntime::measure_and_alloc_decode_scratch() {
             peak = std::max(peak, m.total_bytes());
         }
     }
+    if (mtp_drafter_ != nullptr) {
+        for (int r : {1, k_max_decode_m}) {
+            for (bool sp : {false, true}) {
+                nn::Ctx m = nn::Ctx::measure();
+                mtp_drafter_->emit_single_step(m, nullptr, nullptr, r, 0, nullptr, false, sp,
+                                               nullptr, state_->dev_logits, state_->dev_argmax,
+                                               false);
+                peak = std::max(peak, m.total_bytes());
+            }
+        }
+    }
     const std::size_t alloc_bytes = std::max<std::size_t>(peak, 4096);
     if (state_->decode_scratch.capacity_bytes() < alloc_bytes) {
         state_->decode_scratch = cuda::Arena(alloc_bytes);
     }
-}
-
-void NemochonkRuntime::ensure_prefill_scratch(int chunk_tokens) {
-    if (chunk_tokens <= state_->prefill_chunk_cap && state_->prefill_scratch.data() != nullptr &&
-        state_->prefill_io_arena.data() != nullptr) {
-        return;
-    }
-    const int target = std::max(chunk_tokens, 64);
-    StepGraphKey key{};
-    key.bucket_rows = 0;
-    key.head_kind = StepHeadKind::prefill_last;
-    key.flags = k_step_sparse_dsa;
-    nn::Ctx m = nn::Ctx::measure();
-    emit_step_body(m, key, target, 0, nullptr, nullptr, nullptr, nullptr, 1, true, false, nullptr, 0,
-                   state_->dev_logits, nullptr, 0);
-    const std::size_t need = std::max<std::size_t>(m.total_bytes(), 4096);
-    if (state_->prefill_scratch.capacity_bytes() < need) {
-        state_->prefill_scratch = cuda::Arena(need);
-    }
-    const std::size_t row_bytes = static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
-    Bump pb;
-    const std::size_t tok_off =
-        model::bump_offset(pb, static_cast<std::size_t>(target) * sizeof(int32_t));
-    const std::size_t emb_off =
-        model::bump_offset(pb, static_cast<std::size_t>(target) * row_bytes);
-    const std::size_t y_off = model::bump_offset(pb, static_cast<std::size_t>(target) * row_bytes);
-    const std::size_t brk_off = model::bump_offset(pb, row_bytes);
-    const std::size_t end_off = model::bump_offset(pb, row_bytes);
-    const std::size_t st_off = model::bump_offset(pb, 2u * sizeof(int32_t));
-    if (state_->prefill_io_arena.capacity_bytes() < pb.offset) {
-        state_->prefill_io_arena = cuda::Arena(pb.offset);
-    }
-    auto* base = static_cast<std::byte*>(state_->prefill_io_arena.data());
-    state_->prefill_tok_dev = reinterpret_cast<int32_t*>(base + tok_off);
-    state_->prefill_emb_dev = reinterpret_cast<__nv_bfloat16*>(base + emb_off);
-    state_->prefill_y_dev = reinterpret_cast<__nv_bfloat16*>(base + y_off);
-    state_->vision_break_emb_dev = reinterpret_cast<__nv_bfloat16*>(base + brk_off);
-    state_->vision_end_emb_dev = reinterpret_cast<__nv_bfloat16*>(base + end_off);
-    state_->vision_special_tok_dev = reinterpret_cast<int32_t*>(base + st_off);
-    state_->prefill_chunk_cap = target;
 }
 
 void NemochonkRuntime::run_or_replay_step(const StepGraphKey& key,
@@ -1017,7 +1102,6 @@ void NemochonkRuntime::set_inputs(std::span<const int32_t> tokens, int position)
     }
     in.pos[0] = static_cast<int64_t>(position);
     in.pos[1] = static_cast<int64_t>(position);
-    in.cur_gdp_bank = state_->pending_gdp.cur_bank;
     in.active_rows = m;
     in.active_slots = 1;
     state_->cur_pos = position;
@@ -1123,182 +1207,6 @@ const float* NemochonkRuntime::decode_logits(int32_t token, int position) {
     state_->cur_pos = position + 1;
     if (!state_->host_slot_pos.empty()) state_->host_slot_pos[0] = state_->cur_pos;
     return logits;
-}
-
-PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
-    PrefillResult out{};
-    const int n_tok = static_cast<int>(req.tokens.size());
-    if (n_tok <= 0) return out;
-
-    const int slot_id = req.slot_id;
-    SEPPIA_CHECK(slot_id >= 0 && slot_id < state_->max_slots,
-                 "nemochonk::prefill: invalid slot_id");
-    SEPPIA_CHECK(req.start_pos >= 0 && req.start_pos + n_tok <= state_->max_ctx,
-                 "nemochonk::prefill: prompt exceeds max_ctx_tokens");
-
-    Stream s = stream_.get();
-    flush_pending_gdp_if_needed(s);
-    ensure_mapped_ctx(req.start_pos + n_tok, s);
-
-    if (!req.page_ids.empty()) {
-        set_slot_pages(slot_id, req.page_ids);
-    }
-    const int32_t* const block_table =
-        (state_->batch_pool_initialized && !state_->host_slot_pages[static_cast<std::size_t>(slot_id)].empty())
-            ? (state_->dev_block_tables +
-               static_cast<int64_t>(slot_id) * state_->max_pages_per_slot)
-            : nullptr;
-    const int max_pages = block_table != nullptr ? state_->max_pages_per_slot : 0;
-
-    const int chunk_cap = std::max(64, cfg_.profile.prefill_chunk_tokens);
-    ensure_prefill_scratch(std::min(n_tok, chunk_cap));
-
-    std::vector<EncodedVisionImage> enc_imgs;
-    if (!req.images.empty()) {
-        SEPPIA_CHECK(vision_ != nullptr,
-                     "nemochonk::prefill: image supplied but vision encoder is not loaded");
-        enc_imgs.reserve(req.images.size());
-        for (const PromptImage& img : req.images) {
-            SEPPIA_CHECK(img.rgb != nullptr && !img.rgb->empty(),
-                         "nemochonk::prefill: empty image payload");
-            enc_imgs.push_back(vision_->encode(img.rgb->data(), img.height_px, img.width_px));
-        }
-        state_->host_special_ids_pinned[0] = weights_->arch.vision.image_break_id;
-        state_->host_special_ids_pinned[1] = weights_->arch.vision.image_end_id;
-        CUDA_CHECK(cudaMemcpyAsync(state_->vision_special_tok_dev, state_->host_special_ids_pinned,
-                                   2u * sizeof(int32_t), cudaMemcpyHostToDevice, s));
-        nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
-                                  state_->decode_scratch.capacity_bytes(), s);
-        nn::Embedding emb{weights_->embed, nullptr, &paths(), model_.rms_norm_eps};
-        if (weights_->embed_on_host) {
-            emb.forward_host(
-                c, std::span<const int32_t>(state_->host_special_ids_pinned, 1),
-                nn::Tensor<__nv_bfloat16>{state_->vision_break_emb_dev, 1, model_.hidden});
-            emb.forward_host(
-                c, std::span<const int32_t>(state_->host_special_ids_pinned + 1, 1),
-                nn::Tensor<__nv_bfloat16>{state_->vision_end_emb_dev, 1, model_.hidden});
-        } else {
-            emb.forward(c, state_->vision_special_tok_dev, 1,
-                        nn::Tensor<__nv_bfloat16>{state_->vision_break_emb_dev, 1, model_.hidden});
-            emb.forward(c, state_->vision_special_tok_dev + 1, 1,
-                        nn::Tensor<__nv_bfloat16>{state_->vision_end_emb_dev, 1, model_.hidden});
-        }
-    }
-
-    const bool capture_mtp_h = (drafter != nullptr && drafter->has_taps()) || req.record_taps;
-    int32_t* const chunk_tok_dev = state_->prefill_tok_dev;
-    __nv_bfloat16* const chunk_emb_dev = state_->prefill_emb_dev;
-    __nv_bfloat16* const chunk_y_dev = state_->prefill_y_dev;
-
-    float* const slot_logits_dst =
-        (slot_id > 0 && state_->dev_batch_logits != nullptr)
-            ? (state_->dev_batch_logits +
-               static_cast<int64_t>(slot_id) * static_cast<int64_t>(model_.vocab_size))
-            : state_->dev_logits;
-
-    int done = 0;
-    while (done < n_tok) {
-        if (req.cancel.is_requested()) {
-            out.cancelled = true;
-            out.processed_tokens = done;
-            return out;
-        }
-        const int cur = std::min(chunk_cap, n_tok - done);
-        const int pos0 = req.start_pos + done;
-        const bool is_last = (done + cur == n_tok);
-
-        const std::span<const int32_t> chunk_host =
-            req.tokens.subspan(static_cast<std::size_t>(done), static_cast<std::size_t>(cur));
-        const __nv_bfloat16* emb_override = nullptr;
-
-        if (!req.images.empty() || weights_->embed_on_host) {
-            nn::Ctx ec = nn::Ctx::over(state_->prefill_scratch.data(),
-                                       state_->prefill_scratch.capacity_bytes(), s);
-            nn::Tensor<__nv_bfloat16> emb_t{chunk_emb_dev, cur, model_.hidden};
-            if (weights_->embed_on_host) {
-                embed_tokens_to_bf16(ec, nullptr, chunk_host, cur, emb_t);
-            } else {
-                CUDA_CHECK(cudaMemcpyAsync(chunk_tok_dev, chunk_host.data(),
-                                           static_cast<std::size_t>(cur) * sizeof(int32_t),
-                                           cudaMemcpyHostToDevice, s));
-                embed_tokens_to_bf16(ec, chunk_tok_dev, {}, cur, emb_t);
-            }
-            for (std::size_t ii = 0; ii < req.images.size(); ++ii) {
-                const PromptImage& pi = req.images[ii];
-                const EncodedVisionImage& ev = enc_imgs[ii];
-                const int img_begin = pi.token_pos;
-                const int img_end = pi.token_pos + ev.total_tokens;
-                const int ov_begin = std::max(pos0, img_begin);
-                const int ov_end = std::min(pos0 + cur, img_end);
-                if (ov_begin < ov_end) {
-                    kernels_nc::pixtral_scatter_image_tokens(
-                        emb_t.data, ev.patch_embeddings.data(), state_->vision_break_emb_dev,
-                        state_->vision_end_emb_dev, ov_begin - pos0, ov_begin - img_begin,
-                        ov_end - ov_begin, ev.merged_h, ev.merged_w, model_.hidden, s);
-                }
-            }
-            emb_override = emb_t.data;
-        } else {
-            CUDA_CHECK(cudaMemcpyAsync(chunk_tok_dev, chunk_host.data(),
-                                       static_cast<std::size_t>(cur) * sizeof(int32_t),
-                                       cudaMemcpyHostToDevice, s));
-        }
-
-        StepGraphKey key{};
-        key.head_kind = (is_last && req.wants_logits) ? StepHeadKind::prefill_last
-                                                      : StepHeadKind::none;
-        key.flags =
-            (block_table != nullptr ? static_cast<uint16_t>(k_step_paged_kv) : uint16_t{0}) |
-            (wants_sparse_dsa(pos0 + cur, model_) ? static_cast<uint16_t>(k_step_sparse_dsa)
-                                                  : uint16_t{0}) |
-            (edit_plan_.is_active() ? static_cast<uint16_t>(k_step_has_edit) : uint16_t{0});
-
-        nn::Ctx pc = nn::Ctx::over(state_->prefill_scratch.data(),
-                                   state_->prefill_scratch.capacity_bytes(), s);
-        emit_step_body(pc, key, cur, pos0, nullptr, chunk_tok_dev, emb_override, nullptr, 1, true,
-                       false, block_table, max_pages,
-                       (is_last && req.wants_logits) ? slot_logits_dst : nullptr,
-                       capture_mtp_h ? chunk_y_dev : nullptr, slot_id);
-
-        if (capture_mtp_h) {
-            const auto* y_u16 = reinterpret_cast<const uint16_t*>(chunk_y_dev);
-            if (drafter != nullptr) {
-                if (slot_id == 0) {
-                    drafter->note_prompt(chunk_host, y_u16, pos0, s);
-                } else {
-                    drafter->observe_slot(slot_id, pos0, chunk_host, y_u16, s);
-                }
-            }
-            const std::size_t row_bytes =
-                static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
-            const __nv_bfloat16* last_h =
-                chunk_y_dev +
-                static_cast<std::size_t>(cur - 1) * static_cast<std::size_t>(model_.hidden);
-            CUDA_CHECK(cudaMemcpyAsync(
-                state_->prev_chunk_last_h +
-                    static_cast<std::size_t>(slot_id) * static_cast<std::size_t>(model_.hidden),
-                last_h, row_bytes, cudaMemcpyDeviceToDevice, s));
-            state_->prev_chunk_last_pos[static_cast<std::size_t>(slot_id)] = pos0 + cur - 1;
-            if (is_last) {
-                CUDA_CHECK(cudaMemcpyAsync(state_->dev_y_final, last_h, row_bytes,
-                                           cudaMemcpyDeviceToDevice, s));
-            }
-        } else if (drafter != nullptr) {
-            if (slot_id == 0) {
-                drafter->note_prompt(chunk_host, nullptr, pos0, s);
-            } else {
-                drafter->observe_slot(slot_id, pos0, chunk_host, nullptr, s);
-            }
-        }
-
-        done += cur;
-        state_->host_slot_pos[static_cast<std::size_t>(slot_id)] = req.start_pos + done;
-        if (slot_id == 0) state_->cur_pos = req.start_pos + done;
-    }
-
-    out.processed_tokens = done;
-    out.last_logits_dev = req.wants_logits ? slot_logits_dst : nullptr;
-    return out;
 }
 
 void NemochonkRuntime::copy_logits_to_host(const float* logits_dev,

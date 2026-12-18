@@ -179,11 +179,11 @@ void repack_mxfp4_even_odd_to_split_half(const uint8_t* w_u8, const uint8_t* sca
     }
 }
 
-void quantize_bf16_qat_mxfp8(const uint16_t* w_bf16, const float* qscale_f32, uint8_t* dst_fp8,
-                             uint8_t* dst_e8m0, int rows, int cols) {
-    if (w_bf16 == nullptr || qscale_f32 == nullptr || dst_fp8 == nullptr || dst_e8m0 == nullptr ||
-        rows <= 0 || cols <= 0 || (cols % 32) != 0) {
-        throw std::invalid_argument("nemochonk: invalid QAT MXFP8 quantization arguments");
+void quantize_bf16_mxfp8(const uint16_t* w_bf16, const float* qscale_f32_or_null, uint8_t* dst_fp8,
+                         uint8_t* dst_e8m0, int rows, int cols) {
+    if (w_bf16 == nullptr || dst_fp8 == nullptr || dst_e8m0 == nullptr || rows <= 0 || cols <= 0 ||
+        (cols % 32) != 0) {
+        throw std::invalid_argument("nemochonk: invalid MXFP8 quantization arguments");
     }
     const std::size_t n_groups = static_cast<std::size_t>(cols / 32);
     const std::size_t total_groups =
@@ -191,18 +191,72 @@ void quantize_bf16_qat_mxfp8(const uint16_t* w_bf16, const float* qscale_f32, ui
     (void)checked_mul_bytes(total_groups, std::size_t{32}, "mxfp8 elements");
 
     for (std::size_t g = 0; g < total_groups; ++g) {
-        const float s = qscale_f32[g];
-        dst_e8m0[g] = validate_qat_scale_e8m0(s);
-        const float inv_s = 1.0f / s;
         const uint16_t* const src = w_bf16 + g * 32u;
         uint8_t* const dst = dst_fp8 + g * 32u;
+        float vals[32];
+        float amax = 0.0f;
         for (int k = 0; k < 32; ++k) {
             const float w = seppia::bf16_to_f32(src[k]);
-            if (std::isnan(w)) {
-                throw std::invalid_argument("nemochonk: NaN weight in QAT MXFP8 quantization");
+            if (!std::isfinite(w)) {
+                throw std::invalid_argument("nemochonk: non-finite weight in MXFP8 quantization");
             }
-            const float clamped = std::clamp(w * inv_s, -448.0f, 448.0f);
+            vals[k] = w;
+            amax = std::max(amax, std::fabs(w));
+        }
+
+        float inv_s = 0.0f;
+        if (qscale_f32_or_null != nullptr) {
+            const float s = qscale_f32_or_null[g];
+            dst_e8m0[g] = validate_qat_scale_e8m0(s);
+            inv_s = 1.0f / s;
+        } else if (amax < 1e-30f) {
+            dst_e8m0[g] = 0x7Fu;
+            std::memset(dst, 0, 32u);
+            continue;
+        } else {
+            int exp = 0;
+            const float mant = std::frexp(amax / 448.0f, &exp);
+            int e = (mant > 0.5f) ? exp : (exp - 1);
+            e = std::clamp(e, -126, 126);
+            dst_e8m0[g] = static_cast<uint8_t>(e + 127);
+            inv_s = std::ldexp(1.0f, -e);
+        }
+
+        for (int k = 0; k < 32; ++k) {
+            const float clamped = std::clamp(vals[k] * inv_s, -448.0f, 448.0f);
             dst[k] = seppia::f32_to_fp8_e4m3(clamped);
+        }
+    }
+}
+
+void pack_bf16_to_q8_0_host(const uint16_t* w_bf16, int8_t* dst_qs, uint16_t* dst_ds, int rows,
+                            int cols) {
+    if (w_bf16 == nullptr || dst_qs == nullptr || dst_ds == nullptr || rows <= 0 || cols <= 0 ||
+        (cols % 32) != 0) {
+        throw std::invalid_argument("nemochonk: invalid Q8_0 host pack arguments");
+    }
+    const std::size_t n_groups = static_cast<std::size_t>(cols / 32);
+    const std::size_t total_groups =
+        checked_mul_bytes(static_cast<std::size_t>(rows), n_groups, "q8_0 groups");
+    for (std::size_t g = 0; g < total_groups; ++g) {
+        const uint16_t* const src = w_bf16 + g * 32u;
+        int8_t* const dst = dst_qs + g * 32u;
+        float vals[32];
+        float amax = 0.0f;
+        for (int k = 0; k < 32; ++k) {
+            const float w = seppia::bf16_to_f32(src[k]);
+            if (!std::isfinite(w)) {
+                throw std::invalid_argument("nemochonk: non-finite weight in Q8_0 pack");
+            }
+            vals[k] = w;
+            amax = std::max(amax, std::fabs(w));
+        }
+        const float d = (amax >= 1e-30f) ? (amax / 127.0f) : 0.0f;
+        const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        dst_ds[g] = seppia::f32_to_f16(d);
+        for (int k = 0; k < 32; ++k) {
+            const int q = std::clamp(static_cast<int>(std::lrint(vals[k] * inv_d)), -127, 127);
+            dst[k] = static_cast<int8_t>(q);
         }
     }
 }

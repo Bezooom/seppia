@@ -73,7 +73,7 @@ void test_bicubic_opencv_exactness() {
     }
 
     for (const auto& [dh, dw] : std::vector<std::pair<int, int>>{
-             {17, 23}, {28, 28}, {14, 28}, {56, 42}}) {
+             {17, 23}, {17, 46}, {34, 23}, {28, 28}, {14, 28}, {56, 42}}) {
         const std::vector<float> got = image::resize_bicubic_opencv(rgb, src_h, src_w, dh, dw);
         const std::vector<float> ref = ref_bicubic_opencv(rgb, src_h, src_w, dh, dw);
         SEPPIA_TEST_EQ(got.size(), ref.size());
@@ -94,6 +94,10 @@ void test_grid_spec_max_side_deferred() {
     SEPPIA_TEST_EQ(gs.tokens(100, 200), 4 * (8 + 1));
     SEPPIA_TEST_EQ(gs.tokens(3080, 1540), 55 * (28 + 1));
     SEPPIA_TEST_EQ(gs.tokens(1540, 1540), 55 * (55 + 1));
+    SEPPIA_TEST_EQ(image::round_half_even_pos(2.5), 2);
+    SEPPIA_TEST_EQ(image::round_half_even_pos(3.5), 4);
+    SEPPIA_TEST_EQ(image::round_half_even_pos(768.5), 768);
+    SEPPIA_TEST_EQ(image::round_half_even_pos(769.5), 770);
 }
 
 }  // namespace

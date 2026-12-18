@@ -5,16 +5,32 @@ namespace seppia::models::nemochonk {
 namespace {
 
 inline constexpr std::string_view k_nemochonk_default_template =
-    R"jinja({%- macro content(message, state) -%}
+    R"jinja({%- macro rstrip_spaces(s) -%}
+    {%- set ns_r = namespace(end=s | length) -%}
+    {%- for _ in range(s | length) -%}
+        {%- if ns_r.end > 0 and s[ns_r.end - 1] == ' ' -%}
+            {%- set ns_r.end = ns_r.end - 1 -%}
+        {%- endif -%}
+    {%- endfor -%}
+    {{- s[:ns_r.end] -}}
+{%- endmacro -%}
+{%- macro content(message, state, trim_tail=false, keep_think=true) -%}
     {%- set state.sep = '\n\n' if state.text else '' -%}
     {%- if message.content is string and message.content -%}
-        {{- state.sep + message.content -}}
+        {{- state.sep + (rstrip_spaces(message.content) if trim_tail else message.content) -}}
         {%- set state.text = true -%}
     {%- elif message.content -%}
+        {%- set ns_c = namespace(last_text=-1) -%}
+        {%- for part in message.content -%}
+            {%- if part.type == 'text' and part.text -%}
+                {%- set ns_c.last_text = loop.index0 -%}
+            {%- endif -%}
+        {%- endfor -%}
         {%- for part in message.content -%}
             {%- if part.type == 'text' -%}
                 {%- if part.text -%}
-                    {{- state.sep + part.text -}}
+                    {%- set t = rstrip_spaces(part.text) if (trim_tail and loop.index0 == ns_c.last_text) else part.text -%}
+                    {{- state.sep + t -}}
                     {%- set state.sep = '' -%}
                     {%- set state.text = true -%}
                 {%- endif -%}
@@ -23,11 +39,13 @@ inline constexpr std::string_view k_nemochonk_default_template =
                 {%- set state.sep = '' -%}
                 {%- set state.text = false -%}
             {%- elif part.type == 'thinking' and message.role == 'assistant' -%}
-                {{- '[THINK]' + part.thinking -}}
-                {%- set state.sep = '' -%}
-                {%- set state.text = false -%}
-                {%- if part.closed is not defined or part.closed -%}
-                    {{- '[/THINK]' -}}
+                {%- if keep_think -%}
+                    {{- '[THINK]' + part.thinking -}}
+                    {%- set state.sep = '' -%}
+                    {%- set state.text = false -%}
+                    {%- if part.closed is not defined or part.closed -%}
+                        {{- '[/THINK]' -}}
+                    {%- endif -%}
                 {%- endif -%}
             {%- else -%}
                 {{- raise_exception('Unsupported content for ' + message.role) -}}
@@ -37,7 +55,13 @@ inline constexpr std::string_view k_nemochonk_default_template =
 {%- endmacro -%}
 
 {{- bos_token -}}
-{%- set ns = namespace(first_user=true, calls=[], results=[], text=false) -%}
+{%- set ns = namespace(first_user=true, calls=[], results=[], text=false, last_user_idx=-1) -%}
+{%- for message in messages -%}
+    {%- if message.role == 'user' -%}
+        {%- set ns.last_user_idx = loop.index0 -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- set keep_all_thinking = preserve_thinking | default(false) -%}
 {%- for message in messages -%}
     {%- set first = loop.first or messages[loop.index0 - 1].role != message.role -%}
     {%- set last = loop.last or messages[loop.index].role != message.role -%}
@@ -73,11 +97,13 @@ inline constexpr std::string_view k_nemochonk_default_template =
         {{- content(message, ns) -}}
         {%- if last %}{{ '[/INST]' }}{% endif -%}
     {%- elif message.role == 'assistant' -%}
-        {%- if message.reasoning_content -%}
+        {%- set keep_think = keep_all_thinking or (loop.index0 >= ns.last_user_idx) -%}
+        {%- if keep_think and message.reasoning_content -%}
             {{- '[THINK]' + message.reasoning_content + '[/THINK]' -}}
             {%- set ns.text = false -%}
         {%- endif -%}
-        {{- content(message, ns) -}}
+        {%- set trim_tail = last and (not message.prefix) -%}
+        {{- content(message, ns, trim_tail, keep_think) -}}
         {%- if first %}{% set ns.calls = [] %}{% endif -%}
         {%- set ns.calls = ns.calls + (message.tool_calls or []) -%}
         {%- if last -%}
@@ -120,6 +146,8 @@ const text::ChatDialect& chat_dialect() noexcept {
         .add_generation_prompt = true,
         .normalize_content_parts = true,
         .trim_stream_text = false,
+        .strip_leading_newline_after_think = true,
+        .prefer_fallback_if_missing_tools = true,
         .probe_token = "[INST]",
         .probe_token_alt = "[MODEL_SETTINGS]",
         .turn_open = {},

@@ -3,6 +3,7 @@
 #include "core/arena.h"
 #include "core/dma_batch.h"
 #include "core/heap.h"
+#include "core/l2_window.h"
 #include "core/memory.h"
 #include "core/perf.h"
 #include "core/stream.h"
@@ -65,7 +66,10 @@ constexpr uint8_t pick_step_row_bucket(int rows) noexcept {
     if (rows <= 4) return 4;
     if (rows <= 8) return 8;
     if (rows <= 16) return 16;
+    if (rows <= 20) return 20;
+    if (rows <= 24) return 24;
     if (rows <= 32) return 32;
+    if (rows <= 48) return 48;
     return 64;
 }
 
@@ -81,25 +85,35 @@ enum class StepKind : uint8_t {
     linear_decode = 0,
     wide_verify = 1,
     batch_decode = 2,
-    mtp_advance = 3,
-    mtp_propose = 4,
-    mtp_commit = 5,
-    mtp_tail = 6,
-    solo_mega = 7,
+    mtp_propose = 3,
 };
 
 enum StepFlags : uint16_t {
     k_step_paged_kv = 1u << 0,
     k_step_sparse_dsa = 1u << 1,
     k_step_mtp_sparse = 1u << 2,
-    k_step_tree_mask = 1u << 3,
-    k_step_batch_tree = 1u << 4,
-    k_step_has_edit = 1u << 5,
-    k_step_has_modifiers = 1u << 6,
-    k_step_has_bitmask = 1u << 7,
-    k_step_has_mtp_tap = 1u << 8,
-    k_step_stochastic = 1u << 9,
+    k_step_has_edit = 1u << 3,
+    k_step_has_modifiers = 1u << 4,
+    k_step_has_bitmask = 1u << 5,
+    k_step_defer_gdp = 1u << 6,
+    k_step_mtp_q4_head = 1u << 7,
 };
+
+constexpr uint8_t pick_dsa_horizon_bucket(int needed_tokens, int max_ctx) noexcept {
+    const int capped = needed_tokens < max_ctx ? needed_tokens : max_ctx;
+    int lim = 4096;
+    uint8_t b = 0;
+    while (lim < capped && b < 10) {
+        lim <<= 1;
+        ++b;
+    }
+    return b;
+}
+
+constexpr int dsa_horizon_from_bucket(uint8_t bucket, int max_ctx) noexcept {
+    const int lim = 4096 << (bucket < 10 ? bucket : 10);
+    return lim < max_ctx ? lim : max_ctx;
+}
 
 struct StepGraphKey {
     uint8_t bucket_rows = 0;
@@ -108,6 +122,7 @@ struct StepGraphKey {
     StepKind step_kind = StepKind::linear_decode;
     uint16_t flags = 0;
     uint8_t mtp_steps = 0;
+    uint8_t dsa_horizon_bucket = 0;
 
     constexpr bool operator==(const StepGraphKey&) const noexcept = default;
 };
@@ -117,7 +132,6 @@ static_assert(!std::is_polymorphic_v<StepGraphKey>);
 struct StepInDev {
     int32_t tokens[k_max_step_rows]{};
     int64_t pos[2]{};
-    int32_t cur_gdp_bank = 0;
     int32_t active_rows = 1;
     int32_t active_slots = 1;
 };
@@ -214,6 +228,7 @@ struct GdpWeights {
     const float* neg_exp_a = nullptr;
     const float* dt_bias = nullptr;
     const float* o_norm = nullptr;
+    bool v_needs_runtime_reorder = false;
 };
 
 struct DsaWeights {
@@ -270,6 +285,7 @@ struct MoeCachePlane {
     std::size_t stride_bytes = 0;
     std::size_t chunk_bytes = 0;
     int fetch_scratch_slots = 0;
+    int max_slots = 0;
 };
 
 struct Weights {
@@ -306,12 +322,35 @@ struct Weights {
 struct PendingGdpState {
     bool solo_active = false;
     bool batch_active = false;
-    int32_t cur_bank = 0;
     kernels::TreeCommit solo_commit{};
     int batch_bucket_slots = 0;
     std::array<kernels::SlotInput, k_max_active_slots> batch_slots{};
     std::array<int32_t, k_max_active_slots> batch_accepted{};
     std::array<kernels::SlotTreeCommit, k_max_active_slots> batch_commits{};
+};
+
+struct PrefetchJoinGuard {
+    Stream main_stream = nullptr;
+    cudaEvent_t done_event = nullptr;
+    bool armed = false;
+
+    void join() noexcept {
+        if (!armed) return;
+        armed = false;
+        if (main_stream != nullptr && done_event != nullptr) {
+            const cudaError_t err =
+                cudaStreamWaitEvent(static_cast<cudaStream_t>(main_stream), done_event, 0);
+            if (err != cudaSuccess) (void)cudaGetLastError();
+        }
+    }
+
+    ~PrefetchJoinGuard() noexcept { join(); }
+
+    PrefetchJoinGuard() = default;
+    PrefetchJoinGuard(Stream s, cudaEvent_t ev) noexcept
+        : main_stream(s), done_event(ev), armed(s != nullptr && ev != nullptr) {}
+    PrefetchJoinGuard(const PrefetchJoinGuard&) = delete;
+    PrefetchJoinGuard& operator=(const PrefetchJoinGuard&) = delete;
 };
 
 struct State {
@@ -340,23 +379,29 @@ struct State {
     uint8_t* idx_k_pool[kv::k_max_full_visits]{};
 
     cuda::Arena gdp_arena;
-    std::array<std::vector<float*>, 2> gdp_conv{};
+    std::vector<float*> gdp_conv;
     std::vector<float*> gdp_rec;
     int64_t gdp_conv_slot_stride = 0;
     int64_t gdp_rec_slot_stride = 0;
+    cuda::L2PersistPartition l2_persist;
+    void* gdp_rec_slot0_base = nullptr;
+    std::size_t gdp_rec_slot0_bytes = 0;
 
     cuda::Arena gdp_stash_arena;
     int gdp_stash_max_rows = 0;
-    std::array<std::vector<__nv_bfloat16*>, 2> gdp_qkv_stash{};
-    std::array<std::vector<__nv_bfloat16*>, 2> gdp_conv_in_stash{};
-    std::array<std::vector<__nv_bfloat16*>, 2> gdp_a_stash{};
-    std::array<std::vector<__nv_bfloat16*>, 2> gdp_b_stash{};
-    std::array<kernels_nc::GdpCommitLayerDesc*, 2> dev_gdp_commit_descs{};
+    std::vector<__nv_bfloat16*> gdp_conv_in_stash;
+    std::vector<__nv_bfloat16*> gdp_a_stash;
+    std::vector<__nv_bfloat16*> gdp_b_stash;
+    kernels_nc::GdpCommitLayerDesc* dev_gdp_commit_descs = nullptr;
     kernels::TreeCommit* dev_flush_tree_commit = nullptr;
     kernels::SlotInput* dev_flush_slots = nullptr;
     int32_t* dev_flush_accepted = nullptr;
     kernels::SlotTreeCommit* dev_flush_commits = nullptr;
     PendingGdpState pending_gdp{};
+
+    cuda::OwnedStream prefetch_stream_;
+    cuda::Event ev_pre_moe_ready_;
+    cuda::Event ev_prefetch_done_;
 
     int max_slots = 1;
     int max_kv_pages = 0;
@@ -415,6 +460,7 @@ struct State {
     cuda::Arena decode_scratch;
     cuda::Arena prefill_scratch;
     cuda::Arena prefill_io_arena;
+    cuda::Arena prefill_pass_arena;
     int32_t* prefill_tok_dev = nullptr;
     __nv_bfloat16* prefill_emb_dev = nullptr;
     __nv_bfloat16* prefill_y_dev = nullptr;
@@ -554,6 +600,15 @@ class NemochonkRuntime final : public ModelRuntime {
 
     void stage_step_in(Stream s);
 
+    void run_latent_moe_exec(nn::Ctx& c, const LatentMoeWeights& moe_w,
+                             nn::Tensor<const __nv_bfloat16> x_shared,
+                             nn::Tensor<const __nv_bfloat16> x_routed,
+                             nn::Tensor<__nv_bfloat16> shared_out,
+                             nn::Tensor<__nv_bfloat16> routed_out, int rows, bool is_prefill,
+                             const int32_t* pre_idx_remapped = nullptr,
+                             const float* pre_wts = nullptr,
+                             PrefetchJoinGuard* prefetch_guard = nullptr);
+
   private:
     void allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_kv_pages,
                              int initial_kv_pages, int checkpoint_slots);
@@ -563,6 +618,16 @@ class NemochonkRuntime final : public ModelRuntime {
     void embed_tokens_to_bf16(nn::Ctx& c, const int32_t* tok_dev,
                               std::span<const int32_t> host_tokens, int rows,
                               nn::Tensor<__nv_bfloat16> out);
+    void emit_transformer_block(nn::Ctx& c, int block_idx, nn::Tensor<float> streams,
+                                nn::Tensor<__nv_bfloat16> x_mixer,
+                                nn::Tensor<__nv_bfloat16> mixer_out,
+                                nn::Tensor<__nv_bfloat16> x_ffn,
+                                nn::Tensor<__nv_bfloat16> x_moe_pre,
+                                nn::Tensor<__nv_bfloat16> ffn_out,
+                                nn::Tensor<__nv_bfloat16> moe_routed_out, int rows, int pos0,
+                                const int64_t* pos_dev, bool is_prefill, bool defer_gdp,
+                                bool sparse_dsa, const int32_t* block_table, int max_pages,
+                                const kernels::SlotInput* slots_dev, int bucket_slots, int slot_id);
     void run_gdp_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                        nn::Tensor<__nv_bfloat16> out, int rows, bool is_prefill, bool defer_gdp,
                        const kernels::SlotInput* slots_dev, int bucket_slots, int slot_id);
@@ -570,11 +635,6 @@ class NemochonkRuntime final : public ModelRuntime {
                        nn::Tensor<__nv_bfloat16> out, int rows, int pos0, const int64_t* pos_dev,
                        bool is_prefill, bool sparse_dsa, const int32_t* block_table, int max_pages,
                        const kernels::SlotInput* slots_dev, int bucket_slots, int slot_id);
-    void run_latent_moe_block(nn::Ctx& c, const LayerWeights& lw,
-                              nn::Tensor<const __nv_bfloat16> x_shared,
-                              nn::Tensor<const __nv_bfloat16> x_routed,
-                              nn::Tensor<__nv_bfloat16> shared_out,
-                              nn::Tensor<__nv_bfloat16> routed_out, int rows, bool is_prefill);
     void maybe_dump(int block_idx, std::string_view tag, const void* dev_ptr, std::size_t bytes,
                     bool is_f32, Stream s) const;
 

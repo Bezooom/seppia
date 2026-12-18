@@ -51,8 +51,11 @@ void test_step_graph_key_and_io_fallback() {
     SEPPIA_TEST_EQ(nc::pick_step_row_bucket(3), 4);
     SEPPIA_TEST_EQ(nc::pick_step_row_bucket(8), 8);
     SEPPIA_TEST_EQ(nc::pick_step_row_bucket(12), 16);
+    SEPPIA_TEST_EQ(nc::pick_step_row_bucket(20), 20);
+    SEPPIA_TEST_EQ(nc::pick_step_row_bucket(24), 24);
     SEPPIA_TEST_EQ(nc::pick_step_row_bucket(32), 32);
-    SEPPIA_TEST_EQ(nc::pick_step_row_bucket(48), 64);
+    SEPPIA_TEST_EQ(nc::pick_step_row_bucket(48), 48);
+    SEPPIA_TEST_EQ(nc::pick_step_row_bucket(50), 64);
 
     nc::StepIoBuffer buf;
     buf.allocate(false);

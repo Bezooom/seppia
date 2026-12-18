@@ -107,11 +107,12 @@ DecodedRaw decode_stb(std::span<const std::uint8_t> bytes, const Limits& limits)
     return raw;
 }
 
-void composite_to_rgb(const DecodedRaw& raw, std::vector<std::uint8_t>& rgb) {
+void composite_to_rgb(const DecodedRaw& raw, std::vector<std::uint8_t>& rgb, AlphaBg alpha_bg) {
     const int width_px = raw.width_px;
     const int height_px = raw.height_px;
     const std::uint8_t* src = raw.pixels.get();
     std::uint8_t* dst = rgb.data();
+    const bool white_bg = (alpha_bg == AlphaBg::white);
 
     if (raw.channels == 3) {
         std::memcpy(dst, src, rgb.size());
@@ -132,7 +133,7 @@ void composite_to_rgb(const DecodedRaw& raw, std::vector<std::uint8_t>& rgb) {
             const int y_tile = y >> 3;
             for (int x = 0; x < width_px; ++x, src += 2, dst += 3) {
                 const int a = src[1];
-                const int bg = ((y_tile + (x >> 3)) & 1) == 0 ? 204 : 153;
+                const int bg = white_bg ? 255 : (((y_tile + (x >> 3)) & 1) == 0 ? 204 : 153);
                 const auto v = std::uint8_t((int(src[0]) * a + bg * (255 - a) + 127) / 255);
                 dst[0] = v;
                 dst[1] = v;
@@ -145,7 +146,7 @@ void composite_to_rgb(const DecodedRaw& raw, std::vector<std::uint8_t>& rgb) {
         const int y_tile = y >> 3;
         for (int x = 0; x < width_px; ++x, src += 4, dst += 3) {
             const int a = src[3];
-            const int bg = ((y_tile + (x >> 3)) & 1) == 0 ? 204 : 153;
+            const int bg = white_bg ? 255 : (((y_tile + (x >> 3)) & 1) == 0 ? 204 : 153);
             const int bg_term = bg * (255 - a) + 127;
             dst[0] = std::uint8_t((int(src[0]) * a + bg_term) / 255);
             dst[1] = std::uint8_t((int(src[1]) * a + bg_term) / 255);
@@ -252,7 +253,7 @@ Image decode(std::span<const std::uint8_t> bytes, const Limits& limits) {
     image.source_width_px = width_px;
     image.source_height_px = height_px;
     std::vector<std::uint8_t> rgb(std::size_t(width_px) * height_px * 3);
-    composite_to_rgb(raw, rgb);
+    composite_to_rgb(raw, rgb, limits.grid.alpha_bg);
     raw.pixels.reset();
 
     GridSpec eff = limits.grid;

@@ -21,11 +21,9 @@ namespace {
 
 constexpr int k_graph_top_k = kernels::head::pruned::k_max_top_k;
 
-StepHeadKind head_kind_from_sampler(const SamplerGraphKey& sk, bool has_softcap) noexcept {
+StepHeadKind head_kind_from_sampler(const SamplerGraphKey& sk) noexcept {
     if (sk.head_path == models::HeadPath::pruned_argmax) return StepHeadKind::pruned_argmax;
-    if (sk.head_path == models::HeadPath::pruned_topk && !has_softcap) {
-        return StepHeadKind::pruned_topk;
-    }
+    if (sk.head_path == models::HeadPath::pruned_topk) return StepHeadKind::pruned_topk;
     return StepHeadKind::dense_logits;
 }
 
@@ -137,9 +135,9 @@ BatchResult NemochonkRuntime::step_batch(const BatchRequest& req) {
     const bool has_pruned =
         state_->pruned_unembed.ready && exec_rows <= kernels::head::pruned::k_max_batch_rows;
     const SamplerGraphKey sk = state_->batch_sampler.select_graph_key(effective_req, has_pruned, false);
-    const StepHeadKind head_kind =
-        head_kind_from_sampler(sk, weights_->arch.softmax_tanh_gating > 0.0f);
+    const StepHeadKind head_kind = head_kind_from_sampler(sk);
 
+    const bool defer_gdp = any_draft;
     StepGraphKey key{};
     key.bucket_rows = bucket_rows;
     key.bucket_slots = static_cast<uint8_t>(capture_slots);
@@ -149,7 +147,8 @@ BatchResult NemochonkRuntime::step_batch(const BatchRequest& req) {
                 (any_sparse ? static_cast<uint16_t>(k_step_sparse_dsa) : uint16_t{0}) |
                 (edit_plan_.is_active() ? static_cast<uint16_t>(k_step_has_edit) : uint16_t{0}) |
                 (sk.has_modifiers ? static_cast<uint16_t>(k_step_has_modifiers) : uint16_t{0}) |
-                (sk.has_bitmask ? static_cast<uint16_t>(k_step_has_bitmask) : uint16_t{0});
+                (sk.has_bitmask ? static_cast<uint16_t>(k_step_has_bitmask) : uint16_t{0}) |
+                (defer_gdp ? static_cast<uint16_t>(k_step_defer_gdp) : uint16_t{0});
 
     const bool prev_graphs = graphs_enabled_;
     if (!req.allow_graph) {
@@ -164,7 +163,11 @@ BatchResult NemochonkRuntime::step_batch(const BatchRequest& req) {
         ~RestoreGraphs() noexcept { dst = val; }
     } restore_graphs{graphs_enabled_, prev_graphs};
 
-    const bool defer_gdp = any_draft;
+    std::optional<cuda::L2PersistSuspendGuard> l2_suspend;
+    if (capture_slots > 1) {
+        l2_suspend.emplace(stream);
+    }
+
     const bool had_graph = step_graphs_.contains(key);
     run_or_replay_step(key, [&](nn::Ctx& c) {
         emit_step_body(c, key, exec_rows, 0, nullptr, state_->dev_batch_tokens,

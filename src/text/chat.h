@@ -72,6 +72,8 @@ struct ChatDialect {
     bool add_generation_prompt = false;
     bool normalize_content_parts = false;
     bool trim_stream_text = false;
+    bool strip_leading_newline_after_think = false;
+    bool prefer_fallback_if_missing_tools = false;
 
     std::string_view probe_token;
     std::string_view probe_token_alt;
@@ -282,6 +284,7 @@ class StreamParser {
     bool parse_think_tags_ = false;
     bool parallel_tool_calls_ = true;
     bool in_think_tag_ = false;
+    bool strip_post_think_newline_ = false;
     State state_ = State::outside;
     std::vector<int32_t> header_ids_;
     std::string header_;
