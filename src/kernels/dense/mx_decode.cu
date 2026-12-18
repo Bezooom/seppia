@@ -11,6 +11,7 @@
 #include "kernels/common/mma.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/dense/dense.h"
+#include "kernels/dense/fp8_common.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -25,38 +26,11 @@ namespace {
 
 using weights::DenseFormat;
 using weights::DenseLayout;
+using namespace fp8_detail;
 
 constexpr bool is_mx_decode_format(DenseFormat fmt) noexcept {
     return fmt == DenseFormat::mxfp8 || fmt == DenseFormat::mxfp8_block32 ||
            fmt == DenseFormat::fp8_block || fmt == DenseFormat::bf16;
-}
-
-inline bool is_aligned_16(const void* ptr) noexcept {
-    return (reinterpret_cast<std::uintptr_t>(ptr) & 15u) == 0u;
-}
-
-template <class T>
-__device__ __forceinline__ T* pdl_coherent(T* ptr) {
-    // Empty asm strips kernel-parameter provenance so ptxas keeps coherent loads after pdl_wait.
-    asm("" : "+l"(ptr));
-    return ptr;
-}
-
-__device__ __forceinline__ int shared_col_swizzle_64(int row, int col) {
-    return (((col >> 3) ^ (row & 7)) << 3) | (col & 7);
-}
-
-__device__ __forceinline__ void cp_async_ca16_zfill(void* smem_dst, const void* gmem_src,
-                                                    int src_bytes) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;"
-                 :: "r"(smem_addr(smem_dst)), "l"(gmem_src), "r"(src_bytes)
-                 : "memory");
-#else
-    auto* d = static_cast<uint8_t*>(smem_dst);
-    const auto* s = static_cast<const uint8_t*>(gmem_src);
-    for (int i = 0; i < 16; ++i) d[i] = (i < src_bytes) ? s[i] : 0u;
-#endif
 }
 
 __device__ __forceinline__ uint16_t select_u16_from_u2(uint32_t lo, uint32_t hi, int gth) {
@@ -64,18 +38,21 @@ __device__ __forceinline__ uint16_t select_u16_from_u2(uint32_t lo, uint32_t hi,
     return static_cast<uint16_t>((gth & 1) ? (word >> 16) : (word & 0xFFFFu));
 }
 
+__device__ __forceinline__ __nv_bfloat16 swiglu_bf16_from_f32(float g, float u) {
+    const float g_bf = __bfloat162float(__float2bfloat16_rn(g));
+    const float u_bf = __bfloat162float(__float2bfloat16_rn(u));
+    return __float2bfloat16_rn(silu_f32(g_bf) * u_bf);
+}
+
 template <DenseFormat k_fmt>
 __device__ __forceinline__ float load_block_scale(const void* scales, int row, int rows, int n_blks,
                                                   int n_k128, int blk) {
     if (row >= rows) return 0.0f;
-    if constexpr (k_fmt == DenseFormat::mxfp8) {
+    if constexpr (k_fmt == DenseFormat::mxfp8 || k_fmt == DenseFormat::mxfp8_block32) {
+        const int sc_row = (k_fmt == DenseFormat::mxfp8) ? row : (row >> 5);
         const auto* sc = static_cast<const uint8_t*>(scales);
         return seppia::ue8m0_to_f32(ld_ro_weight_u8(
-            sc + static_cast<std::size_t>(row) * static_cast<std::size_t>(n_blks) + blk));
-    } else if constexpr (k_fmt == DenseFormat::mxfp8_block32) {
-        const auto* sc = static_cast<const uint8_t*>(scales);
-        return seppia::ue8m0_to_f32(ld_ro_weight_u8(
-            sc + static_cast<std::size_t>(row >> 5) * static_cast<std::size_t>(n_blks) + blk));
+            sc + static_cast<std::size_t>(sc_row) * static_cast<std::size_t>(n_blks) + blk));
     } else if constexpr (k_fmt == DenseFormat::fp8_block) {
         const auto* sc = static_cast<const float*>(scales);
         return ld_ro_weight_f32(
@@ -98,16 +75,10 @@ __device__ __forceinline__ void load_block_scale_pair(const void* scales, int ro
         s1 = 0.0f;
         return;
     }
-    if constexpr (k_fmt == DenseFormat::mxfp8) {
+    if constexpr (k_fmt == DenseFormat::mxfp8 || k_fmt == DenseFormat::mxfp8_block32) {
+        const int sc_row = (k_fmt == DenseFormat::mxfp8) ? row : (row >> 5);
         const auto* sc = static_cast<const uint8_t*>(scales) +
-                         static_cast<std::size_t>(row) * static_cast<std::size_t>(n_blks) + blk0;
-        const uint16_t packed = ld_ro_weight_u16(reinterpret_cast<const uint16_t*>(sc));
-        s0 = seppia::ue8m0_to_f32(static_cast<uint8_t>(packed & 0xFFu));
-        s1 = seppia::ue8m0_to_f32(static_cast<uint8_t>(packed >> 8));
-    } else if constexpr (k_fmt == DenseFormat::mxfp8_block32) {
-        const auto* sc = static_cast<const uint8_t*>(scales) +
-                         static_cast<std::size_t>(row >> 5) * static_cast<std::size_t>(n_blks) +
-                         blk0;
+                         static_cast<std::size_t>(sc_row) * static_cast<std::size_t>(n_blks) + blk0;
         const uint16_t packed = ld_ro_weight_u16(reinterpret_cast<const uint16_t*>(sc));
         s0 = seppia::ue8m0_to_f32(static_cast<uint8_t>(packed & 0xFFu));
         s1 = seppia::ue8m0_to_f32(static_cast<uint8_t>(packed >> 8));
@@ -128,30 +99,7 @@ __device__ __forceinline__ void load_block_scale_pair(const void* scales, int ro
     }
 }
 
-template <int Values>
-struct alignas(Values) CodePack {
-    static_assert(Values == 8 || Values == 16);
-    uint32_t words[Values / 4];
-};
-
-template <l2::Evict E, int Values>
-__device__ __forceinline__ CodePack<Values> load_code_pack(const uint8_t* ptr, uint64_t wpol) {
-    CodePack<Values> out{};
-    if constexpr (Values == 8) {
-        const uint2 v = l2::ld_stream_u2_256b<E>(ptr, wpol);
-        out.words[0] = v.x;
-        out.words[1] = v.y;
-    } else {
-        const uint4 v = l2::ld_stream_256b<E>(ptr, wpol);
-        out.words[0] = v.x;
-        out.words[1] = v.y;
-        out.words[2] = v.z;
-        out.words[3] = v.w;
-    }
-    return out;
-}
-
-__device__ __forceinline__ float2 e4m3x2_word_to_f32x2(uint32_t word, bool high) {
+__device__ __forceinline__ float2 mx_e4m3x2_to_f32x2(uint32_t word, bool high) {
     const uint16_t packed = static_cast<uint16_t>(high ? (word >> 16) : (word & 0xFFFFu));
 #if SEPPIA_HAS_BLACKWELL_FP8_BF16_CVT
     const uint32_t bf2 = fp8x::e4m3x2_to_bf16x2(packed);
@@ -193,7 +141,7 @@ __device__ __forceinline__ void accum_mx_m1(const CodePack<Values> (&codes)[Slot
         const float ay = bf16_hi_to_f32(act_words[pair]);
 #pragma unroll
         for (int s = 0; s < Slots; ++s) {
-            const float2 wf = e4m3x2_word_to_f32x2(codes[s].words[pair >> 1], (pair & 1) != 0);
+            const float2 wf = mx_e4m3x2_to_f32x2(codes[s].words[pair >> 1], (pair & 1) != 0);
             d0[s] = fmaf(wf.x, ax, d0[s]);
             d1[s] = fmaf(wf.y, ay, d1[s]);
         }
@@ -331,9 +279,7 @@ mx_gemv_m1_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict
                         uv = totals[RowsPerWarp + u];
                     }
                 }
-                const float g_bf = __bfloat162float(__float2bfloat16_rn(gv));
-                const float u_bf = __bfloat162float(__float2bfloat16_rn(uv));
-                out_bf16[r] = __float2bfloat16_rn(silu_f32(g_bf) * u_bf);
+                out_bf16[r] = swiglu_bf16_from_f32(gv, uv);
             } else {
                 float v = totals[0];
 #pragma unroll
@@ -563,16 +509,12 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
     if constexpr (k_pair) {
         if (r0_ok) {
             if (tok0 < active_m) {
-                const float g_bf = __bfloat162float(__float2bfloat16_rn(s0_v));
-                const float u_bf = __bfloat162float(__float2bfloat16_rn(s2_v));
                 out_bf16[static_cast<std::size_t>(tok0) * rows + r0_idx] =
-                    __float2bfloat16_rn(silu_f32(g_bf) * u_bf);
+                    swiglu_bf16_from_f32(s0_v, s2_v);
             }
             if (tok0 + 1 < active_m) {
-                const float g_bf = __bfloat162float(__float2bfloat16_rn(s1_v));
-                const float u_bf = __bfloat162float(__float2bfloat16_rn(s3_v));
                 out_bf16[static_cast<std::size_t>(tok0 + 1) * rows + r0_idx] =
-                    __float2bfloat16_rn(silu_f32(g_bf) * u_bf);
+                    swiglu_bf16_from_f32(s1_v, s3_v);
             }
         }
     } else {
@@ -608,10 +550,10 @@ mx_splitk_reduce_kernel(const float* __restrict__ split_partial, int split_k, in
     const int bx = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int row0 = k_pair ? (bx * 8) : (bx * 16);
-    const float* const tile_base =
-        pdl_coherent(split_partial) + static_cast<std::size_t>(bx) * split_k * 128u;
 
     pdl_wait();
+    const float* const tile_base =
+        pdl_coherent(split_partial) + static_cast<std::size_t>(bx) * split_k * 128u;
     if constexpr (k_pair) {
         const int total_items = 8 * active_m;
         for (int idx = tid; idx < total_items; idx += 128) {
@@ -628,10 +570,7 @@ mx_splitk_reduce_kernel(const float* __restrict__ split_partial, int split_k, in
                 gs += p[g_off];
                 us += p[u_off];
             }
-            const float g_bf = __bfloat162float(__float2bfloat16_rn(gs));
-            const float u_bf = __bfloat162float(__float2bfloat16_rn(us));
-            out_bf16[static_cast<std::size_t>(tok) * rows + r] =
-                __float2bfloat16_rn(silu_f32(g_bf) * u_bf);
+            out_bf16[static_cast<std::size_t>(tok) * rows + r] = swiglu_bf16_from_f32(gs, us);
         }
     } else {
         const int total_items = 16 * active_m;
@@ -897,12 +836,9 @@ mx_decode_gate_up_bf16_kernel(const uint32_t* __restrict__ x_u32, int m,
 
     if (kw == 0 && row0 < rows) {
         auto emit = [&](int r_loc, int row_idx, int col_m) {
-            const float g_bf = __bfloat162float(
-                __float2bfloat16_rn(reduce_4chain(s_gate[tile_in_cta], r_loc, col_m)));
-            const float u_bf = __bfloat162float(
-                __float2bfloat16_rn(reduce_4chain(s_up[tile_in_cta], r_loc, col_m)));
             out_bf16[static_cast<std::size_t>(col_m) * static_cast<std::size_t>(rows) + row_idx] =
-                __float2bfloat16_rn(silu_f32(g_bf) * u_bf);
+                swiglu_bf16_from_f32(reduce_4chain(s_gate[tile_in_cta], r_loc, col_m),
+                                     reduce_4chain(s_up[tile_in_cta], r_loc, col_m));
         };
         if (r0 < rows) {
             if (c0 < m) emit(gid, r0, c0);
@@ -934,60 +870,65 @@ int pick_mx_split_k(int rows, int cols, int sms, bool pair_rows) noexcept {
     return sk;
 }
 
+std::size_t mx_splitk_partial_bytes(int row_tiles, int sk) noexcept {
+    const std::size_t floats =
+        static_cast<std::size_t>(row_tiles) * static_cast<std::size_t>(sk) * 128u;
+    return math::align_up(floats * sizeof(float), std::size_t{256});
+}
+
 bool can_fast_mx_path(const void* x_bf16, const weights::Dense& w0, const weights::Dense* w1) noexcept {
-    if (w0.format == DenseFormat::bf16) return false;
-    if ((w0.cols % 256) != 0) return false;
+    if (w0.format == DenseFormat::bf16 || (w0.cols % 256) != 0) return false;
+    const std::uintptr_t scale_mask = (w0.format == DenseFormat::fp8_block) ? 3u : 1u;
     if (!is_aligned_16(x_bf16) || !is_aligned_16(w0.data)) return false;
-    if ((reinterpret_cast<std::uintptr_t>(w0.scales) & 1u) != 0u) return false;
+    if ((reinterpret_cast<std::uintptr_t>(w0.scales) & scale_mask) != 0u) return false;
     if (w1 != nullptr) {
         if (!is_aligned_16(w1->data)) return false;
-        if ((reinterpret_cast<std::uintptr_t>(w1->scales) & 1u) != 0u) return false;
+        if ((reinterpret_cast<std::uintptr_t>(w1->scales) & scale_mask) != 0u) return false;
     }
     return true;
+}
+
+template <DenseFormat k_fmt, int RowWarps, int RowsPerWarp, int ValuesPerLane, int KSplit,
+          l2::Evict E, bool k_pair>
+void launch_mx_m1_cfg(const __nv_bfloat16* x, const uint8_t* w0, const void* s0, const uint8_t* w1,
+                      const void* s1, int rows, int cols, __nv_bfloat16* out_bf16, bool use_pdl,
+                      cudaStream_t stream) {
+    constexpr int k_rows_per_cta = RowWarps * RowsPerWarp;
+    const dim3 grid(static_cast<unsigned>((rows + k_rows_per_cta - 1) / k_rows_per_cta));
+    CUDA_CHECK(pdl_launch(mx_gemv_m1_kernel<k_fmt, RowWarps, RowsPerWarp, ValuesPerLane, KSplit, E,
+                                            k_pair>,
+                          grid, dim3(RowWarps * KSplit * 32), 0, stream, use_pdl, x, w0, s0, w1, s1,
+                          rows, cols, out_bf16, 0u));
 }
 
 template <DenseFormat k_fmt, int ValuesPerLane, l2::Evict E, bool k_pair>
 void launch_mx_m1_vals(const __nv_bfloat16* x, const uint8_t* w0, const void* s0,
                        const uint8_t* w1, const void* s1, int rows, int cols,
                        __nv_bfloat16* out_bf16, bool use_pdl, cudaStream_t stream) {
-    constexpr int k_phase_elems = 32 * ValuesPerLane;
-    const int total_phases = cols / k_phase_elems;
+    const int total_phases = cols / (32 * ValuesPerLane);
     if (rows <= 512 && (total_phases % 8) == 0) {
-        const dim3 grid(static_cast<unsigned>(rows));
-        CUDA_CHECK(pdl_launch(mx_gemv_m1_kernel<k_fmt, 1, 1, ValuesPerLane, 8, E, k_pair>, grid,
-                              dim3(256), 0, stream, use_pdl, x, w0, s0, w1, s1, rows, cols,
-                              out_bf16, 0u));
+        launch_mx_m1_cfg<k_fmt, 1, 1, ValuesPerLane, 8, E, k_pair>(x, w0, s0, w1, s1, rows, cols,
+                                                                   out_bf16, use_pdl, stream);
         return;
     }
     if (rows <= 512 && (total_phases % 4) == 0) {
-        const dim3 grid(static_cast<unsigned>(rows));
-        CUDA_CHECK(pdl_launch(mx_gemv_m1_kernel<k_fmt, 1, 1, ValuesPerLane, 4, E, k_pair>, grid,
-                              dim3(128), 0, stream, use_pdl, x, w0, s0, w1, s1, rows, cols,
-                              out_bf16, 0u));
-        return;
-    }
-    if (rows <= 2048 && (total_phases % 2) == 0) {
-        constexpr int k_rpw = k_pair ? 1 : 2;
-        constexpr int k_rw = 2;
-        const dim3 grid(static_cast<unsigned>((rows + k_rw * k_rpw - 1) / (k_rw * k_rpw)));
-        CUDA_CHECK(pdl_launch(mx_gemv_m1_kernel<k_fmt, k_rw, k_rpw, ValuesPerLane, 2, E, k_pair>,
-                              grid, dim3(k_rw * 2 * 32), 0, stream, use_pdl, x, w0, s0, w1, s1,
-                              rows, cols, out_bf16, 0u));
-        return;
-    }
-    if (rows <= 2048) {
-        const dim3 grid(static_cast<unsigned>((rows + 3) >> 2));
-        CUDA_CHECK(pdl_launch(mx_gemv_m1_kernel<k_fmt, 4, 1, ValuesPerLane, 1, E, k_pair>, grid,
-                              dim3(128), 0, stream, use_pdl, x, w0, s0, w1, s1, rows, cols,
-                              out_bf16, 0u));
+        launch_mx_m1_cfg<k_fmt, 1, 1, ValuesPerLane, 4, E, k_pair>(x, w0, s0, w1, s1, rows, cols,
+                                                                   out_bf16, use_pdl, stream);
         return;
     }
     constexpr int k_rpw = k_pair ? 1 : 2;
-    constexpr int k_rw = 4;
-    const dim3 grid(static_cast<unsigned>((rows + k_rw * k_rpw - 1) / (k_rw * k_rpw)));
-    CUDA_CHECK(pdl_launch(mx_gemv_m1_kernel<k_fmt, k_rw, k_rpw, ValuesPerLane, 1, E, k_pair>, grid,
-                          dim3(k_rw * 32), 0, stream, use_pdl, x, w0, s0, w1, s1, rows, cols,
-                          out_bf16, 0u));
+    if (rows <= 2048 && (total_phases % 2) == 0) {
+        launch_mx_m1_cfg<k_fmt, 2, k_rpw, ValuesPerLane, 2, E, k_pair>(
+            x, w0, s0, w1, s1, rows, cols, out_bf16, use_pdl, stream);
+        return;
+    }
+    if (rows <= 2048) {
+        launch_mx_m1_cfg<k_fmt, 4, 1, ValuesPerLane, 1, E, k_pair>(x, w0, s0, w1, s1, rows, cols,
+                                                                   out_bf16, use_pdl, stream);
+        return;
+    }
+    launch_mx_m1_cfg<k_fmt, 4, k_rpw, ValuesPerLane, 1, E, k_pair>(x, w0, s0, w1, s1, rows, cols,
+                                                                   out_bf16, use_pdl, stream);
 }
 
 template <DenseFormat k_fmt, l2::Evict E, bool k_pair>
@@ -1011,16 +952,10 @@ void launch_mx_fast(const __nv_bfloat16* x, int m, const weights::Dense& w0,
 
     const int row_tiles = k_pair ? ((w0.rows + 7) >> 3) : ((w0.rows + 15) >> 4);
     int sk = (ws.scratch != nullptr) ? pick_mx_split_k(w0.rows, w0.cols, sms, k_pair) : 1;
-    if (sk > 1) {
-        const std::size_t need = math::align_up(
-            static_cast<std::size_t>(row_tiles) * static_cast<std::size_t>(sk) * 128u *
-                sizeof(float),
-            std::size_t{256});
-        if (ws.scratch_bytes < need) {
-            perf::state().note("mx_mma_splitk_ws_small",
-                               "mx_mma split-K workspace smaller than required; using sk=1");
-            sk = 1;
-        }
+    if (sk > 1 && ws.scratch_bytes < mx_splitk_partial_bytes(row_tiles, sk)) {
+        perf::state().note("mx_mma_splitk_ws_small",
+                           "mx_mma split-K workspace smaller than required; using sk=1");
+        sk = 1;
     }
     if (sk > 1) {
         auto* partial = static_cast<float*>(ws.scratch);
@@ -1073,37 +1008,36 @@ void launch_mx_pair(const uint32_t* x_u32, int m, const weights::Dense& w_gate,
     }
 }
 
-template <DenseFormat k_fmt, bool k_pair>
-void dispatch_mx_evict(const void* x_bf16, int m, const weights::Dense& w0,
-                       const weights::Dense* w1, __nv_bfloat16* out, const MxMmaWorkspace& ws,
-                       int sms, bool use_l2, bool use_pdl, cudaStream_t stream) {
+template <DenseFormat k_fmt, bool k_pair, l2::Evict E>
+void dispatch_mx_evict_impl(const void* x_bf16, int m, const weights::Dense& w0,
+                            const weights::Dense* w1, __nv_bfloat16* out, const MxMmaWorkspace& ws,
+                            int sms, bool use_pdl, cudaStream_t stream) {
     if constexpr (k_fmt != DenseFormat::bf16) {
         if (can_fast_mx_path(x_bf16, w0, w1)) {
-            const auto* x_bf = static_cast<const __nv_bfloat16*>(x_bf16);
-            if (use_l2) {
-                launch_mx_fast<k_fmt, l2::Evict::first, k_pair>(x_bf, m, w0, w1, out, ws, sms,
-                                                                use_pdl, stream);
-            } else {
-                launch_mx_fast<k_fmt, l2::Evict::none, k_pair>(x_bf, m, w0, w1, out, ws, sms,
-                                                               use_pdl, stream);
-            }
+            launch_mx_fast<k_fmt, E, k_pair>(static_cast<const __nv_bfloat16*>(x_bf16), m, w0, w1,
+                                             out, ws, sms, use_pdl, stream);
             return;
         }
     }
     const int wpb = pick_mx_wpb(w0.rows, sms);
     const auto* x_u32 = static_cast<const uint32_t*>(x_bf16);
     if constexpr (k_pair) {
-        if (use_l2) {
-            launch_mx_pair<k_fmt, l2::Evict::first>(x_u32, m, w0, *w1, out, wpb, use_pdl, stream);
-        } else {
-            launch_mx_pair<k_fmt, l2::Evict::none>(x_u32, m, w0, *w1, out, wpb, use_pdl, stream);
-        }
+        launch_mx_pair<k_fmt, E>(x_u32, m, w0, *w1, out, wpb, use_pdl, stream);
     } else {
-        if (use_l2) {
-            launch_mx_single<k_fmt, l2::Evict::first>(x_u32, m, w0, out, wpb, use_pdl, stream);
-        } else {
-            launch_mx_single<k_fmt, l2::Evict::none>(x_u32, m, w0, out, wpb, use_pdl, stream);
-        }
+        launch_mx_single<k_fmt, E>(x_u32, m, w0, out, wpb, use_pdl, stream);
+    }
+}
+
+template <DenseFormat k_fmt, bool k_pair>
+void dispatch_mx_evict(const void* x_bf16, int m, const weights::Dense& w0,
+                       const weights::Dense* w1, __nv_bfloat16* out, const MxMmaWorkspace& ws,
+                       int sms, bool use_l2, bool use_pdl, cudaStream_t stream) {
+    if (use_l2) {
+        dispatch_mx_evict_impl<k_fmt, k_pair, l2::Evict::first>(x_bf16, m, w0, w1, out, ws, sms,
+                                                                use_pdl, stream);
+    } else {
+        dispatch_mx_evict_impl<k_fmt, k_pair, l2::Evict::none>(x_bf16, m, w0, w1, out, ws, sms,
+                                                               use_pdl, stream);
     }
 }
 
@@ -1165,9 +1099,7 @@ std::size_t mx_mma_scratch_bytes(int rows, int cols, int m, const gpu::Facts& fa
     const int sk = pick_mx_split_k(rows, cols, facts.sms, pair_rows);
     if (sk <= 1) return 0;
     const int row_tiles = pair_rows ? ((rows + 7) >> 3) : ((rows + 15) >> 4);
-    const std::size_t floats =
-        static_cast<std::size_t>(row_tiles) * static_cast<std::size_t>(sk) * 128u;
-    return math::align_up(floats * sizeof(float), std::size_t{256});
+    return mx_splitk_partial_bytes(row_tiles, sk);
 }
 
 void mx_mma_bf16(const void* x_bf16, int m, const weights::Dense& w, void* out_bf16,
