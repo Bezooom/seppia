@@ -16,6 +16,8 @@ namespace seppia::kernels::dense {
 
 inline constexpr int k_max_decode_m = 8;
 inline constexpr int k_mxfp8_lt_min_m = 16;
+inline constexpr int k_mxfp8_lt_mid_min_m = 48;
+inline constexpr int k_mxfp8_lt_wide_min_m = 96;
 inline constexpr int k_max_batch_decode_m = 32;
 inline constexpr int k_small_gemm_max_m = 48;
 inline constexpr int k_max_mix_blocks = 5;
@@ -522,13 +524,23 @@ inline constexpr std::size_t mxfp8_swizzled_scale_bytes(int rows, int cols) noex
     return rows_pad * k_sf_pad;
 }
 
+inline constexpr int mxfp8_cublaslt_min_m(const weights::Dense& w,
+                                          const gpu::Facts& facts) noexcept {
+    const int64_t sms = facts.sms > 0 ? static_cast<int64_t>(facts.sms) : int64_t{128};
+    const int64_t rows = w.rows > 0 ? static_cast<int64_t>(w.rows) : int64_t{0};
+    const int64_t grid_n = (rows + 127) / 128;
+    if (grid_n * 4 <= sms) return k_mxfp8_lt_min_m;
+    if (grid_n * 2 < sms) return k_mxfp8_lt_mid_min_m;
+    return k_mxfp8_lt_wide_min_m;
+}
+
 inline constexpr bool supports_mxfp8_cublaslt_shape(const weights::Dense& w, int m,
                                                     const gpu::Facts& facts) noexcept {
     return facts.has_block_scaled_mma && w.format == weights::DenseFormat::mxfp8 &&
            w.layout == weights::DenseLayout::row_major && w.row_map == nullptr &&
            w.swizzled_scales != nullptr && w.zeros == nullptr && w.group_elems == 0 &&
-           m >= k_mxfp8_lt_min_m && w.rows >= 64 && (w.rows % 16) == 0 && w.cols >= 256 &&
-           (w.cols % 32) == 0;
+           w.rows >= 64 && (w.rows % 16) == 0 && w.cols >= 256 && (w.cols % 32) == 0 &&
+           m >= mxfp8_cublaslt_min_m(w, facts);
 }
 
 void quantize_mxfp8_rows(const void* x_bf16, int rows, int rows_pad, int cols, uint8_t* out_fp8,
