@@ -201,7 +201,7 @@ void test_fused_router_and_graph_28_calls(const GpuContext& ctx) {
         DeviceArray<uint32_t> d_ws_cnt(16);
         d_ws_cnt.zero(ctx.stream.get());
 
-        for (int m : {1, 4, 8}) {
+        for (int m : {1, 2, 4, 8}) {
             const auto h_xf = gen.vec_bf16(static_cast<std::size_t>(m) * hidden, 0.5f);
             std::vector<uint16_t> h_xb(h_xf.size());
             for (std::size_t i = 0; i < h_xf.size(); ++i) h_xb[i] = f32_to_bf16(h_xf[i]);

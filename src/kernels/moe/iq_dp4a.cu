@@ -92,27 +92,10 @@ __device__ __forceinline__ void dp4a_256_one(const uint8_t* blk, int blk_base,
     acc = a[0];
 }
 
-template <UpActMode ActMode>
-__device__ __forceinline__ uint16_t eval_iq_up_act(float a, float b, float swiglu_limit,
-                                                   float act_clamp) {
-    if constexpr (ActMode == UpActMode::nongated_sqrelu_tanh) {
-        (void)b;
-        (void)swiglu_limit;
-        return f32_to_bf16_bits(squared_relu_tanh_act(a, act_clamp));
-    } else if constexpr (ActMode == UpActMode::gated_interleaved_softcap ||
-                         ActMode == UpActMode::gated_split_softcap) {
-        (void)act_clamp;
-        return f32_to_bf16_bits(swiglu_act<true>(a, b, swiglu_limit));
-    } else {
-        (void)act_clamp;
-        return f32_to_bf16_bits(swiglu_act<false>(a, b, swiglu_limit));
-    }
-}
-
 template <ExpertFormat Fmt, UpActMode ActMode, l2::Evict Evict>
 __global__ void __launch_bounds__(256, 4)
 moe_up_iq_dp4a_kernel(const int32_t* __restrict__ q8_qs, const float2* __restrict__ q8_ds,
-                      const int32_t* __restrict__ idx, const uint8_t* __restrict__ w, int m,
+                      const int32_t* __restrict__ idx, const uint8_t* __restrict__ w,
                       int hidden, int inter, int top_k, uint16_t* __restrict__ out,
                       float swiglu_limit, float act_clamp) {
     constexpr bool k_nongated = (ActMode == UpActMode::nongated_sqrelu_tanh);
@@ -143,7 +126,6 @@ moe_up_iq_dp4a_kernel(const int32_t* __restrict__ q8_qs, const float2* __restric
     const int32_t* xq = q8_qs + q_off * 8;
     const float2* xd = q8_ds + q_off;
     const uint64_t wpol = l2::policy<Evict>();
-    (void)m;
 
     float acc_g = 0.0f;
     float acc_u = 0.0f;
@@ -159,7 +141,7 @@ moe_up_iq_dp4a_kernel(const int32_t* __restrict__ q8_qs, const float2* __restric
     const float u_val = k_nongated ? 0.0f : warp_reduce_sum(acc_u);
     if (lane == 0) {
         out[static_cast<std::size_t>(slot) * inter + col] =
-            eval_iq_up_act<ActMode>(g_val, u_val, swiglu_limit, act_clamp);
+            eval_up_act_bf16<ActMode>(g_val, u_val, swiglu_limit, act_clamp);
     }
 }
 
@@ -225,38 +207,12 @@ void launch_iq_up_act(const int32_t* q8_qs, const float2* q8_ds, const int32_t* 
                       uint16_t* out_bf16, cudaStream_t stream) {
     const dim3 grid(static_cast<unsigned>(math::ceil_div(shape.inter, 8)),
                     static_cast<unsigned>(m * shape.top_k));
-    switch (mode) {
-        case UpActMode::nongated_sqrelu_tanh:
-            moe_up_iq_dp4a_kernel<Fmt, UpActMode::nongated_sqrelu_tanh, Evict>
-                <<<grid, 256, 0, stream>>>(q8_qs, q8_ds, idx, w_ptr, m, shape.hidden, shape.inter,
-                                           shape.top_k, out_bf16, shape.swiglu_limit,
-                                           shape.act_clamp);
-            break;
-        case UpActMode::gated_interleaved:
-            moe_up_iq_dp4a_kernel<Fmt, UpActMode::gated_interleaved, Evict>
-                <<<grid, 256, 0, stream>>>(q8_qs, q8_ds, idx, w_ptr, m, shape.hidden, shape.inter,
-                                           shape.top_k, out_bf16, shape.swiglu_limit,
-                                           shape.act_clamp);
-            break;
-        case UpActMode::gated_interleaved_softcap:
-            moe_up_iq_dp4a_kernel<Fmt, UpActMode::gated_interleaved_softcap, Evict>
-                <<<grid, 256, 0, stream>>>(q8_qs, q8_ds, idx, w_ptr, m, shape.hidden, shape.inter,
-                                           shape.top_k, out_bf16, shape.swiglu_limit,
-                                           shape.act_clamp);
-            break;
-        case UpActMode::gated_split:
-            moe_up_iq_dp4a_kernel<Fmt, UpActMode::gated_split, Evict>
-                <<<grid, 256, 0, stream>>>(q8_qs, q8_ds, idx, w_ptr, m, shape.hidden, shape.inter,
-                                           shape.top_k, out_bf16, shape.swiglu_limit,
-                                           shape.act_clamp);
-            break;
-        case UpActMode::gated_split_softcap:
-            moe_up_iq_dp4a_kernel<Fmt, UpActMode::gated_split_softcap, Evict>
-                <<<grid, 256, 0, stream>>>(q8_qs, q8_ds, idx, w_ptr, m, shape.hidden, shape.inter,
-                                           shape.top_k, out_bf16, shape.swiglu_limit,
-                                           shape.act_clamp);
-            break;
-    }
+    dispatch_up_act_mode(mode, [&](auto mode_c) {
+        constexpr UpActMode k_mode = std::decay_t<decltype(mode_c)>::value;
+        moe_up_iq_dp4a_kernel<Fmt, k_mode, Evict><<<grid, 256, 0, stream>>>(
+            q8_qs, q8_ds, idx, w_ptr, shape.hidden, shape.inter, shape.top_k, out_bf16,
+            shape.swiglu_limit, shape.act_clamp);
+    });
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -264,10 +220,13 @@ template <ExpertFormat Fmt>
 void launch_iq_up_fmt(const int32_t* q8_qs, const float2* q8_ds, const int32_t* idx,
                       const uint8_t* w_ptr, int m, const Shape& shape, UpActMode mode,
                       uint16_t* out_bf16, bool use_l2, cudaStream_t stream) {
-    if (use_l2) {
-        launch_iq_up_act<Fmt, l2::Evict::first>(q8_qs, q8_ds, idx, w_ptr, m, shape, mode, out_bf16,
-                                                stream);
+    if constexpr (Fmt == ExpertFormat::q2_k) {
+        l2::dispatch_evict(use_l2, [&](auto ev_c) {
+            launch_iq_up_act<Fmt, std::decay_t<decltype(ev_c)>::value>(
+                q8_qs, q8_ds, idx, w_ptr, m, shape, mode, out_bf16, stream);
+        });
     } else {
+        (void)use_l2;
         launch_iq_up_act<Fmt, l2::Evict::none>(q8_qs, q8_ds, idx, w_ptr, m, shape, mode, out_bf16,
                                                stream);
     }
@@ -278,10 +237,14 @@ void launch_iq_down_fmt(const int32_t* q8_qs, const float2* q8_ds, const int32_t
                         const float* wts, const uint8_t* w_ptr, int m, const Shape& shape,
                         float* out_f32, bool use_l2, cudaStream_t stream) {
     const dim3 grid(static_cast<unsigned>(math::ceil_div(shape.hidden, 8)));
-    if (use_l2) {
-        moe_down_iq_dp4a_kernel<Fmt, l2::Evict::first><<<grid, 256, 0, stream>>>(
-            q8_qs, q8_ds, idx, wts, w_ptr, m, shape.hidden, shape.inter, shape.top_k, out_f32);
+    if constexpr (Fmt == ExpertFormat::q2_k) {
+        l2::dispatch_evict(use_l2, [&](auto ev_c) {
+            moe_down_iq_dp4a_kernel<Fmt, std::decay_t<decltype(ev_c)>::value>
+                <<<grid, 256, 0, stream>>>(q8_qs, q8_ds, idx, wts, w_ptr, m, shape.hidden,
+                                           shape.inter, shape.top_k, out_f32);
+        });
     } else {
+        (void)use_l2;
         moe_down_iq_dp4a_kernel<Fmt, l2::Evict::none><<<grid, 256, 0, stream>>>(
             q8_qs, q8_ds, idx, wts, w_ptr, m, shape.hidden, shape.inter, shape.top_k, out_f32);
     }

@@ -92,8 +92,16 @@ quantize_x_q8_1_kernel(int cols, int nblocks, int32_t* __restrict__ q8_qs,
     if (lane == 0) q8_ds[out_idx] = make_float2(d, s);
 }
 
+template <int M>
+constexpr int k_smallk_min_blocks =
+#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ < 13
+    (M <= 2 ? 4 : (M == 3 ? 3 : 2));
+#else
+    (M <= 4 ? 4 : 2);
+#endif
+
 template <int M, int L, class Epi, l2::Evict Evict>
-__global__ void __launch_bounds__(256, (M <= 4 ? 4 : 2))
+__global__ void __launch_bounds__(256, k_smallk_min_blocks<M>)
 gemv_dp4a_q8_smallk_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
                            const float2* __restrict__ q8_ds, uint32_t zero_opaque, Epi epi) {
     static_assert(L == 4 || L == 8 || L == 16);
@@ -733,11 +741,11 @@ void launch_mma_q5q6_fmt(const weights::Dense& w, const Q8ScratchDev& q8, int sm
 template <int M, class Epi, bool Gather, l2::Evict Evict>
 bool try_launch_mma_q8_split(const weights::Dense& w, const Q8ScratchDev& q8, bool use_pdl,
                              cudaStream_t stream, Epi epi) {
-    const int nchunks = w.cols >> 8;
-    if (w.scales == nullptr || (nchunks & 1) != 0 ||
+    if (w.scales == nullptr || (w.cols & 511) != 0 ||
         (reinterpret_cast<std::uintptr_t>(w.data) & 15u) != 0u) {
         return false;
     }
+    const int nchunks = w.cols >> 8;
     const int nchunks512 = nchunks >> 1;
     const int n_tiles = (w.rows + 15) / 16;
     if constexpr (Epi::k_allow_splitk && !Gather) {

@@ -171,6 +171,23 @@ __device__ __forceinline__ float swiglu_act(float gate_f32, float up_f32,
     }
 }
 
+template <UpActMode ActMode>
+__device__ __forceinline__ uint16_t eval_up_act_bf16(float a, float b, float swiglu_limit,
+                                                     float act_clamp) {
+    if constexpr (ActMode == UpActMode::nongated_sqrelu_tanh) {
+        (void)b;
+        (void)swiglu_limit;
+        return f32_to_bf16_bits(squared_relu_tanh_act(a, act_clamp));
+    } else if constexpr (ActMode == UpActMode::gated_interleaved_softcap ||
+                         ActMode == UpActMode::gated_split_softcap) {
+        (void)act_clamp;
+        return f32_to_bf16_bits(swiglu_act<true>(a, b, swiglu_limit));
+    } else {
+        (void)act_clamp;
+        return f32_to_bf16_bits(swiglu_act<false>(a, b, swiglu_limit));
+    }
+}
+
 __host__ __device__ constexpr int expert_block_qk(ExpertFormat fmt) noexcept {
     switch (fmt) {
         case ExpertFormat::nvfp4:         return 16;

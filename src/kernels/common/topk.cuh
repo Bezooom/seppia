@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace seppia::kernels::common {
 
@@ -350,6 +351,27 @@ __device__ __forceinline__ void block_topk_256(const float* __restrict__ lrow,
                 if (counts != nullptr) atomicAdd(&counts[picked[r]], 1);
             }
         }
+    }
+}
+
+template <class Fn>
+inline void dispatch_router_score(RouterScore score, Fn&& fn) {
+    switch (score) {
+        case RouterScore::softmax:
+            fn(std::integral_constant<RouterScore, RouterScore::softmax>{});
+            break;
+        case RouterScore::sigmoid:
+            fn(std::integral_constant<RouterScore, RouterScore::sigmoid>{});
+            break;
+        case RouterScore::softplus_sqrt:
+            fn(std::integral_constant<RouterScore, RouterScore::softplus_sqrt>{});
+            break;
+        case RouterScore::normalized_sigmoid_score_bias:
+            fn(std::integral_constant<RouterScore, RouterScore::normalized_sigmoid_score_bias>{});
+            break;
+        case RouterScore::normalized_sigmoid_logit_bias:
+            fn(std::integral_constant<RouterScore, RouterScore::normalized_sigmoid_logit_bias>{});
+            break;
     }
 }
 

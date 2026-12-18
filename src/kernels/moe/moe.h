@@ -459,6 +459,8 @@ void lora_down_prefill(const uint16_t* act_bf16, int tokens, const int32_t* idx,
                        int32_t* slot_to_pos, float* z_buf, float* z_sum, const Shape& shape,
                        cudaStream_t stream);
 
+inline constexpr int k_exl3_moe_max_m = 16;
+
 bool exl3_supports_v2(const Expert& expert, int m, const Shape& shape) noexcept;
 
 std::size_t exl3_v2_scratch_bytes(int m, const Shape& shape) noexcept;

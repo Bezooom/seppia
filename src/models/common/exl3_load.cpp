@@ -26,7 +26,7 @@ void upload_tensor(const checkpoint::TensorInfo& t, void* dst, cuda::Uploader& u
 }
 
 void copy_to_plane(const checkpoint::TensorInfo& t, std::byte* dst, bool on_host,
-                   cuda::Uploader& uploader, std::vector<cuda::UploadSlice>& gpu_slices,
+                   std::vector<cuda::UploadSlice>& gpu_slices,
                    std::vector<cuda::HostReadSlice>& host_slices) {
     if (on_host) {
         host_slices.push_back(
@@ -35,7 +35,6 @@ void copy_to_plane(const checkpoint::TensorInfo& t, std::byte* dst, bool on_host
         gpu_slices.push_back(
             cuda::UploadSlice{t.mapped, t.file_offset, t.bytes, dst, t.mapped ? nullptr : t.data});
     }
-    (void)uploader;
 }
 
 Exl3HostPlane alloc_plane(std::size_t bytes, std::string_view tag, bool on_host,
@@ -87,6 +86,7 @@ weights::Dense exl3_load_dense(const checkpoint::Bundle& bundle, cuda::Uploader&
     }
 
     void* d_tr = alloc_gpu(tr.bytes);
+    SEPPIA_CHECK(d_tr != nullptr, "exl3_load_dense: gpu allocator returned null for " + s);
     const std::size_t aligned_need = math::align_up(tr.bytes, std::size_t{256});
     cuda::DeviceBuffer local_stage;
     void* stage_ptr = nullptr;
@@ -102,6 +102,8 @@ weights::Dense exl3_load_dense(const checkpoint::Bundle& bundle, cuda::Uploader&
 
     void* d_suh = alloc_gpu(suh.bytes);
     void* d_svh = alloc_gpu(svh.bytes);
+    SEPPIA_CHECK(d_suh != nullptr && d_svh != nullptr,
+                 "exl3_load_dense: gpu allocator returned null for " + s + " suh/svh");
     upload_tensor(suh, d_suh, uploader, stream);
     upload_tensor(svh, d_svh, uploader, stream);
 
@@ -207,8 +209,8 @@ weights::Expert exl3_load_expert_slab(const checkpoint::Bundle& bundle, cuda::Up
             SEPPIA_CHECK(detect_exl3_codebook(bundle, gp) == cb,
                          "exl3_load_expert_slab: mixed codebook at " + gp);
             w13_trs.push_back(&tg);
-            copy_to_plane(sg_out, w13_svh_dst + (2u * ei) * gu_svh_b, req.on_host, uploader,
-                          gpu_slices, host_slices);
+            copy_to_plane(sg_out, w13_svh_dst + (2u * ei) * gu_svh_b, req.on_host, gpu_slices,
+                          host_slices);
             suh_reads.push_back(cuda::HostReadSlice{
                 sg_in.mapped, sg_in.file_offset, gu_suh_b, suh_buf.data() + (2u * ei) * gu_suh_b,
                 sg_in.mapped ? nullptr : sg_in.data});
@@ -236,12 +238,10 @@ weights::Expert exl3_load_expert_slab(const checkpoint::Bundle& bundle, cuda::Up
         const std::size_t up_slot = gated ? (2u * ei + 1u) : ei;
         w13_trs.push_back(&tu);
         w2_trs.push_back(&td);
-        copy_to_plane(su_out, w13_svh_dst + up_slot * gu_svh_b, req.on_host, uploader, gpu_slices,
+        copy_to_plane(su_out, w13_svh_dst + up_slot * gu_svh_b, req.on_host, gpu_slices,
                       host_slices);
-        copy_to_plane(sd_in, w2_suh_dst + ei * dn_suh_b, req.on_host, uploader, gpu_slices,
-                      host_slices);
-        copy_to_plane(sd_out, w2_svh_dst + ei * dn_svh_b, req.on_host, uploader, gpu_slices,
-                      host_slices);
+        copy_to_plane(sd_in, w2_suh_dst + ei * dn_suh_b, req.on_host, gpu_slices, host_slices);
+        copy_to_plane(sd_out, w2_svh_dst + ei * dn_svh_b, req.on_host, gpu_slices, host_slices);
         suh_reads.push_back(cuda::HostReadSlice{
             su_in.mapped, su_in.file_offset, gu_suh_b, suh_buf.data() + up_slot * gu_suh_b,
             su_in.mapped ? nullptr : su_in.data});

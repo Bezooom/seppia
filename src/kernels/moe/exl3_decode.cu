@@ -24,7 +24,6 @@ using exl3::smem_decode_mcg;
 using exl3::store_f32x4;
 using exl3::tile_words;
 
-constexpr int k_exl3_moe_max_m = 16;
 constexpr int k_exl3_moe_max_topk = 16;
 constexpr int k_exl3_moe_max_counters = 2048;
 constexpr int k_exl3_dec_m = 16;

@@ -3,7 +3,6 @@
 #include "core/math.h"
 #include "kernels/common/arch.cuh"
 #include "kernels/common/convert.cuh"
-#include "kernels/common/l2.cuh"
 #include "kernels/common/nvfp4_quant.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/quant_blocks.cuh"
@@ -101,24 +100,7 @@ __device__ __forceinline__ void dot_mxfp4_words_multi(const uint32_t (&w4)[4], f
     }
 }
 
-template <UpActMode ActMode>
-__device__ __forceinline__ uint16_t eval_up_act_bf16(float a, float b, float swiglu_limit,
-                                                     float act_clamp) {
-    if constexpr (ActMode == UpActMode::nongated_sqrelu_tanh) {
-        (void)b;
-        (void)swiglu_limit;
-        return f32_to_bf16_bits(squared_relu_tanh_act(a, act_clamp));
-    } else if constexpr (ActMode == UpActMode::gated_interleaved_softcap ||
-                         ActMode == UpActMode::gated_split_softcap) {
-        (void)act_clamp;
-        return f32_to_bf16_bits(swiglu_act<true>(a, b, swiglu_limit));
-    } else {
-        (void)act_clamp;
-        return f32_to_bf16_bits(swiglu_act<false>(a, b, swiglu_limit));
-    }
-}
-
-template <UpActMode ActMode, int Lanes, bool k_m1, l2::Evict Evict>
+template <UpActMode ActMode, int Lanes, bool k_m1>
 __global__ void __launch_bounds__(256, 2)
 mxfp4_up_decode_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,
                        const uint8_t* __restrict__ w, int m, int hidden, int inter, int top_k,
@@ -128,7 +110,6 @@ mxfp4_up_decode_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict
     constexpr bool k_nongated = (ActMode == UpActMode::nongated_sqrelu_tanh);
     constexpr bool k_split =
         (ActMode == UpActMode::gated_split || ActMode == UpActMode::gated_split_softcap);
-    (void)l2::policy<Evict>();
 
     pdl_wait();
 
@@ -267,7 +248,7 @@ mxfp4_up_decode_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict
     pdl_trigger();
 }
 
-template <int Lanes, int SplitU, bool k_m1, l2::Evict Evict>
+template <int Lanes, int SplitU, bool k_m1>
 __global__ void __launch_bounds__(Lanes * 16, (Lanes == 32 && !k_m1) ? 1 : 2)
 mxfp4_down_decode_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
                          const float* __restrict__ wts, const uint8_t* __restrict__ w, int m,
@@ -277,7 +258,6 @@ mxfp4_down_decode_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
     static_assert(SplitU == 1 || SplitU == 4);
     static_assert(SplitU == 1 || k_m1);
     constexpr int k_rows_per_cta = 16;
-    (void)l2::policy<Evict>();
 
     pdl_wait();
 
@@ -423,20 +403,15 @@ void launch_mxfp4_up_lanes(const uint16_t* x_bf16, int m, const int32_t* idx,
     constexpr int k_rpc = 256 / Lanes;
     const dim3 grid(static_cast<unsigned>(math::ceil_div(shape.inter, k_rpc)),
                     static_cast<unsigned>(m * shape.top_k));
-    l2::dispatch_evict(policy.l2_evict_first, [&](auto ev_c) {
-        constexpr l2::Evict k_ev = std::decay_t<decltype(ev_c)>::value;
-        if (m == 1) {
-            CUDA_CHECK(pdl_launch(mxfp4_up_decode_kernel<ActMode, Lanes, true, k_ev>, grid,
-                                  dim3(256), 0, stream, policy.pdl, x_bf16, idx, w_ptr, 1,
-                                  shape.hidden, shape.inter, shape.top_k, out_bf16,
-                                  shape.swiglu_limit, shape.act_clamp));
-        } else {
-            CUDA_CHECK(pdl_launch(mxfp4_up_decode_kernel<ActMode, Lanes, false, k_ev>, grid,
-                                  dim3(256), 0, stream, policy.pdl, x_bf16, idx, w_ptr, m,
-                                  shape.hidden, shape.inter, shape.top_k, out_bf16,
-                                  shape.swiglu_limit, shape.act_clamp));
-        }
-    });
+    if (m == 1) {
+        CUDA_CHECK(pdl_launch(mxfp4_up_decode_kernel<ActMode, Lanes, true>, grid, dim3(256), 0,
+                              stream, policy.pdl, x_bf16, idx, w_ptr, 1, shape.hidden, shape.inter,
+                              shape.top_k, out_bf16, shape.swiglu_limit, shape.act_clamp));
+    } else {
+        CUDA_CHECK(pdl_launch(mxfp4_up_decode_kernel<ActMode, Lanes, false>, grid, dim3(256), 0,
+                              stream, policy.pdl, x_bf16, idx, w_ptr, m, shape.hidden, shape.inter,
+                              shape.top_k, out_bf16, shape.swiglu_limit, shape.act_clamp));
+    }
 }
 
 template <int Lanes>
@@ -446,26 +421,22 @@ void launch_mxfp4_down_lanes(const uint16_t* act_bf16, int m, const int32_t* idx
                              const Shape& shape) {
     const int n_tiles = down_tiles(shape.hidden);
     const dim3 block(static_cast<unsigned>(Lanes * 16));
-    l2::dispatch_evict(policy.l2_evict_first, [&](auto ev_c) {
-        constexpr l2::Evict k_ev = std::decay_t<decltype(ev_c)>::value;
-        if (m == 1 && use_split_u) {
-            const dim3 grid(static_cast<unsigned>(n_tiles), 4u);
-            CUDA_CHECK(pdl_launch(mxfp4_down_decode_kernel<Lanes, 4, true, k_ev>, grid, block, 0,
-                                  stream, policy.pdl, act_bf16, idx, wts, w_ptr, 1, shape.hidden,
-                                  shape.inter, shape.top_k, out_f32, static_cast<float*>(ws.scratch),
-                                  ws.counters));
-        } else if (m == 1) {
-            const dim3 grid(static_cast<unsigned>(n_tiles));
-            CUDA_CHECK(pdl_launch(mxfp4_down_decode_kernel<Lanes, 1, true, k_ev>, grid, block, 0,
-                                  stream, policy.pdl, act_bf16, idx, wts, w_ptr, 1, shape.hidden,
-                                  shape.inter, shape.top_k, out_f32, nullptr, nullptr));
-        } else {
-            const dim3 grid(static_cast<unsigned>(n_tiles));
-            CUDA_CHECK(pdl_launch(mxfp4_down_decode_kernel<Lanes, 1, false, k_ev>, grid, block, 0,
-                                  stream, policy.pdl, act_bf16, idx, wts, w_ptr, m, shape.hidden,
-                                  shape.inter, shape.top_k, out_f32, nullptr, nullptr));
-        }
-    });
+    if (m == 1 && use_split_u) {
+        const dim3 grid(static_cast<unsigned>(n_tiles), 4u);
+        CUDA_CHECK(pdl_launch(mxfp4_down_decode_kernel<Lanes, 4, true>, grid, block, 0, stream,
+                              policy.pdl, act_bf16, idx, wts, w_ptr, 1, shape.hidden, shape.inter,
+                              shape.top_k, out_f32, static_cast<float*>(ws.scratch), ws.counters));
+    } else if (m == 1) {
+        const dim3 grid(static_cast<unsigned>(n_tiles));
+        CUDA_CHECK(pdl_launch(mxfp4_down_decode_kernel<Lanes, 1, true>, grid, block, 0, stream,
+                              policy.pdl, act_bf16, idx, wts, w_ptr, 1, shape.hidden, shape.inter,
+                              shape.top_k, out_f32, nullptr, nullptr));
+    } else {
+        const dim3 grid(static_cast<unsigned>(n_tiles));
+        CUDA_CHECK(pdl_launch(mxfp4_down_decode_kernel<Lanes, 1, false>, grid, block, 0, stream,
+                              policy.pdl, act_bf16, idx, wts, w_ptr, m, shape.hidden, shape.inter,
+                              shape.top_k, out_f32, nullptr, nullptr));
+    }
 }
 
 }  // namespace
