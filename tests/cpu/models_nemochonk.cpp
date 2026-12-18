@@ -1,5 +1,6 @@
 #include "core/convert.h"
 #include "gguf_writer.h"
+#include "image/image.h"
 #include "models/common/probe_helpers.h"
 #include "models/common/registry.h"
 #include "models/nemochonk/arch.h"
@@ -13,12 +14,16 @@
 #include <nlohmann/json.hpp>
 
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -261,6 +266,88 @@ void test_names_and_probe() {
     SEPPIA_TEST_EQ(dial.tool_args_sep, std::string_view("[ARGS]"));
 }
 
+class StartGate {
+public:
+    explicit StartGate(int count) : waiting_(count) {}
+    void arrive_and_wait() {
+        std::unique_lock<std::mutex> lock(mu_);
+        if (--waiting_ == 0) {
+            released_ = true;
+            cv_.notify_all();
+        } else {
+            cv_.wait(lock, [&] { return released_; });
+        }
+    }
+
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    int waiting_ = 0;
+    bool released_ = false;
+};
+
+void test_nemochonk_concurrent_host_paths() {
+    constexpr int k_threads = 16;
+    StartGate gate(k_threads);
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+
+    nlohmann::json params = {
+        {"dim", 3072},
+        {"n_layers", 72},
+        {"hybrid_layer_pattern", std::string(nc::k_nano_pattern)},
+        {"n_heads", 16},
+        {"n_kv_heads", 1},
+        {"head_dim", 256},
+        {"hidden_dim", 12288},
+        {"vocab_size", 262144},
+        {"norm_eps", 1e-5},
+        {"residual", {{"wide_residual", {{"num_residuals", 3}, {"max_forget", 0.1}}}}},
+        {"gdp", {{"n_qk_heads", 24}, {"n_v_heads", 24}, {"qk_head_dim", 128}, {"v_head_dim", 64},
+                 {"num_householder", 3}, {"conv_kernel_size", 4}}},
+        {"dsa", {{"n_heads", 4}, {"head_dim", 128}, {"top_k", 2048}}},
+        {"moe", {{"num_experts", 512}, {"num_experts_per_tok", 10}, {"latent_size", 768},
+                 {"expert_hidden_dim", 4096}, {"routed_scaling_factor", 3.16},
+                 {"router_bias_space", "score"}}},
+    };
+    const std::vector<uint8_t> img(16 * 16 * 3, 128);
+
+    for (int t = 0; t < k_threads; ++t) {
+        workers.emplace_back([&, t] {
+            gate.arrive_and_wait();
+            try {
+                for (int i = 0; i < 16; ++i) {
+                    const nc::Schedule sched = nc::parse_hybrid_pattern(nc::k_nano_pattern);
+                    if (sched.num_blocks() != 40) failures.fetch_add(1, std::memory_order_relaxed);
+                    const models::JsonProbeView view{params, params};
+                    if (!nc::family().matches_json(view)) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    const nc::ArchConfig ac = nc::parse_arch_json(view);
+                    if (ac.moe_latent_dim != 768) failures.fetch_add(1, std::memory_order_relaxed);
+                    const auto mk = nc::map_safetensors_key("layers.0.attention.wq.weight", sched);
+                    if (!mk.has_value()) failures.fetch_add(1, std::memory_order_relaxed);
+                    if (!nc::is_bf16_excluded_from_mxfp8("token_embd.weight")) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    const auto& d = nc::chat_dialect();
+                    if (d.tool_framing != text::ToolFraming::control_token_json) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    const auto rz = image::resize_bicubic_opencv(img, 16, 16, 28, 28);
+                    if (rz.size() != 28 * 28 * 3) failures.fetch_add(1, std::memory_order_relaxed);
+                    (void)t;
+                }
+            } catch (...) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+    SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
+}
+
 }  // namespace
 
 int main() {
@@ -268,5 +355,6 @@ int main() {
     test_arch_validation_and_helpers();
     test_load_host_conversions();
     test_names_and_probe();
+    test_nemochonk_concurrent_host_paths();
     return 0;
 }
