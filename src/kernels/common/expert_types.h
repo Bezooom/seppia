@@ -54,7 +54,12 @@ static_assert((k_exl3_flag_shared_w13_suh & k_exl3_flag_moe_strips) == 0u);
 enum class GateUpLayout : uint8_t {
     interleaved,
     split,
+    nongated,
 };
+
+constexpr int w13_rows(GateUpLayout layout, int inter) noexcept {
+    return layout == GateUpLayout::nongated ? inter : (2 * inter);
+}
 
 enum class ExpertLayout : uint8_t {
     row_major = 0,

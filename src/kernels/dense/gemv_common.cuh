@@ -48,6 +48,19 @@ inline Q8ScratchDev slot_of(const Q8ScratchDev& q8, int slot) {
 }
 
 
+inline bool q8_smallk_eligible(const weights::Dense& w) noexcept {
+    if (w.data == nullptr || w.rows <= 0 || w.cols <= 0) return false;
+    if (w.format != weights::DenseFormat::q8_0 || w.layout != weights::DenseLayout::row_major) {
+        return false;
+    }
+    if ((w.cols & 31) != 0 || w.cols > 1024) return false;
+    if ((reinterpret_cast<std::uintptr_t>(w.data) & 7u) != 0u) return false;
+    if (w.scales != nullptr && (reinterpret_cast<std::uintptr_t>(w.scales) & 3u) != 0u) {
+        return false;
+    }
+    return true;
+}
+
 inline bool dp4a_eligible(const weights::Dense& w) noexcept {
     if (w.data == nullptr || w.rows <= 0 || w.cols <= 0) return false;
     if (!supports_dp4a_format(w.format) || ((w.cols & 255) != 0)) return false;

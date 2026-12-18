@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/math.h"
 #include "kernels/common/slot_input.h"
 #include "seppia/edit_visit.h"
 #include "seppia/gpu_facts.h"
@@ -118,6 +119,23 @@ struct Q8Scratch {
     float* ds = nullptr;
 };
 
+constexpr std::size_t q8_1_scratch_bytes(int m, int cols) noexcept {
+    if (m <= 0 || cols <= 0 || (cols & 31) != 0) return 0;
+    const std::size_t total_blocks = static_cast<std::size_t>(m) * static_cast<std::size_t>(cols >> 5);
+    const std::size_t qs_b = math::align_up(total_blocks * 8u * sizeof(int32_t), std::size_t{256});
+    const std::size_t ds_b = math::align_up(total_blocks * 2u * sizeof(float), std::size_t{256});
+    return qs_b + ds_b;
+}
+
+inline Q8Scratch bind_q8_1_scratch(void* base, std::size_t bytes, int m, int cols) noexcept {
+    const std::size_t need = q8_1_scratch_bytes(m, cols);
+    if (base == nullptr || need == 0 || bytes < need) return Q8Scratch{};
+    const std::size_t total_blocks = static_cast<std::size_t>(m) * static_cast<std::size_t>(cols >> 5);
+    const std::size_t qs_b = math::align_up(total_blocks * 8u * sizeof(int32_t), std::size_t{256});
+    auto* p = static_cast<std::byte*>(base);
+    return Q8Scratch{reinterpret_cast<int32_t*>(p), reinterpret_cast<float*>(p + qs_b)};
+}
+
 constexpr bool is_native_format(weights::DenseFormat fmt) noexcept {
     return fmt == weights::DenseFormat::bf16 || fmt == weights::DenseFormat::fp8 ||
            fmt == weights::DenseFormat::int8;
@@ -150,6 +168,10 @@ void prepare_q8_1(const void* x_bf16, int m, int cols, bool needs_sum, Stream st
 void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dense& w,
                         void* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths,
                         Stream stream, int q8_slot = 0);
+
+void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dense& w,
+                        void* out_bf16, const Q8Scratch& q8, const gpu::Facts& facts,
+                        const gpu::Paths& paths, Stream stream);
 
 bool can_gemv_silu_q8(const weights::Dense& w, int m, int silu_rows, int tail_rows,
                       bool require_q8_out = false) noexcept;

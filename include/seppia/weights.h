@@ -466,7 +466,8 @@ inline void validate_expert(const Expert& e, int hidden, int inter, int experts,
             }
         }
     };
-    check_role(e.w13_format, e.w13_layout, e.w13_scale, e.gate_up, true, 2 * inter, hidden, inter);
+    check_role(e.w13_format, e.w13_layout, e.w13_scale, e.gate_up, true,
+               kernels::w13_rows(e.gate_up, inter), hidden, inter);
     check_role(e.w2_format, e.w2_layout, e.w2_scale, e.gate_up, false, hidden, inter, inter);
 }
 

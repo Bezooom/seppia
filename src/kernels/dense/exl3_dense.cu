@@ -564,14 +564,26 @@ void launch_linear_pass(const DenseLinearArgs& a, int wk, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <class Fn>
+void dispatch_exl3_bits(int bits, Fn&& fn) {
+    switch (bits) {
+        case 2: fn(std::integral_constant<int, 2>{}); break;
+        case 3: fn(std::integral_constant<int, 3>{}); break;
+        case 4: fn(std::integral_constant<int, 4>{}); break;
+        case 6: fn(std::integral_constant<int, 6>{}); break;
+        case 8: fn(std::integral_constant<int, 8>{}); break;
+        default: SEPPIA_CHECK(false, "exl3 dense: unsupported bitrate");
+    }
+}
+
 void validate_exl3_dense(const weights::Dense& w, const char* tag) {
     SEPPIA_CHECK(w.format == weights::DenseFormat::exl3, tag);
     SEPPIA_CHECK(w.data != nullptr && w.scales != nullptr && w.zeros != nullptr, tag);
     SEPPIA_CHECK(w.row_map == nullptr, "exl3 dense: row_map is not supported");
     SEPPIA_CHECK(w.rows > 0 && w.cols > 0 && (w.rows % 128) == 0 && (w.cols % 128) == 0,
                  "exl3 dense: rows and cols must be positive multiples of 128");
-    SEPPIA_CHECK(w.exl3_bits == 4 || w.exl3_bits == 8,
-                 "exl3 dense: only 4-bit and 8-bit bitrates are supported");
+    SEPPIA_CHECK(exl3::is_supported_bits(w.exl3_bits),
+                 "exl3 dense: only {2,3,4,6,8}-bit bitrates are supported");
     SEPPIA_CHECK(w.exl3_codebook == static_cast<uint8_t>(weights::Exl3Codebook::mcg),
                  "exl3 dense: only MCG codebook (cb=1) is supported");
     if (w.strip_map != nullptr) {
@@ -624,7 +636,7 @@ bool exl3_supports_gemv(const weights::Dense& w, int rows) noexcept {
     if (w.row_map != nullptr) return false;
     if (w.rows <= 0 || w.cols <= 0 || (w.rows % 128) != 0 || (w.cols % 128) != 0) return false;
     if (w.cols > k_dense_max_k) return false;
-    if (w.exl3_bits != 4 && w.exl3_bits != 8) return false;
+    if (!exl3::is_supported_bits(w.exl3_bits)) return false;
     if (w.strip_map != nullptr && (w.map_strips <= 0 || w.map_strips > (w.rows >> 7))) return false;
     return w.exl3_codebook == static_cast<uint8_t>(weights::Exl3Codebook::mcg);
 }
@@ -663,20 +675,17 @@ void exl3_repack_strips(const void* src, void* dst, int rows, int cols, int bits
                  "dense::exl3_repack_strips: invalid pointers");
     SEPPIA_CHECK(rows > 0 && cols > 0 && (rows % 128) == 0 && (cols % 128) == 0,
                  "dense::exl3_repack_strips: shape must be multiples of 128");
-    SEPPIA_CHECK(bits == 4 || bits == 8, "dense::exl3_repack_strips: unsupported bitrate");
+    SEPPIA_CHECK(exl3::is_supported_bits(bits), "dense::exl3_repack_strips: unsupported bitrate");
     const int kt = cols >> 4;
     const int nb = rows >> 7;
     const auto* s4 = static_cast<const uint4*>(src);
     auto* d4 = static_cast<uint4*>(dst);
-    if (bits == 4) {
-        const int64_t total = static_cast<int64_t>(kt) * nb * (8 * (tile_words<4>() / 4));
-        exl3_repack_strips_kernel<4><<<static_cast<unsigned>((total + 255) / 256), 256, 0, stream>>>(
-            s4, d4, kt, nb);
-    } else {
-        const int64_t total = static_cast<int64_t>(kt) * nb * (8 * (tile_words<8>() / 4));
-        exl3_repack_strips_kernel<8><<<static_cast<unsigned>((total + 255) / 256), 256, 0, stream>>>(
-            s4, d4, kt, nb);
-    }
+    dispatch_exl3_bits(bits, [&](auto k_tag) {
+        constexpr int k_bits = decltype(k_tag)::value;
+        const int64_t total = static_cast<int64_t>(kt) * nb * (8 * (tile_words<k_bits>() / 4));
+        exl3_repack_strips_kernel<k_bits>
+            <<<static_cast<unsigned>((total + 255) / 256), 256, 0, stream>>>(s4, d4, kt, nb);
+    });
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -692,20 +701,18 @@ void exl3_repack_strips_batched(const void* src, void* dst, int count, int rows,
     SEPPIA_CHECK(count <= 65535, "dense::exl3_repack_strips_batched: count exceeds grid.y limit");
     SEPPIA_CHECK(rows > 0 && cols > 0 && (rows % 128) == 0 && (cols % 128) == 0,
                  "dense::exl3_repack_strips_batched: shape must be multiples of 128");
-    SEPPIA_CHECK(bits == 4 || bits == 8, "dense::exl3_repack_strips_batched: unsupported bitrate");
+    SEPPIA_CHECK(exl3::is_supported_bits(bits),
+                 "dense::exl3_repack_strips_batched: unsupported bitrate");
     const int kt = cols >> 4;
     const int nb = rows >> 7;
     const auto* s4 = static_cast<const uint4*>(src);
     auto* d4 = static_cast<uint4*>(dst);
-    if (bits == 4) {
-        const int64_t mat_u4 = static_cast<int64_t>(kt) * nb * (8 * (tile_words<4>() / 4));
+    dispatch_exl3_bits(bits, [&](auto k_tag) {
+        constexpr int k_bits = decltype(k_tag)::value;
+        const int64_t mat_u4 = static_cast<int64_t>(kt) * nb * (8 * (tile_words<k_bits>() / 4));
         const dim3 grid(static_cast<unsigned>((mat_u4 + 255) / 256), static_cast<unsigned>(count));
-        exl3_repack_strips_batched_kernel<4><<<grid, 256, 0, stream>>>(s4, d4, kt, nb);
-    } else {
-        const int64_t mat_u4 = static_cast<int64_t>(kt) * nb * (8 * (tile_words<8>() / 4));
-        const dim3 grid(static_cast<unsigned>((mat_u4 + 255) / 256), static_cast<unsigned>(count));
-        exl3_repack_strips_batched_kernel<8><<<grid, 256, 0, stream>>>(s4, d4, kt, nb);
-    }
+        exl3_repack_strips_batched_kernel<k_bits><<<grid, 256, 0, stream>>>(s4, d4, kt, nb);
+    });
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -716,7 +723,7 @@ void exl3_gemv(const void* x_bf16, int m, const weights::Dense& w, float* out_f3
     SEPPIA_CHECK(x_bf16 != nullptr && ((out_f32 != nullptr) != (out_bf16 != nullptr)),
                  "dense::exl3_gemv: invalid I/O pointers");
 
-    const int tw = (w.exl3_bits == 4) ? tile_words<4>() : tile_words<8>();
+    const int tw = 8 * static_cast<int>(w.exl3_bits);
     int64_t stride_k = 0;
     int64_t stride_nb = 0;
     dense_strides(w, tw, stride_k, stride_nb);
@@ -750,13 +757,11 @@ void exl3_gemv(const void* x_bf16, int m, const weights::Dense& w, float* out_f3
             sc.xh, static_cast<const uint32_t*>(w.data), stride_k, stride_nb, svh, bias,
             w.strip_map, y_ptr, nullptr, sc.z, sc.counters, rm, eff_rows, w.cols, lay.sk, w.rows, 0,
         };
-        if (w.exl3_bits == 4) {
-            if (out_f32 != nullptr) launch_linear_pass<4, 0>(args, lay.wk, stream);
-            else launch_linear_pass<4, 1>(args, lay.wk, stream);
-        } else {
-            if (out_f32 != nullptr) launch_linear_pass<8, 0>(args, lay.wk, stream);
-            else launch_linear_pass<8, 1>(args, lay.wk, stream);
-        }
+        dispatch_exl3_bits(w.exl3_bits, [&](auto k_tag) {
+            constexpr int k_bits = decltype(k_tag)::value;
+            if (out_f32 != nullptr) launch_linear_pass<k_bits, 0>(args, lay.wk, stream);
+            else launch_linear_pass<k_bits, 1>(args, lay.wk, stream);
+        });
     }
 }
 
@@ -776,7 +781,7 @@ void exl3_gemv_topk(const void* x_bf16, int m, const weights::Dense& w, int vali
                  "dense::exl3_gemv_topk: invalid strip count");
     const int eff_rows = n_blocks * 128;
 
-    const int tw = (w.exl3_bits == 4) ? tile_words<4>() : tile_words<8>();
+    const int tw = 8 * static_cast<int>(w.exl3_bits);
     int64_t stride_k = 0;
     int64_t stride_nb = 0;
     dense_strides(w, tw, stride_k, stride_nb);
@@ -820,8 +825,10 @@ void exl3_gemv_topk(const void* x_bf16, int m, const weights::Dense& w, int vali
             valid_vocab,
             top_k,
         };
-        if (w.exl3_bits == 4) launch_linear_pass<4, 2>(args, lay.wk, stream);
-        else launch_linear_pass<8, 2>(args, lay.wk, stream);
+        dispatch_exl3_bits(w.exl3_bits, [&](auto k_tag) {
+            constexpr int k_bits = decltype(k_tag)::value;
+            launch_linear_pass<k_bits, 2>(args, lay.wk, stream);
+        });
     }
 }
 
@@ -829,16 +836,20 @@ void exl3_dequant_rows_bf16(const weights::Dense& w, void* out_bf16, Stream stre
     validate_exl3_dense(w, "dense::exl3_dequant_rows_bf16: invalid weight");
     SEPPIA_CHECK(w.strip_map == nullptr, "dense::exl3_dequant_rows_bf16: strip_map unsupported");
     SEPPIA_CHECK(out_bf16 != nullptr, "dense::exl3_dequant_rows_bf16: null output");
-    if (w.exl3_bits == 4) launch_reconstruct_had<4, 1>(w, 0, w.rows, out_bf16, stream);
-    else launch_reconstruct_had<8, 1>(w, 0, w.rows, out_bf16, stream);
+    dispatch_exl3_bits(w.exl3_bits, [&](auto k_tag) {
+        constexpr int k_bits = decltype(k_tag)::value;
+        launch_reconstruct_had<k_bits, 1>(w, 0, w.rows, out_bf16, stream);
+    });
 }
 
 void exl3_dequant_rows_f32(const weights::Dense& w, float* out_f32, Stream stream) {
     validate_exl3_dense(w, "dense::exl3_dequant_rows_f32: invalid weight");
     SEPPIA_CHECK(w.strip_map == nullptr, "dense::exl3_dequant_rows_f32: strip_map unsupported");
     SEPPIA_CHECK(out_f32 != nullptr, "dense::exl3_dequant_rows_f32: null output");
-    if (w.exl3_bits == 4) launch_reconstruct_had<4, 0>(w, 0, w.rows, out_f32, stream);
-    else launch_reconstruct_had<8, 0>(w, 0, w.rows, out_f32, stream);
+    dispatch_exl3_bits(w.exl3_bits, [&](auto k_tag) {
+        constexpr int k_bits = decltype(k_tag)::value;
+        launch_reconstruct_had<k_bits, 0>(w, 0, w.rows, out_f32, stream);
+    });
 }
 
 template <bool k_to_int8>
@@ -862,8 +873,10 @@ void exl3_dequant_8bit_rows(const weights::Dense& w, void* out_q, float* out_sca
     auto* dst_q = static_cast<uint8_t*>(out_q);
     for (int n0 = 0; n0 < w.rows; n0 += chunk_rows) {
         const int nr = std::min(chunk_rows, w.rows - n0);
-        if (w.exl3_bits == 4) launch_reconstruct_had<4, 1>(w, n0, nr, stage_bf16, stream);
-        else launch_reconstruct_had<8, 1>(w, n0, nr, stage_bf16, stream);
+        dispatch_exl3_bits(w.exl3_bits, [&](auto k_tag) {
+            constexpr int k_bits = decltype(k_tag)::value;
+            launch_reconstruct_had<k_bits, 1>(w, n0, nr, stage_bf16, stream);
+        });
         if constexpr (k_to_int8) {
             quantize_act_int8(stage_bf16, 1, nr, nr, w.cols,
                               reinterpret_cast<int8_t*>(dst_q) + static_cast<std::size_t>(n0) * w.cols,
@@ -935,11 +948,10 @@ void exl3_transcode_dense_chunked(const weights::Dense& src_exl3, void* dst_qs, 
     auto* ds_b = static_cast<std::byte*>(dst_ds);
     for (int n0 = 0; n0 < src_exl3.rows; n0 += chunk_rows) {
         const int nr = std::min(chunk_rows, src_exl3.rows - n0);
-        if (src_exl3.exl3_bits == 4) {
-            launch_reconstruct_had<4, 0>(src_exl3, n0, nr, f32_stage, stream);
-        } else {
-            launch_reconstruct_had<8, 0>(src_exl3, n0, nr, f32_stage, stream);
-        }
+        dispatch_exl3_bits(src_exl3.exl3_bits, [&](auto k_tag) {
+            constexpr int k_bits = decltype(k_tag)::value;
+            launch_reconstruct_had<k_bits, 0>(src_exl3, n0, nr, f32_stage, stream);
+        });
         const std::size_t qs_off =
             static_cast<std::size_t>(n0) * static_cast<std::size_t>(src_exl3.cols);
         const std::size_t ds_off = static_cast<std::size_t>(n0) *

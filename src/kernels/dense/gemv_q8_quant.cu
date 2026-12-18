@@ -115,7 +115,7 @@ void q8_1_prewarm_scratch(Stream stream) {
 }
 
 bool can_prepare_q8_1(const weights::Dense& w, int m) noexcept {
-    if (!dp4a_eligible(w)) return false;
+    if (!dp4a_eligible(w) && !q8_smallk_eligible(w)) return false;
     const int max_m = (w.layout == weights::DenseLayout::s8tc_16x32 && s8tc_supports_format(w.format))
                           ? k_q8_max_m
                           : k_max_decode_m;
@@ -125,7 +125,7 @@ bool can_prepare_q8_1(const weights::Dense& w, int m) noexcept {
 void prepare_q8_1(const void* x_bf16, int m, int cols, bool needs_sum, Stream stream, int slot) {
     SEPPIA_CHECK(x_bf16 != nullptr, "dense::prepare_q8_1: null input");
     SEPPIA_CHECK(m >= 1 && m <= k_q8_max_m, "dense::prepare_q8_1: m must be in 1..32");
-    SEPPIA_CHECK(cols > 0 && (cols & 255) == 0 && (cols >> 5) <= k_q8_max_blocks,
+    SEPPIA_CHECK(cols > 0 && (cols & 31) == 0 && (cols >> 5) <= k_q8_max_blocks,
                  "dense::prepare_q8_1: invalid cols");
     const int nblocks = cols >> 5;
     const Q8ScratchDev q8 = slot_of(q8_scratch_for_current_device(), slot);

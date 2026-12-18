@@ -209,6 +209,84 @@ struct CachedAlgo {
     Descs descs{};
 };
 
+struct BatchedF32Key {
+    int device = 0;
+    int m = 0;
+    int n = 0;
+    int k = 0;
+    int batch_count = 0;
+    int64_t lda = 0;
+    int64_t ldb = 0;
+    int64_t ldc = 0;
+    int64_t stride_a = 0;
+    int64_t stride_b = 0;
+    int64_t stride_c = 0;
+    std::size_t workspace_bytes = 0;
+    bool trans_a = false;
+    bool trans_b = false;
+    bool beta_nonzero = false;
+    bool allow_tf32 = false;
+
+    bool operator==(const BatchedF32Key&) const = default;
+};
+
+struct BatchedF32KeyHash {
+    std::size_t operator()(const BatchedF32Key& k) const noexcept {
+        std::size_t h = 14695981039346656037ull;
+        auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+        mix(static_cast<uint64_t>(k.device));
+        mix(static_cast<uint64_t>(static_cast<uint32_t>(k.m)) |
+            (static_cast<uint64_t>(static_cast<uint32_t>(k.n)) << 32));
+        mix(static_cast<uint64_t>(static_cast<uint32_t>(k.k)) |
+            (static_cast<uint64_t>(static_cast<uint32_t>(k.batch_count)) << 32));
+        mix(static_cast<uint64_t>(k.lda));
+        mix(static_cast<uint64_t>(k.ldb));
+        mix(static_cast<uint64_t>(k.ldc));
+        mix(static_cast<uint64_t>(k.stride_a));
+        mix(static_cast<uint64_t>(k.stride_b));
+        mix(static_cast<uint64_t>(k.stride_c));
+        mix(static_cast<uint64_t>(k.workspace_bytes));
+        mix((static_cast<uint64_t>(k.trans_a) << 3) | (static_cast<uint64_t>(k.trans_b) << 2) |
+            (static_cast<uint64_t>(k.beta_nonzero) << 1) | static_cast<uint64_t>(k.allow_tf32));
+        return h;
+    }
+};
+
+void build_batched_f32_descs(const BatchedF32Key& k, cublasComputeType_t compute, Descs& d) {
+    check(cublasLtMatmulDescCreate(&d.op, compute, CUDA_R_32F), "BatchedDescCreate");
+    const cublasOperation_t op_b = k.trans_b ? CUBLAS_OP_T : CUBLAS_OP_N;
+    const cublasOperation_t op_a = k.trans_a ? CUBLAS_OP_T : CUBLAS_OP_N;
+    check(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSA, &op_b, sizeof(op_b)),
+          "BatchedTRANSA");
+    check(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSB, &op_a, sizeof(op_a)),
+          "BatchedTRANSB");
+
+    const int b_rows = k.trans_b ? k.k : k.n;
+    const int b_cols = k.trans_b ? k.n : k.k;
+    const int a_rows = k.trans_a ? k.m : k.k;
+    const int a_cols = k.trans_a ? k.k : k.m;
+    check(cublasLtMatrixLayoutCreate(&d.w, CUDA_R_32F, b_rows, b_cols, k.ldb), "BatchedLayoutB");
+    check(cublasLtMatrixLayoutCreate(&d.x, CUDA_R_32F, a_rows, a_cols, k.lda), "BatchedLayoutA");
+    check(cublasLtMatrixLayoutCreate(&d.y, CUDA_R_32F, k.n, k.m, k.ldc), "BatchedLayoutC");
+
+    const int32_t bc = k.batch_count;
+    check(cublasLtMatrixLayoutSetAttribute(d.w, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc)),
+          "BatchedCountB");
+    check(cublasLtMatrixLayoutSetAttribute(d.x, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc)),
+          "BatchedCountA");
+    check(cublasLtMatrixLayoutSetAttribute(d.y, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc)),
+          "BatchedCountC");
+    check(cublasLtMatrixLayoutSetAttribute(d.w, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
+                                           &k.stride_b, sizeof(k.stride_b)),
+          "BatchedStrideB");
+    check(cublasLtMatrixLayoutSetAttribute(d.x, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
+                                           &k.stride_a, sizeof(k.stride_a)),
+          "BatchedStrideA");
+    check(cublasLtMatrixLayoutSetAttribute(d.y, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
+                                           &k.stride_c, sizeof(k.stride_c)),
+          "BatchedStrideC");
+}
+
 bool try_pinned_algo(cublasLtHandle_t h, const Descs& d, cublasComputeType_t compute,
                      cudaDataType scale_type, cudaDataType ab_type, cudaDataType cd_type,
                      uint32_t tile, uint32_t stages, std::size_t ws_bytes,
@@ -675,6 +753,85 @@ bool mxfp8_gemm(const void* x_fp8, const void* x_scales_swz, int ldx, const void
     (void)stream;
     return false;
 #endif
+}
+
+void f32_gemm_strided_batched(const float* a, int lda, int64_t stride_a, bool trans_a,
+                              const float* b, int ldb, int64_t stride_b, bool trans_b, float* c,
+                              int ldc, int64_t stride_c, int m, int n, int k, int batch_count,
+                              float alpha, float beta, bool allow_tf32, void* workspace,
+                              std::size_t workspace_bytes, Stream stream) {
+    if (m == 0 || n == 0 || k == 0 || batch_count == 0) return;
+    SEPPIA_CHECK(m > 0 && n > 0 && k > 0 && batch_count > 0,
+                 "blas::f32_gemm_strided_batched: invalid dims");
+    SEPPIA_CHECK(a != nullptr && b != nullptr && c != nullptr,
+                 "blas::f32_gemm_strided_batched: null matrix pointer");
+    const int64_t eff_lda = lda > 0 ? lda : (trans_a ? m : k);
+    const int64_t eff_ldb = ldb > 0 ? ldb : (trans_b ? k : n);
+    const int64_t eff_ldc = ldc > 0 ? ldc : n;
+
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    const std::size_t ws_bytes = workspace != nullptr ? workspace_bytes : 0;
+    const BatchedF32Key key{device,   m,       n,        k,
+                            batch_count, eff_lda, eff_ldb, eff_ldc,
+                            stride_a, stride_b, stride_c, ws_bytes,
+                            trans_a,  trans_b, beta != 0.0f, allow_tf32};
+
+    thread_local std::unordered_map<BatchedF32Key, CachedAlgo, BatchedF32KeyHash> cache;
+    auto it = cache.find(key);
+    if (it == cache.end()) {
+        CachedAlgo entry{};
+        cublasLtHandle_t lt_handle = handle(device);
+        auto try_build = [&](cublasComputeType_t compute, std::size_t max_ws) {
+            Descs built;
+            build_batched_f32_descs(key, compute, built);
+            check(cublasLtMatmulPreferenceCreate(&built.pref), "BatchedPrefCreate");
+            if (max_ws > 0) {
+                check(cublasLtMatmulPreferenceSetAttribute(
+                          built.pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws,
+                          sizeof(max_ws)),
+                      "BatchedPrefWS");
+            }
+            cublasLtMatmulHeuristicResult_t pick{};
+            int found = 0;
+            const cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(
+                lt_handle, built.op, built.w, built.x, built.y, built.y, built.pref, 1, &pick,
+                &found);
+            if (st == CUBLAS_STATUS_SUCCESS && found > 0) {
+                cublasLtMatmulPreferenceDestroy(built.pref);
+                built.pref = nullptr;
+                entry.found = true;
+                entry.algo = pick.algo;
+                entry.descs = std::move(built);
+                return true;
+            }
+            return false;
+        };
+
+        const cublasComputeType_t primary =
+            allow_tf32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
+        if (!try_build(primary, ws_bytes) && ws_bytes > 0) {
+            (void)try_build(primary, 0);
+        }
+        if (!entry.found && allow_tf32) {
+            if (try_build(CUBLAS_COMPUTE_32F, ws_bytes) ||
+                (ws_bytes > 0 && try_build(CUBLAS_COMPUTE_32F, 0))) {
+                perf::state().note("cublaslt_tf32_fallback",
+                                   "Batched F32 GEMM fell back from TF32 to FP32");
+            }
+        }
+        if (cache.size() >= k_max_cached_algos) cache.clear();
+        it = cache.emplace(key, std::move(entry)).first;
+    }
+
+    CachedAlgo& entry = it->second;
+    SEPPIA_CHECK(entry.found, "blas::f32_gemm_strided_batched: cuBLASLt has no algorithm for " +
+                                  std::to_string(m) + "x" + std::to_string(n) + "x" +
+                                  std::to_string(k) + " batch=" + std::to_string(batch_count));
+    check(cublasLtMatmul(handle(device), entry.descs.op, &alpha, b, entry.descs.w, a,
+                         entry.descs.x, &beta, c, entry.descs.y, c, entry.descs.y, &entry.algo,
+                         workspace, ws_bytes, stream),
+          "cublasLtMatmul(f32_strided_batched)");
 }
 
 }  // namespace seppia::kernels::blas

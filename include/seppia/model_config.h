@@ -16,6 +16,8 @@ enum class RouterScore : uint8_t {
     softmax = 0,
     sigmoid,
     softplus_sqrt,
+    normalized_sigmoid_score_bias,
+    normalized_sigmoid_logit_bias,
 };
 
 struct ModelConfig {

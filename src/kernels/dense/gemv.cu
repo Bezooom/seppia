@@ -835,4 +835,25 @@ void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dens
                                       facts.sms, use_pdl, use_l2, stream);
 }
 
+void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dense& w,
+                        void* out_bf16, const Q8Scratch& q8, const gpu::Facts& facts,
+                        const gpu::Paths& paths, Stream stream) {
+    if (!can_prepare_q8_1(w, m) || w.cols != cols || q8.qs == nullptr || q8.ds == nullptr) {
+        gemv_bf16(x_bf16, m, cols, w, out_bf16, facts, paths, stream);
+        return;
+    }
+    SEPPIA_CHECK(out_bf16 != nullptr, "dense::gemv_bf16_prepared: null output");
+    validate_weight(w, cols, true);
+    const Q8ScratchDev dev{q8.qs, reinterpret_cast<float2*>(q8.ds), nullptr, nullptr};
+    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
+    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    if (w.layout == weights::DenseLayout::s8tc_16x32) {
+        detail::s8tc_gemv_q8(w, m, dev.qs, dev.ds, out_bf16, nullptr, facts.sms, use_pdl, use_l2,
+                             stream, nullptr, nullptr);
+        return;
+    }
+    detail::launch_dp4a_gemv_prepared(w, m, dev, x_bf16, static_cast<uint16_t*>(out_bf16),
+                                      facts.sms, use_pdl, use_l2, stream);
+}
+
 }  // namespace seppia::kernels::dense

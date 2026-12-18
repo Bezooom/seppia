@@ -227,8 +227,13 @@ __device__ __forceinline__ Ptr pick4(Ptr const (&p)[4], int t) {
 
 template <int k_lanes>
 __device__ __forceinline__ uint32_t lane_group_mask() {
-    static_assert(k_lanes == 16 || k_lanes == 32);
-    return k_lanes == 32 ? 0xFFFFFFFFu : (0xFFFFu << (threadIdx.x & 16));
+    static_assert(k_lanes == 4 || k_lanes == 8 || k_lanes == 16 || k_lanes == 32);
+    if constexpr (k_lanes == 32) {
+        return 0xFFFFFFFFu;
+    } else {
+        constexpr uint32_t k_base = (1u << k_lanes) - 1u;
+        return k_base << ((threadIdx.x & 31) & ~(k_lanes - 1));
+    }
 }
 
 template <int k_lanes>

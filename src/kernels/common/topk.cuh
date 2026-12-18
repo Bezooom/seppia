@@ -81,7 +81,45 @@ __device__ __forceinline__ float softplus_sqrt_f32(float z) {
     return sqrtf(fmaxf(sp, 0.0f));
 }
 
-template <RouterScore Score, bool CountExperts>
+__device__ __forceinline__ void warp_argmax_key_val(uint64_t& key, float& val) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const uint64_t ok = __shfl_xor_sync(0xFFFFFFFFu, key, off);
+        const float ov = __shfl_xor_sync(0xFFFFFFFFu, val, off);
+        if (ok > key) {
+            key = ok;
+            val = ov;
+        }
+    }
+}
+
+__device__ __forceinline__ void warp8_argmax_key_val(uint64_t& key, float& val) {
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+        const uint64_t ok = __shfl_xor_sync(0xFFFFFFFFu, key, off);
+        const float ov = __shfl_xor_sync(0xFFFFFFFFu, val, off);
+        if (ok > key) {
+            key = ok;
+            val = ov;
+        }
+    }
+}
+
+template <RouterScore Score>
+__device__ __forceinline__ void eval_non_softmax_expert(float logit, float b, uint32_t& out_ord,
+                                                        float& out_w) {
+    const float raw_s =
+        (Score == RouterScore::softplus_sqrt) ? softplus_sqrt_f32(logit) : sigmoid_f32(logit);
+    const bool valid_s = !isnan(logit) && isfinite(raw_s);
+    const float s = valid_s ? raw_s : 0.0f;
+    const float sel_base = (Score == RouterScore::normalized_sigmoid_logit_bias) ? logit : s;
+    const float score = sel_base + b + 0.0f;
+    // 0u is the popped/invalid sentinel; 1u is NaN; all IEEE non-NaNs map to >= 0x007FFFFFu.
+    out_ord = (valid_s && !isnan(score)) ? float_order_key(score) : 1u;
+    out_w = s;
+}
+
+template <RouterScore Score, bool CountExperts, bool UseLdcg = false>
 __device__ __forceinline__ void block_topk_256(const float* __restrict__ lrow,
                                                const float* __restrict__ bias, int experts,
                                                int top_k, int32_t* __restrict__ irow,
@@ -89,60 +127,127 @@ __device__ __forceinline__ void block_topk_256(const float* __restrict__ lrow,
                                                int32_t* __restrict__ counts,
                                                float routed_scaling_factor = 1.0f) {
     const int tid = static_cast<int>(threadIdx.x);
-    if constexpr (Score == RouterScore::sigmoid || Score == RouterScore::softplus_sqrt) {
-        __shared__ uint64_t sh_key[256];
-        __shared__ float sh_val[256];
-        __shared__ int picked[k_max_generic_topk];
-        __shared__ float picked_s[k_max_generic_topk];
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    auto ld_logit = [&](int e) -> float {
+        if constexpr (UseLdcg) return __ldcg(lrow + e);
+        else return lrow[e];
+    };
+
+    __shared__ uint64_t sh_key[8];
+    __shared__ float sh_val[8];
+    __shared__ int32_t picked[k_max_generic_topk];
+    __shared__ float picked_s[k_max_generic_topk];
+
+    if (experts <= 1024) {
+        uint32_t ord[4] = {0u, 0u, 0u, 0u};
+        float w_val[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+        if constexpr (Score == RouterScore::softmax) {
+            (void)bias;
+            const float neg_inf = __int_as_float(0xFF800000u);
+            float logits[4] = {neg_inf, neg_inf, neg_inf, neg_inf};
+            float local_max = neg_inf;
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int e = tid + s * 256;
+                if (e < experts) {
+                    const float v = ld_logit(e);
+                    logits[s] = v;
+                    if (isfinite(v)) local_max = fmaxf(local_max, v);
+                }
+            }
+            const float row_max = block_reduce_max_256(local_max, sh_val, neg_inf);
+
+            float local_sum = 0.0f;
+            float exps[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int e = tid + s * 256;
+                if (e < experts && isfinite(logits[s]) && isfinite(row_max)) {
+                    const float p = expf(logits[s] - row_max);
+                    exps[s] = isfinite(p) ? p : 0.0f;
+                    local_sum += exps[s];
+                }
+            }
+            const float total_p = block_reduce_sum_256(local_sum, sh_val);
+            const float inv_sum = (total_p > 0.0f && isfinite(total_p)) ? (1.0f / total_p) : 0.0f;
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int e = tid + s * 256;
+                if (e < experts) {
+                    if (isfinite(logits[s])) {
+                        const float raw_p = exps[s] * inv_sum;
+                        const float prob = isfinite(raw_p) ? raw_p : 0.0f;
+                        w_val[s] = prob;
+                        ord[s] = float_order_key(prob + 0.0f);
+                    } else {
+                        w_val[s] = 0.0f;
+                        ord[s] = 1u;
+                    }
+                }
+            }
+        } else {
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int e = tid + s * 256;
+                if (e < experts) {
+                    const float b = bias ? bias[e] : 0.0f;
+                    eval_non_softmax_expert<Score>(ld_logit(e), b, ord[s], w_val[s]);
+                }
+            }
+        }
 
         for (int r = 0; r < top_k; ++r) {
             uint64_t best_key = 0ULL;
             float best_val = 0.0f;
-            for (int e = tid; e < experts; e += 256) {
-                bool used = false;
-                for (int p = 0; p < r; ++p) {
-                    if (picked[p] == e) {
-                        used = true;
-                        break;
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                if (ord[s] != 0u) {
+                    const int e = tid + s * 256;
+                    const uint64_t key = (static_cast<uint64_t>(ord[s]) << 16) |
+                                         static_cast<uint64_t>(experts - 1 - e);
+                    if (key > best_key) {
+                        best_key = key;
+                        best_val = w_val[s];
                     }
                 }
-                if (used) continue;
-                const float raw_s = (Score == RouterScore::sigmoid) ? sigmoid_f32(lrow[e])
-                                                                    : softplus_sqrt_f32(lrow[e]);
-                const float s = isfinite(raw_s) ? raw_s : 0.0f;
-                const float b = bias ? bias[e] : 0.0f;
-                const float score = s + b + 0.0f;
-                const uint32_t o = (isfinite(raw_s) && !isnan(score)) ? float_order_key(score) : 0u;
-                const uint64_t key =
-                    (static_cast<uint64_t>(o) << 16) | static_cast<uint64_t>(experts - 1 - e);
-                if (key > best_key) {
-                    best_key = key;
-                    best_val = s;
-                }
             }
-            sh_key[tid] = best_key;
-            sh_val[tid] = best_val;
-            __syncthreads();
-            for (int s = 128; s > 0; s >>= 1) {
-                if (tid < s && sh_key[tid + s] > sh_key[tid]) {
-                    sh_key[tid] = sh_key[tid + s];
-                    sh_val[tid] = sh_val[tid + s];
-                }
-                __syncthreads();
-            }
-            if (tid == 0) {
-                picked[r] = (experts - 1) - static_cast<int>(sh_key[0] & 0xFFFFu);
-                picked_s[r] = sh_val[0];
+            warp_argmax_key_val(best_key, best_val);
+            if (lane == 0) {
+                sh_key[warp] = best_key;
+                sh_val[warp] = best_val;
             }
             __syncthreads();
+            if (warp == 0) {
+                uint64_t gk = (lane < 8) ? sh_key[lane] : 0ULL;
+                float gv = (lane < 8) ? sh_val[lane] : 0.0f;
+                warp8_argmax_key_val(gk, gv);
+                if (lane == 0) {
+                    const int win_e = (experts - 1) - static_cast<int>(gk & 0xFFFFu);
+                    picked[r] = win_e;
+                    picked_s[r] = gv;
+                }
+            }
+            __syncthreads();
+            const int win_e = picked[r];
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                if (tid + s * 256 == win_e) ord[s] = 0u;
+            }
         }
+
         if (tid == 0) {
             float sum = 0.0f;
             for (int r = 0; r < top_k; ++r) sum += picked_s[r];
-            const float denom = sum + 1e-20f;
-            const float scale = (Score == RouterScore::sigmoid)
-                                    ? ((static_cast<float>(top_k) * routed_scaling_factor) / denom)
-                                    : (routed_scaling_factor / denom);
+            float scale = 0.0f;
+            if constexpr (Score == RouterScore::softmax) {
+                scale = sum > 0.0f ? (routed_scaling_factor / sum) : 0.0f;
+            } else if constexpr (Score == RouterScore::sigmoid) {
+                scale = (static_cast<float>(top_k) * routed_scaling_factor) / (sum + 1e-20f);
+            } else {
+                scale = routed_scaling_factor / (sum + 1e-20f);
+            }
             for (int r = 0; r < top_k; ++r) {
                 irow[r] = picked[r];
                 wrow[r] = picked_s[r] * scale;
@@ -154,129 +259,32 @@ __device__ __forceinline__ void block_topk_256(const float* __restrict__ lrow,
         return;
     }
 
-    (void)bias;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const float neg_inf = __int_as_float(0xFF800000u);
-
-    __shared__ float sm_max[8];
-    __shared__ float sm_sum[8];
-    __shared__ float sm_cand_v[8 * k_max_generic_topk];
-    __shared__ int32_t sm_cand_id[8 * k_max_generic_topk];
-
-    if (experts <= 256) {
-        const bool active = tid < experts;
-        const float val = active ? lrow[tid] : neg_inf;
-        const float wmax = warp_reduce_max(val);
-        if (lane == 0) sm_max[warp] = wmax;
-        __syncthreads();
-
-        float bmax = (lane < 8) ? sm_max[lane] : neg_inf;
-        bmax = fmaxf(bmax, __shfl_xor_sync(0xFFFFFFFFu, bmax, 4));
-        bmax = fmaxf(bmax, __shfl_xor_sync(0xFFFFFFFFu, bmax, 2));
-        bmax = fmaxf(bmax, __shfl_xor_sync(0xFFFFFFFFu, bmax, 1));
-        const float row_max = __shfl_sync(0xFFFFFFFFu, bmax, 0);
-
-        const float p = active ? expf(val - row_max) : 0.0f;
-        const float wsum = warp_reduce_sum(p);
-        if (lane == 0) sm_sum[warp] = wsum;
-        __syncthreads();
-
-        float bsum = (lane < 8) ? sm_sum[lane] : 0.0f;
-        bsum += __shfl_xor_sync(0xFFFFFFFFu, bsum, 4);
-        bsum += __shfl_xor_sync(0xFFFFFFFFu, bsum, 2);
-        bsum += __shfl_xor_sync(0xFFFFFFFFu, bsum, 1);
-        const float total_p = __shfl_sync(0xFFFFFFFFu, bsum, 0);
-        const float inv_sum = total_p > 0.0f ? (1.0f / total_p) : 0.0f;
-
-        const float raw_prob = p * inv_sum;
-        float my_v = active ? (isfinite(raw_prob) ? raw_prob : 0.0f) : -1.0f;
-        const int32_t my_id = active ? tid : 0x7FFFFFFF;
-        for (int r = 0; r < top_k; ++r) {
-            float bv = my_v;
-            int32_t bi = my_id;
-            warp_argmax_id(bv, bi);
-            if (lane == 0) {
-                sm_cand_v[warp * top_k + r] = bv;
-                sm_cand_id[warp * top_k + r] = bi;
-            }
-            if (my_id == bi) my_v = -1.0f;
+    float row_max = 0.0f;
+    float inv_sum = 0.0f;
+    if constexpr (Score == RouterScore::softmax) {
+        (void)bias;
+        const float neg_inf = __int_as_float(0xFF800000u);
+        float local_max = neg_inf;
+        for (int e = tid; e < experts; e += 256) {
+            const float v = ld_logit(e);
+            if (isfinite(v)) local_max = fmaxf(local_max, v);
         }
-        __syncthreads();
-
-        if (warp == 0) {
-            const int n_cand = ((experts + 31) >> 5) * top_k;
-            float out_v = 0.0f;
-            int32_t out_i = 0;
-            float sum_top = 0.0f;
-            if (top_k <= 8) {
-                float v0 = (lane < n_cand) ? sm_cand_v[lane] : -1.0f;
-                int32_t i0 = (lane < n_cand) ? sm_cand_id[lane] : 0x7FFFFFFF;
-                float v1 = (lane + 32 < n_cand) ? sm_cand_v[lane + 32] : -1.0f;
-                int32_t i1 = (lane + 32 < n_cand) ? sm_cand_id[lane + 32] : 0x7FFFFFFF;
-                for (int r = 0; r < top_k; ++r) {
-                    const bool pick1 = topk_better(v1, i1, v0, i0);
-                    float bv = pick1 ? v1 : v0;
-                    int32_t bi = pick1 ? i1 : i0;
-                    warp_argmax_id(bv, bi);
-                    if (i0 == bi) v0 = -1.0f;
-                    if (i1 == bi) v1 = -1.0f;
-                    if (lane == r) {
-                        out_v = bv;
-                        out_i = bi;
-                    }
-                    sum_top += bv;
-                }
-            } else {
-                for (int r = 0; r < top_k; ++r) {
-                    float bv = -1.0f;
-                    int32_t bi = 0x7FFFFFFF;
-                    for (int c = lane; c < n_cand; c += 32) {
-                        const float cv = sm_cand_v[c];
-                        const int32_t ci = sm_cand_id[c];
-                        if (topk_better(cv, ci, bv, bi)) {
-                            bv = cv;
-                            bi = ci;
-                        }
-                    }
-                    warp_argmax_id(bv, bi);
-                    for (int c = lane; c < n_cand; c += 32) {
-                        if (sm_cand_id[c] == bi) sm_cand_v[c] = -1.0f;
-                    }
-                    __syncwarp();
-                    if (lane == r) {
-                        out_v = bv;
-                        out_i = bi;
-                    }
-                    sum_top += bv;
-                }
-            }
-            const float scale = sum_top > 0.0f ? (routed_scaling_factor / sum_top) : 0.0f;
-            if (lane < top_k) {
-                irow[lane] = out_i;
-                wrow[lane] = out_v * scale;
-                if constexpr (CountExperts) {
-                    if (counts != nullptr) atomicAdd(&counts[out_i], 1);
-                }
+        row_max = block_reduce_max_256(local_max, sh_val, neg_inf);
+        float local_sum = 0.0f;
+        for (int e = tid; e < experts; e += 256) {
+            const float v = ld_logit(e);
+            if (isfinite(v) && isfinite(row_max)) {
+                const float p = expf(v - row_max);
+                if (isfinite(p)) local_sum += p;
             }
         }
-        return;
+        const float total_p = block_reduce_sum_256(local_sum, sh_val);
+        inv_sum = (total_p > 0.0f && isfinite(total_p)) ? (1.0f / total_p) : 0.0f;
     }
 
-    float local_max = neg_inf;
-    for (int e = tid; e < experts; e += 256) local_max = fmaxf(local_max, lrow[e]);
-    const float row_max = block_reduce_max_256(local_max, sm_max, neg_inf);
-
-    float local_sum = 0.0f;
-    for (int e = tid; e < experts; e += 256) local_sum += expf(lrow[e] - row_max);
-    const float total_p = block_reduce_sum_256(local_sum, sm_sum);
-    const float inv_sum = total_p > 0.0f ? (1.0f / total_p) : 0.0f;
-
-    __shared__ int32_t picked[k_max_generic_topk];
-    __shared__ float picked_p[k_max_generic_topk];
     for (int r = 0; r < top_k; ++r) {
-        float bv = -1.0f;
-        int32_t bi = 0x7FFFFFFF;
+        uint64_t best_key = 0ULL;
+        float best_val = 0.0f;
         for (int e = tid; e < experts; e += 256) {
             bool used = false;
             for (int p = 0; p < r; ++p) {
@@ -286,37 +294,58 @@ __device__ __forceinline__ void block_topk_256(const float* __restrict__ lrow,
                 }
             }
             if (used) continue;
-            const float raw_prob = expf(lrow[e] - row_max) * inv_sum;
-            const float prob = isfinite(raw_prob) ? raw_prob : 0.0f;
-            if (topk_better(prob, e, bv, bi)) {
-                bv = prob;
-                bi = e;
+            uint32_t o = 1u;
+            float w = 0.0f;
+            if constexpr (Score == RouterScore::softmax) {
+                const float v = ld_logit(e);
+                if (isfinite(v) && isfinite(row_max)) {
+                    const float raw_p = expf(v - row_max) * inv_sum;
+                    w = isfinite(raw_p) ? raw_p : 0.0f;
+                    o = float_order_key(w + 0.0f);
+                }
+            } else {
+                const float b = bias ? bias[e] : 0.0f;
+                eval_non_softmax_expert<Score>(ld_logit(e), b, o, w);
+            }
+            const uint64_t key =
+                (static_cast<uint64_t>(o) << 16) | static_cast<uint64_t>(experts - 1 - e);
+            if (key > best_key) {
+                best_key = key;
+                best_val = w;
             }
         }
-        warp_argmax_id(bv, bi);
+        warp_argmax_key_val(best_key, best_val);
         if (lane == 0) {
-            sm_cand_v[warp] = bv;
-            sm_cand_id[warp] = bi;
+            sh_key[warp] = best_key;
+            sh_val[warp] = best_val;
         }
         __syncthreads();
         if (warp == 0) {
-            float gv = (lane < 8) ? sm_cand_v[lane] : -1.0f;
-            int32_t gi = (lane < 8) ? sm_cand_id[lane] : 0x7FFFFFFF;
-            warp_argmax_id(gv, gi);
+            uint64_t gk = (lane < 8) ? sh_key[lane] : 0ULL;
+            float gv = (lane < 8) ? sh_val[lane] : 0.0f;
+            warp8_argmax_key_val(gk, gv);
             if (lane == 0) {
-                picked[r] = gi;
-                picked_p[r] = gv;
+                picked[r] = (experts - 1) - static_cast<int>(gk & 0xFFFFu);
+                picked_s[r] = gv;
             }
         }
         __syncthreads();
     }
+
     if (tid == 0) {
         float sum = 0.0f;
-        for (int r = 0; r < top_k; ++r) sum += picked_p[r];
-        const float scale = sum > 0.0f ? (routed_scaling_factor / sum) : 0.0f;
+        for (int r = 0; r < top_k; ++r) sum += picked_s[r];
+        float scale = 0.0f;
+        if constexpr (Score == RouterScore::softmax) {
+            scale = sum > 0.0f ? (routed_scaling_factor / sum) : 0.0f;
+        } else if constexpr (Score == RouterScore::sigmoid) {
+            scale = (static_cast<float>(top_k) * routed_scaling_factor) / (sum + 1e-20f);
+        } else {
+            scale = routed_scaling_factor / (sum + 1e-20f);
+        }
         for (int r = 0; r < top_k; ++r) {
             irow[r] = picked[r];
-            wrow[r] = picked_p[r] * scale;
+            wrow[r] = picked_s[r] * scale;
             if constexpr (CountExperts) {
                 if (counts != nullptr) atomicAdd(&counts[picked[r]], 1);
             }

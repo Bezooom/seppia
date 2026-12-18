@@ -89,7 +89,8 @@ bool can_w8a8_linear(const weights::Dense& w) noexcept {
                    w.scales != nullptr && (w.cols % 128) == 0;
         case weights::DenseFormat::exl3:
             return w.strip_map == nullptr && (w.rows % 128) == 0 && (w.cols % 128) == 0 &&
-                   (w.exl3_bits == 4 || w.exl3_bits == 8) &&
+                   (w.exl3_bits == 2 || w.exl3_bits == 3 || w.exl3_bits == 4 || w.exl3_bits == 6 ||
+                    w.exl3_bits == 8) &&
                    w.exl3_codebook == static_cast<uint8_t>(weights::Exl3Codebook::mcg);
         default:
             return false;
@@ -130,16 +131,24 @@ void run_gemv_chunk(const Linear& lin, Ctx& c, Tensor<const __nv_bfloat16> in, i
                     const gpu::Facts& facts, const gpu::Paths& paths) {
     const int in_cols = lin.in_features();
     const int out_cols = lin.out_features();
+    if (out_kind == detail::OutKind::write_y) {
+        if (lin.w.format == weights::DenseFormat::exl3) {
+            kernels::dense::exl3_gemv(in.data, n, lin.w, nullptr, slice_dst.data, exl3_ws.data,
+                                      exl3_ws.bytes, facts.sms, c.stream);
+        } else {
+            kernels::dense::gemv_bf16(in.data, n, in_cols, lin.w, slice_dst.data, facts, paths,
+                                      c.stream);
+        }
+        if (lin.has_bias()) kernels::norm::add_bias(slice_dst.data, lin.bias, n, out_cols, c.stream);
+        return;
+    }
     if (lin.w.format == weights::DenseFormat::exl3) {
         kernels::dense::exl3_gemv(in.data, n, lin.w, y_f32.data, nullptr, exl3_ws.data,
                                   exl3_ws.bytes, facts.sms, c.stream);
     } else {
         kernels::dense::gemv(in.data, n, in_cols, lin.w, y_f32.data, facts, paths, c.stream);
     }
-    if (out_kind == detail::OutKind::write_y) {
-        kernels::norm::f32_to_bf16(y_f32.data, slice_dst.data, y_f32.numel(), c.stream);
-        if (lin.has_bias()) kernels::norm::add_bias(slice_dst.data, lin.bias, n, out_cols, c.stream);
-    } else if (lin.has_bias()) {
+    if (lin.has_bias()) {
         kernels::norm::f32_to_bf16(y_f32.data, y_tmp.data, y_f32.numel(), c.stream);
         kernels::norm::add_bias(y_tmp.data, lin.bias, n, out_cols, c.stream);
         add_inplace(c, slice_dst, y_tmp);
@@ -189,6 +198,7 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
           lin.w.layout == weights::DenseLayout::row_major && lin.w.row_map == nullptr));
     const int bf16_n_pad = pad_bf16_n ? math::align_up(out_cols, 8) : out_cols;
     const bool need_y_tmp = out_kind == detail::OutKind::add_h && (!use_gemv || lin.has_bias());
+    const bool need_y_f32 = use_gemv && (out_kind != detail::OutKind::write_y);
 
     if (!c.is_measuring() && use_bf16 && is_unexpected_dequant_fallback(lin.w, step, facts)) {
         perf::state().note("dense_dequant_fallback",
@@ -268,7 +278,7 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
         auto tmp = c.scope();
         const int n = std::min(step, rows - r0);
         auto norm_tmp = norm.active() ? c.alloc<__nv_bfloat16>(n, in_cols) : Tensor<__nv_bfloat16>{};
-        auto y_f32 = use_gemv ? c.alloc<float>(n, out_cols) : Tensor<float>{};
+        auto y_f32 = need_y_f32 ? c.alloc<float>(n, out_cols) : Tensor<float>{};
         auto exl3_ws = (use_gemv && lin.w.format == weights::DenseFormat::exl3)
                            ? c.alloc_ws(kernels::dense::exl3_gemv_scratch_bytes(n, lin.w, facts.sms))
                            : Workspace{};
