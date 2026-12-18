@@ -25,24 +25,69 @@
 
 namespace seppia::image {
 
+enum class ResizePolicy : uint8_t {
+    area_u8 = 0,
+    max_side_deferred_f32 = 1,
+};
+
+struct GridDims {
+    int rows = 0;
+    int cols = 0;
+    int tokens = 0;
+    constexpr bool operator==(const GridDims&) const noexcept = default;
+};
+
+constexpr int round_half_even_pos(double x) noexcept {
+    if (!(x > 0.0)) return 0;
+    const auto lo = static_cast<int64_t>(x);
+    const double frac = x - static_cast<double>(lo);
+    int64_t out = lo;
+    if (frac > 0.5) {
+        out = lo + 1;
+    } else if (frac == 0.5 && ((lo & 1) != 0)) {
+        out = lo + 1;
+    }
+    return static_cast<int>(out);
+}
+
 struct GridSpec {
     int tile_px = 40;
     int row_extra_tokens = 0;
     int image_extra_tokens = 0;
     int min_pixels = 0;
     int max_tokens = 4096;
+    int max_side_px = 0;
+    ResizePolicy resize_policy = ResizePolicy::area_u8;
+
+    constexpr GridDims dims(int height_px, int width_px) const noexcept {
+        if (height_px <= 0 || width_px <= 0) return {};
+        const int step = tile_px > 0 ? tile_px : 40;
+        int h = height_px;
+        int w = width_px;
+        if (max_side_px > 0) {
+            const int longest = h > w ? h : w;
+            if (longest > max_side_px) {
+                const double ratio = static_cast<double>(longest) / static_cast<double>(max_side_px);
+                h = round_half_even_pos(static_cast<double>(h) / ratio);
+                w = round_half_even_pos(static_cast<double>(w) / ratio);
+                if (h < 1) h = 1;
+                if (w < 1) w = 1;
+            }
+        }
+        const int rows = (h + step - 1) / step;
+        const int cols = (w + step - 1) / step;
+        return GridDims{rows, cols, rows * (cols + row_extra_tokens) + image_extra_tokens};
+    }
 
     constexpr int tokens(int height_px, int width_px) const noexcept {
-        if (height_px <= 0 || width_px <= 0) return 0;
-        const int step = tile_px > 0 ? tile_px : 40;
-        const int rows = (height_px + step - 1) / step;
-        const int cols = (width_px + step - 1) / step;
-        return rows * (cols + row_extra_tokens) + image_extra_tokens;
+        return dims(height_px, width_px).tokens;
     }
 
     constexpr bool operator==(const GridSpec&) const noexcept = default;
 };
 
+static_assert(std::is_trivially_copyable_v<GridDims>);
+static_assert(!std::is_polymorphic_v<GridDims>);
 static_assert(std::is_trivially_copyable_v<GridSpec>);
 static_assert(!std::is_polymorphic_v<GridSpec>);
 

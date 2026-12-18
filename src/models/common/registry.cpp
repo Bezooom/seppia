@@ -9,6 +9,7 @@
 #include "models/common/probe_helpers.h"
 #include "models/deepseek/probe.h"
 #include "models/inkling2/probe.h"
+#include "models/nemochonk/probe.h"
 #include "models/qwen35/probe.h"
 #include "models/qwen4/probe.h"
 #include "text/chat.h"
@@ -60,6 +61,15 @@ void parse_json_config(const nlohmann::json& root, DetectedModel& out) {
 
     out.arch_name = resolve_json_arch(root, text);
     const Family* fam = probe_family(out.arch_name);
+    if (fam == nullptr) {
+        for (const Family& cand : families()) {
+            if (cand.matches_json != nullptr && cand.matches_json(view)) {
+                fam = &cand;
+                if (out.arch_name.empty()) out.arch_name = std::string(cand.name);
+                break;
+            }
+        }
+    }
     out.family = fam != nullptr ? fam->id : ArchFamily::unknown;
 
     ModelConfig cfg = (fam != nullptr && fam->default_config != nullptr) ? fam->default_config() : ModelConfig{};
@@ -105,7 +115,7 @@ struct RegistryState {
     std::mutex mu;
     std::array<RuntimeFactory, k_arch_family_names.size()> factories{};
 };
-static_assert(k_arch_family_names.size() > static_cast<std::size_t>(ArchFamily::deepseek));
+static_assert(k_arch_family_names.size() > static_cast<std::size_t>(ArchFamily::nemochonk));
 
 RegistryState& registry_state() {
     static RegistryState state;
@@ -144,6 +154,7 @@ std::span<const Family> families() noexcept {
             .parse_gguf = &standard_transformer_gguf,
         },
         deepseek::family(),
+        nemochonk::family(),
     };
     return k_families;
 }
@@ -183,6 +194,12 @@ DetectedModel detect_model(const std::filesystem::path& model_path) {
 
     if (const auto cfg_text = checkpoint::read_optional_meta_text(resolved, "config.json")) {
         nlohmann::json j = nlohmann::json::parse(*cfg_text);
+        parse_json_config(j, out);
+        return out;
+    }
+
+    if (const auto params_text = checkpoint::read_optional_meta_text(resolved, "params.json")) {
+        nlohmann::json j = nlohmann::json::parse(*params_text);
         parse_json_config(j, out);
         return out;
     }

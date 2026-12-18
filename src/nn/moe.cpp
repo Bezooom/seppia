@@ -265,7 +265,8 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
                              const float* router_logits, Tensor<__nv_bfloat16> down_out,
                              Tensor<float> wts_out, Tensor<__nv_bfloat16> combine_out,
                              const kernels::moe::Workspace& ws,
-                             const kernels::moe::cache::Table* cache, RouterScore score,
+                             const kernels::moe::cache::Table* cache,
+                             std::optional<RouterScore> score,
                              const std::uint8_t* alt_bias_mask) {
     const gpu::Facts& f = detail::resolve_facts(self.facts);
     const gpu::Paths& p = detail::resolve_paths(self.paths);
@@ -287,7 +288,7 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
 
     const float* logits = router_logits;
     Tensor<float> logits_buf{};
-    if (logits == nullptr) {
+    if (logits == nullptr && self.router_w != nullptr) {
         logits_buf = c.alloc<float>(tokens, self.shape.experts);
         auto blas_scope = c.scope();
         auto blas_ws = c.alloc_ws(self.blas_workspace_bytes);
@@ -303,7 +304,7 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
     kernels::moe::RouteWork work{};
     if (!c.is_measuring()) {
         work = kernels::moe::bind_route_work(route_ws, tokens, self.shape);
-        const RouterScore active_score = score != RouterScore::sigmoid ? score : self.router_score;
+        const RouterScore active_score = score.value_or(self.router_score);
         kernels::moe::topk(logits, self.router_bias, tokens, idx.data, wts_out.data, work.counts,
                            c.stream, self.shape, active_score, self.routed_scaling_factor,
                            self.router_bias_alt, alt_bias_mask);
@@ -426,6 +427,10 @@ kernels::moe::WorkspaceBytes MoE::workspace_bytes(int max_m,
 void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx, const float* wts,
                  const float* conv_w, float* conv_state, float* out_f32, float* conv_hist_f32,
                  const std::uint8_t* tree_mask, const kernels::moe::Workspace& ws) const {
+    if ((experts.gate_up == weights::GateUpLayout::nongated) !=
+        (shape.act == kernels::moe::MoeAct::squared_relu_tanh)) {
+        throw std::invalid_argument("MoE::decode: gate_up layout and activation mismatch");
+    }
     if (x.rows <= 0) return;
     const bool has_lora_up = (lora != nullptr && lora->has_up());
     const bool has_lora_down = (lora != nullptr && lora->has_down());
@@ -537,15 +542,20 @@ bool MoE::can_prefill_routed(int tokens, const kernels::moe::cache::Table* cache
 void MoE::prefill_routed(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_logits,
                          Tensor<__nv_bfloat16> down_out, Tensor<float> wts_out,
                          const kernels::moe::Workspace& ws,
-                         const kernels::moe::cache::Table* cache, RouterScore score,
+                         const kernels::moe::cache::Table* cache,
+                         std::optional<RouterScore> score,
                          const std::uint8_t* alt_bias_mask) const {
     const int tokens = x.rows;
     if (x.cols != shape.hidden || down_out.rows != tokens * shape.top_k ||
         down_out.cols != shape.hidden || wts_out.rows != tokens || wts_out.cols != shape.top_k) {
         throw std::invalid_argument("MoE::prefill_routed: shape mismatch");
     }
+    if ((experts.gate_up == weights::GateUpLayout::nongated) !=
+        (shape.act == kernels::moe::MoeAct::squared_relu_tanh)) {
+        throw std::invalid_argument("MoE::prefill_routed: gate_up layout and activation mismatch");
+    }
     if (x.empty()) return;
-    if (router_logits == nullptr && router_w == nullptr) {
+    if (!c.is_measuring() && router_logits == nullptr && router_w == nullptr) {
         throw std::invalid_argument("MoE::prefill_routed: requires router_logits or router_w");
     }
     run_prefill_routed_impl(*this, c, x, router_logits, down_out, wts_out, {}, ws, cache, score,
@@ -554,13 +564,17 @@ void MoE::prefill_routed(Ctx& c, Tensor<const __nv_bfloat16> x, const float* rou
 
 void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_logits,
                   Tensor<__nv_bfloat16> out, const kernels::moe::Workspace& ws,
-                  const kernels::moe::cache::Table* cache, RouterScore score,
+                  const kernels::moe::cache::Table* cache, std::optional<RouterScore> score,
                   const std::uint8_t* alt_bias_mask) const {
     if (x.cols != shape.hidden || out.rows != x.rows || out.cols != shape.hidden) {
         throw std::invalid_argument("MoE::prefill: shape mismatch");
     }
+    if ((experts.gate_up == weights::GateUpLayout::nongated) !=
+        (shape.act == kernels::moe::MoeAct::squared_relu_tanh)) {
+        throw std::invalid_argument("MoE::prefill: gate_up layout and activation mismatch");
+    }
     if (x.empty()) return;
-    if (router_logits == nullptr && router_w == nullptr) {
+    if (!c.is_measuring() && router_logits == nullptr && router_w == nullptr) {
         throw std::invalid_argument("MoE::prefill: requires router_logits or router_w");
     }
 
@@ -585,7 +599,7 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
 
         const float* logits = router_logits;
         Tensor<float> logits_buf{};
-        if (logits == nullptr) {
+        if (logits == nullptr && router_w != nullptr) {
             logits_buf = c.alloc<float>(tokens, shape.experts);
             auto blas_scope = c.scope();
             auto blas_ws = c.alloc_ws(blas_workspace_bytes);
@@ -604,7 +618,7 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
         wb.scratch_bytes = kernels::moe::nvfp4_down_slots_scratch_bytes(tokens, shape);
         if (!detail::bind_scratch(c, mws, wb)) return;
 
-        const RouterScore active_score = score != RouterScore::sigmoid ? score : router_score;
+        const RouterScore active_score = score.value_or(router_score);
         kernels::moe::topk(logits, router_bias, tokens, idx.data, wts.data, counts.data, c.stream,
                            shape, active_score, routed_scaling_factor, router_bias_alt,
                            alt_bias_mask);

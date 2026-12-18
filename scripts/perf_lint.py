@@ -169,22 +169,22 @@ LAYER_INCLUDE_LEAK_RE = {
     "common": re.compile(r'#\s*include\s*["<](?:models/(?!common/)|engine/|serve/|cli/)'),
 }
 MODEL_PRED_LEAK_RE = re.compile(
-    r"\b(?:is|has)_(?:inkling\w*|qwen\w*|dspark\w*|llama\w*|gemma\w*|deepseek\w*|minimax\w*)\s*(?:\(|=)",
+    r"\b(?:is|has)_(?:inkling\w*|qwen\w*|dspark\w*|llama\w*|gemma\w*|deepseek\w*|minimax\w*|nemochonk\w*|mistral\w*)\s*(?:\(|=)",
     re.IGNORECASE,
 )
 MODEL_NAME_LEAK_RE = re.compile(
     r"(?<![A-Za-z0-9])("
-    r"inkling\w*|qwen\w*|dspark\w*|llama\w*|gemma(?:[0-9_]\w*|$)|deepseek\w*|minimax\w*|"
+    r"inkling\w*|qwen\w*|dspark\w*|llama\w*|gemma(?:[0-9_]\w*|$)|deepseek\w*|minimax\w*|nemochonk\w*|mistral\w*|"
     r"unused_200054|content_model_end_sampling|content_invoke_tool\w*"
     r")(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 TEXT_MODEL_NAME_LEAK_RE = re.compile(
     r"(?<![A-Za-z0-9])("
-    r"inkling\w*|qwen4\w*|dspark\w*|llama\w*|gemma(?:[0-9_]\w*|$)|deepseek\w*|minimax\w*|"
+    r"inkling\w*|qwen4\w*|dspark\w*|llama\w*|gemma(?:[0-9_]\w*|$)|deepseek\w*|minimax\w*|nemochonk\w*|mistral\w*|"
     r"unused_200054|content_model_end_sampling|content_invoke_tool\w*|"
     r"message_model|message_user|message_system|message_tool|end_message|"
-    r"im_start|im_end|image_pad"
+    r"im_start|im_end|image_pad|\[TOOL_CALLS\]|\[CALL_ID\]|\[ARGS\]"
     r")(?![A-Za-z0-9])",
     re.IGNORECASE,
 )

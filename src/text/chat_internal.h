@@ -27,6 +27,8 @@ struct FormatData {
     int32_t think_close_id = -1;
     int32_t tool_open_id = -1;
     int32_t tool_close_id = -1;
+    int32_t tool_args_id = -1;
+    int32_t tool_call_id_id = -1;
     int32_t image_placeholder_id = -1;
     std::unordered_set<int32_t> stop_ids;
     std::vector<int32_t> grammar_hard_stop_ids;
@@ -39,6 +41,10 @@ struct FormatData {
     FormatData& operator=(const FormatData&) = delete;
 
     bool is_inline_tags() const noexcept { return dialect.framing == ChatFraming::inline_tags; }
+    ToolFraming effective_tool_framing() const noexcept {
+        if (dialect.tool_framing != ToolFraming::structured_channel) return dialect.tool_framing;
+        return is_inline_tags() ? ToolFraming::inline_xml : ToolFraming::structured_channel;
+    }
     std::string_view think_open_tag() const noexcept {
         return dialect.think_open.empty() ? std::string_view("<think>") : dialect.think_open;
     }

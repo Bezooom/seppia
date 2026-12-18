@@ -1,0 +1,40 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace seppia::models::nemochonk {
+
+void reorder_updates_bf16(const uint16_t* src, uint16_t* dst, int n_heads, int num_updates,
+                          int head_dim, int cols);
+
+void reorder_updates_f32(const float* src, float* dst, int n_heads, int num_updates, int head_dim,
+                         int cols);
+
+void concat_gdp_conv1d_f32(const float* q_conv, const float* k_conv, const float* v_conv,
+                           float* dst, int n_heads, int qk_dim, int v_dim, int num_updates,
+                           int conv_k);
+
+void wide_read_from_logit(const float* logits, float* out, int n);
+
+void wide_write_from_logit(const float* logits, float* out, int n);
+
+void wide_mix_from_retention_logit(const float* logits, float* out, int n, float max_forget);
+
+void wide_mix_from_gguf_matrix(const float* mat3x3, float* out_diag3);
+
+void gdp_neg_exp_a_log(const float* a_log, float* out, int n);
+
+void repack_mxfp4_even_odd_to_split_half(const uint8_t* w_u8, const uint8_t* scale_e8m0,
+                                         void* dst_blocks, int rows, int cols);
+
+void quantize_bf16_qat_mxfp8(const uint16_t* w_bf16, const float* qscale_f32, uint8_t* dst_fp8,
+                             uint8_t* dst_e8m0, int rows, int cols);
+
+void dequant_f8_e4m3_to_bf16(const uint8_t* w_fp8, const float* qscale_f32, uint16_t* dst_bf16,
+                             int rows, int cols);
+
+void swizzle_mxfp8_scales_host(const uint8_t* linear_e8m0, uint8_t* swizzled_e8m0, int rows,
+                               int cols);
+
+}  // namespace seppia::models::nemochonk

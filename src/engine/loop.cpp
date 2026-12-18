@@ -17,11 +17,6 @@ namespace {
 
 constexpr int k_interleave_high_decode_slots = 16;
 
-int image_tokens_for(const PromptImage& img, int tile_px) noexcept {
-    if (img.height_px <= 0 || img.width_px <= 0 || tile_px <= 0) return 0;
-    return math::ceil_div(img.height_px, tile_px) * math::ceil_div(img.width_px, tile_px);
-}
-
 KvPoolConfig make_pool_config(const models::BatchSpec& spec, kv::Format kv_fmt,
                               tier::CacheIsolation isolation) noexcept {
     KvPoolConfig cfg{};
@@ -83,15 +78,16 @@ GenerateStats Loop::generate(
     const std::function<void(int reused_tokens, int cache_created_tokens)>& on_prefill,
     const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs,
     const std::function<void(int done, int total)>& on_prefill_progress) {
+    const image::GridSpec vision_grid = runtime_.vision_grid();
     plan::validate(prompt, max_new_tokens, sampling, runtime_.max_ctx_tokens(),
-                   cfg_.prefill_chunk_tokens, runtime_.has_vision(), runtime_.vision_tile_px(),
-                   runtime_.supports_logprobs());
+                   cfg_.prefill_chunk_tokens, runtime_.has_vision(), vision_grid,
+                   runtime_.supports_logprobs(), runtime_.supports_sliced_vision());
 
     auto req = std::make_shared<Request>();
     req->prompt_ids.assign(prompt.ids.begin(), prompt.ids.end());
     req->images.assign(prompt.images.begin(), prompt.images.end());
     if (!req->images.empty()) {
-        req->image_digests = compute_image_digests(req->images, runtime_.vision_tile_px());
+        req->image_digests = compute_image_digests(req->images, vision_grid);
     }
     req->checkpoint_splits = prompt.checkpoint_splits;
     req->checkpoint_split_count = std::clamp(prompt.checkpoint_split_count, 0, 4);
@@ -599,9 +595,11 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
     bool split_is_intermediate = true;
     int next_split_idx = active_req.next_checkpoint_split_idx;
     const int page_tokens = kv_pool_.config().page_tokens;
+    const image::GridSpec vision_grid = runtime_.vision_grid();
     const auto splits_any_image = [&](int pos) noexcept -> bool {
+        if (runtime_.supports_sliced_vision()) return false;
         for (const PromptImage& img : active_req.req->images) {
-            const int end_i = img.token_pos + image_tokens_for(img, runtime_.vision_tile_px());
+            const int end_i = img.token_pos + vision_grid.tokens(img.height_px, img.width_px);
             if (img.token_pos < pos && pos < end_i) return true;
         }
         return false;
@@ -872,6 +870,8 @@ void Loop::step_prefill(ActiveReq& ar) {
         if (!a->is_prefilling) ++decode_slots;
     }
 
+    const image::GridSpec vision_grid = runtime_.vision_grid();
+    const bool allow_sliced_vision = runtime_.supports_sliced_vision();
     const int max_chunk = plan::chunk_tokens(plan::ChunkInput{
         .start_pos = ar.prefill_pos,
         .prompt_tokens = ar.target_prefill_tokens,
@@ -879,8 +879,9 @@ void Loop::step_prefill(ActiveReq& ar) {
         .active_decode_slots = decode_slots,
         .itl_target_ms = cfg_.itl_target_ms,
         .measured_prefill_tok_s = measured_prefill_tok_s_,
-        .vision_tile_px = runtime_.vision_tile_px(),
+        .vision_grid = vision_grid,
         .images = ar.req->images,
+        .allow_sliced_vision = allow_sliced_vision,
     });
     const SplitPlan split = plan_prefill_split(ar, max_chunk);
 
@@ -909,8 +910,11 @@ void Loop::step_prefill(ActiveReq& ar) {
 
     std::vector<PromptImage> chunk_imgs;
     for (const PromptImage& img : ar.req->images) {
-        const int end_i = img.token_pos + image_tokens_for(img, runtime_.vision_tile_px());
-        if (img.token_pos >= ar.prefill_pos && end_i <= split.next_pos) chunk_imgs.push_back(img);
+        const int end_i = img.token_pos + vision_grid.tokens(img.height_px, img.width_px);
+        const bool include = allow_sliced_vision
+                                 ? (img.token_pos < split.next_pos && end_i > ar.prefill_pos)
+                                 : (img.token_pos >= ar.prefill_pos && end_i <= split.next_pos);
+        if (include) chunk_imgs.push_back(img);
     }
 
     const auto t0 = now();
@@ -989,7 +993,8 @@ void Loop::step_prefill_batch(std::size_t leader_idx, int decode_count) {
             .active_decode_slots = decode_count,
             .itl_target_ms = cfg_.itl_target_ms,
             .measured_prefill_tok_s = measured_prefill_tok_s_,
-            .vision_tile_px = runtime_.vision_tile_px(),
+            .vision_grid = runtime_.vision_grid(),
+            .allow_sliced_vision = runtime_.supports_sliced_vision(),
         }),
         batch_spec_.packed_prefill_cap_tokens);
 

@@ -36,6 +36,7 @@ enum class ArchFamily : uint8_t {
     llama,
     gemma,
     deepseek,
+    nemochonk,
 };
 
 inline constexpr auto k_arch_family_names = std::to_array<std::pair<std::string_view, ArchFamily>>({
@@ -47,6 +48,7 @@ inline constexpr auto k_arch_family_names = std::to_array<std::pair<std::string_
     {"llama", ArchFamily::llama},
     {"gemma", ArchFamily::gemma},
     {"deepseek", ArchFamily::deepseek},
+    {"nemochonk", ArchFamily::nemochonk},
 });
 
 constexpr std::string_view name_of(ArchFamily family) noexcept {
@@ -147,6 +149,9 @@ class ModelRuntime {
     virtual std::string_view family_name() const noexcept = 0;
     virtual std::string_view default_model_id() const noexcept { return "inkling-2-mini"; }
     virtual draft::Kind default_drafter_kind() const noexcept { return draft::Kind::none; }
+    virtual draft::Kind drafter_kind_for_path(const std::filesystem::path&) const {
+        return draft::Kind::none;
+    }
     virtual int vocab_size() const noexcept = 0;
     virtual int logits_row_stride() const noexcept { return vocab_size(); }
     virtual int max_ctx_tokens() const noexcept = 0;
@@ -156,6 +161,7 @@ class ModelRuntime {
     }
     virtual bool has_vision() const noexcept = 0;
     virtual image::GridSpec vision_grid() const noexcept { return image::GridSpec{}; }
+    virtual bool supports_sliced_vision() const noexcept { return false; }
     virtual int vision_tile_px() const noexcept { return vision_grid().tile_px; }
     virtual bool has_drafter() const noexcept = 0;
     virtual bool has_native_mtp() const noexcept { return false; }

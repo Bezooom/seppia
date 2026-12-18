@@ -661,7 +661,7 @@ __device__ __forceinline__ void stage_grouped_seal_tile(
 
 inline constexpr bool can_group_sparse(const GqaPrefill& args) noexcept {
     return args.compress_ratio >= 1 && args.compress_ratio <= 16 &&
-           (16 % args.compress_ratio) == 0 && args.top_blocks <= k_qsa_max_top_blocks;
+           (16 % args.compress_ratio) == 0 && args.top_blocks <= k_qsa_grouped_max_top_blocks;
 }
 
 inline constexpr bool can_group_sparse_u8(const GqaPrefill& args, int kv_len) noexcept {

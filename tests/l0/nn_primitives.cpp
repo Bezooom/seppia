@@ -661,6 +661,148 @@ void test_mlp(Rng& rng, const GpuContext& gpu) {
     SEPPIA_TEST_CHECK(rel_l2(d_y_gelu.download(), ref_gelu) < 2e-2);
 }
 
+void test_nemochonk_squared_relu_tanh_and_nongated_moe(Rng& rng, const GpuContext& gpu) {
+    constexpr int k_m = 8;
+    constexpr int k_h = 128;
+    constexpr int k_inter = 64;
+    constexpr float k_clamp = 16.0f;
+
+    const auto x = rand_bf16(rng, std::size_t(k_m) * k_h, 0.8);
+    const auto w_up = rand_bf16(rng, std::size_t(k_inter) * k_h, 0.6);
+    const auto w_down = rand_bf16(rng, std::size_t(k_h) * k_inter, 0.25);
+    DeviceArray<__nv_bfloat16> d_x(x), d_w_up(w_up), d_w_down(w_down), d_y(std::size_t(k_m) * k_h);
+
+    auto make_lin = [&](const __nv_bfloat16* p, int out_f, int in_f) {
+        nn::Linear l{};
+        l.w = {.data = p, .rows = out_f, .cols = in_f, .format = weights::DenseFormat::bf16};
+        l.facts = &gpu.facts;
+        l.paths = &gpu.paths;
+        l.blas_workspace_bytes = std::size_t{4} << 20;
+        return l;
+    };
+    const nn::Mlp sq_mlp{
+        .fc1 = make_lin(d_w_up.get(), k_inter, k_h),
+        .fc2 = make_lin(d_w_down.get(), k_h, k_inter),
+        .act = nn::Activation::squared_relu_tanh,
+        .act_clamp = k_clamp,
+    };
+
+    nn::Ctx mc = nn::Ctx::measure();
+    (void)sq_mlp(mc, {nullptr, k_m, k_h});
+    cuda::Arena scratch(std::max<std::size_t>(mc.total_bytes(), 256));
+    {
+        nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get());
+        sq_mlp.forward(c, {d_x.get(), k_m, k_h}, {d_y.get(), k_m, k_h});
+    }
+    gpu.sync();
+
+    auto sq_relu_tanh = [&](double v) {
+        const double t = static_cast<double>(k_clamp) * std::tanh(v / static_cast<double>(k_clamp));
+        const double r = t > 0.0 ? t : 0.0;
+        return r * r;
+    };
+    const auto u_ref = cpu_gemm_ref(x, w_up, k_m, k_inter, k_h);
+    std::vector<__nv_bfloat16> act_bf(u_ref.size());
+    for (std::size_t i = 0; i < u_ref.size(); ++i) {
+        act_bf[i] = __float2bfloat16_rn(static_cast<float>(sq_relu_tanh(u_ref[i])));
+    }
+    const auto mlp_ref = cpu_gemm_ref(act_bf, w_down, k_m, k_h, k_inter);
+    SEPPIA_TEST_CHECK(rel_l2(d_y.download(), mlp_ref) < 2.5e-2);
+
+    constexpr int k_experts = 8;
+    constexpr int k_topk = 2;
+    constexpr float k_scale = 3.16f;
+    const auto ew13 = rand_bf16(rng, std::size_t(k_experts) * k_inter * k_h, 0.35);
+    const auto ew2 = rand_bf16(rng, std::size_t(k_experts) * k_h * k_inter, 0.2);
+    const auto rlog = rand_f32(rng, std::size_t(k_m) * k_experts, 0.8);
+    const auto rbias = rand_f32(rng, k_experts, 0.3);
+
+    DeviceArray<__nv_bfloat16> d_ew13(ew13), d_ew2(ew2);
+    DeviceArray<float> d_rlog(rlog), d_rbias(rbias);
+
+    weights::Expert ex{};
+    ex.w13 = d_ew13.get();
+    ex.w2 = d_ew2.get();
+    ex.w13_format = weights::ExpertFormat::bf16;
+    ex.w2_format = weights::ExpertFormat::bf16;
+    ex.gate_up = weights::GateUpLayout::nongated;
+
+    kernels::moe::Shape sh{};
+    sh.hidden = k_h;
+    sh.inter = k_inter;
+    sh.experts = k_experts;
+    sh.top_k = k_topk;
+    sh.act = kernels::moe::MoeAct::squared_relu_tanh;
+    sh.act_clamp = k_clamp;
+
+    for (const RouterScore score_mode :
+         {RouterScore::normalized_sigmoid_score_bias, RouterScore::normalized_sigmoid_logit_bias}) {
+        nn::MoE moe{ex, nullptr, d_rbias.get(), &gpu.facts, &gpu.paths, sh};
+        moe.router_score = score_mode;
+        moe.routed_scaling_factor = k_scale;
+        const auto wb = moe.workspace_bytes(k_m, k_m);
+        const std::size_t ws_bytes = std::max<std::size_t>(wb.scratch_bytes, 256);
+        const std::size_t cnt_elems = std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 1u);
+        DeviceArray<uint8_t> d_ws(ws_bytes);
+        DeviceArray<uint32_t> d_cnt(cnt_elems);
+        const kernels::moe::Workspace mws{d_ws.get(), ws_bytes, d_cnt.get(),
+                                          cnt_elems * sizeof(uint32_t)};
+        DeviceArray<__nv_bfloat16> d_out(std::size_t(k_m) * k_h);
+
+        nn::Ctx mcm = nn::Ctx::measure();
+        moe.prefill(mcm, {nullptr, k_m, k_h}, d_rlog.get(), {nullptr, k_m, k_h}, mws);
+        cuda::Arena sc_moe(std::max<std::size_t>(mcm.total_bytes(), 256));
+        {
+            nn::Ctx cm = nn::Ctx::over(sc_moe.at(0), sc_moe.capacity_bytes(), gpu.stream.get());
+            moe.prefill(cm, {d_x.get(), k_m, k_h}, d_rlog.get(), {d_out.get(), k_m, k_h}, mws);
+        }
+        gpu.sync();
+
+        std::vector<double> ref(std::size_t(k_m) * k_h, 0.0);
+        for (int t = 0; t < k_m; ++t) {
+            std::vector<std::pair<double, int>> cand;
+            std::vector<double> sig(k_experts);
+            for (int e = 0; e < k_experts; ++e) {
+                const double z = static_cast<double>(rlog[std::size_t(t) * k_experts + e]);
+                const double b = static_cast<double>(rbias[e]);
+                sig[e] = sigmoid_f64(z);
+                if (score_mode == RouterScore::normalized_sigmoid_logit_bias) {
+                    cand.emplace_back(z + b, e);
+                } else {
+                    cand.emplace_back(sig[e] + b, e);
+                }
+            }
+            std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) {
+                return a.first != b.first ? a.first > b.first : a.second < b.second;
+            });
+            double wsum = 0.0;
+            for (int k = 0; k < k_topk; ++k) wsum += sig[cand[k].second];
+            for (int k = 0; k < k_topk; ++k) {
+                const int e = cand[k].second;
+                const double wt = (wsum > 0.0 ? sig[e] / wsum : 0.0) * static_cast<double>(k_scale);
+                std::vector<double> hid(k_inter, 0.0);
+                for (int j = 0; j < k_inter; ++j) {
+                    double acc = 0.0;
+                    const std::size_t w_off = (std::size_t(e) * k_inter + j) * k_h;
+                    for (int i = 0; i < k_h; ++i) {
+                        acc += to_f64(x[std::size_t(t) * k_h + i]) * to_f64(ew13[w_off + i]);
+                    }
+                    hid[j] = sq_relu_tanh(acc);
+                }
+                for (int o = 0; o < k_h; ++o) {
+                    double acc = 0.0;
+                    const std::size_t w_off = (std::size_t(e) * k_h + o) * k_inter;
+                    for (int j = 0; j < k_inter; ++j) {
+                        acc += hid[j] * to_f64(ew2[w_off + j]);
+                    }
+                    ref[std::size_t(t) * k_h + o] += wt * acc;
+                }
+            }
+        }
+        SEPPIA_TEST_CHECK(rel_l2(d_out.download(), ref) < 3.5e-2);
+    }
+}
+
 void test_embedding(Rng& rng, const GpuContext& gpu) {
     constexpr int k_vocab = 64;
     constexpr int k_dim = 128;
@@ -1209,6 +1351,7 @@ int main() {
         test_native_wide_linear(rng, gpu);
         test_moe_nvfp4_fp16tc_outlier_and_batch_r32(rng, gpu);
         test_mlp(rng, gpu);
+        test_nemochonk_squared_relu_tanh_and_nongated_moe(rng, gpu);
         test_embedding(rng, gpu);
         test_ctx_and_graph_cache(rng, gpu);
     });

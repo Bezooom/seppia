@@ -35,7 +35,7 @@ qsa_select_hist_kernel(const float* __restrict__ scores, int compress_ratio, int
                        int64_t pos0_val, const int64_t* __restrict__ pos_dev, int max_blocks,
                        char* __restrict__ aux_base, int32_t* __restrict__ selected_blocks,
                        int32_t* __restrict__ selected_counts, bool tree_mode, bool sort_output) {
-    __shared__ uint32_t hist[k_topk_par_hist_bins];
+    __shared__ alignas(16) uint32_t hist[k_topk_par_hist_bins];
     __shared__ uint64_t top_items[k_qsa_max_top_blocks];
     __shared__ uint64_t cand_eq[k_topk_smem_eq_cap];
     __shared__ uint32_t warp_buf[k_fused_topk_nw];
@@ -88,8 +88,8 @@ qsa_select_hist_kernel(const float* __restrict__ scores, int compress_ratio, int
 
     uint32_t zero_cnt = 0u;
     auto hist_add = [&](float val) {
-        const uint32_t bin = ieee_bin12(val);
-        if (bin != 0u) atomicAdd(&hist[bin], 1u);
+        const uint32_t bin = ordered_bin12(val);
+        if (bin != k_ordered_zero_bin) atomicAdd(&hist[bin], 1u);
         else ++zero_cnt;
     };
     for (int b = lo + tid; b < head_end; b += k_fused_topk_nt) {
@@ -113,7 +113,7 @@ qsa_select_hist_kernel(const float* __restrict__ scores, int compress_ratio, int
     for (int off = 16; off > 0; off >>= 1) {
         zero_cnt += __shfl_xor_sync(0xFFFFFFFFu, zero_cnt, off);
     }
-    if (lane == 0 && zero_cnt != 0u) atomicAdd(&hist[0], zero_cnt);
+    if (lane == 0 && zero_cnt != 0u) atomicAdd(&hist[k_ordered_zero_bin], zero_cnt);
     __syncthreads();
 
 #pragma unroll
@@ -132,10 +132,12 @@ qsa_select_hist_kernel(const float* __restrict__ scores, int compress_ratio, int
     __syncthreads();
     if (meta[7] == 0u) return;
 
+    const auto* const g_hist4 = reinterpret_cast<const uint4*>(row->g_hist);
+    auto* const s_hist4 = reinterpret_cast<uint4*>(hist);
 #pragma unroll
-    for (int i = 0; i < k_topk_par_hist_bins / k_fused_topk_nt; ++i) {
-        const int idx = tid + i * k_fused_topk_nt;
-        hist[idx] = __ldcg(&row->g_hist[idx]);
+    for (int i = 0; i < (k_topk_par_hist_bins / 4) / k_fused_topk_nt; ++i) {
+        const int idx4 = tid + i * k_fused_topk_nt;
+        s_hist4[idx4] = __ldcg(g_hist4 + idx4);
     }
     __syncthreads();
 
@@ -199,8 +201,8 @@ qsa_select_emit_kernel(const float* __restrict__ scores, int compress_ratio, int
     const int head_end = (lo4 < hi) ? lo4 : hi;
 
     auto emit_val = [&](float val, int b, bool valid) {
-        const uint32_t key = valid ? nonneg_score_key(val) : 0u;
-        const uint32_t bin = (key >> 19) & 0xFFFu;
+        const uint32_t key = valid ? ordered_radix_key(val) : 0u;
+        const uint32_t bin = key >> 20;
         const uint64_t item = valid ? pack_score_block(key, b) : 0ULL;
         warp_emit_u64<true>(valid && (bin > tb), item, &row->gt_count, row->g_gt,
                             static_cast<uint32_t>(k), lane);
@@ -249,8 +251,8 @@ qsa_select_emit_kernel(const float* __restrict__ scores, int compress_ratio, int
     const uint32_t n_eq = raw_eq < static_cast<uint32_t>(k_topk_par_eq_cap)
                               ? raw_eq
                               : static_cast<uint32_t>(k_topk_par_eq_cap);
-    if (static_cast<uint32_t>(tid) < n_gt) {
-        top_items[tid] = __ldcg(row->g_gt + tid);
+    for (uint32_t i = static_cast<uint32_t>(tid); i < n_gt; i += k_fused_topk_nt) {
+        top_items[i] = __ldcg(row->g_gt + i);
     }
     __syncthreads();
 
@@ -261,16 +263,16 @@ qsa_select_emit_kernel(const float* __restrict__ scores, int compress_ratio, int
                 top_items[n_gt + i] = __ldcg(row->g_eq + i);
             }
             __syncthreads();
-        } else if (n_eq <= static_cast<uint32_t>(k_fused_topk_nt)) {
+        } else if (n_eq <= static_cast<uint32_t>(k_topk_smem_eq_cap)) {
             int pad_eq = 1;
             while (pad_eq < static_cast<int>(n_eq)) pad_eq <<= 1;
-            if (tid < pad_eq) {
-                cand_eq[tid] = (tid < static_cast<int>(n_eq)) ? __ldcg(row->g_eq + tid) : 0ULL;
+            for (int i = tid; i < pad_eq; i += k_fused_topk_nt) {
+                cand_eq[i] = (i < static_cast<int>(n_eq)) ? __ldcg(row->g_eq + i) : 0ULL;
             }
             __syncthreads();
-            bitonic_sort_512<uint64_t, false>(cand_eq, pad_eq, tid);
-            if (static_cast<uint32_t>(tid) < need) {
-                top_items[n_gt + static_cast<uint32_t>(tid)] = cand_eq[tid];
+            bitonic_sort_2048<uint64_t, false>(cand_eq, pad_eq, tid);
+            for (uint32_t i = static_cast<uint32_t>(tid); i < need; i += k_fused_topk_nt) {
+                top_items[n_gt + i] = cand_eq[i];
             }
             __syncthreads();
         } else {
@@ -326,12 +328,14 @@ __device__ __forceinline__ int qsa_find_slot_for_row(const SlotInput* __restrict
 __global__ void __launch_bounds__(256, 2)
 qsa_score_slots_paged_kernel(const uint16_t* __restrict__ q_idx,
                              const uint8_t* __restrict__ k_pool_fp8,
+                             const uint16_t* __restrict__ q_weights_bf16, float eff_scale,
                              const int32_t* __restrict__ block_tables, int max_pages_per_slot,
                              const SlotInput* __restrict__ slots_dev, int bucket_slots,
                              int q_heads, int compress_ratio, int max_blocks,
                              bool read_only_verify, float* __restrict__ scores,
                              uint32_t zero_opaque) {
     __shared__ float s_q[k_max_qsa_heads][k_qsa_head_dim];
+    __shared__ float s_w[k_max_qsa_heads];
     __shared__ int s_meta[4];
 
     const int row_idx = static_cast<int>(blockIdx.y);
@@ -370,6 +374,13 @@ qsa_score_slots_paged_kernel(const uint16_t* __restrict__ q_idx,
         return;
     }
 
+    const bool has_weights = (q_weights_bf16 != nullptr);
+    if (tid < q_heads) {
+        s_w[tid] = has_weights
+                       ? __bfloat162float(__ushort_as_bfloat16(pdl_load_gpu_relaxed_u16(
+                             q_weights_bf16 + static_cast<int64_t>(row_idx) * q_heads + tid)))
+                       : 1.0f;
+    }
     const auto* const q_row = q_idx + static_cast<int64_t>(row_idx) * q_heads * k_qsa_head_dim;
     for (int idx = tid; idx < q_heads * 32; idx += 256) {
         const int h = idx >> 5;
@@ -404,9 +415,12 @@ qsa_score_slots_paged_kernel(const uint16_t* __restrict__ q_idx,
                 const float4 qv = *reinterpret_cast<const float4*>(&s_q[h][4 * lane]);
                 const float d = warp_reduce_sum(
                     fmaf(qv.x, k4[0], fmaf(qv.y, k4[1], fmaf(qv.z, k4[2], qv.w * k4[3]))));
-                total += fmaxf(d, 0.0f);
+                total = fmaf(s_w[h], fmaxf(d, 0.0f), total);
             }
-            if (lane == 0) score_row[b] = fmaxf(total * k_rsqrt_d, 0.0f) + 0.0f;
+            if (lane == 0) {
+                const float sc = total * eff_scale;
+                score_row[b] = has_weights ? (sc + 0.0f) : (fmaxf(sc, 0.0f) + 0.0f);
+            }
         }
     }
     pdl_launch_dependents();
@@ -572,11 +586,13 @@ void qsa_index_select_slots(const QsaIndexSelectSlots& args, Stream stream) {
     const bool use_pdl = pdl_device_enabled();
     const int x_ctas = std::clamp(math::ceil_div(args.max_blocks, 32), 1, 128);
     const dim3 sgrid(static_cast<unsigned>(x_ctas), static_cast<unsigned>(args.max_rows));
+    const float eff_scale = (args.score_scale > 0.0f) ? args.score_scale : k_rsqrt_d;
     CUDA_CHECK(pdl_launch(qsa_score_slots_paged_kernel, sgrid, dim3(256), 0, s, use_pdl,
                           static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8,
-                          args.block_tables, args.max_pages_per_slot, args.slots_dev,
-                          args.bucket_slots, args.q_heads, args.compress_ratio, args.max_blocks,
-                          args.read_only_verify, static_cast<float*>(args.scratch), 0u));
+                          args.q_weights_bf16, eff_scale, args.block_tables,
+                          args.max_pages_per_slot, args.slots_dev, args.bucket_slots, args.q_heads,
+                          args.compress_ratio, args.max_blocks, args.read_only_verify,
+                          static_cast<float*>(args.scratch), 0u));
 
     const dim3 fgrid(1u, static_cast<unsigned>(args.max_rows));
     CUDA_CHECK(pdl_launch(qsa_select_slots_kernel, fgrid, dim3(k_fused_topk_nt), 0, s, use_pdl,

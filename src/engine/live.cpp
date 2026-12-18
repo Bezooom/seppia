@@ -20,6 +20,7 @@
 #include "models/common/spec_policy.h"
 #include "models/deepseek/deepseek.h"
 #include "models/inkling2/inkling2.h"
+#include "models/nemochonk/nemochonk.h"
 #include "models/qwen35/qwen35.h"
 #include "models/qwen4/qwen4.h"
 #include "seppia/engine.h"
@@ -53,6 +54,7 @@ void register_builtin_models() {
         models::qwen35::register_family();
         models::qwen4::register_family();
         models::deepseek::register_family();
+        models::nemochonk::register_family();
     });
 }
 
@@ -131,8 +133,9 @@ gpu::MemoryPlan plan_engine_memory(const Options& options, bool enable_spec,
     register_builtin_models();
     const models::DetectedModel detected = models::detect_model(options.model_path);
     const bool wants_drafter = enable_spec && resolved.profile.drafter != draft::Kind::none;
-    const models::FootprintProbeInput probe_in =
+    models::FootprintProbeInput probe_in =
         build_footprint_probe_input(resolved, detected, wants_drafter);
+    probe_in.facts = devices[0].facts;
     const gpu::ModelFootprint footprint = models::probe_footprint(detected, probe_in);
     gpu::PlanRequest req = build_plan_request(resolved, wants_drafter);
     if (req.kv_grow && !cuda::vmm_supported(options.device_index)) req.kv_grow = false;
@@ -176,7 +179,12 @@ draft::Kind resolve_drafter_kind(const ResolvedOptions& resolved, const models::
         if (has_dflash2_path) {
             kind = draft_settings.has_dflash2_suffix ? draft::Kind::hybrid : draft::Kind::dflash2;
         } else {
-            const draft::Kind family_default = runtime.default_drafter_kind();
+            const draft::Kind path_kind =
+                (draft_settings.weights_path.has_value() && !draft_settings.weights_path->empty())
+                    ? runtime.drafter_kind_for_path(*draft_settings.weights_path)
+                    : draft::Kind::none;
+            const draft::Kind family_default =
+                path_kind != draft::Kind::none ? path_kind : runtime.default_drafter_kind();
             if (family_default != draft::Kind::none) {
                 kind = family_default;
             } else if (kind == draft::Kind::dspark || kind == draft::Kind::hybrid ||

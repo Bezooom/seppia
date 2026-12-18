@@ -10,10 +10,14 @@
 namespace seppia::nn {
 namespace {
 
-void run_activation_inplace(Activation act, Tensor<__nv_bfloat16> buf, cudaStream_t stream) {
+void run_activation_inplace(Activation act, float act_clamp, Tensor<__nv_bfloat16> buf,
+                            cudaStream_t stream) {
     if (act == Activation::gelu_tanh) kernels::norm::gelu_tanh(buf.data, buf.numel(), stream);
     else if (act == Activation::gelu_exact) kernels::norm::gelu_exact(buf.data, buf.numel(), stream);
     else if (act == Activation::silu) kernels::norm::silu(buf.data, buf.numel(), stream);
+    else if (act == Activation::squared_relu_tanh) {
+        kernels::norm::squared_relu_tanh(buf.data, buf.numel(), act_clamp, stream);
+    }
 }
 
 void run_mlp(const Mlp& mlp, Ctx& c, detail::NormSpec norm, Tensor<const __nv_bfloat16> x,
@@ -104,7 +108,7 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormSpec norm, Tensor<const __nv_bf
         } else {
             auto fc1_out = c.alloc<__nv_bfloat16>(n, hidden);
             mlp.fc1.forward(c, in, fc1_out);
-            if (!c.is_measuring()) run_activation_inplace(mlp.act, fc1_out, c.stream);
+            if (!c.is_measuring()) run_activation_inplace(mlp.act, mlp.act_clamp, fc1_out, c.stream);
             act_in = fc1_out;
         }
 

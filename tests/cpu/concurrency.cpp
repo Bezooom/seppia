@@ -6,11 +6,18 @@
 #include "engine/fake.h"
 #include "engine/kv_pool.h"
 #include "engine/scheduler.h"
+#include "image/image.h"
 #include "inkling2_chat_fixture.h"
 #include "kernels/common/attr_cache.h"
 #include "kernels/common/format_predicates.h"
 #include "models/common/model.h"
 #include "models/common/mtp_window.h"
+#include "models/common/probe_helpers.h"
+#include "models/nemochonk/arch.h"
+#include "models/nemochonk/load_host.h"
+#include "models/nemochonk/names.h"
+#include "models/nemochonk/probe.h"
+#include "models/nemochonk/prompt.h"
 #include "models/qwen4/ple.h"
 #include "qwen4_chat_fixture.h"
 #include "serve/http.h"
@@ -1596,6 +1603,69 @@ void test_wave2a_host_predicates_and_perf_notes_stress() {
     SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
 }
 
+void test_nemochonk_concurrent_host_paths() {
+    namespace nc = seppia::models::nemochonk;
+    constexpr int k_threads = 8;
+    StartGate gate(k_threads);
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+
+    nlohmann::json params = {
+        {"dim", 3072},
+        {"n_layers", 72},
+        {"hybrid_layer_pattern", std::string(nc::k_nano_pattern)},
+        {"n_heads", 16},
+        {"n_kv_heads", 1},
+        {"head_dim", 256},
+        {"hidden_dim", 12288},
+        {"vocab_size", 262144},
+        {"norm_eps", 1e-5},
+        {"residual", {{"wide_residual", {{"num_residuals", 3}, {"max_forget", 0.1}}}}},
+        {"gdp", {{"n_qk_heads", 24}, {"n_v_heads", 24}, {"qk_head_dim", 128}, {"v_head_dim", 64},
+                 {"num_householder", 3}, {"conv_kernel_size", 4}}},
+        {"dsa", {{"n_heads", 4}, {"head_dim", 128}, {"top_k", 2048}}},
+        {"moe", {{"num_experts", 512}, {"num_experts_per_tok", 10}, {"latent_size", 768},
+                 {"expert_hidden_dim", 4096}, {"routed_scaling_factor", 3.16},
+                 {"router_bias_space", "score"}}},
+    };
+    const std::vector<uint8_t> img(16 * 16 * 3, 128);
+
+    for (int t = 0; t < k_threads; ++t) {
+        workers.emplace_back([&, t] {
+            gate.arrive_and_wait();
+            try {
+                for (int i = 0; i < 16; ++i) {
+                    const nc::Schedule sched = nc::parse_hybrid_pattern(nc::k_nano_pattern);
+                    if (sched.num_blocks() != 40) failures.fetch_add(1, std::memory_order_relaxed);
+                    const models::JsonProbeView view{params, params};
+                    if (!nc::family().matches_json(view)) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    const nc::ArchConfig ac = nc::parse_arch_json(view);
+                    if (ac.moe_latent_dim != 768) failures.fetch_add(1, std::memory_order_relaxed);
+                    const auto mk = nc::map_safetensors_key("layers.0.attention.wq.weight", sched);
+                    if (!mk.has_value()) failures.fetch_add(1, std::memory_order_relaxed);
+                    if (!nc::is_bf16_excluded_from_mxfp8("token_embd.weight")) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    const auto& d = nc::chat_dialect();
+                    if (d.tool_framing != text::ToolFraming::control_token_json) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    const auto rz = image::resize_bicubic_opencv(img, 16, 16, 28, 28);
+                    if (rz.size() != 28 * 28 * 3) failures.fetch_add(1, std::memory_order_relaxed);
+                    (void)t;
+                }
+            } catch (...) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    join_all(workers);
+    SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
+}
+
 }  // namespace
 
 int main() {
@@ -1615,5 +1685,6 @@ int main() {
         test_os_direct_io_and_stream_parser_concurrent_stress();
         test_perf_engine_notes_and_nvml_load_stress();
         test_wave2a_host_predicates_and_perf_notes_stress();
+        test_nemochonk_concurrent_host_paths();
     });
 }

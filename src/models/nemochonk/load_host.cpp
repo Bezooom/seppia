@@ -1,0 +1,266 @@
+#include "models/nemochonk/load_host.h"
+
+#include "core/convert.h"
+#include "models/nemochonk/arch.h"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
+
+namespace seppia::models::nemochonk {
+namespace {
+
+template <class T>
+void reorder_updates_impl(const T* src, T* dst, int n_heads, int num_updates, int head_dim,
+                          int cols) {
+    if (n_heads <= 0 || num_updates <= 0 || head_dim <= 0 || cols <= 0 || src == nullptr ||
+        dst == nullptr) {
+        throw std::invalid_argument("nemochonk: invalid reorder_updates dimensions");
+    }
+    const std::size_t row_elems = checked_mul_bytes(static_cast<std::size_t>(head_dim),
+                                                    static_cast<std::size_t>(cols),
+                                                    "reorder_updates row");
+    for (int h = 0; h < n_heads; ++h) {
+        for (int u = 0; u < num_updates; ++u) {
+            const std::size_t src_off =
+                (static_cast<std::size_t>(h) * static_cast<std::size_t>(num_updates) +
+                 static_cast<std::size_t>(u)) *
+                row_elems;
+            const std::size_t dst_off =
+                (static_cast<std::size_t>(u) * static_cast<std::size_t>(n_heads) +
+                 static_cast<std::size_t>(h)) *
+                row_elems;
+            std::memcpy(dst + dst_off, src + src_off, row_elems * sizeof(T));
+        }
+    }
+}
+
+uint8_t validate_qat_scale_e8m0(float s) {
+    const uint32_t bits = std::bit_cast<uint32_t>(s);
+    const uint32_t exp = bits >> 23;
+    if ((bits & 0x807FFFFFu) != 0u || exp < 1u || exp > 254u) {
+        throw std::invalid_argument(
+            "nemochonk: QAT qscale_weight must be a positive normal power of two");
+    }
+    return static_cast<uint8_t>(exp);
+}
+
+}  // namespace
+
+void reorder_updates_bf16(const uint16_t* src, uint16_t* dst, int n_heads, int num_updates,
+                          int head_dim, int cols) {
+    reorder_updates_impl(src, dst, n_heads, num_updates, head_dim, cols);
+}
+
+void reorder_updates_f32(const float* src, float* dst, int n_heads, int num_updates, int head_dim,
+                         int cols) {
+    reorder_updates_impl(src, dst, n_heads, num_updates, head_dim, cols);
+}
+
+void concat_gdp_conv1d_f32(const float* q_conv, const float* k_conv, const float* v_conv,
+                           float* dst, int n_heads, int qk_dim, int v_dim, int num_updates,
+                           int conv_k) {
+    if (q_conv == nullptr || k_conv == nullptr || v_conv == nullptr || dst == nullptr ||
+        n_heads <= 0 || qk_dim <= 0 || v_dim <= 0 || num_updates <= 0 || conv_k <= 0) {
+        throw std::invalid_argument("nemochonk: invalid concat_gdp_conv1d_f32 arguments");
+    }
+    const std::size_t q_elems =
+        checked_mul_bytes(static_cast<std::size_t>(n_heads) * static_cast<std::size_t>(qk_dim),
+                          static_cast<std::size_t>(conv_k), "conv1d q");
+    const std::size_t k_elems = checked_mul_bytes(
+        static_cast<std::size_t>(num_updates) * static_cast<std::size_t>(n_heads) *
+            static_cast<std::size_t>(qk_dim),
+        static_cast<std::size_t>(conv_k), "conv1d k");
+    std::memcpy(dst, q_conv, q_elems * sizeof(float));
+    reorder_updates_f32(k_conv, dst + q_elems, n_heads, num_updates, qk_dim, conv_k);
+    reorder_updates_f32(v_conv, dst + q_elems + k_elems, n_heads, num_updates, v_dim, conv_k);
+}
+
+void wide_read_from_logit(const float* logits, float* out, int n) {
+    if (logits == nullptr || out == nullptr || n <= 0) {
+        throw std::invalid_argument("nemochonk: invalid wide_read_from_logit arguments");
+    }
+    for (int i = 0; i < n; ++i) {
+        if (!std::isfinite(logits[i])) {
+            throw std::runtime_error("nemochonk: non-finite wide residual read_logit");
+        }
+        out[i] = 1.0f / (1.0f + std::exp(-logits[i]));
+    }
+}
+
+void wide_write_from_logit(const float* logits, float* out, int n) {
+    if (logits == nullptr || out == nullptr || n <= 0) {
+        throw std::invalid_argument("nemochonk: invalid wide_write_from_logit arguments");
+    }
+    for (int i = 0; i < n; ++i) {
+        if (!std::isfinite(logits[i])) {
+            throw std::runtime_error("nemochonk: non-finite wide residual write_logit");
+        }
+        out[i] = 2.0f / (1.0f + std::exp(-logits[i]));
+    }
+}
+
+void wide_mix_from_retention_logit(const float* logits, float* out, int n, float max_forget) {
+    if (logits == nullptr || out == nullptr || n <= 0 || !std::isfinite(max_forget) ||
+        max_forget < 0.0f || max_forget > 1.0f) {
+        throw std::invalid_argument("nemochonk: invalid wide_mix_from_retention_logit arguments");
+    }
+    for (int i = 0; i < n; ++i) {
+        if (!std::isfinite(logits[i])) {
+            throw std::runtime_error("nemochonk: non-finite wide residual retention_logit");
+        }
+        const float sig_neg = 1.0f / (1.0f + std::exp(logits[i]));
+        out[i] = 1.0f - max_forget * sig_neg;
+    }
+}
+
+void wide_mix_from_gguf_matrix(const float* mat3x3, float* out_diag3) {
+    if (mat3x3 == nullptr || out_diag3 == nullptr) {
+        throw std::invalid_argument("nemochonk: null wide_mix_from_gguf_matrix pointer");
+    }
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            const float v = mat3x3[i * 3 + j];
+            if (!std::isfinite(v)) {
+                throw std::runtime_error("nemochonk: non-finite entry in GGUF hc_*_mix matrix");
+            }
+            if (i != j && std::fabs(v) > 1e-7f) {
+                throw std::runtime_error(
+                    "nemochonk: non-diagonal GGUF hc_*_mix matrix is unsupported");
+            }
+        }
+    }
+    out_diag3[0] = mat3x3[0];
+    out_diag3[1] = mat3x3[4];
+    out_diag3[2] = mat3x3[8];
+}
+
+void gdp_neg_exp_a_log(const float* a_log, float* out, int n) {
+    if (a_log == nullptr || out == nullptr || n <= 0) {
+        throw std::invalid_argument("nemochonk: invalid gdp_neg_exp_a_log arguments");
+    }
+    for (int i = 0; i < n; ++i) {
+        if (!std::isfinite(a_log[i])) {
+            throw std::runtime_error("nemochonk: non-finite GDP A_log weight");
+        }
+        const float val = -std::exp(a_log[i]);
+        if (!std::isfinite(val)) {
+            throw std::runtime_error("nemochonk: overflow in GDP -exp(A_log)");
+        }
+        out[i] = val;
+    }
+}
+
+void repack_mxfp4_even_odd_to_split_half(const uint8_t* w_u8, const uint8_t* scale_e8m0,
+                                         void* dst_blocks, int rows, int cols) {
+    if (w_u8 == nullptr || scale_e8m0 == nullptr || dst_blocks == nullptr || rows <= 0 ||
+        cols <= 0 || (cols % 32) != 0) {
+        throw std::invalid_argument("nemochonk: invalid MXFP4 repack arguments");
+    }
+    const std::size_t n_blocks_row = static_cast<std::size_t>(cols / 32);
+    const std::size_t total_blocks =
+        checked_mul_bytes(static_cast<std::size_t>(rows), n_blocks_row, "mxfp4 blocks");
+    (void)checked_mul_bytes(total_blocks, std::size_t{17}, "mxfp4 output bytes");
+
+    auto* out = static_cast<uint8_t*>(dst_blocks);
+    for (std::size_t blk = 0; blk < total_blocks; ++blk) {
+        const uint8_t* const in = w_u8 + blk * 16u;
+        uint8_t* const dst = out + blk * 17u;
+        dst[0] = scale_e8m0[blk];
+        uint8_t* const qs = dst + 1;
+        for (int m = 0; m < 8; ++m) {
+            const uint8_t lo_pair = in[m];
+            const uint8_t hi_pair = in[8 + m];
+            qs[2 * m] = static_cast<uint8_t>((lo_pair & 0x0Fu) | ((hi_pair & 0x0Fu) << 4));
+            qs[2 * m + 1] = static_cast<uint8_t>((lo_pair >> 4) | (hi_pair & 0xF0u));
+        }
+    }
+}
+
+void quantize_bf16_qat_mxfp8(const uint16_t* w_bf16, const float* qscale_f32, uint8_t* dst_fp8,
+                             uint8_t* dst_e8m0, int rows, int cols) {
+    if (w_bf16 == nullptr || qscale_f32 == nullptr || dst_fp8 == nullptr || dst_e8m0 == nullptr ||
+        rows <= 0 || cols <= 0 || (cols % 32) != 0) {
+        throw std::invalid_argument("nemochonk: invalid QAT MXFP8 quantization arguments");
+    }
+    const std::size_t n_groups = static_cast<std::size_t>(cols / 32);
+    const std::size_t total_groups =
+        checked_mul_bytes(static_cast<std::size_t>(rows), n_groups, "mxfp8 groups");
+    (void)checked_mul_bytes(total_groups, std::size_t{32}, "mxfp8 elements");
+
+    for (std::size_t g = 0; g < total_groups; ++g) {
+        const float s = qscale_f32[g];
+        dst_e8m0[g] = validate_qat_scale_e8m0(s);
+        const float inv_s = 1.0f / s;
+        const uint16_t* const src = w_bf16 + g * 32u;
+        uint8_t* const dst = dst_fp8 + g * 32u;
+        for (int k = 0; k < 32; ++k) {
+            const float w = seppia::bf16_to_f32(src[k]);
+            if (std::isnan(w)) {
+                throw std::invalid_argument("nemochonk: NaN weight in QAT MXFP8 quantization");
+            }
+            const float clamped = std::clamp(w * inv_s, -448.0f, 448.0f);
+            dst[k] = seppia::f32_to_fp8_e4m3(clamped);
+        }
+    }
+}
+
+void dequant_f8_e4m3_to_bf16(const uint8_t* w_fp8, const float* qscale_f32, uint16_t* dst_bf16,
+                             int rows, int cols) {
+    if (w_fp8 == nullptr || qscale_f32 == nullptr || dst_bf16 == nullptr || rows <= 0 ||
+        cols <= 0 || (cols % 32) != 0) {
+        throw std::invalid_argument("nemochonk: invalid F8_E4M3 dequantization arguments");
+    }
+    const std::size_t n_groups = static_cast<std::size_t>(cols / 32);
+    const std::size_t total_groups =
+        checked_mul_bytes(static_cast<std::size_t>(rows), n_groups, "f8_e4m3 groups");
+    (void)checked_mul_bytes(total_groups, std::size_t{32}, "f8_e4m3 elements");
+
+    for (std::size_t g = 0; g < total_groups; ++g) {
+        const float s = qscale_f32[g];
+        if (!std::isfinite(s)) {
+            throw std::invalid_argument("nemochonk: non-finite F8_E4M3 scale");
+        }
+        const uint8_t* const src = w_fp8 + g * 32u;
+        uint16_t* const dst = dst_bf16 + g * 32u;
+        for (int k = 0; k < 32; ++k) {
+            dst[k] = seppia::f32_to_bf16(seppia::fp8_e4m3_to_f32(src[k]) * s);
+        }
+    }
+}
+
+void swizzle_mxfp8_scales_host(const uint8_t* linear_e8m0, uint8_t* swizzled_e8m0, int rows,
+                               int cols) {
+    if (linear_e8m0 == nullptr || swizzled_e8m0 == nullptr || rows <= 0 || cols <= 0 ||
+        (cols % 32) != 0) {
+        throw std::invalid_argument("nemochonk: invalid swizzle_mxfp8_scales_host arguments");
+    }
+    const int n_blks = cols >> 5;
+    const int k_sf_tiles = (n_blks + 3) >> 2;
+    const int rows_pad = (rows + 127) & ~127;
+    const int n_blks_pad = k_sf_tiles << 2;
+    const std::size_t out_bytes = static_cast<std::size_t>(rows_pad) *
+                                  static_cast<std::size_t>(n_blks_pad);
+    std::memset(swizzled_e8m0, 0x7F, out_bytes);
+    for (int r = 0; r < rows; ++r) {
+        const int r_tile = r >> 7;
+        const int r_in = r & 127;
+        const int sub_r = r_in & 31;
+        const int grp4 = r_in >> 5;
+        const uint8_t* const src_row = linear_e8m0 + static_cast<std::size_t>(r) * n_blks;
+        for (int kb = 0; kb < n_blks; ++kb) {
+            const int k_tile = kb >> 2;
+            const int k_in = kb & 3;
+            const std::size_t dst_idx =
+                (static_cast<std::size_t>(r_tile) * static_cast<std::size_t>(k_sf_tiles) +
+                 static_cast<std::size_t>(k_tile)) *
+                    512u +
+                static_cast<std::size_t>(sub_r * 16 + grp4 * 4 + k_in);
+            swizzled_e8m0[dst_idx] = src_row[kb];
+        }
+    }
+}
+
+}  // namespace seppia::models::nemochonk

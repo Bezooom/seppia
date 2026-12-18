@@ -248,6 +248,16 @@ int serve(int argc, char** argv) {
         sampling::Defaults model_sampling{};
         if (!base_options.model_path.empty()) {
             model_sampling = sampling::load(base_options.model_path);
+            if (model_sampling.origin == sampling::Origin::builtin) {
+                try {
+                    const models::DetectedModel det = models::detect_model(base_options.model_path);
+                    if (const models::Family* fam = models::find_family(det.family);
+                        fam != nullptr && fam->default_sampling != nullptr) {
+                        model_sampling.values = fam->default_sampling();
+                    }
+                } catch (...) {
+                }
+            }
         }
         Sampling default_sampling = model_sampling.values;
         if (ap.given("--temperature")) default_sampling.temperature = static_cast<float>(f.temperature);

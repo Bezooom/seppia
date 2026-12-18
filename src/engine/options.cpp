@@ -821,6 +821,7 @@ models::FootprintProbeInput build_footprint_probe_input(const ResolvedOptions& r
         .vision_path = options.vision_path,
         .ple_path = options.ple_path,
         .drafter_path = std::move(drafter_path),
+        .extra_weights = options.extra_weights,
         .loras = std::move(probe_loras),
         .config = detected.config,
         .profile = resolved.profile,

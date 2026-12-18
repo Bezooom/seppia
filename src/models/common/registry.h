@@ -37,11 +37,13 @@ struct FootprintProbeInput {
     std::optional<std::filesystem::path> vision_path;
     std::optional<std::filesystem::path> ple_path;
     std::optional<std::filesystem::path> drafter_path;
+    std::vector<std::filesystem::path> extra_weights;
     std::vector<std::pair<std::filesystem::path, float>> loras;
     ModelConfig config{};
     gpu::Profile profile{};
     bool has_drafter = false;
     bool use_pruned_unembed = true;
+    gpu::Facts facts{};
 };
 
 using RuntimeFactory = std::unique_ptr<ModelRuntime> (*)(const RuntimeConfig&, edit::Plan);
@@ -55,6 +57,8 @@ struct Family {
     void (*parse_gguf)(const gguf::File& file, std::string_view prefix, ModelConfig& cfg) = nullptr;
     const text::ChatDialect& (*chat_dialect)() noexcept = nullptr;
     gpu::ModelFootprint (*probe_footprint)(const FootprintProbeInput& in) = nullptr;
+    bool (*matches_json)(const JsonProbeView& view) noexcept = nullptr;
+    Sampling (*default_sampling)() = nullptr;
 };
 
 static_assert(std::is_trivially_copyable_v<Family>);
