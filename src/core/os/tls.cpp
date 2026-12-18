@@ -36,7 +36,9 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 constexpr std::size_t k_tls_io_chunk_bytes = 16384;
+#ifdef _WIN32
 constexpr std::size_t k_max_enc_buffer_bytes = 2u * 1024u * 1024u;
+#endif
 
 int remaining_ms(Clock::time_point deadline) noexcept {
     const auto now = Clock::now();
