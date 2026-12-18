@@ -61,6 +61,7 @@ struct ModelFootprint {
     std::size_t static_dense_bytes = 0;
     std::size_t embed_bytes = 0;
     std::size_t lm_head_bytes = 0;
+    std::size_t pruned_unembed_bytes = 0;
     std::size_t vision_bytes = 0;
     std::size_t vision_dynamic_peak_bytes = 0;
     std::size_t drafter_bytes = 0;

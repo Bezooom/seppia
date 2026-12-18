@@ -15,6 +15,7 @@
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
 #include "lora/lora.h"
+#include "models/common/exl3_helpers.h"
 #include "models/common/stage.h"
 #include "models/common/weight_helpers.h"
 #include "models/common/nvfp4_reorder.h"
@@ -74,50 +75,10 @@ constexpr std::size_t split_half_off(int expert, std::size_t half_idx,
     return (static_cast<std::size_t>(expert) * 2u + half_idx) * half_bytes;
 }
 
-bool has_exl3_module(const checkpoint::Bundle& bundle, std::string_view stem) {
-    const std::string s(stem);
-    return bundle.contains(s + ".trellis") && bundle.contains(s + ".suh") &&
-           bundle.contains(s + ".svh");
-}
-
-weights::Exl3Codebook detect_exl3_codebook(const checkpoint::Bundle& bundle,
-                                           std::string_view stem) {
-    const std::string s(stem);
-    if (bundle.contains(s + ".mcg")) return weights::Exl3Codebook::mcg;
-    if (bundle.contains(s + ".mul1")) return weights::Exl3Codebook::mul1;
-    return weights::Exl3Codebook::inst3;
-}
-
-int parse_exl3_trellis_bits(const checkpoint::TensorInfo& tr, int rows, int cols,
-                            std::string_view tag) {
-    SEPPIA_CHECK(rows > 0 && cols > 0 && (rows % 128) == 0 && (cols % 128) == 0,
-                 "qwen4 load: EXL3 shape must be multiples of 128 for " + std::string(tag));
-    SEPPIA_CHECK(tr.storage == weights::Storage::i16,
-                 "qwen4 load: EXL3 trellis must be I16 for " + std::string(tag));
-    SEPPIA_CHECK(tr.shape.size() == 3,
-                 "qwen4 load: EXL3 trellis must be 3D [K/16, N/16, 16*bits] for " +
-                     std::string(tag));
-    const int64_t kt = cols / 16;
-    const int64_t nt = rows / 16;
-    SEPPIA_CHECK(tr.shape[0] == kt && tr.shape[1] == nt && tr.shape[2] > 0 &&
-                     (tr.shape[2] % 16) == 0,
-                 "qwen4 load: EXL3 trellis shape mismatch for " + std::string(tag));
-    const int bits = static_cast<int>(tr.shape[2] / 16);
-    SEPPIA_CHECK(bits >= 1 && bits <= 8,
-                 "qwen4 load: unsupported EXL3 bitrate for " + std::string(tag));
-    const std::size_t expect_bytes = static_cast<std::size_t>(kt) * static_cast<std::size_t>(nt) *
-                                     static_cast<std::size_t>(bits * 16) * sizeof(int16_t);
-    SEPPIA_CHECK(tr.bytes == expect_bytes,
-                 "qwen4 load: EXL3 trellis byte size mismatch for " + std::string(tag));
-    return bits;
-}
-
-void check_exl3_vec(const checkpoint::TensorInfo& t, int expect_len, std::string_view tag) {
-    SEPPIA_CHECK(t.storage == weights::Storage::f16,
-                 "qwen4 load: EXL3 suh/svh must be F16 for " + std::string(tag));
-    SEPPIA_CHECK(t.bytes == static_cast<std::size_t>(expect_len) * sizeof(uint16_t),
-                 "qwen4 load: EXL3 suh/svh size mismatch for " + std::string(tag));
-}
+using model::check_exl3_vec;
+using model::detect_exl3_codebook;
+using model::has_exl3_module;
+using model::parse_exl3_trellis_bits;
 
 bool has_hf_linear(const checkpoint::Bundle& bundle, std::string_view weight_name) {
     if (bundle.contains(weight_name)) return true;
@@ -690,7 +651,7 @@ class Loader {
         }
         void* d_tr = nullptr;
         uint8_t flags = 0;
-        if (bits == 4 || bits == 8) {
+        if (model::is_supported_exl3_bits(bits)) {
             d_tr = heap_.alloc(tr.bytes, 256);
             const std::size_t aligned_need = math::align_up(tr.bytes, std::size_t{256});
             if (aligned_need > k_exl3_batch_bytes) {

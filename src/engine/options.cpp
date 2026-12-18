@@ -825,6 +825,7 @@ models::FootprintProbeInput build_footprint_probe_input(const ResolvedOptions& r
         .config = detected.config,
         .profile = resolved.profile,
         .has_drafter = has_drafter,
+        .use_pruned_unembed = options.use_pruned_unembed,
     };
 }
 

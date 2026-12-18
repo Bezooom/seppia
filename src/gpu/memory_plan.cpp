@@ -489,7 +489,7 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                                 host.is_windows, primary.is_unified_memory);
 
     const std::size_t base_static_no_embed = vram::sat_add(
-        vram::sat_add(fp.static_dense_bytes, fp.lm_head_bytes),
+        vram::sat_add(fp.static_dense_bytes, vram::sat_add(fp.lm_head_bytes, fp.pruned_unembed_bytes)),
         vram::sat_add(fp.lora_bytes,
                       vram::sat_add(req.vision_mode == VisionMode::resident ? fp.vision_bytes : 0,
                                     req.has_drafter ? fp.drafter_bytes : 0)));

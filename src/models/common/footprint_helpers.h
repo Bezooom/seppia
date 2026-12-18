@@ -2,6 +2,8 @@
 
 #include "core/checkpoint.h"
 #include "core/math.h"
+#include "kernels/head/pruned_unembed.h"
+#include "models/common/weight_helpers.h"
 #include "seppia/kv.h"
 #include "seppia/memory_plan.h"
 #include "seppia/model_config.h"
@@ -226,6 +228,29 @@ inline std::size_t probe_external_drafter_bytes(const std::filesystem::path& dra
     return 0;
 }
 
+inline std::size_t estimate_pruned_unembed_bytes(int vocab_rows, int hidden,
+                                                 weights::Storage head_storage,
+                                                 weights::DenseFormat dense_fmt,
+                                                 bool use_pruned_unembed) noexcept {
+    if (!use_pruned_unembed || vocab_rows <= 0 ||
+        !kernels::head::pruned::is_supported_cols(hidden)) {
+        return 0;
+    }
+    if (head_storage == weights::Storage::i16) return 0;
+    weights::DenseFormat eff_fmt = dense_fmt;
+    if (weights::is_float_storage(head_storage)) {
+        if (!kernels::head::pruned::supports_format(eff_fmt)) {
+            eff_fmt = weights::DenseFormat::bf16;
+        }
+    } else {
+        const auto mapped = model::storage_to_dense(head_storage);
+        if (!mapped.has_value()) return 0;
+        eff_fmt = *mapped;
+    }
+    if (!kernels::head::pruned::supports_format(eff_fmt)) return 0;
+    return kernels::head::pruned::reserve_bytes(vocab_rows, hidden);
+}
+
 inline gpu::ModelFootprint probe_standard_footprint(
     const std::filesystem::path& model_path, const ModelConfig& cfg,
     const gpu::Profile& profile,
@@ -233,7 +258,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
     const std::optional<std::filesystem::path>& vision_path = std::nullopt,
     const std::optional<std::filesystem::path>& ple_path = std::nullopt,
     const std::optional<std::filesystem::path>& drafter_path = std::nullopt,
-    bool has_drafter = false) {
+    bool has_drafter = false, bool use_pruned_unembed = true) {
     gpu::ModelFootprint fp{};
     if (cfg.is_mla()) {
         fill_mla_kv_footprints(cfg, fp, kv::Format::fp8, true);
@@ -260,6 +285,9 @@ inline gpu::ModelFootprint probe_standard_footprint(
     if (model_path.empty()) {
         fp.embed_bytes = vocab * hidden * sizeof(uint16_t);
         fp.lm_head_bytes = vocab * hidden * sizeof(uint16_t);
+        fp.pruned_unembed_bytes = estimate_pruned_unembed_bytes(
+            cfg.vocab_size, cfg.hidden, weights::Storage::bf16, profile.precision.dense,
+            use_pruned_unembed);
         if (has_drafter && drafter_path.has_value() && !drafter_path->empty()) {
             fp.drafter_bytes = probe_external_drafter_bytes(*drafter_path, profile);
         }
@@ -270,6 +298,8 @@ inline gpu::ModelFootprint probe_standard_footprint(
                               checkpoint::BundleOptions{.allow_override = has_ple_override});
     bool has_separate_head = false;
     bool has_embed = false;
+    std::optional<weights::Storage> head_storage;
+    std::optional<weights::Storage> embed_storage;
     std::size_t embed_raw = 0;
     std::vector<std::size_t> layer_expert_total(
         static_cast<std::size_t>(std::max(0, cfg.num_layers)), 0);
@@ -292,11 +322,13 @@ inline gpu::ModelFootprint probe_standard_footprint(
         }
         if (is_embed_tensor_name(name)) {
             has_embed = true;
+            if (!embed_storage.has_value()) embed_storage = ti->storage;
             embed_raw += math::align_up(ti->bytes, std::size_t{256});
             continue;
         }
         if (is_head_tensor_name(name)) {
             has_separate_head = true;
+            if (!head_storage.has_value()) head_storage = ti->storage;
             fp.lm_head_bytes += math::align_up(ti->bytes, std::size_t{256});
             continue;
         }
@@ -340,6 +372,13 @@ inline gpu::ModelFootprint probe_standard_footprint(
     } else if (has_embed) {
         fp.embed_bytes = 0;
         fp.lm_head_bytes = embed_raw;
+    }
+    const std::optional<weights::Storage> eff_head_storage =
+        has_separate_head ? head_storage : embed_storage;
+    if (eff_head_storage.has_value()) {
+        fp.pruned_unembed_bytes = estimate_pruned_unembed_bytes(
+            cfg.vocab_size, cfg.hidden, *eff_head_storage, profile.precision.dense,
+            use_pruned_unembed);
     }
 
     if (vision_path.has_value() && !vision_path->empty() && fp.vision_bytes == 0) {
