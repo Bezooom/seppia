@@ -58,6 +58,16 @@ void grow_and_zero_heap(cuda::Heap& heap, void* base, std::size_t target_bytes,
     }
 }
 
+void drain_prefill_tok_ring(State& st) {
+    for (std::size_t i = 0; i < st.ev_prefill_tok_done.size(); ++i) {
+        if (st.prefill_tok_in_flight[i] && st.ev_prefill_tok_done[i]) {
+            cuda::sync_stage(st.ev_prefill_tok_done[i]);
+            st.prefill_tok_in_flight[i] = false;
+        }
+    }
+    st.prefill_tok_ring_slot = 0;
+}
+
 }  // namespace
 
 std::size_t Qwen35Runtime::kv_page_bytes_total() const noexcept {
@@ -714,13 +724,7 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
 
     state_->step_io.allocate();
 
-    for (std::size_t i = 0; i < state_->ev_prefill_tok_done.size(); ++i) {
-        if (state_->prefill_tok_in_flight[i] && state_->ev_prefill_tok_done[i]) {
-            cuda::sync_stage(state_->ev_prefill_tok_done[i]);
-            state_->prefill_tok_in_flight[i] = false;
-        }
-    }
-    state_->prefill_tok_ring_slot = 0;
+    drain_prefill_tok_ring(*state_);
     state_->host_prefill_tokens = {nullptr, nullptr};
     state_->prefill_tok_cap = 0;
     state_->rope_pos_delta.fill(0);
@@ -891,13 +895,7 @@ void Qwen35Runtime::reset_state() {
         CUDA_CHECK(cudaMemsetAsync(state_->seal_arena.data(), 0,
                                    state_->seal_arena.capacity_bytes(), stream));
     }
-    for (std::size_t i = 0; i < state_->ev_prefill_tok_done.size(); ++i) {
-        if (state_->prefill_tok_in_flight[i] && state_->ev_prefill_tok_done[i]) {
-            cuda::sync_stage(state_->ev_prefill_tok_done[i]);
-            state_->prefill_tok_in_flight[i] = false;
-        }
-    }
-    state_->prefill_tok_ring_slot = 0;
+    drain_prefill_tok_ring(*state_);
     state_->rope_pos_delta.fill(0);
     state_->pending_gdn = {};
     for (int s = 0; s < state_->max_slots; ++s) state_->sampler.reset_slot(s, stream);

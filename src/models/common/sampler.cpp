@@ -12,6 +12,10 @@ namespace {
 
 constexpr std::size_t k_align = 256;
 
+constexpr bool wants_logprobs(const SlotSampling& s) noexcept {
+    return s.want_logprobs || s.logprobs_top_k > 0;
+}
+
 struct BumpCalc {
     std::size_t bytes = 0;
 
@@ -482,7 +486,7 @@ SamplerGraphKey Sampler::select_graph_key(const BatchRequest& req, bool has_prun
         const SlotSampling& sampling = req.sampling[static_cast<std::size_t>(slot_idx)];
         const int slot_id = req.slots[static_cast<std::size_t>(slot_idx)].slot_id;
         const bool has_slot_modifiers = sampling.has_modifiers || slot_has_modifiers(slot_id);
-        const bool slot_wants_lp = sampling.want_logprobs || (sampling.logprobs_top_k > 0);
+        const bool slot_wants_lp = wants_logprobs(sampling);
         key.has_bitmask = key.has_bitmask || sampling.has_bitmask;
         key.has_modifiers = key.has_modifiers || has_slot_modifiers;
         key.has_logprobs = key.has_logprobs || slot_wants_lp;
@@ -724,8 +728,7 @@ BatchResult Sampler::download_and_commit(const BatchRequest& req, Stream stream,
 
     bool any_logprobs = false;
     for (int b = 0; b < req.active_slots; ++b) {
-        const auto& s = req.sampling[static_cast<std::size_t>(b)];
-        if (s.want_logprobs || s.logprobs_top_k > 0) {
+        if (wants_logprobs(req.sampling[static_cast<std::size_t>(b)])) {
             any_logprobs = true;
             break;
         }
@@ -736,10 +739,9 @@ BatchResult Sampler::download_and_commit(const BatchRequest& req, Stream stream,
         host_logprob_row_.resize(static_cast<std::size_t>(vocab_size_));
         for (int b = 0; b < req.active_slots; ++b) {
             const auto& s = req.sampling[static_cast<std::size_t>(b)];
-            const bool wants_lp = s.want_logprobs || s.logprobs_top_k > 0;
             const int top_k = std::max(0, s.logprobs_top_k);
             const auto& slot = req.slots[static_cast<std::size_t>(b)];
-            if (!wants_lp || slot.slot_id < 0 || host_slot_errors_[b] != SlotError::none ||
+            if (!wants_logprobs(s) || slot.slot_id < 0 || host_slot_errors_[b] != SlotError::none ||
                 host_slot_accepted_tokens_[b] <= 0) {
                 continue;
             }
@@ -823,8 +825,7 @@ SlotSampleResult Sampler::sample_single_logits(int slot_id, const float* logits_
     out.error = br.slot_errors.empty() ? SlotError::none : br.slot_errors[0];
     out.token_id =
         (out.error == SlotError::none && !br.sampled_tokens.empty()) ? br.sampled_tokens[0] : -1;
-    if (out.error == SlotError::none && (sampling.want_logprobs || sampling.logprobs_top_k > 0) &&
-        !br.logprobs.empty()) {
+    if (out.error == SlotError::none && wants_logprobs(sampling) && !br.logprobs.empty()) {
         out.logprob = br.logprobs[0];
     }
     return out;

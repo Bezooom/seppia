@@ -181,10 +181,11 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     }
 
     models::SlotSampleResult sample_slot_logits(int32_t slot_id,
-                                                const models::SlotSampling& /*sampling*/,
+                                                const models::SlotSampling& sampling,
                                                 const uint32_t* /*bitmask_host*/,
                                                 int /*bitmask_stride_words*/) override {
         draft_prompt_pending = false;
+        if (on_sample_slot_logits) on_sample_slot_logits(slot_id, sampling);
         {
             std::lock_guard<std::mutex> lock(record_mu_);
             sampled_slots.push_back(slot_id);
@@ -194,7 +195,11 @@ class FakeBatchRuntime final : public models::ModelRuntime {
             return models::SlotSampleResult{-1, models::SlotError::invalid_logits, std::nullopt};
         }
         const int32_t tok = (st.tag * 10 + st.pos) % 900 + 1;
-        return models::SlotSampleResult{tok, models::SlotError::none, std::nullopt};
+        std::optional<TokenLogprob> lp;
+        if (sampling.want_logprobs || sampling.logprobs_top_k > 0) {
+            lp = TokenLogprob{.token_id = tok, .logprob = -0.25f, .top = {}};
+        }
+        return models::SlotSampleResult{tok, models::SlotError::none, std::move(lp)};
     }
 
     models::BatchResult step_batch(const models::BatchRequest& req) override {
@@ -214,6 +219,16 @@ class FakeBatchRuntime final : public models::ModelRuntime {
         sampled_out_.assign(static_cast<std::size_t>(req.total_rows), 0);
         accepted_out_.assign(static_cast<std::size_t>(req.active_slots), 0);
         errors_out_.assign(static_cast<std::size_t>(req.active_slots), models::SlotError::none);
+        logprobs_out_.clear();
+        bool any_lp = false;
+        for (int b = 0; b < req.active_slots; ++b) {
+            const auto& ss = req.sampling[static_cast<std::size_t>(b)];
+            if (ss.want_logprobs || ss.logprobs_top_k > 0) {
+                any_lp = true;
+                break;
+            }
+        }
+        if (any_lp) logprobs_out_.resize(static_cast<std::size_t>(req.active_slots));
 
         for (int b = 0; b < req.active_slots; ++b) {
             const auto& si = req.slots[static_cast<std::size_t>(b)];
@@ -242,6 +257,16 @@ class FakeBatchRuntime final : public models::ModelRuntime {
                 }
             }
             accepted_out_[static_cast<std::size_t>(b)] = emitted;
+            if (any_lp && emitted > 0) {
+                const auto& ss = req.sampling[static_cast<std::size_t>(b)];
+                if (ss.want_logprobs || ss.logprobs_top_k > 0) {
+                    logprobs_out_[static_cast<std::size_t>(b)] = TokenLogprob{
+                        .token_id = sampled_out_[static_cast<std::size_t>(si.offset_rows)],
+                        .logprob = -0.25f,
+                        .top = {},
+                    };
+                }
+            }
             st.pos = si.seq_tokens + 1 + emitted;
         }
 
@@ -249,7 +274,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
             .sampled_tokens = sampled_out_,
             .slot_accepted_tokens = accepted_out_,
             .slot_errors = errors_out_,
-            .logprobs = {},
+            .logprobs = logprobs_out_,
             .verified_taps_bf16_dev = nullptr,
             .tap_row_stride_elems = 0,
             .was_graph_capture = false,
@@ -321,7 +346,9 @@ class FakeBatchRuntime final : public models::ModelRuntime {
         std::fill(out.begin(), out.end(), 0.0f);
     }
 
+    bool supports_logprobs() const noexcept override { return supports_logprobs_override; }
     bool has_vision_override = false;
+    bool supports_logprobs_override = false;
     bool draft_prompt_pending = false;
     int draft_prompt_joins = 0;
     int32_t poison_tag = 0;
@@ -341,6 +368,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     std::function<void(const models::PrefillRequest&)> on_prefill;
     std::function<void(std::span<const models::PrefillRequest>, std::span<models::PrefillResult>)>
         on_prefill_batch;
+    std::function<void(int32_t, const models::SlotSampling&)> on_sample_slot_logits;
     std::function<void(const models::BatchRequest&)> on_step_batch;
     std::mutex record_mu_;
     std::vector<std::vector<RecordedPrefillItem>> recorded_batches;
@@ -367,6 +395,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     std::vector<int32_t> sampled_out_;
     std::vector<int32_t> accepted_out_;
     std::vector<models::SlotError> errors_out_;
+    std::vector<TokenLogprob> logprobs_out_;
     float dummy_logit_ = 0.0f;
 };
 
@@ -3354,6 +3383,80 @@ void test_loop_checkpoint_all_kv_formats() {
     }
 }
 
+void test_loop_want_logprobs_without_top_k() {
+    models::BatchSpec spec{};
+    spec.branch_mode = models::BranchMode::checkpointed;
+    spec.page_tokens = 16;
+    spec.min_prefix_align_tokens = 16;
+    spec.max_slots = 4;
+    spec.recommended_max_slots = 4;
+    spec.max_kv_pages = 64;
+    spec.mapped_kv_pages = 64;
+    FakeBatchRuntime runtime(spec, 4096);
+    runtime.supports_logprobs_override = true;
+    runtime.init_batch_pool({4, 64, 64, 0, 0});
+    engine::LoopConfig cfg{};
+    cfg.prefill_chunk_tokens = 512;
+    engine::Loop loop(runtime, nullptr, nullptr, cfg);
+    const std::vector<int32_t> prompt = {11, 12, 13, 14};
+    const std::vector<int32_t> prompt2 = {21, 22, 23, 24};
+
+    int sample_calls = 0;
+    int step_calls = 0;
+    runtime.on_sample_slot_logits = [&](int32_t, const models::SlotSampling& ss) {
+        ++sample_calls;
+        SEPPIA_TEST_CHECK(ss.want_logprobs);
+        SEPPIA_TEST_EQ(ss.logprobs_top_k, 0);
+    };
+    runtime.on_step_batch = [&](const models::BatchRequest& req) {
+        ++step_calls;
+        SEPPIA_TEST_EQ(req.active_slots, 1);
+        SEPPIA_TEST_CHECK(req.sampling[0].want_logprobs);
+        SEPPIA_TEST_EQ(req.sampling[0].logprobs_top_k, 0);
+    };
+
+    std::vector<TokenLogprob> seen_lp;
+    Sampling lp_only{};
+    lp_only.temperature = 0.0f;
+    lp_only.logprobs = true;
+    lp_only.logprobs_top_k = 0;
+    const GenerateStats st = loop.generate(
+        Prompt{.ids = prompt}, 4, lp_only, {},
+        [](std::span<const int32_t>) { return true; }, {}, {},
+        [&](std::span<const TokenLogprob> rows) {
+            seen_lp.insert(seen_lp.end(), rows.begin(), rows.end());
+        });
+    SEPPIA_TEST_EQ(st.generated_tokens, 4);
+    SEPPIA_TEST_EQ(sample_calls, 1);
+    SEPPIA_TEST_EQ(step_calls, 3);
+    SEPPIA_TEST_EQ(seen_lp.size(), std::size_t{4});
+    for (const TokenLogprob& row : seen_lp) {
+        SEPPIA_TEST_CHECK(row.token_id > 0);
+        SEPPIA_TEST_CHECK(row.top.empty());
+    }
+
+    runtime.on_sample_slot_logits = [&](int32_t, const models::SlotSampling& ss) {
+        SEPPIA_TEST_CHECK(!ss.want_logprobs);
+        SEPPIA_TEST_EQ(ss.logprobs_top_k, 0);
+    };
+    runtime.on_step_batch = [&](const models::BatchRequest& req) {
+        SEPPIA_TEST_CHECK(!req.sampling[0].want_logprobs);
+        SEPPIA_TEST_EQ(req.sampling[0].logprobs_top_k, 0);
+    };
+    seen_lp.clear();
+    Sampling no_lp{};
+    no_lp.temperature = 0.0f;
+    no_lp.logprobs = false;
+    no_lp.logprobs_top_k = 5;
+    (void)loop.generate(
+        Prompt{.ids = prompt2}, 2, no_lp, {},
+        [](std::span<const int32_t>) { return true; }, {}, {},
+        [&](std::span<const TokenLogprob> rows) {
+            seen_lp.insert(seen_lp.end(), rows.begin(), rows.end());
+        });
+    SEPPIA_TEST_CHECK(seen_lp.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -3383,5 +3486,6 @@ int main() {
         test_loop_l123_concurrent_tsan();
         test_loop_terminal_finish_callback_false_matrix();
         test_loop_checkpoint_all_kv_formats();
+        test_loop_want_logprobs_without_top_k();
     });
 }
