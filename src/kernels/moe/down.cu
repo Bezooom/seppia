@@ -152,7 +152,11 @@ __device__ __forceinline__ void finish_down_split(
 
 
 template <int kH, int kI, int kExperts, ExpertFormat k_fmt, bool Tree = false>
+#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ < 13
+__global__ void __launch_bounds__((kI / 128) * k_down_par * 32, 1)
+#else
 __global__ void __launch_bounds__((kI / 128) * k_down_par * 32)
+#endif
 moe_down_fused_generic_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
                               const float* __restrict__ wts, const uint8_t* __restrict__ w,
                               const void* __restrict__ ws, const float* __restrict__ wfactor,

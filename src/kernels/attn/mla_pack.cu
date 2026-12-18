@@ -390,7 +390,11 @@ compress_ratio2_scored_tail_kernel(const __nv_bfloat16* __restrict__ kv_src,
     }
 }
 
+#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ < 13
+__global__ void __launch_bounds__(256, 4)
+#else
 __global__ void __launch_bounds__(256)
+#endif
 compress_window_seq_kernel(const __nv_bfloat16* __restrict__ src, int n_tokens,
                            const int32_t* __restrict__ n_tokens_dev, int ratio,
                            const float* __restrict__ gate_w, const float* __restrict__ norm_w,

@@ -13,7 +13,7 @@ jobs:
   build:
     name: Build (${{ matrix.os_label }} · ${{ matrix.cuda_tag }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -83,12 +83,32 @@ jobs:
             sleep 15
           done
           command -v g++-13 >/dev/null
+          curl -fsSL https://github.com/ccache/ccache/releases/download/v4.10.2/ccache-4.10.2-linux-x86_64.tar.xz -o /tmp/ccache.tar.xz
+          tar -xf /tmp/ccache.tar.xz -C /tmp
+          sudo install -m 0755 /tmp/ccache-4.10.2-linux-x86_64/ccache /usr/local/bin/ccache
+          rm -rf /tmp/ccache.tar.xz /tmp/ccache-4.10.2-linux-x86_64
+          ccache --version
           "/usr/local/cuda-${{ matrix.cuda_ver }}/bin/nvcc" --version
           echo "/usr/local/cuda-${{ matrix.cuda_ver }}/bin" >> "$GITHUB_PATH"
           echo "CC=gcc-13" >> "$GITHUB_ENV"
           echo "CXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDACXX=/usr/local/cuda-${{ matrix.cuda_ver }}/bin/nvcc" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}" >> "$GITHUB_ENV"
+          echo "CCACHE_NOHASHDIR=true" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPRESSION=true" >> "$GITHUB_ENV"
+          echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_ctime,include_file_mtime,locale" >> "$GITHUB_ENV"
+
+      - name: Restore ccache (Linux)
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: release-linux-${{ matrix.cuda_tag }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}-${{ github.sha }}
+          restore-keys: |
+            release-linux-${{ matrix.cuda_tag }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}-
+            release-linux-${{ matrix.cuda_tag }}-
 
       - name: Install Windows CUDA ${{ matrix.cuda_ver }} Toolkit
         if: runner.os == 'Windows'
@@ -126,7 +146,12 @@ jobs:
           set -euo pipefail
           EXTRA_FLAGS=()
           if [[ "${RUNNER_OS}" == "Linux" ]]; then
+            ccache -z
+            ccache --max-size=2G
             EXTRA_FLAGS+=(
+              -DCMAKE_C_COMPILER_LAUNCHER=ccache
+              -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+              -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
               -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
               -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
             )
@@ -144,11 +169,14 @@ jobs:
             -DSEPPIA_BUILD_CLI=ON \
             ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
 
-      - name: Build CLI and test binaries
+      - name: Build CLI and CPU test binaries
         shell: bash
         run: |
           set -euo pipefail
-          cmake --build build --parallel
+          cmake --build build --target seppia seppia_cpu_tests --parallel
+          if [[ "${RUNNER_OS}" == "Linux" ]]; then
+            ccache -s
+          fi
 
       - name: Static SASS register spill audit (${{ matrix.cuda_tag }})
         if: runner.os == 'Linux'

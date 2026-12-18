@@ -14,7 +14,15 @@ namespace {
 using namespace detail;
 
 template <weights::DenseFormat Fmt, int M, int WarpsPerRow, l2::Evict Evict>
+#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ < 13
+__global__ void __launch_bounds__(
+    256, (((M == 1) || (M == 2 && Fmt != weights::DenseFormat::q4_1) ||
+           (M == 3 && Fmt != weights::DenseFormat::q8_0))
+              ? 4
+              : (M <= 5 ? 3 : 2)))
+#else
 __global__ void __launch_bounds__(256, ((M <= 2 || (M == 3 && Fmt != weights::DenseFormat::q8_0)) ? 4 : (M <= 5 ? 3 : 2)))
+#endif
 gemv_swiglu_dp4a_kernel(weights::Dense w_gate, weights::Dense w_up,
                         const int32_t* __restrict__ q8_qs, const float2* __restrict__ q8_ds,
                         uint16_t* __restrict__ out_bf16, uint32_t zero_opaque) {

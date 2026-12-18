@@ -32,7 +32,11 @@ __device__ __forceinline__ void emit_swiglu_bf16_q8(float g_sum, float u_sum, ui
 }
 
 template <weights::DenseFormat Fmt, int BT, l2::Evict Evict, int MTile = BT * 8>
+#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ < 13
+__global__ void __launch_bounds__(256, 2)
+#else
 __global__ void __launch_bounds__(256)
+#endif
 s8tc_gated_mix_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restrict__ q8_qs,
                       const float2* __restrict__ q8_ds, const __nv_bfloat16* __restrict__ xn,
                       uint16_t* __restrict__ out_bf16, uint16_t* __restrict__ tap_out,
@@ -131,7 +135,12 @@ s8tc_gated_mix_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __rest
 }
 
 template <weights::DenseFormat Fmt, int SplitS, int BT, bool IsM1, l2::Evict Evict>
+#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ < 13
+__global__ void __launch_bounds__((SplitS == 4) ? 256 : 512,
+                                  (SplitS == 4) ? 3 : ((BT >= 4) ? 1 : 2))
+#else
 __global__ void __launch_bounds__((SplitS == 4) ? 256 : 512)
+#endif
 s8tc_gated_mix_split_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restrict__ q8_qs,
                             const float2* __restrict__ q8_ds, const __nv_bfloat16* __restrict__ xn,
                             float* __restrict__ split_partial, uint32_t* __restrict__ split_done,

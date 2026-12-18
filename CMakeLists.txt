@@ -769,6 +769,8 @@ install(FILES LICENSE THIRD_PARTY_NOTICES.txt DESTINATION .)
 if(SEPPIA_BUILD_TESTS)
   enable_testing()
 
+  add_custom_target(seppia_cpu_tests)
+
   add_library(seppia_test_support INTERFACE)
   target_include_directories(seppia_test_support INTERFACE
     ${PROJECT_SOURCE_DIR}/tests/common
@@ -794,6 +796,7 @@ if(SEPPIA_BUILD_TESTS)
     set_tests_properties(${name} PROPERTIES LABELS "${label}" SKIP_RETURN_CODE 77)
     if(label STREQUAL "cpu")
       set_tests_properties(${name} PROPERTIES TIMEOUT 60)
+      add_dependencies(seppia_cpu_tests test_${name})
     elseif(label STREQUAL "l0")
       set_tests_properties(${name} PROPERTIES RESOURCE_LOCK gpu TIMEOUT 120)
     elseif(label STREQUAL "l1")

@@ -340,7 +340,11 @@ __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g,
 
 template <int kH, int kI, ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, int k_k,
           int k_tm, bool k_softcap>
+#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ < 13
+__global__ void __launch_bounds__(k_nt, (k_tm <= 32 && k_fmt != ExpertFormat::q5_1) ? 2 : 1)
+#else
 __global__ void __launch_bounds__(k_nt, k_tm <= 32 ? 2 : 1)
+#endif
 wgemm_generic_kernel(const WgemmArgs g) {
     wgemm_generic_body<kH, kI, k_fmt, k_mode, k_split, k_k, k_tm, k_softcap>(g);
 }

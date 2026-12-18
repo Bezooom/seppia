@@ -914,7 +914,11 @@ struct V128PrevFoldSmem<true> {
 };
 
 template <bool k_tiled_heads, bool k_emit_q8, bool k_evict_state, bool k_deferred_fold>
+#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ < 13
+__global__ void __launch_bounds__(k_v128_threads, k_deferred_fold ? 1 : 2)
+#else
 __global__ void __launch_bounds__(k_v128_threads, 2)
+#endif
 conv1d_recurrent_deferred_norm_gated_slots_128_v128_kernel(
     const __nv_bfloat16* __restrict__ qkv_raw, int qkv_stride, const float* __restrict__ conv_w,
     const float* __restrict__ conv_state_base, int64_t conv_slot_stride_elems,

@@ -1790,7 +1790,11 @@ pass1_plane012_b1_wide_kernel(int m_count, const uint4* __restrict__ plane01,
 }
 
 template <int H, int k_warps>
+#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ < 13
+__global__ void __launch_bounds__(k_warps * 32, (k_warps == 4) ? 6 : (H == 0 ? 3 : 4))
+#else
 __global__ void __launch_bounds__(k_warps * 32, (k_warps == 4) ? 6 : 4)
+#endif
 pass1_plane012_s8_wide_kernel(int m_count, const uint4* __restrict__ plane01,
                               const uint2* __restrict__ plane2, const float2* __restrict__ meta01,
                               const float* __restrict__ meta2, int rows, int cols,

@@ -482,7 +482,11 @@ __device__ __forceinline__ float block_reduce_sum_fast_256(float v, float* smem)
 
 template <bool HasShared, bool BlockIsF32, bool WithNorm, bool FromSlots = false,
           bool HasCvec = false, bool EvictHcState = false, int StreamsPerCta = 1>
+#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ < 13
+__global__ void __launch_bounds__(k_threads, 2)
+#else
 __global__ void __launch_bounds__(k_threads)
+#endif
 hc_post_combine_vec8_kernel(Bf16x8* __restrict__ hc_state, const float4* __restrict__ block_f32,
                             const Bf16x8* __restrict__ block_bf16,
                             const Bf16x8* __restrict__ shared_out,

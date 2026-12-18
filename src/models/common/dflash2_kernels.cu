@@ -1937,7 +1937,11 @@ __device__ __forceinline__ void q4_mma_block_step(uint32_t qx, uint32_t qy, uint
 }
 
 template <int MB>
+#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ < 13
+__global__ void __launch_bounds__(256, MB >= 4 ? 1 : 2)
+#else
 __global__ void __launch_bounds__(256, 2)
+#endif
 q4_topk_mma_ksplit_kernel(const Q4BlockTile* __restrict__ q4_tiles, int cols, int prefix_vocab,
                           int m, int top_k, const int32_t* __restrict__ q8_qs,
                           const float* __restrict__ q8_d, float* __restrict__ stage_vals,

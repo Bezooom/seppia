@@ -13,8 +13,13 @@ namespace {
 using namespace detail;
 
 template <weights::DenseFormat Fmt, int M, class Epi, bool Gather>
+#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ < 13
+__global__ void __launch_bounds__(256, 4) gemv_tile_kernel(weights::Dense w, uint32_t zero_opaque,
+                                                           Epi epi) {
+#else
 __global__ void __launch_bounds__(256) gemv_tile_kernel(weights::Dense w, uint32_t zero_opaque,
                                                         Epi epi) {
+#endif
     using Tile = WeightTile<Fmt>;
     const int row = static_cast<int>(blockIdx.x) * 8 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;

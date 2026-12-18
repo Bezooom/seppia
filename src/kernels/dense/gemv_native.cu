@@ -132,7 +132,11 @@ __device__ __forceinline__ bool gemv_vec_row(const uint8_t* __restrict__ w,
 
 template <weights::DenseFormat Fmt, int K, int M, int Lanes, int Block, class Epi, bool Gather,
           l2::Evict Evict>
+#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ < 13
+__global__ void __launch_bounds__(Block, 512 / Block) gemv_vec_kernel(const uint8_t* __restrict__ w,
+#else
 __global__ void __launch_bounds__(Block) gemv_vec_kernel(const uint8_t* __restrict__ w,
+#endif
                                                          const float* __restrict__ scales, int rows,
                                                          uint32_t zero_opaque, Epi epi,
                                                          const int32_t* __restrict__ row_map) {
