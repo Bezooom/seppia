@@ -52,16 +52,6 @@ SlotSampling make_slot_sampling(const Sampling& s, uint64_t seed, uint64_t count
     return out;
 }
 
-struct TreeModeGuard {
-    draft::Drafter& drafter;
-    ~TreeModeGuard() noexcept {
-        try {
-            drafter.set_tree_mode(false, 0.0f, 0.95f, 4);
-        } catch (...) {
-        }
-    }
-};
-
 }  // namespace
 
 void Qwen35Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
@@ -1183,15 +1173,20 @@ SpecStats Qwen35Runtime::run_spec_decode(
             state_->pending_gdn.head_map = gdn_hm;
             used_solo_deferred = true;
         } else {
-            const int max_k = std::min({prop.max_tokens, max_verify - 1, remaining_ctx_tokens - 1,
-                                        remaining_gen_tokens - 1});
+            const bool force_single_step =
+                constraint != nullptr &&
+                (!constraint->pending_forced_tokens().empty() ||
+                 (constraint->is_active() && kv::is_sealed(state_->kv_fmt)));
+            const int max_k = force_single_step
+                                  ? 0
+                                  : std::min({prop.max_tokens, max_verify - 1,
+                                              remaining_ctx_tokens - 1, pre_gate.rem_spec - 1});
             int k_draft =
                 (prop.tree_spec_dev == nullptr && max_k > 0)
                     ? download_draft_tokens(prop, max_k, state_->host_draft_count,
                                             state_->host_draft_tokens, stream)
                     : 0;
-            if (constraint != nullptr && k_draft > 0 &&
-                (constraint->is_active() || constraint->may_activate_within(k_draft))) {
+            if (constraint != nullptr && k_draft > 0) {
                 k_draft = clip_constrained_draft(
                     constraint, std::span<const int32_t>(state_->host_draft_tokens,
                                                          static_cast<std::size_t>(k_draft)));
@@ -1201,9 +1196,8 @@ SpecStats Qwen35Runtime::run_spec_decode(
             const std::span<const int32_t> draft_span(state_->host_draft_tokens,
                                                       static_cast<std::size_t>(k_draft));
             const bool masked =
-                constraint != nullptr &&
-                fill_constrained_bitmasks(constraint, draft_span, state_->host_spec_bitmask.data(),
-                                          bm_words, bm_stride);
+                constraint != nullptr && constraint->is_active() &&
+                constraint->fill_bitmask(state_->host_spec_bitmask.data(), bm_words);
             const bool use_solo_linear_verify =
                 k_draft > 0 && supports_fast_greedy && !has_mods && !masked &&
                 !weights_->embed_on_host && !kv::is_sealed(state_->kv_fmt) &&
@@ -1318,25 +1312,17 @@ SpecStats Qwen35Runtime::run_spec_decode(
             std::span<const int32_t>(committed.data(), static_cast<std::size_t>(raw_acc)),
             model_.vocab_size);
 
-        int emit_n = 0;
-        bool hit_stop = false;
-        for (int i = 0; i < raw_acc; ++i) {
-            if (stats.generated_tokens + emit_n >= max_new_tokens) break;
-            if (constraint != nullptr) {
-                constraint->accept(committed[static_cast<std::size_t>(i)]);
-                constraint->commit();
-            }
-            ++emit_n;
-            if (is_stop_token(committed[static_cast<std::size_t>(i)], stop_ids)) {
-                hit_stop = true;
-                break;
-            }
-            if (use_mega && constraint != nullptr && constraint->is_active() && i + 1 < raw_acc) {
-                break;
+        const SpecRoundCommit rc = commit_spec_round_tokens(
+            std::span<const int32_t>(committed.data(), static_cast<std::size_t>(raw_acc)),
+            remaining_gen_tokens, stop_ids, constraint, false);
+        const int emit_n = rc.emit_tokens;
+        const bool hit_stop = rc.hit_stop;
+        const int round_len = rc.round_tokens;
+        if (rc.constraint_truncated && round_len < raw_acc) {
+            if (!used_solo_deferred || !supports_fast_greedy) {
+                rng_counter -= static_cast<uint64_t>(raw_acc - round_len);
             }
         }
-        const int round_len = (use_mega && constraint != nullptr && emit_n < raw_acc) ? emit_n
-                                                                                      : raw_acc;
         const int keep_round_acc = std::max(0, round_len - 1);
         stats.rounds += 1;
         stats.accepted_tokens += keep_round_acc;
@@ -1351,6 +1337,10 @@ SpecStats Qwen35Runtime::run_spec_decode(
         pos = round_pos + keep_acc + 1;
         if (used_solo_deferred && state_->pending_gdn.solo_active) {
             state_->pending_gdn.solo_commit.count = keep_acc + 1;
+        } else if (!used_solo_deferred && state_->pending_gdn.batch_active) {
+            state_->pending_gdn.batch_accepted[0] = keep_acc + 1;
+            state_->pending_gdn.batch_commits[0].count =
+                static_cast<int8_t>(std::min(keep_acc + 1, kernels::k_max_tree_nodes));
         }
         if (wide_proposed > 0) drafter.on_wide_round(wide_proposed, keep_round_acc);
         high_accept_streak = (keep_round_acc >= 6) ? (high_accept_streak + 1) : 0;

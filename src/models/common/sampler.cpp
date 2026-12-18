@@ -148,7 +148,18 @@ bool fill_constrained_bitmasks(TokenConstraint* constraint, std::span<const int3
     if (constraint == nullptr) return false;
     const int rows = static_cast<int>(draft_tokens.size()) + 1;
     SEPPIA_CHECK(rows <= 32, "fill_constrained_bitmasks: rows exceed 32");
+    struct RollbackGuard {
+        TokenConstraint* target;
+        int mark;
+        ~RollbackGuard() noexcept {
+            try {
+                target->rollback_to(mark);
+            } catch (...) {
+            }
+        }
+    };
     const int mark = constraint->checkpoint();
+    const RollbackGuard rollback_guard{constraint, mark};
     bool any_masked = false;
     uint32_t unmasked_bits = 0u;
     for (int r = 0; r < rows; ++r) {
@@ -162,7 +173,6 @@ bool fill_constrained_bitmasks(TokenConstraint* constraint, std::span<const int3
             constraint->accept(draft_tokens[static_cast<std::size_t>(r)]);
         }
     }
-    constraint->rollback_to(mark);
     if (!any_masked) return false;
     for (int r = 0; r < rows; ++r) {
         if ((unmasked_bits & (uint32_t{1} << r)) != 0u) {

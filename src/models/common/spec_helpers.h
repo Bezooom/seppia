@@ -108,7 +108,7 @@ struct WideVerifyPolicy {
         if (cap < min_cap) return 0;
         int raw = drafter.wide_draft_tokens(draft_out.first(static_cast<std::size_t>(cap)),
                                             allow_sampled ? 0.0f : temperature);
-        if (constraint != nullptr && constraint->is_active() && raw > 0) {
+        if (constraint != nullptr && raw > 0) {
             raw = clip_constrained_draft(
                 constraint,
                 std::span<const int32_t>(draft_out.data(), static_cast<std::size_t>(raw)));
@@ -155,6 +155,59 @@ inline SoloConstraintGate eval_solo_constraint_gate(const TokenConstraint* const
     g.allow_cascade = !g.may_activate_cascade && g.rem_spec >= cascade_bucket_rows;
     g.allow_mega = !g.may_activate_mega && g.rem_spec >= tree_m;
     return g;
+}
+
+struct SpecRoundCommit {
+    int emit_tokens = 0;
+    int round_tokens = 0;
+    bool hit_stop = false;
+    bool constraint_truncated = false;
+};
+
+static_assert(std::is_trivially_copyable_v<SpecRoundCommit>);
+static_assert(!std::is_polymorphic_v<SpecRoundCommit>);
+
+inline SpecRoundCommit commit_spec_round_tokens(std::span<const int32_t> committed,
+                                                int remaining_gen_tokens,
+                                                std::span<const int32_t> stop_ids,
+                                                TokenConstraint* constraint,
+                                                bool all_rows_masked) {
+    const int raw_acc = static_cast<int>(committed.size());
+    const bool was_active = (constraint != nullptr && constraint->is_active());
+    SpecRoundCommit out{};
+    out.round_tokens = raw_acc;
+    for (int i = 0; i < raw_acc; ++i) {
+        if (out.emit_tokens >= remaining_gen_tokens) break;
+        const int32_t tok = committed[static_cast<std::size_t>(i)];
+        if (constraint != nullptr) {
+            if (i == 0 || all_rows_masked) {
+                constraint->accept(tok);
+                constraint->commit();
+            } else {
+                const int mark = constraint->checkpoint();
+                if (constraint->try_accept(tok)) {
+                    constraint->commit();
+                } else {
+                    constraint->rollback_to(mark);
+                    out.round_tokens = out.emit_tokens;
+                    out.constraint_truncated = true;
+                    break;
+                }
+            }
+        }
+        ++out.emit_tokens;
+        if (is_stop_token(tok, stop_ids)) {
+            out.hit_stop = true;
+            break;
+        }
+        if (!all_rows_masked && !was_active && constraint != nullptr && constraint->is_active() &&
+            i + 1 < raw_acc) {
+            out.round_tokens = out.emit_tokens;
+            out.constraint_truncated = true;
+            break;
+        }
+    }
+    return out;
 }
 
 inline bool match_wide_slice(std::span<const int32_t> target_tokens,
