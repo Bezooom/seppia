@@ -1158,164 +1158,6 @@ moe_down_nvfp4_bf16tc_slots_persistent_kernel(const uint16_t* __restrict__ act,
     pdl_trigger();
 }
 
-template <l2::Evict E>
-__global__ void __launch_bounds__(128, 4)
-moe_down_nvfp4_bf16tc_k512_slots_kernel(const uint16_t* __restrict__ act,
-                                        const int32_t* __restrict__ idx,
-                                        const float* __restrict__ wts,
-                                        const uint8_t* __restrict__ w,
-                                        const uint8_t* __restrict__ ws,
-                                        const float* __restrict__ wfactor, int m, int hidden,
-                                        int top_k, float* __restrict__ slots_f32) {
-    union SmemBuf {
-        // Stride 130 u4s per v-plane avoids bank conflicts on both cooperative STS.128 and warp LDS.128.
-        uint4 x[4][130];
-        // Stride 9 floats avoids bank conflicts on warp store and 4-warp epilogue reduction.
-        float red[4][32][9];
-    };
-    __shared__ __align__(16) SmemBuf smem;
-    __shared__ int32_t s_src_slot[8];
-    __shared__ int32_t s_active_tok[8];
-    __shared__ int32_t s_active_slot[8];
-    __shared__ int32_t s_n_active;
-    __shared__ uint64_t s_mask;
-    __shared__ float s_wts[64];
-
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int g = lane >> 2;
-    const int t = lane & 3;
-    const int tile = static_cast<int>(blockIdx.x);
-    const int slot = static_cast<int>(blockIdx.y);
-    const int nslots = m * top_k;
-
-    // Pre-pdl_wait gpu-scope reads bypass stale L1 lines so W2 prefetches over moe_up.
-    const int lo = lane < nslots ? pdl_load_gpu_relaxed_i32(idx + lane) : -1;
-    const int hi = (lane + 32 < nslots) ? pdl_load_gpu_relaxed_i32(idx + lane + 32) : -1;
-    const int e = pdl_load_gpu_relaxed_i32(idx + slot);
-    if (e < 0) return;
-    const uint64_t mask = slot_mask(e, lo, hi);
-    if (__ffsll(static_cast<long long>(mask)) - 1 != slot) return;
-
-    const int row0 = tile * 32;
-    const int ra0 = row0 + g;
-    const int ra1 = ra0 + 8;
-    const int rb0 = row0 + 16 + g;
-    const int rb1 = rb0 + 8;
-    const bool va0 = ra0 < hidden;
-    const bool va1 = ra1 < hidden;
-    const bool vb0 = rb0 < hidden;
-    const bool vb1 = rb1 < hidden;
-
-    constexpr std::size_t k_row_cb = 256u;
-    constexpr std::size_t k_row_sb = 32u;
-    const std::size_t ebase = static_cast<std::size_t>(e) * static_cast<std::size_t>(hidden);
-    const int c = 4 * warp + t;
-    const uint64_t wpol = l2::policy<E>();
-
-    const Nvfp4Chunk wa0 =
-        va0 ? load_nvfp4_chunk<E>(w + (ebase + static_cast<std::size_t>(ra0)) * k_row_cb,
-                                  ws + (ebase + static_cast<std::size_t>(ra0)) * k_row_sb, c, wpol)
-            : Nvfp4Chunk{make_uint4(0u, 0u, 0u, 0u), 0u};
-    const Nvfp4Chunk wa1 =
-        va1 ? load_nvfp4_chunk<E>(w + (ebase + static_cast<std::size_t>(ra1)) * k_row_cb,
-                                  ws + (ebase + static_cast<std::size_t>(ra1)) * k_row_sb, c, wpol)
-            : Nvfp4Chunk{make_uint4(0u, 0u, 0u, 0u), 0u};
-    const Nvfp4Chunk wb0 =
-        vb0 ? load_nvfp4_chunk<E>(w + (ebase + static_cast<std::size_t>(rb0)) * k_row_cb,
-                                  ws + (ebase + static_cast<std::size_t>(rb0)) * k_row_sb, c, wpol)
-            : Nvfp4Chunk{make_uint4(0u, 0u, 0u, 0u), 0u};
-    const Nvfp4Chunk wb1 =
-        vb1 ? load_nvfp4_chunk<E>(w + (ebase + static_cast<std::size_t>(rb1)) * k_row_cb,
-                                  ws + (ebase + static_cast<std::size_t>(rb1)) * k_row_sb, c, wpol)
-            : Nvfp4Chunk{make_uint4(0u, 0u, 0u, 0u), 0u};
-
-    const uint32_t tok_bits = (1u << top_k) - 1u;
-    if (tid < nslots) s_wts[tid] = pdl_load_gpu_relaxed_f32(wts + tid);
-    if (tid == 0) {
-        s_mask = mask;
-        int n_act = 0;
-        for (int tok = 0; tok < m; ++tok) {
-            const uint32_t km = static_cast<uint32_t>((mask >> (tok * top_k)) & tok_bits);
-            if (km != 0u) {
-                const int src_sl = tok * top_k + (__ffs(km) - 1);
-                s_src_slot[tok] = src_sl;
-                s_active_tok[n_act] = tok;
-                s_active_slot[n_act] = src_sl;
-                ++n_act;
-            } else {
-                s_src_slot[tok] = -1;
-            }
-        }
-        s_n_active = n_act;
-    }
-
-    pdl_wait();
-    pdl_trigger();
-    __syncthreads();
-
-    const int n_act = s_n_active;
-    const int total_u4 = n_act * 64;
-    for (int i = tid; i < total_u4; i += 128) {
-        const int ai = i >> 6;
-        const int k_u4 = i & 63;
-        const int tok = s_active_tok[ai];
-        const int src_sl = s_active_slot[ai];
-        const int vv = k_u4 & 3;
-        const int tt = (k_u4 >> 2) & 3;
-        const int ww = k_u4 >> 4;
-        smem.x[vv][ww * 32 + tok * 4 + tt] = pdl_load_dep_u4(
-            act + static_cast<std::size_t>(src_sl) * 512u + static_cast<std::size_t>(k_u4) * 8u);
-    }
-    __syncthreads();
-
-    const bool tok_on = (g < m) && (s_src_slot[g] >= 0);
-    const int sm_idx = warp * 32 + lane;
-    const uint4 x0 = tok_on ? smem.x[0][sm_idx] : make_uint4(0u, 0u, 0u, 0u);
-    const uint4 x1 = tok_on ? smem.x[1][sm_idx] : make_uint4(0u, 0u, 0u, 0u);
-    const uint4 x2 = tok_on ? smem.x[2][sm_idx] : make_uint4(0u, 0u, 0u, 0u);
-    const uint4 x3 = tok_on ? smem.x[3][sm_idx] : make_uint4(0u, 0u, 0u, 0u);
-
-    float acc_a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float acc_b[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    mma_nvfp4_bf16_u4(wa0, wa1, x0, x1, x2, x3, acc_a);
-    mma_nvfp4_bf16_u4(wb0, wb1, x0, x1, x2, x3, acc_b);
-
-    __syncthreads();
-    const int n0 = 2 * t;
-    const int n1 = n0 + 1;
-    smem.red[warp][g][n0] = acc_a[0];
-    smem.red[warp][g][n1] = acc_a[1];
-    smem.red[warp][g + 8][n0] = acc_a[2];
-    smem.red[warp][g + 8][n1] = acc_a[3];
-    smem.red[warp][g + 16][n0] = acc_b[0];
-    smem.red[warp][g + 16][n1] = acc_b[1];
-    smem.red[warp][g + 24][n0] = acc_b[2];
-    smem.red[warp][g + 24][n1] = acc_b[3];
-    __syncthreads();
-
-    const int ch = row0 + lane;
-    if (ch < hidden) {
-        const float wfac = ld_ro_weight_f32(wfactor + e);
-        const uint64_t smask = s_mask;
-        for (int ai = warp; ai < n_act; ai += 4) {
-            const int tok = s_active_tok[ai];
-            const float sum =
-                __fadd_rn(__fadd_rn(smem.red[0][lane][tok], smem.red[1][lane][tok]),
-                          __fadd_rn(smem.red[2][lane][tok], smem.red[3][lane][tok]));
-            const float val = round_bf16(sum * wfac);
-            uint32_t km = static_cast<uint32_t>((smask >> (tok * top_k)) & tok_bits);
-            while (km != 0u) {
-                const int k = __ffs(km) - 1;
-                km &= km - 1u;
-                const int sl = tok * top_k + k;
-                slots_f32[static_cast<std::size_t>(sl) * hidden + ch] = __fmul_rn(s_wts[sl], val);
-            }
-        }
-    }
-}
-
 template <class Epilogue>
 __global__ void __launch_bounds__(128)
 nvfp4_down_reduce_epilogue_kernel(const float* __restrict__ slots_f32,
@@ -1455,49 +1297,12 @@ inline void launch_down_nvfp4_bf16tc_slots_persistent_impl(
     });
 }
 
-inline void launch_down_nvfp4_bf16tc_k512_slots_impl(
-    const uint16_t* act, int m, const int32_t* idx, const float* wts, const Expert& expert,
-    float* slots_f32, const LaunchPolicy& policy, const Shape& shape, cudaStream_t stream) {
-    const auto* w = static_cast<const uint8_t*>(expert.w2);
-    const auto* sc = static_cast<const uint8_t*>(expert.w2_scale);
-    const float* wf = expert.w2_factor;
-    const dim3 grid(static_cast<unsigned>((shape.hidden + 31) >> 5),
-                    static_cast<unsigned>(m * shape.top_k));
-    dispatch_evict(policy.l2_evict_first, [&](auto evict_c) {
-        constexpr l2::Evict k_ev = std::decay_t<decltype(evict_c)>::value;
-        CUDA_CHECK(pdl_launch(moe_down_nvfp4_bf16tc_k512_slots_kernel<k_ev>, grid, dim3(128), 0,
-                              stream, policy.pdl, act, idx, wts, w, sc, wf, m, shape.hidden,
-                              shape.top_k, slots_f32));
-    });
-}
-
-inline bool wants_k512_slots_down(int m, const Workspace* ws, const LaunchPolicy& policy,
-                                  const Shape& shape) noexcept {
-    if (m < 1 || m > k_max_decode_m || shape.top_k > 8 || shape.inter != 512) return false;
-    if (policy.sms <= 0 || down_tiles(shape.hidden) >= policy.sms) return false;
-    if (ws == nullptr) return true;
-    return ws->scratch != nullptr &&
-           ws->scratch_bytes >= nvfp4_down_slots_scratch_bytes(m, shape);
-}
-
 template <class Epilogue>
 inline void launch_down_nvfp4_bf16tc_epilogue(const uint16_t* act, int m, const int32_t* idx,
                                               const float* wts, const Expert& expert,
                                               const Workspace& ws, const LaunchPolicy& policy,
                                               const Shape& shape, cudaStream_t stream,
                                               const Epilogue& epilogue) {
-    if (wants_k512_slots_down(m, &ws, policy, shape)) {
-        auto* base = static_cast<uint8_t*>(ws.scratch);
-        const std::size_t wl_off = math::align_up(k_nvfp4_wl_bytes, k_workspace_align_bytes);
-        auto* slots_f32 = reinterpret_cast<float*>(base + wl_off);
-        launch_down_nvfp4_bf16tc_k512_slots_impl(act, m, idx, wts, expert, slots_f32, policy, shape,
-                                                 stream);
-        const int n_tiles = down_tiles(shape.hidden);
-        CUDA_CHECK(pdl_launch(nvfp4_down_reduce_epilogue_kernel<Epilogue>,
-                              dim3(static_cast<unsigned>(n_tiles), 1u), dim3(128), 0, stream,
-                              policy.pdl, slots_f32, idx, m, shape.hidden, shape.top_k, epilogue));
-        return;
-    }
     if (m <= k_max_decode_m && shape.top_k <= 8) {
         launch_down_nvfp4_bf16tc_combine_epilogue(act, m, idx, wts, expert, policy, shape, stream,
                                                   epilogue);
@@ -1526,11 +1331,6 @@ inline void launch_down_nvfp4_bf16tc_slots_impl(const uint16_t* act, int m, cons
                                                 const Expert& expert, float* slots_f32,
                                                 const LaunchPolicy& policy, const Shape& shape,
                                                 cudaStream_t stream) {
-    if (wants_k512_slots_down(m, nullptr, policy, shape)) {
-        launch_down_nvfp4_bf16tc_k512_slots_impl(act, m, idx, wts, expert, slots_f32, policy, shape,
-                                                 stream);
-        return;
-    }
     if (m <= k_max_decode_m && shape.top_k <= 8) {
         launch_down_nvfp4_bf16tc_combine_epilogue(act, m, idx, wts, expert, policy, shape, stream,
                                                   nvfp4_epilogue::StoreSlotsF32{slots_f32});
