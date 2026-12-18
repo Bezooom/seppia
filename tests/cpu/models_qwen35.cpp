@@ -342,6 +342,35 @@ void test_official_fp8_and_bf16_footprint() {
     SEPPIA_TEST_EQ(fp_mx.lm_head_bytes, fp_fp8.lm_head_bytes);
 }
 
+void test_mxfp8_slice_dense_rows() {
+    std::vector<uint8_t> data(std::size_t{12352} * 2048u, 0u);
+    std::vector<uint8_t> scales(std::size_t{12352} * (2048u / 32u), 0u);
+    std::vector<uint8_t> swz(std::size_t{97} * 16u * 512u, 0u);
+
+    weights::Dense w{};
+    w.data = data.data();
+    w.scales = scales.data();
+    w.swizzled_scales = swz.data();
+    w.rows = 12352;
+    w.cols = 2048;
+    w.format = weights::DenseFormat::mxfp8;
+
+    const auto ba = q35::slice_dense_rows(w, 12288, 64);
+    SEPPIA_TEST_CHECK(ba.has_value());
+    SEPPIA_TEST_EQ(ba->rows, 64);
+    SEPPIA_TEST_EQ(ba->cols, 2048);
+    SEPPIA_TEST_EQ(ba->data, static_cast<const void*>(data.data() + std::size_t{12288} * 2048u));
+    SEPPIA_TEST_EQ(ba->scales,
+                   static_cast<const void*>(scales.data() + std::size_t{12288} * (2048u / 32u)));
+    SEPPIA_TEST_CHECK(ba->swizzled_scales == nullptr);
+
+    const auto kv = q35::slice_dense_rows(w, 8192, 1024);
+    SEPPIA_TEST_CHECK(kv.has_value());
+    SEPPIA_TEST_EQ(kv->rows, 1024);
+    SEPPIA_TEST_EQ(kv->swizzled_scales,
+                   static_cast<const void*>(swz.data() + std::size_t{64} * 16u * 512u));
+}
+
 }  // namespace
 
 int main() {
@@ -350,5 +379,6 @@ int main() {
     test_gguf_probe();
     test_layer_layout_and_kv_sizing();
     test_official_fp8_and_bf16_footprint();
+    test_mxfp8_slice_dense_rows();
     return 0;
 }

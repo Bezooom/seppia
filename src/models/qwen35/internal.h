@@ -322,54 +322,6 @@ inline kernels::gdn::Shape make_gdn_shape(const ModelConfig& model, std::size_t 
     return shape;
 }
 
-inline std::optional<weights::Dense> slice_dense_rows(const weights::Dense& w, int row_off,
-                                                      int row_cnt) noexcept {
-    if (w.data == nullptr || w.row_map != nullptr || w.strip_map != nullptr || row_off < 0 ||
-        row_cnt <= 0 || row_off > w.rows - row_cnt) {
-        return std::nullopt;
-    }
-    weights::Dense out = w;
-    out.rows = row_cnt;
-    const auto* base = static_cast<const uint8_t*>(w.data);
-    if (w.layout == weights::DenseLayout::s8tc_16x32) {
-        if ((row_off % 16) != 0 || (row_cnt % 16) != 0) return std::nullopt;
-        const std::size_t tile_b = kernels::dense::s8tc_tile_bytes(w.format);
-        if (tile_b == 0 || (w.cols % 32) != 0) return std::nullopt;
-        const std::size_t row_tile_bytes = static_cast<std::size_t>(w.cols / 32) * tile_b;
-        out.data = base + static_cast<std::size_t>(row_off / 16) * row_tile_bytes;
-        return out;
-    }
-    if (w.format == weights::DenseFormat::bf16) {
-        out.data = base + static_cast<std::size_t>(row_off) * w.cols * sizeof(uint16_t);
-        return out;
-    }
-    if (w.format == weights::DenseFormat::fp8 || w.format == weights::DenseFormat::int8) {
-        if (w.zeros != nullptr || w.group_elems != 0) return std::nullopt;
-        out.data = base + static_cast<std::size_t>(row_off) * w.cols;
-        if (w.scales != nullptr) {
-            out.scales = static_cast<const float*>(w.scales) + row_off;
-        }
-        return out;
-    }
-    if (w.format == weights::DenseFormat::mxfp8) {
-        if ((w.cols % 32) != 0 || w.swizzled_scales != nullptr) return std::nullopt;
-        out.data = base + static_cast<std::size_t>(row_off) * w.cols;
-        if (w.scales != nullptr) {
-            out.scales = static_cast<const uint8_t*>(w.scales) +
-                         static_cast<std::size_t>(row_off) * (w.cols / 32);
-        }
-        return out;
-    }
-    if (w.format == weights::DenseFormat::q8_0 && w.scales != nullptr) {
-        if ((w.cols % 32) != 0) return std::nullopt;
-        out.data = base + static_cast<std::size_t>(row_off) * w.cols;
-        out.scales = static_cast<const uint16_t*>(w.scales) +
-                     static_cast<std::size_t>(row_off) * (w.cols / 32);
-        return out;
-    }
-    return std::nullopt;
-}
-
 inline int effective_full_interval(const ModelConfig& m) noexcept {
     return m.full_attn_interval > 0 ? m.full_attn_interval : k_full_interval;
 }
