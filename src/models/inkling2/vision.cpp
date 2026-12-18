@@ -104,9 +104,10 @@ void plan_weight_offsets(VisionWeights& w) noexcept {
 VisionWeights load_vision_weights(const std::filesystem::path& path, gpu::VisionFormat fmt) {
     SEPPIA_CHECK(fmt != gpu::VisionFormat::auto_pick,
                  "load_vision_weights: format must be resolved before loading");
-    if (fmt == gpu::VisionFormat::int4) {
+    if (fmt == gpu::VisionFormat::int4 || fmt == gpu::VisionFormat::mxfp8 ||
+        fmt == gpu::VisionFormat::nvfp4) {
         throw std::invalid_argument(
-            "inkling2 vision does not support int4/w4a8; use int8, fp8, or bf16");
+            "inkling2 vision does not support int4/mxfp8/nvfp4; use int8, fp8, or bf16");
     }
     const checkpoint::Bundle bundle(path);
     if (vh::find_first(bundle, {"model.visual.proj_out.weight", "mm.proj_out.weight",

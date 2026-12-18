@@ -222,6 +222,12 @@ void test_cli_quant_flags() {
                           opt.overrides.vision == gpu::VisionFormat::bf16);
     }
     {
+        const Options opt_mx = parse_engine_args({"seppia", "model", "--quant", "vision=mxfp8"});
+        SEPPIA_TEST_CHECK(opt_mx.overrides.vision == gpu::VisionFormat::mxfp8);
+        const Options opt_nv4 = parse_engine_args({"seppia", "model", "--quant", "vision=nvfp4"});
+        SEPPIA_TEST_CHECK(opt_nv4.overrides.vision == gpu::VisionFormat::nvfp4);
+    }
+    {
         const Options opt_def = parse_engine_args({"seppia", "model"});
         SEPPIA_TEST_CHECK(!opt_def.overrides.dense.has_value() &&
                           opt_def.overrides.dense_repack == gpu::DenseRepackMode::auto_pick);

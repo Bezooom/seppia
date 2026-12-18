@@ -161,13 +161,13 @@ struct FaSmem {
     uint16_t v[2][k_fa_bc * Traits::k_fa_stride];
 };
 
-template <class Traits>
+template <class Traits, int k_nt = k_fa_nt>
 __device__ __forceinline__ void fa_issue_tile(uint16_t* dst, const uint16_t* src_head,
                                               int seq_valid, int j0, int tid) {
     constexpr int k_dch = Traits::k_head_dim_pad / 8;
+    constexpr int k_total = k_fa_bc * k_dch;
 #pragma unroll
-    for (int u = 0; u < (k_fa_bc * k_dch) / k_fa_nt; ++u) {
-        const int id = tid + u * k_fa_nt;
+    for (int id = tid; id < k_total; id += k_nt) {
         const int row = id / k_dch;
         const int ch = id - row * k_dch;
         const int j = j0 + row;
@@ -180,12 +180,15 @@ __device__ __forceinline__ void fa_issue_tile(uint16_t* dst, const uint16_t* src
     }
 }
 
-template <class Traits>
-__global__ void __launch_bounds__(k_fa_nt, 2)
+template <class Traits, int k_nw = k_fa_nw>
+__global__ void __launch_bounds__(k_nw * 32, k_nw >= 8 ? 1 : 2)
 flash_attention_kernel(const uint16_t* __restrict__ q_all, const uint16_t* __restrict__ k_all,
                        const uint16_t* __restrict__ v_all, int seq_valid, int seq_padded,
                        uint16_t* __restrict__ out) {
+    static_assert(k_nw == 4 || k_nw == 8);
     static_assert(sizeof(FaSmem<Traits>) <= 49152);
+    constexpr int k_nt = k_nw * 32;
+    constexpr int k_br = k_nw * 16;
     constexpr int k_dch = Traits::k_head_dim_pad / 8;
     constexpr int k_o_tiles = Traits::k_head_dim / 8;
 
@@ -194,7 +197,7 @@ flash_attention_kernel(const uint16_t* __restrict__ q_all, const uint16_t* __res
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int head = static_cast<int>(blockIdx.y);
-    const int q0 = static_cast<int>(blockIdx.x) * k_fa_br;
+    const int q0 = static_cast<int>(blockIdx.x) * k_br;
 
     const std::size_t head_off =
         static_cast<std::size_t>(head) * seq_padded * Traits::k_head_dim_pad;
@@ -202,16 +205,20 @@ flash_attention_kernel(const uint16_t* __restrict__ q_all, const uint16_t* __res
     const uint16_t* k_head = k_all + head_off;
     const uint16_t* v_head = v_all + head_off;
 
-    fa_issue_tile<Traits>(s.k[0], q_head, seq_valid, q0, tid);
+    fa_issue_tile<Traits, k_nt>(s.k[0], q_head, seq_valid, q0, tid);
+    if constexpr (k_nw == 8) {
+        fa_issue_tile<Traits, k_nt>(s.v[0], q_head, seq_valid, q0 + k_fa_bc, tid);
+    }
     cp_async_commit();
     cp_async_wait<0>();
     __syncthreads();
 
     uint32_t qf[k_dch / 2][4];
-    const int q_r = warp * 16 + (lane & 15);
+    const uint16_t* q_smem = (k_nw == 8 && warp >= 4) ? s.v[0] : s.k[0];
+    const int q_r = (warp & 3) * 16 + (lane & 15);
 #pragma unroll
     for (int kk = 0; kk < k_dch / 2; ++kk) {
-        ldmatrix_x4(qf[kk], &s.k[0][Traits::smem_off(q_r, kk * 2 + (lane >> 4))]);
+        ldmatrix_x4(qf[kk], &q_smem[Traits::smem_off(q_r, kk * 2 + (lane >> 4))]);
     }
     __syncthreads();
 
@@ -222,8 +229,8 @@ flash_attention_kernel(const uint16_t* __restrict__ q_all, const uint16_t* __res
     float row_l[2] = {0.0f, 0.0f};
 
     const int ntiles = (seq_valid + k_fa_bc - 1) / k_fa_bc;
-    fa_issue_tile<Traits>(s.k[0], k_head, seq_valid, 0, tid);
-    fa_issue_tile<Traits>(s.v[0], v_head, seq_valid, 0, tid);
+    fa_issue_tile<Traits, k_nt>(s.k[0], k_head, seq_valid, 0, tid);
+    fa_issue_tile<Traits, k_nt>(s.v[0], v_head, seq_valid, 0, tid);
     cp_async_commit();
 
     const int t4 = lane & 3;
@@ -232,8 +239,8 @@ flash_attention_kernel(const uint16_t* __restrict__ q_all, const uint16_t* __res
         const int next = stage ^ 1;
         if (tile + 1 < ntiles) {
             const int j_next = (tile + 1) * k_fa_bc;
-            fa_issue_tile<Traits>(s.k[next], k_head, seq_valid, j_next, tid);
-            fa_issue_tile<Traits>(s.v[next], v_head, seq_valid, j_next, tid);
+            fa_issue_tile<Traits, k_nt>(s.k[next], k_head, seq_valid, j_next, tid);
+            fa_issue_tile<Traits, k_nt>(s.v[next], v_head, seq_valid, j_next, tid);
             cp_async_commit();
             cp_async_wait<1>();
         } else {

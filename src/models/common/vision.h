@@ -21,7 +21,9 @@ inline constexpr std::size_t k_align_bytes = 256;
 inline constexpr std::size_t k_blas_ws_bytes = std::size_t{8} << 20;
 inline constexpr std::size_t k_resident_headroom_bytes = std::size_t{1536} << 20;
 inline constexpr std::size_t k_weight_group_8bit = 128;
+inline constexpr std::size_t k_weight_group_mxfp8 = 32;
 inline constexpr std::size_t k_weight_group_int4 = 32;
+inline constexpr std::size_t k_weight_group_nvfp4 = 16;
 
 struct WeightStorage {
     cuda::PinnedHost host_pinned;
@@ -84,6 +86,12 @@ void copy_f32_padded(std::byte* base, std::size_t off, const std::vector<float>&
 
 void quantize_row_8bit(const float* src, std::size_t cols, gpu::VisionFormat fmt, uint8_t* dst,
                        float* out_scales) noexcept;
+void quantize_row_fp8_per_row(const float* src, std::size_t cols, uint8_t* dst,
+                              float& out_row_scale) noexcept;
+void quantize_row_mxfp8(const float* src, std::size_t cols, uint8_t* dst, uint8_t* out_ue8m0,
+                        float& out_row_scale, float& out_inv_row_scale) noexcept;
+void quantize_row_nvfp4(const float* src, std::size_t cols, uint8_t* dst, uint8_t* out_e4m3_scales,
+                        float& out_row_scale, float& out_inv_row_scale) noexcept;
 void quantize_row_int4(const float* src, std::size_t cols, uint8_t* dst, float* out_group_scales,
                        float& out_row_scale, float& out_inv_row_scale) noexcept;
 

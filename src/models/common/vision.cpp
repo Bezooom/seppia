@@ -139,7 +139,7 @@ void LayerStreamer::finish_epilogue(const WeightStorage& st, Stream compute_stre
 
 std::size_t matrix_bytes(std::size_t rows, std::size_t cols, gpu::VisionFormat fmt) noexcept {
     if (fmt == gpu::VisionFormat::bf16) return rows * cols * sizeof(uint16_t);
-    if (fmt == gpu::VisionFormat::int4) return rows * (cols / 2);
+    if (fmt == gpu::VisionFormat::int4 || fmt == gpu::VisionFormat::nvfp4) return rows * (cols / 2);
     return rows * cols;
 }
 
@@ -210,6 +210,84 @@ void quantize_row_8bit(const float* src, std::size_t cols, gpu::VisionFormat fmt
             for (std::size_t c = 0; c < k_g; ++c) {
                 d[c] = static_cast<int8_t>(std::clamp(std::lrintf(x[c] * inv), -127L, 127L));
             }
+        }
+    }
+}
+
+void quantize_row_fp8_per_row(const float* src, std::size_t cols, uint8_t* dst,
+                              float& out_row_scale) noexcept {
+    float amax = 0.0f;
+    for (std::size_t c = 0; c < cols; ++c) amax = std::max(amax, std::fabs(src[c]));
+    out_row_scale = amax > 0.0f ? (amax / k_fp8_max) : 1.0f;
+    const float inv = amax > 0.0f ? (k_fp8_max / amax) : 0.0f;
+    for (std::size_t c = 0; c < cols; ++c) dst[c] = f32_to_fp8_e4m3(src[c] * inv);
+}
+
+void quantize_row_mxfp8(const float* src, std::size_t cols, uint8_t* dst, uint8_t* out_ue8m0,
+                        float& out_row_scale, float& out_inv_row_scale) noexcept {
+    constexpr std::size_t k_g = k_weight_group_mxfp8;
+    const std::size_t groups = cols / k_g;
+    float row_amax = 0.0f;
+    for (std::size_t g = 0; g < groups; ++g) {
+        const float* x = src + g * k_g;
+        float amax = 0.0f;
+        for (std::size_t c = 0; c < k_g; ++c) amax = std::max(amax, std::fabs(x[c]));
+        uint8_t exp_code = 127;
+        float inv = 0.0f;
+        if (amax > 0.0f) {
+            const float needed = amax / k_fp8_max;
+            int exp_i = 0;
+            const float frac = std::frexp(needed, &exp_i);
+            const int biased = (frac > 0.5f ? exp_i : (exp_i - 1)) + 127;
+            exp_code = static_cast<uint8_t>(std::clamp(biased, 0, 254));
+            const float sc = ue8m0_to_f32(exp_code);
+            inv = sc > 0.0f ? (1.0f / sc) : 0.0f;
+            row_amax = std::max(row_amax, amax);
+        }
+        out_ue8m0[g] = exp_code;
+        uint8_t* d = dst + g * k_g;
+        for (std::size_t c = 0; c < k_g; ++c) d[c] = f32_to_fp8_e4m3(x[c] * inv);
+    }
+    out_row_scale = row_amax > 0.0f ? (row_amax / k_fp8_max) : 1.0f;
+    out_inv_row_scale = row_amax > 0.0f ? (k_fp8_max / row_amax) : 0.0f;
+}
+
+void quantize_row_nvfp4(const float* src, std::size_t cols, uint8_t* dst, uint8_t* out_e4m3_scales,
+                        float& out_row_scale, float& out_inv_row_scale) noexcept {
+    constexpr std::size_t k_g = k_weight_group_nvfp4;
+    const std::size_t groups = cols / k_g;
+    float row_amax = 0.0f;
+    for (std::size_t c = 0; c < cols; ++c) row_amax = std::max(row_amax, std::fabs(src[c]));
+    out_row_scale = row_amax > 0.0f ? (row_amax / k_fp8_max) : 1.0f;
+    out_inv_row_scale = row_amax > 0.0f ? (k_fp8_max / row_amax) : 0.0f;
+
+    auto encode_e2m1 = [](float v) noexcept -> uint8_t {
+        const uint8_t sign = v < 0.0f ? 8u : 0u;
+        const float a = std::fabs(v);
+        uint8_t mag = 7u;
+        if (a <= 0.25f) mag = 0u;
+        else if (a < 0.75f) mag = 1u;
+        else if (a <= 1.25f) mag = 2u;
+        else if (a < 1.75f) mag = 3u;
+        else if (a <= 2.5f) mag = 4u;
+        else if (a < 3.5f) mag = 5u;
+        else if (a <= 5.0f) mag = 6u;
+        return static_cast<uint8_t>(sign | mag);
+    };
+
+    for (std::size_t g = 0; g < groups; ++g) {
+        const float* x = src + g * k_g;
+        float amax = 0.0f;
+        for (std::size_t c = 0; c < k_g; ++c) amax = std::max(amax, std::fabs(x[c]));
+        const uint8_t s8 = amax > 0.0f ? f32_to_fp8_e4m3((amax / 6.0f) * out_inv_row_scale) : 0u;
+        out_e4m3_scales[g] = s8;
+        const float s_eff = fp8_e4m3_to_f32(s8) * out_row_scale;
+        const float inv = s_eff > 0.0f ? (1.0f / s_eff) : 0.0f;
+        uint8_t* d = dst + g * (k_g / 2);
+        for (std::size_t c = 0; c < k_g; c += 2) {
+            const uint8_t q0 = encode_e2m1(x[c] * inv);
+            const uint8_t q1 = encode_e2m1(x[c + 1] * inv);
+            d[c / 2] = static_cast<uint8_t>((q0 & 0xFu) | ((q1 & 0xFu) << 4));
         }
     }
 }
@@ -287,18 +365,39 @@ void pack_matrix(const checkpoint::Bundle& b, std::initializer_list<std::string_
         return;
     }
 
+    const bool per_row_fp8 =
+        (fmt == gpu::VisionFormat::fp8 && dst_scale == nullptr && dst_row_scale != nullptr);
     const std::size_t grp =
-        (fmt == gpu::VisionFormat::int4) ? k_weight_group_int4 : k_weight_group_8bit;
-    SEPPIA_CHECK((dst_cols % grp) == 0, std::string(prefix) + ": cols not multiple of group");
-    const std::size_t gpr = dst_cols / grp;
+        (fmt == gpu::VisionFormat::int4)
+            ? k_weight_group_int4
+            : (fmt == gpu::VisionFormat::nvfp4
+                   ? k_weight_group_nvfp4
+                   : (fmt == gpu::VisionFormat::mxfp8 ? k_weight_group_mxfp8
+                                                      : k_weight_group_8bit));
+    SEPPIA_CHECK(per_row_fp8 || (dst_cols % grp) == 0,
+                 std::string(prefix) + ": cols not multiple of group");
+    const std::size_t gpr = per_row_fp8 ? 0 : (dst_cols / grp);
     auto* out = reinterpret_cast<uint8_t*>(dst_w);
-    const std::size_t row_bytes = fmt == gpu::VisionFormat::int4 ? (dst_cols / 2) : dst_cols;
+    const std::size_t row_bytes =
+        (fmt == gpu::VisionFormat::int4 || fmt == gpu::VisionFormat::nvfp4) ? (dst_cols / 2)
+                                                                            : dst_cols;
 
     std::vector<float> row_buf(dst_cols, 0.0f);
     auto emit_row = [&](std::size_t r) {
         if (fmt == gpu::VisionFormat::int4) {
             quantize_row_int4(row_buf.data(), dst_cols, out + r * row_bytes, dst_scale + r * gpr,
                               dst_row_scale[r], dst_inv_row_scale[r]);
+        } else if (fmt == gpu::VisionFormat::nvfp4) {
+            auto* s_u8 = reinterpret_cast<uint8_t*>(dst_scale);
+            quantize_row_nvfp4(row_buf.data(), dst_cols, out + r * row_bytes, s_u8 + r * gpr,
+                               dst_row_scale[r], dst_inv_row_scale[r]);
+        } else if (fmt == gpu::VisionFormat::mxfp8) {
+            auto* s_u8 = reinterpret_cast<uint8_t*>(dst_scale);
+            quantize_row_mxfp8(row_buf.data(), dst_cols, out + r * row_bytes, s_u8 + r * gpr,
+                               dst_row_scale[r], dst_inv_row_scale[r]);
+        } else if (per_row_fp8) {
+            quantize_row_fp8_per_row(row_buf.data(), dst_cols, out + r * row_bytes,
+                                     dst_row_scale[r]);
         } else {
             quantize_row_8bit(row_buf.data(), dst_cols, fmt, out + r * row_bytes,
                               dst_scale + r * gpr);

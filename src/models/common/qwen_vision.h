@@ -38,6 +38,7 @@ struct VisionPrologueOffsets {
     std::size_t patch_w = 0;
     std::size_t patch_b = 0;
     std::size_t pos = 0;
+    std::size_t inv_freq = 0;
 };
 
 struct VisionLayerOffsets {
@@ -132,6 +133,8 @@ class VisionEncoder {
     gpu::Paths paths_{};
     VisionWeights weights_;
     vision_host::LayerStreamer streamer_;
+    cuda::DeviceBuffer work_;
+    cuda::PinnedHost rgb_stage_;
     double last_encode_ms_ = 0.0;
 };
 

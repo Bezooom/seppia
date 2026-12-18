@@ -43,7 +43,9 @@ inline constexpr auto k_vision_format_names =
         {"auto", VisionFormat::auto_pick},
         {"bf16", VisionFormat::bf16},
         {"fp8", VisionFormat::fp8},
+        {"mxfp8", VisionFormat::mxfp8},
         {"int8", VisionFormat::int8},
+        {"nvfp4", VisionFormat::nvfp4},
         {"int4", VisionFormat::int4},
         {"w4a8", VisionFormat::int4},
     });

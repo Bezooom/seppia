@@ -26,7 +26,9 @@ inline constexpr int k_rope_freqs = 18;
 inline constexpr int k_token_chunk = 2048;
 inline constexpr int k_merge_n_chunk = 1024;
 inline constexpr int k_weight_group = 128;
+inline constexpr int k_mxfp8_group = 32;
 inline constexpr int k_int4_group = 32;
+inline constexpr int k_nvfp4_group = 16;
 inline constexpr float k_ln_eps = 1e-6f;
 inline constexpr float k_rope_theta = 10000.0f;
 
@@ -149,6 +151,22 @@ void dequant_weights(const void* w_q, const float* scales, int rows, int cols,
 void dequant_int4_to_fp8(const void* w_q4, const float* group_scales, const float* inv_row_scales,
                          int rows, int cols, uint8_t* out_fp8, Stream stream);
 
+void dequant_mxfp8_to_fp8(const void* w_fp8, const uint8_t* ue8m0_scales,
+                          const float* inv_row_scales, int rows, int cols, uint8_t* out_fp8,
+                          Stream stream);
+
+void dequant_nvfp4_to_fp8(const void* w_q4, const uint8_t* e4m3_scales, int rows, int cols,
+                          uint8_t* out_fp8, Stream stream);
+
+void bias_residual_layernorm(const float* y_f32, const float* bias_f32, const float* x_scale,
+                             const float* w_scale, const float* ln_w, const float* ln_b, int rows,
+                             float* h_f32, uint16_t* out_bf16, Stream stream);
+
+void bias_residual_layernorm_fp8(const float* y_f32, const float* bias_f32, const float* x_scale,
+                                 const float* w_scale, const float* ln_w, const float* ln_b,
+                                 int rows, float* h_f32, uint8_t* out_fp8, float* out_scales,
+                                 Stream stream);
+
 void qkv_post(const float* qkv_f32, const float* bias_f32, const float* x_scale,
               const float* w_scale, const float* inv_freq_f32, int rows, int cols, int token_base,
               int token_count, int seq_padded, uint16_t* q_bf16, uint16_t* k_bf16,
@@ -176,6 +194,10 @@ void attention_block(float* h_f32, int rows, int cols, int seq_padded, gpu::Visi
 
 void mlp_block(float* h_f32, int seq_padded, gpu::VisionFormat fmt, const MlpWeights& weights,
                const MlpScratch& scratch, const BlasScratch& blas, Stream stream);
+
+void layer_block(float* h_f32, int rows, int cols, int seq_padded, gpu::VisionFormat fmt,
+                 const AttentionWeights& aw, const MlpWeights& mw, const AttentionScratch& as,
+                 const MlpScratch& ms, uint16_t* attn_bf16, const BlasScratch& blas, Stream stream);
 
 void merge_project(const float* h_f32, int tiles, int tiles_padded, gpu::VisionFormat fmt,
                    const MergeWeights& weights, const MergeScratch& scratch, uint16_t* out_bf16,
