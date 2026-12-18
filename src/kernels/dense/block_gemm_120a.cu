@@ -764,6 +764,7 @@ bool supports_block_gemm_120a(const weights::Dense& w, int m, const gpu::Facts& 
     if ((reinterpret_cast<std::uintptr_t>(w.data) & 15u) != 0u) return false;
     if (w.format == DenseFormat::nvfp4) {
         if ((reinterpret_cast<std::uintptr_t>(w.scales) & 7u) != 0u) return false;
+        if (m <= k_max_decode_m) return false;
     } else if (w.format == DenseFormat::mxfp8 || w.format == DenseFormat::mxfp8_block32) {
         if ((reinterpret_cast<std::uintptr_t>(w.scales) & 3u) != 0u) return false;
         if (m <= k_max_decode_m) return false;

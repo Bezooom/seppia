@@ -1888,18 +1888,21 @@ bool test_mx_decode_and_block_formats(const GpuContext& ctx, Rng& rng) {
     }
 
     // 2. mx_decode m16n8k16 parity across formats, m={1,3,8}, odd rows/cols, WPB=8==WPB=32, fused==sep, zero row.
-    struct MxCase { F fmt; int rows, cols; };
-    for (const MxCase& tc : {MxCase{F::mxfp8, 256, 512},
-                             MxCase{F::mxfp8, 33, 256},
-                             MxCase{F::mxfp8_block32, 33, 288},
-                             MxCase{F::mxfp8_block32, 256, 512},
-                             MxCase{F::fp8_block, 129, 160},
-                             MxCase{F::fp8_block, 256, 512},
-                             MxCase{F::bf16, 129, 272}}) {
+    struct MxCase { F fmt; int rows, cols; float gscale; };
+    for (const MxCase& tc : {MxCase{F::mxfp8, 256, 512, 1.0f},
+                             MxCase{F::mxfp8, 33, 256, 1.0f},
+                             MxCase{F::mxfp8_block32, 33, 288, 1.0f},
+                             MxCase{F::mxfp8_block32, 256, 512, 1.0f},
+                             MxCase{F::fp8_block, 129, 160, 1.0f},
+                             MxCase{F::fp8_block, 256, 512, 1.0f},
+                             MxCase{F::nvfp4, 33, 144, 0.25f},
+                             MxCase{F::nvfp4, 129, 272, 1.75f},
+                             MxCase{F::nvfp4, 768, 160, 0.5f},
+                             MxCase{F::bf16, 768, 272, 1.0f}}) {
         std::vector<uint8_t> d_h, s8_h;
         std::vector<float> sf_h;
         std::vector<double> ref_w;
-        make_block_mat(tc.fmt, tc.rows, tc.cols, d_h, s8_h, sf_h, ref_w);
+        make_block_mat(tc.fmt, tc.rows, tc.cols, d_h, s8_h, sf_h, ref_w, tc.gscale);
         DeviceArray<uint8_t> d_w(d_h);
         DeviceArray<uint8_t> d_s8(s8_h.empty() ? std::vector<uint8_t>{0u} : s8_h);
         DeviceArray<float> d_sf(sf_h.empty() ? std::vector<float>{0.0f} : sf_h);
@@ -1912,23 +1915,29 @@ bool test_mx_decode_and_block_formats(const GpuContext& ctx, Rng& rng) {
         w.rows = tc.rows;
         w.cols = tc.cols;
         w.format = tc.fmt;
+        w.global_scale = tc.gscale;
         gpu::Paths paths = ctx.paths;
         paths.dense_m1 = gpu::DenseM1Path::tensor_core;
         for (int m : {1, 3, 8}) {
             auto x = randn_bf16(rng, sz(m, tc.cols), 0.5);
-            if (m == 3) std::fill_n(&x[sz(1, tc.cols)], tc.cols, 0.0f);  // all-zero row check
+            if (m == 3) std::fill_n(&x[sz(1, tc.cols)], tc.cols, 0.0f);
             DeviceArray<uint16_t> d_x(to_bf16(x));
-            DeviceArray<uint16_t> d_y8(sz(m, tc.rows)), d_y32(sz(m, tc.rows));
+            DeviceArray<uint16_t> d_y8(sz(m, tc.rows)), d_y16(sz(m, tc.rows)),
+                d_y32(sz(m, tc.rows));
             gpu::Facts f_wpb8 = ctx.facts;
             f_wpb8.sms = 128;
+            gpu::Facts f_wpb16 = ctx.facts;
+            f_wpb16.sms = 12;
             gpu::Facts f_wpb32 = ctx.facts;
             f_wpb32.sms = 1;
             dense::mx_mma_bf16(d_x.get(), m, w, d_y8.get(), f_wpb8, paths, ctx.stream.get());
+            dense::mx_mma_bf16(d_x.get(), m, w, d_y16.get(), f_wpb16, paths, ctx.stream.get());
             dense::mx_mma_bf16(d_x.get(), m, w, d_y32.get(), f_wpb32, paths, ctx.stream.get());
             ctx.sync();
             const auto raw8 = d_y8.download();
+            const auto raw16 = d_y16.download();
             const auto raw32 = d_y32.download();
-            const bool bit_eq = (raw8 == raw32);
+            const bool bit_eq = (raw8 == raw16) && (raw8 == raw32);
             const auto got = bf16_download(d_y8);
             std::vector<double> ref(sz(m, tc.rows), 0.0);
             for (int mi = 0; mi < m; ++mi) {
@@ -1958,13 +1967,15 @@ bool test_mx_decode_and_block_formats(const GpuContext& ctx, Rng& rng) {
     }
 
     // 3. Fused mx_mma_gate_up_bf16 vs two separate mx_mma_bf16 + swiglu_split (memcmp == 0).
-    for (F fmt : {F::mxfp8, F::mxfp8_block32, F::fp8_block, F::bf16}) {
+    for (F fmt : {F::mxfp8, F::mxfp8_block32, F::fp8_block, F::nvfp4, F::bf16}) {
         constexpr int k_rows = 129, k_cols = 256, k_m = 4;
+        const float gs_g = (fmt == F::nvfp4) ? 0.35f : 1.0f;
+        const float gs_u = (fmt == F::nvfp4) ? 1.40f : 1.0f;
         std::vector<uint8_t> dg_h, sg8_h, du_h, su8_h;
         std::vector<float> sgf_h, suf_h;
         std::vector<double> ref_g, ref_u;
-        make_block_mat(fmt, k_rows, k_cols, dg_h, sg8_h, sgf_h, ref_g);
-        make_block_mat(fmt, k_rows, k_cols, du_h, su8_h, suf_h, ref_u);
+        make_block_mat(fmt, k_rows, k_cols, dg_h, sg8_h, sgf_h, ref_g, gs_g);
+        make_block_mat(fmt, k_rows, k_cols, du_h, su8_h, suf_h, ref_u, gs_u);
         DeviceArray<uint8_t> d_wg(dg_h), d_wu(du_h);
         DeviceArray<uint8_t> d_sg8(sg8_h.empty() ? std::vector<uint8_t>{0u} : sg8_h);
         DeviceArray<uint8_t> d_su8(su8_h.empty() ? std::vector<uint8_t>{0u} : su8_h);
@@ -1978,6 +1989,7 @@ bool test_mx_decode_and_block_formats(const GpuContext& ctx, Rng& rng) {
         wg.rows = k_rows;
         wg.cols = k_cols;
         wg.format = fmt;
+        wg.global_scale = gs_g;
         wu.data = d_wu.get();
         wu.scales = (fmt == F::bf16) ? nullptr
                                      : ((fmt == F::fp8_block) ? static_cast<const void*>(d_suf.get())
@@ -1985,6 +1997,7 @@ bool test_mx_decode_and_block_formats(const GpuContext& ctx, Rng& rng) {
         wu.rows = k_rows;
         wu.cols = k_cols;
         wu.format = fmt;
+        wu.global_scale = gs_u;
         gpu::Paths paths = ctx.paths;
         paths.dense_m1 = gpu::DenseM1Path::tensor_core;
         DeviceArray<uint16_t> d_x(to_bf16(randn_bf16(rng, sz(k_m, k_cols), 0.5)));
@@ -2018,17 +2031,30 @@ bool test_mx_decode_and_block_formats(const GpuContext& ctx, Rng& rng) {
         gpu::Paths paths = ctx.paths;
         paths.dense_m1 = gpu::DenseM1Path::tensor_core;
         struct SplitCase {
+            F fmt;
             int rows;
             int cols;
             bool pair;
+            float gs_g;
+            float gs_u;
         };
-        for (const SplitCase& tc : {SplitCase{260, 1024, false}, SplitCase{64, 2048, false},
-                                    SplitCase{512, 2048, true}, SplitCase{512, 512, false}}) {
+        for (const SplitCase& tc : {SplitCase{F::mxfp8, 260, 1024, false, 1.0f, 1.0f},
+                                    SplitCase{F::mxfp8, 64, 2048, false, 1.0f, 1.0f},
+                                    SplitCase{F::mxfp8, 512, 2048, true, 1.0f, 1.0f},
+                                    SplitCase{F::mxfp8, 512, 512, false, 1.0f, 1.0f},
+                                    SplitCase{F::nvfp4, 512, 2048, false, 0.35f, 1.0f},
+                                    SplitCase{F::nvfp4, 512, 2048, true, 0.35f, 1.40f},
+                                    SplitCase{F::nvfp4, 2048, 512, false, 0.50f, 1.0f},
+                                    SplitCase{F::nvfp4, 2048, 1024, false, 0.75f, 1.0f},
+                                    SplitCase{F::nvfp4, 2048, 1024, true, 0.45f, 1.25f},
+                                    SplitCase{F::nvfp4, 260, 768, false, 0.60f, 1.0f}}) {
             std::vector<uint8_t> dg_h, sg_h, du_h, su_h;
             std::vector<float> sgf_h, suf_h;
             std::vector<double> ref_g, ref_u;
-            make_block_mat(F::mxfp8, tc.rows, tc.cols, dg_h, sg_h, sgf_h, ref_g);
-            if (tc.pair) make_block_mat(F::mxfp8, tc.rows, tc.cols, du_h, su_h, suf_h, ref_u);
+            make_block_mat(tc.fmt, tc.rows, tc.cols, dg_h, sg_h, sgf_h, ref_g, tc.gs_g);
+            if (tc.pair) {
+                make_block_mat(tc.fmt, tc.rows, tc.cols, du_h, su_h, suf_h, ref_u, tc.gs_u);
+            }
             DeviceArray<uint8_t> d_wg(dg_h), d_sg(sg_h);
             DeviceArray<uint8_t> d_wu(tc.pair ? du_h : std::vector<uint8_t>{0u});
             DeviceArray<uint8_t> d_su(tc.pair ? su_h : std::vector<uint8_t>{0u});
@@ -2037,12 +2063,14 @@ bool test_mx_decode_and_block_formats(const GpuContext& ctx, Rng& rng) {
             wg.scales = d_sg.get();
             wg.rows = tc.rows;
             wg.cols = tc.cols;
-            wg.format = F::mxfp8;
+            wg.format = tc.fmt;
+            wg.global_scale = tc.gs_g;
             weights::Dense wu = wg;
             wu.data = d_wu.get();
             wu.scales = d_su.get();
+            wu.global_scale = tc.gs_u;
 
-            for (int m : {1, 4, 8}) {
+            for (int m : {1, 2, 4, 8}) {
                 const auto x = randn_bf16(rng, sz(m, tc.cols), 0.5);
                 DeviceArray<uint16_t> d_x(to_bf16(x));
                 DeviceArray<uint16_t> d_y(sz(m, tc.rows));
@@ -2075,9 +2103,10 @@ bool test_mx_decode_and_block_formats(const GpuContext& ctx, Rng& rng) {
                 }
                 const double l2 = rel_l2(got, ref);
                 const bool pass = std::isfinite(l2) && l2 < 5e-3;
-                std::printf("%s mx_decode splitk%s [%d,%d] M=%d ws=%zu: rel_l2=%.6f\n",
-                            pass ? "PASS" : "FAIL", tc.pair ? "_pair" : "", tc.rows, tc.cols, m,
-                            ws_b, l2);
+                const auto fn = weights::name_of(tc.fmt);
+                std::printf("%s mx_decode %.*s splitk%s [%d,%d] M=%d ws=%zu: rel_l2=%.6f\n",
+                            pass ? "PASS" : "FAIL", static_cast<int>(fn.size()), fn.data(),
+                            tc.pair ? "_pair" : "", tc.rows, tc.cols, m, ws_b, l2);
                 ok &= pass;
             }
         }
@@ -2149,6 +2178,17 @@ bool test_mx_decode_and_block_formats(const GpuContext& ctx, Rng& rng) {
         SEPPIA_TEST_CHECK(!dense::supports_mxfp8_cublaslt_shape(mx_narrow, 16, sm120_facts));
         SEPPIA_TEST_CHECK(dense::supports_block_gemm_120a(mx_narrow, 16, sm120_facts, sm120_paths));
         SEPPIA_TEST_CHECK(dense::supports_block_gemm_120a(mx_narrow, 64, sm120_facts, sm120_paths));
+        weights::Dense nvfp4_w = dummy;
+        nvfp4_w.format = F::nvfp4;
+        nvfp4_w.rows = 512;
+        nvfp4_w.cols = 2048;
+        for (int m : {1, 4, 8}) {
+            SEPPIA_TEST_CHECK(!dense::supports_block_gemm_120a(nvfp4_w, m, sm120_facts, sm120_paths));
+            SEPPIA_TEST_CHECK(dense::supports_mx_mma(nvfp4_w, m, sm120_facts, sm120_paths));
+        }
+        for (int m : {9, 16, 32}) {
+            SEPPIA_TEST_CHECK(dense::supports_block_gemm_120a(nvfp4_w, m, sm120_facts, sm120_paths));
+        }
 #endif
     }
     return ok;
