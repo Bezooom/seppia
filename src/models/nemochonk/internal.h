@@ -119,12 +119,6 @@ struct StepInDev {
     int32_t cur_gdp_bank = 0;
     int32_t active_rows = 1;
     int32_t active_slots = 1;
-    int32_t mtp_tokens[k_max_decode_m]{};
-    int64_t mtp_pos[2]{};
-    kernels::TreeSpec tree_spec{};
-    kernels::TreeCommit prev_tree_commit{};
-    int32_t prev_slot_accepted[k_max_active_slots]{};
-    kernels::SlotTreeCommit prev_slot_commits[k_max_active_slots]{};
 };
 static_assert(std::is_trivially_copyable_v<StepInDev>);
 static_assert(!std::is_polymorphic_v<StepInDev>);
@@ -280,7 +274,6 @@ struct MoeCachePlane {
 struct Weights {
     ArchConfig arch{};
     cuda::Heap heap;
-    cuda::MappedHost embed_mapped;
     cuda::PinnedHost embed_pinned;
     std::vector<cuda::PinnedHost> moe_pinned;
     std::vector<MoeCachePlane> moe_cache_planes;
@@ -386,11 +379,9 @@ struct State {
 
     cuda::Arena fixed_io_arena;
     StepInDev* step_in_dev = nullptr;
-    StepOutDev* step_out_dev = nullptr;
     StepIoBuffer step_io;
     __nv_bfloat16* dev_embed_stage = nullptr;
     __nv_bfloat16* dev_y_final = nullptr;
-    __nv_bfloat16* mtp_h_in = nullptr;
     __nv_bfloat16* prev_chunk_last_h = nullptr;
     std::vector<int> prev_chunk_last_pos{1, -1};
     float* dev_logits = nullptr;
@@ -586,8 +577,6 @@ class NemochonkRuntime final : public ModelRuntime {
     std::array<int, 8> verify_widths_{1, 2, 3, 4, 5, 6, 7, 8};
     model::GraphCache<StepGraphKey, std::monostate, k_step_graph_cache_cap> step_graphs_;
     LayerDumpCallback layer_dump_cb_;
-    std::vector<int32_t> host_last_tokens_;
-    std::vector<std::byte> sleep_backup_;
 };
 
 }  // namespace seppia::models::nemochonk

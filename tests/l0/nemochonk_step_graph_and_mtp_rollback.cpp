@@ -91,9 +91,8 @@ void test_stacked_proj_group_equivalence(bool fast_mode, const GpuContext& gpu) 
     }
 
     cuda::Heap heap = cuda::Heap::make_fallback();
-    std::size_t off = 0;
     const nc::StackedProjGroup grp =
-        nc::build_stacked_proj_group(heap, off, items, dummy_scales, stream);
+        nc::build_stacked_proj_group(heap, items, dummy_scales, stream);
     CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
     SEPPIA_TEST_EQ(grp.runs.size(), std::size_t{3});
 
@@ -145,6 +144,72 @@ void test_stacked_proj_group_equivalence(bool fast_mode, const GpuContext& gpu) 
     }
 }
 
+void test_stacked_proj_group_q8_0_equivalence(const GpuContext& gpu) {
+    Rng rng(505);
+    const gpu::Facts& facts = gpu.facts;
+    const gpu::Paths& paths = gpu.paths;
+    const Stream stream = gpu.stream.get();
+    const int cols = 256;
+    const int n_blks = cols / 32;
+    const std::array<int, 3> slice_rows{32, 64, 16};
+    std::vector<cuda::DeviceBuffer> dev_qs;
+    std::vector<cuda::DeviceBuffer> dev_ds;
+    std::vector<std::pair<weights::Dense, bool>> items;
+    std::vector<std::vector<uint8_t>> dummy_scales(slice_rows.size());
+
+    for (std::size_t i = 0; i < slice_rows.size(); ++i) {
+        std::vector<int8_t> hq(static_cast<std::size_t>(slice_rows[i]) * cols);
+        std::vector<uint16_t> hd(static_cast<std::size_t>(slice_rows[i]) * n_blks);
+        for (int8_t& v : hq) v = static_cast<int8_t>(std::clamp(static_cast<int>(rng.normal() * 40.0), -127, 127));
+        for (uint16_t& s : hd) s = seppia::f32_to_f16(0.01f * (1.0f + std::fabs(static_cast<float>(rng.normal()))));
+        dev_qs.push_back(upload(hq));
+        dev_ds.push_back(upload(hd));
+        weights::Dense d{dev_qs.back().data(), dev_ds.back().data(), nullptr, nullptr,
+                         slice_rows[i], cols, 0, weights::DenseFormat::q8_0};
+        items.emplace_back(d, false);
+    }
+
+    cuda::Heap heap = cuda::Heap::make_fallback();
+    const nc::StackedProjGroup grp =
+        nc::build_stacked_proj_group(heap, items, dummy_scales, stream);
+    CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+    SEPPIA_TEST_EQ(grp.runs.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(grp.runs[0].rows, 112);
+
+    std::vector<uint16_t> host_x(static_cast<std::size_t>(cols));
+    for (uint16_t& v : host_x) v = seppia::f32_to_bf16(static_cast<float>(0.5 * rng.normal()));
+    auto d_x = upload(host_x);
+    nn::Tensor<const __nv_bfloat16> tx{static_cast<const __nv_bfloat16*>(d_x.data()), 1, cols};
+
+    std::array<__nv_bfloat16*, 3> outs{};
+    nn::Ctx meas = nn::Ctx::measure();
+    grp.forward(meas, tx, facts, paths, outs, 0);
+    cuda::Arena arena(std::max<std::size_t>(meas.total_bytes(), 4096));
+    nn::Ctx c = nn::Ctx::over(arena.data(), arena.capacity_bytes(), stream);
+    grp.forward(c, tx, facts, paths, outs, 0);
+    CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+
+    for (std::size_t i = 0; i < slice_rows.size(); ++i) {
+        const int sr = slice_rows[i];
+        cuda::DeviceBuffer ref_dev(static_cast<std::size_t>(sr) * sizeof(uint16_t));
+        nn::Linear lin{items[i].first, nullptr, &facts, &paths};
+        nn::Ctx mc = nn::Ctx::measure();
+        lin.forward(mc, tx, nn::Tensor<__nv_bfloat16>{static_cast<__nv_bfloat16*>(ref_dev.data()), 1, sr});
+        cuda::Arena ra(std::max<std::size_t>(mc.total_bytes(), 4096));
+        nn::Ctx rc = nn::Ctx::over(ra.data(), ra.capacity_bytes(), stream);
+        lin.forward(rc, tx, nn::Tensor<__nv_bfloat16>{static_cast<__nv_bfloat16*>(ref_dev.data()), 1, sr});
+        CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+
+        std::vector<uint16_t> got(static_cast<std::size_t>(sr));
+        std::vector<uint16_t> ref(static_cast<std::size_t>(sr));
+        CUDA_CHECK(cudaMemcpy(got.data(), outs[i], got.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(ref.data(), ref_dev.data(), ref.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        for (int r = 0; r < sr; ++r) {
+            SEPPIA_TEST_EQ(got[static_cast<std::size_t>(r)], ref[static_cast<std::size_t>(r)]);
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -157,5 +222,6 @@ int main(int argc, char** argv) {
         GpuContext gpu;
         test_step_graph_key_and_io_fallback();
         test_stacked_proj_group_equivalence(fast_mode, gpu);
+        test_stacked_proj_group_q8_0_equivalence(gpu);
     });
 }

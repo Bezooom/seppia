@@ -81,6 +81,7 @@ class MtpDrafter final : public draft::Drafter {
 
     void set_active_steps(int steps) noexcept;
     int active_steps() const noexcept { return active_steps_; }
+    bool max_tokens_explicit() const noexcept { return max_tokens_explicit_; }
     int kv_pos() const noexcept { return kv_pos_; }
 
     void emit_single_step(nn::Ctx& c, const int32_t* tok_dev, const __nv_bfloat16* h_in_dev,
@@ -100,6 +101,7 @@ class MtpDrafter final : public draft::Drafter {
     int max_ctx_ = 0;
     int max_steps_ = k_mtp_default_depth;
     int active_steps_ = k_mtp_default_depth;
+    bool max_tokens_explicit_ = false;
     int kv_pos_ = 0;
     int ckpt_kv_pos_ = 0;
     kv::Format kv_fmt_ = kv::Format::fp8;
@@ -120,7 +122,6 @@ class MtpDrafter final : public draft::Drafter {
     cuda::Arena io_arena_;
     int32_t* dev_prop_tokens_ = nullptr;
     int32_t* dev_prop_count_ = nullptr;
-    float* dev_prop_probs_ = nullptr;
     __nv_bfloat16* dev_last_h_ = nullptr;
     __nv_bfloat16* dev_ckpt_last_h_ = nullptr;
     __nv_bfloat16* dev_step_h_[2]{};

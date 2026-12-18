@@ -45,13 +45,6 @@ uint64_t hash_mix(uint64_t h, uint64_t v) noexcept {
     return h;
 }
 
-std::size_t tensor_numel(const checkpoint::TensorInfo& ti) noexcept {
-    if (ti.shape.empty()) return 0;
-    std::size_t n = 1;
-    for (int64_t d : ti.shape) n *= static_cast<std::size_t>(d);
-    return n;
-}
-
 std::size_t dense_data_bytes(const weights::Dense& w) noexcept {
     if (w.rows <= 0 || w.cols <= 0) return 0;
     const weights::FormatSpec sp = weights::dense_spec(w.format);
@@ -394,18 +387,16 @@ bool can_stack_same_storage(const weights::Dense& a, const weights::Dense& b) no
         b.strip_map != nullptr || a.zeros != nullptr || b.zeros != nullptr) {
         return false;
     }
-    if (a.format == weights::DenseFormat::mxfp8) {
+    if (a.format == weights::DenseFormat::mxfp8 || a.format == weights::DenseFormat::q8_0) {
         return a.scales != nullptr && b.scales != nullptr && (a.cols % 32) == 0;
     }
     if (a.scales != nullptr || b.scales != nullptr) return false;
-    if (a.format == weights::DenseFormat::q8_0) return false;
     const weights::FormatSpec sp = weights::dense_spec(a.format);
     return sp.qk > 0 && (a.cols % sp.qk) == 0 && sp.block_bytes > 0;
 }
 
 StackedProjGroup build_stacked_proj_group(
-    cuda::Heap& heap, std::size_t& /*offset*/,
-    const std::vector<std::pair<weights::Dense, bool>>& items,
+    cuda::Heap& heap, const std::vector<std::pair<weights::Dense, bool>>& items,
     const std::vector<std::vector<uint8_t>>& mxfp8_linear_scales, Stream stream) {
     StackedProjGroup grp{};
     const int n = static_cast<int>(items.size());
@@ -480,24 +471,52 @@ StackedProjGroup build_stacked_proj_group(
                     .global_row_offset = global_row + total_run_rows,
                 };
                 total_run_rows += wk.rows;
-                total_data_bytes += dense_data_bytes(wk);
-            }
-            auto* combined_data =
-                static_cast<std::byte*>(heap.alloc(total_data_bytes, model::k_align_bytes));
-            std::size_t cur_off = 0;
-            for (int k = i; k < j; ++k) {
-                const weights::Dense& wk = items[static_cast<std::size_t>(k)].first;
-                const std::size_t b = dense_data_bytes(wk);
-                CUDA_CHECK(cudaMemcpyAsync(combined_data + cur_off, wk.data, b,
-                                           cudaMemcpyDeviceToDevice, stream));
-                cur_off += b;
+                total_data_bytes +=
+                    (w0.format == weights::DenseFormat::q8_0)
+                        ? (static_cast<std::size_t>(wk.rows) * static_cast<std::size_t>(wk.cols))
+                        : dense_data_bytes(wk);
             }
 
             weights::Dense combined = w0;
-            combined.data = combined_data;
             combined.rows = total_run_rows;
             combined.scales = nullptr;
             combined.swizzled_scales = nullptr;
+
+            if (w0.format == weights::DenseFormat::q8_0) {
+                const std::size_t total_ds_bytes = (total_data_bytes / 32u) * sizeof(uint16_t);
+                auto* combined_qs =
+                    static_cast<std::byte*>(heap.alloc(total_data_bytes, model::k_align_bytes));
+                auto* combined_ds =
+                    static_cast<std::byte*>(heap.alloc(total_ds_bytes, model::k_align_bytes));
+                std::size_t qs_off = 0;
+                std::size_t ds_off = 0;
+                for (int k = i; k < j; ++k) {
+                    const weights::Dense& wk = items[static_cast<std::size_t>(k)].first;
+                    const std::size_t qs_b =
+                        static_cast<std::size_t>(wk.rows) * static_cast<std::size_t>(wk.cols);
+                    const std::size_t ds_b = (qs_b / 32u) * sizeof(uint16_t);
+                    CUDA_CHECK(cudaMemcpyAsync(combined_qs + qs_off, wk.data, qs_b,
+                                               cudaMemcpyDeviceToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(combined_ds + ds_off, wk.scales, ds_b,
+                                               cudaMemcpyDeviceToDevice, stream));
+                    qs_off += qs_b;
+                    ds_off += ds_b;
+                }
+                combined.data = combined_qs;
+                combined.scales = combined_ds;
+            } else {
+                auto* combined_data =
+                    static_cast<std::byte*>(heap.alloc(total_data_bytes, model::k_align_bytes));
+                std::size_t cur_off = 0;
+                for (int k = i; k < j; ++k) {
+                    const weights::Dense& wk = items[static_cast<std::size_t>(k)].first;
+                    const std::size_t b = dense_data_bytes(wk);
+                    CUDA_CHECK(cudaMemcpyAsync(combined_data + cur_off, wk.data, b,
+                                               cudaMemcpyDeviceToDevice, stream));
+                    cur_off += b;
+                }
+                combined.data = combined_data;
+            }
 
             if (w0.format == weights::DenseFormat::mxfp8) {
                 const int n_blks = w0.cols / 32;
@@ -810,8 +829,6 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     h = hash_mix(h, static_cast<uint64_t>(w->lm_head.format));
     h = hash_mix(h, static_cast<uint64_t>(use_qat_mxfp8 ? 1 : 0));
 
-    std::size_t dummy_off = 0;
-
     for (int b = 0; b < n_blocks; ++b) {
         const BlockSpec& bs = arch.schedule.blocks[static_cast<std::size_t>(b)];
         LayerWeights& lw = w->layers[static_cast<std::size_t>(b)];
@@ -863,7 +880,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                                ctx.has_lora(pfx + "ssm_beta.weight"));
 
             lw.gdp.in_proj =
-                build_stacked_proj_group(w->heap, dummy_off, projs, scales, stream);
+                build_stacked_proj_group(w->heap, projs, scales, stream);
             cuda::sync_setup(stream);
             lw.gdp.wo = ctx.load_dense(w->heap, pfx + "attn_output.weight", m.hidden,
                                        h_gdp * v_gdp, true, gdp_lacks_gate_scales);
@@ -931,7 +948,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                                ctx.has_lora(pfx + "indexer.proj.weight"));
 
             lw.dsa.in_proj =
-                build_stacked_proj_group(w->heap, dummy_off, projs, scales, stream);
+                build_stacked_proj_group(w->heap, projs, scales, stream);
             cuda::sync_setup(stream);
             lw.dsa.wo = ctx.load_dense(w->heap, pfx + "attn_output.weight", m.hidden,
                                        m.q_heads * m.head_dim, false, false);
