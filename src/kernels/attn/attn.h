@@ -368,25 +368,6 @@ static_assert(!std::is_polymorphic_v<PackKvPaged>);
 
 void pack_kv_paged(const PackKvPaged& args, Stream stream);
 
-struct SealCommitSlots {
-    int full_visits = 8;
-    const SlotInput* slots_dev = nullptr;
-    const int32_t* slot_accepted_dev = nullptr;
-    int bucket_slots = 0;
-    const void* seal_kv_stash[kv::k_max_full_visits]{};
-    void* k_sink_base[kv::k_max_full_visits]{};
-    void* v_sink_base[kv::k_max_full_visits]{};
-    int64_t sink_slot_stride_bytes = 0;
-    void* k_win_base[kv::k_max_full_visits]{};
-    void* v_win_base[kv::k_max_full_visits]{};
-    int64_t win_slot_stride_bytes = 0;
-    Shape shape{};
-};
-static_assert(std::is_trivially_copyable_v<SealCommitSlots>);
-static_assert(!std::is_polymorphic_v<SealCommitSlots>);
-
-void seal_commit_slots(const SealCommitSlots& args, Stream stream);
-
 struct SealStepSlots {
     kv::Format format = kv::Format::seal4;
     int full_visits = 8;

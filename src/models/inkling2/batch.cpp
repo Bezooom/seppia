@@ -23,8 +23,6 @@ namespace {
 namespace dense = kernels::dense;
 
 constexpr std::size_t k_align = 256;
-constexpr int k_page_tokens = 16;
-constexpr float k_batch_logit_softcap = 30.0f;
 
 int resolve_phys_slot(const State& st, SlotRef ref) {
     if (ref.kind == SlotKind::active) {
@@ -150,10 +148,8 @@ BatchSpec Inkling2Runtime::batch_spec() const noexcept {
     return s;
 }
 
-void Inkling2Runtime::allocate_batch_state(const PoolConfig& cfg) {
-    (void)cfg;
+void Inkling2Runtime::allocate_batch_state() {
     const int slots = std::max(1, state_->max_slots);
-    const int total_slots = slots + std::max(0, state_->checkpoint_slots);
     const int max_rows = std::max(slots, state_->fitted_spec_verify_rows);
     const int pages_per_slot = std::max(1, state_->max_pages_per_slot);
     state_->batch_logits_rows = max_rows;
@@ -289,7 +285,6 @@ void Inkling2Runtime::allocate_batch_state(const PoolConfig& cfg) {
     }
 
     state_->host_slot_pages.assign(static_cast<std::size_t>(slots), {});
-    state_->host_slot_pos.assign(static_cast<std::size_t>(total_slots), 0);
     state_->batch_sampler.init(k_vocab_unpadded, slots, max_rows, 0.0f, std::min(max_rows, 32),
                                kernels::head::pruned::k_max_top_k);
 }
@@ -314,7 +309,7 @@ void Inkling2Runtime::init_batch_pool(const PoolConfig& cfg) {
                                  : cfg.reserved_kv_pages;
     const int fitted_ctx = std::min(cfg_.cap_ctx_tokens, init_pages * k_page_tokens);
     finalize_single_stream_graphs(fitted_ctx);
-    allocate_batch_state(cfg);
+    allocate_batch_state();
     state_->mapped_kv_pages = state_->max_ctx_tokens / k_page_tokens;
     state_->batch_pool_initialized = true;
 }
@@ -349,9 +344,6 @@ void Inkling2Runtime::reset_slot(int32_t slot_id) {
     }
     if (static_cast<std::size_t>(slot_id) < state_->host_slot_pages.size()) {
         state_->host_slot_pages[static_cast<std::size_t>(slot_id)].clear();
-    }
-    if (static_cast<std::size_t>(slot_id) < state_->host_slot_pos.size()) {
-        state_->host_slot_pos[static_cast<std::size_t>(slot_id)] = 0;
     }
 }
 
@@ -418,8 +410,6 @@ void Inkling2Runtime::copy_slot(SlotRef dst_ref, SlotRef src_ref) {
         CUDA_CHECK(cudaMemcpyAsync(state_->v_win_at(0, dst), state_->v_win_at(0, src), wb,
                                    cudaMemcpyDeviceToDevice, s));
     }
-    state_->host_slot_pos[static_cast<std::size_t>(dst)] =
-        state_->host_slot_pos[static_cast<std::size_t>(src)];
     if (dst_ref.kind == SlotKind::active && src_ref.kind == SlotKind::active &&
         state_->batch_sampler.is_initialized()) {
         state_->batch_sampler.copy_slot(dst_ref.id, src_ref.id, s);
@@ -563,7 +553,7 @@ BatchResult Inkling2Runtime::step_batch(const BatchRequest& req) {
     if (needs_sampler_softcap && effective_req.active_slots > 0) {
         for (int b = 0; b < effective_req.active_slots; ++b) {
             SlotSampling ss = effective_req.sampling[static_cast<std::size_t>(b)];
-            if (ss.params.softcap <= 0.0f) ss.params.softcap = k_batch_logit_softcap;
+            if (ss.params.softcap <= 0.0f) ss.params.softcap = k_logit_softcap;
             softcapped_sampling[static_cast<std::size_t>(b)] = ss;
         }
         stage_req.sampling = std::span<const SlotSampling>(
@@ -622,15 +612,6 @@ BatchResult Inkling2Runtime::step_batch(const BatchRequest& req) {
     if (key.record_taps && state_->dev_batch_taps != nullptr) {
         res.verified_taps_bf16_dev = state_->dev_batch_taps;
         res.tap_row_stride_elems = k_num_taps * k_hidden;
-    }
-    for (int b = 0; b < req.active_slots; ++b) {
-        const SlotInput& si = req.slots[static_cast<std::size_t>(b)];
-        const int acc = b < static_cast<int>(res.slot_accepted_tokens.size())
-                            ? res.slot_accepted_tokens[static_cast<std::size_t>(b)]
-                            : 0;
-        if (si.slot_id >= 0 && acc > 0) {
-            state_->host_slot_pos[static_cast<std::size_t>(si.slot_id)] = si.seq_tokens + acc;
-        }
     }
     return res;
 }

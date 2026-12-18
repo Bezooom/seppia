@@ -28,7 +28,6 @@ namespace ctrl = kernels::control;
 namespace dense = kernels::dense;
 namespace head = kernels::head;
 
-constexpr float k_logit_softcap = 30.0f;
 constexpr std::size_t k_wide_align_bytes = 256;
 constexpr std::size_t k_wide_headroom_bytes = std::size_t{64} << 20;
 

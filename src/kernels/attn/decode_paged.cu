@@ -18,25 +18,6 @@ constexpr int k_pg_nw = k_pg_nt / 32;
 constexpr int k_pg_page = 16;
 constexpr int k_pg_max_rows = 16;
 
-inline int64_t attn_default_k_stride(kv::Format fmt) noexcept {
-    if (fmt == kv::Format::bf16) return static_cast<int64_t>(k_pg_page) * k_hkv * k_d * 2;
-    if (fmt == kv::Format::fp8) return static_cast<int64_t>(k_pg_page) * k_hkv * k_d;
-    const kv::Spec sp = kv::spec(fmt, k_d);
-    return static_cast<int64_t>(k_hkv) * static_cast<int64_t>(sp.k_block_bytes);
-}
-
-inline int64_t attn_default_v_stride(kv::Format fmt) noexcept {
-    if (fmt == kv::Format::bf16) return static_cast<int64_t>(k_pg_page) * k_hkv * k_d * 2;
-    if (fmt == kv::Format::fp8) return static_cast<int64_t>(k_pg_page) * k_hkv * k_d;
-    const kv::Spec sp = kv::spec(fmt, k_d);
-    return static_cast<int64_t>(k_hkv) * static_cast<int64_t>(sp.v_block_bytes);
-}
-
-inline int64_t attn_default_aux_stride(kv::Format fmt) noexcept {
-    const kv::Spec sp = kv::spec(fmt, k_d);
-    return static_cast<int64_t>(k_hkv) * static_cast<int64_t>(sp.aux_block_bytes);
-}
-
 template <bool Full>
 __device__ __forceinline__ void eval_conv_and_norm_step(
     const float* __restrict__ proj_row, const float* __restrict__ conv_w, float4& s0, float4& s1,
@@ -361,7 +342,9 @@ decode_paged_std_kernel(DecodePaged p, uint32_t zero_opaque) {
             load_bf16x4(&s_v_cur[d][4 * lane], vf);
             if constexpr (Full) {
                 const int lp = pos >> 4;
-                const int phys = (lp >= 0 && lp < p.max_pages_per_slot) ? bt[lp] : 0;
+                if (lp < 0 || lp >= p.max_pages_per_slot) continue;
+                const int phys = bt[lp];
+                if (phys < 0) continue;
                 const int64_t sub_off = (static_cast<int64_t>(pos & 15) * k_hkv + g) * k_d;
                 if constexpr (IsFp8) {
                     auto* const kd =
@@ -683,7 +666,9 @@ decode_paged_lb_kernel(DecodePaged p, uint32_t zero_opaque) {
         for (int d = warp; d < n_rows; d += k_pg_nw) {
             const int pos = pos0 + d;
             const int lp = pos >> 4;
-            const int phys = (lp >= 0 && lp < p.max_pages_per_slot) ? bt[lp] : 0;
+            if (lp < 0 || lp >= p.max_pages_per_slot) continue;
+            const int phys = bt[lp];
+            if (phys < 0) continue;
             const int sub = pos & 15;
             char* const k_blk = static_cast<char*>(p.k_cache) +
                                 static_cast<int64_t>(phys) * p.k_page_stride_bytes +
@@ -1019,9 +1004,15 @@ void decode_paged_impl(const DecodePaged& args, const gpu::Facts&, const gpu::Pa
                      args.conv_v_state_base && args.k_cache && args.v_cache && args.out,
                  "attn::decode_paged: null pointer");
     DecodePaged a = args;
-    if (a.k_page_stride_bytes <= 0) a.k_page_stride_bytes = attn_default_k_stride(a.format);
-    if (a.v_page_stride_bytes <= 0) a.v_page_stride_bytes = attn_default_v_stride(a.format);
-    if (a.aux_page_stride_bytes <= 0) a.aux_page_stride_bytes = attn_default_aux_stride(a.format);
+    if (a.k_page_stride_bytes <= 0) {
+        a.k_page_stride_bytes = static_cast<int64_t>(kv::k_bytes(a.format, k_pg_page));
+    }
+    if (a.v_page_stride_bytes <= 0) {
+        a.v_page_stride_bytes = static_cast<int64_t>(kv::v_bytes(a.format, k_pg_page));
+    }
+    if (a.aux_page_stride_bytes <= 0) {
+        a.aux_page_stride_bytes = static_cast<int64_t>(kv::aux_bytes(a.format, k_pg_page));
+    }
     if (a.ring_slot_stride_bytes <= 0) {
         a.ring_slot_stride_bytes = static_cast<int64_t>(k_window) * k_hkv * k_d * sizeof(uint16_t);
     }
@@ -1053,8 +1044,8 @@ void decode_paged_impl(const DecodePaged& args, const gpu::Facts&, const gpu::Pa
     if (kv::is_sealed(a.format)) {
         SEPPIA_CHECK(a.aux_cache && a.k_sink_base && a.v_sink_base && a.k_win_base && a.v_win_base,
                      "attn::decode_paged: sealed format requires aux/sink/win");
-        constexpr std::size_t smem = static_cast<std::size_t>(k_seal_lut_bytes);
         auto run_seal = [&](auto bk_c, auto bv_c) {
+            constexpr std::size_t smem = static_cast<std::size_t>(k_seal_lut_bytes);
             auto fn = decode_paged_seal_kernel<decltype(bk_c)::value, decltype(bv_c)::value>;
             set_dynamic_smem_once(fn, smem);
             CUDA_CHECK(pdl_launch(fn, grid, dim3(k_pg_nt), smem, cu_stream, use_pdl, a, 0u));

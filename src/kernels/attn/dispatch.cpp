@@ -34,7 +34,6 @@ void commit_conv_kv_slots_impl(const CommitConvKvSlots& args, Stream stream);
 void commit_sliding_slots_impl(const CommitSlidingSlots& args, Stream stream);
 void commit_full_kv_slots_impl(const CommitFullKvSlots& args, Stream stream);
 void pack_kv_paged_impl(const PackKvPaged& args, Stream stream);
-void seal_commit_slots_impl(const SealCommitSlots& args, Stream stream);
 void seal_step_slots_impl(const SealStepSlots& args, Stream stream);
 }  // namespace detail
 
@@ -278,10 +277,6 @@ void commit_full_kv_slots(const CommitFullKvSlots& args, Stream stream) {
 
 void pack_kv_paged(const PackKvPaged& args, Stream stream) {
     detail::pack_kv_paged_impl(args, stream);
-}
-
-void seal_commit_slots(const SealCommitSlots& args, Stream stream) {
-    detail::seal_commit_slots_impl(args, stream);
 }
 
 void seal_step_slots(const SealStepSlots& args, Stream stream) {

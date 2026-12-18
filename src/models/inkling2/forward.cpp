@@ -7,7 +7,6 @@
 #include "core/perf.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "models/common/dflash2.h"
-#include "models/common/suffix.h"
 #include "models/inkling2/kernels/vision/vision.h"
 #include "nn/attn.h"
 #include "nn/head.h"
@@ -36,7 +35,50 @@ namespace dense = kernels::dense;
 namespace head = kernels::head;
 namespace moe = kernels::moe;
 
-constexpr float k_logit_softcap = 30.0f;
+constexpr DensePart k_wproj_parts[5] = {
+    {k_seg_begin[seg_index(Seg::q)], k_seg_begin[seg_index(Seg::k)], 0},
+    {k_seg_begin[seg_index(Seg::k)], k_seg_begin[seg_index(Seg::v)], 1},
+    {k_seg_begin[seg_index(Seg::v)], k_seg_begin[seg_index(Seg::k_dyn)], 2},
+    {k_seg_begin[seg_index(Seg::k_dyn)], k_seg_begin[seg_index(Seg::v_dyn)], 1},
+    {k_seg_begin[seg_index(Seg::v_dyn)], k_seg_begin[k_num_segs], 2},
+};
+
+dense::Mix make_msg_mix(int rows, int l, int p, const ResidualBlocks& rb, const BlockTables* bt,
+                        const float* part, const float* y2, const edit::Visit& prev_mlp_edit,
+                        const float* message_queries, float* msgs_buf,
+                        const float*& write) noexcept {
+    const int i = l - k_loop_start;
+    const auto pm1 = static_cast<std::size_t>(p - 1);
+    const float* src_base = i == 0 ? part : rb.e[pm1];
+    const float* src_write = i == 0 ? y2 : nullptr;
+    if (i == 0) write = nullptr;
+    return make_mix_args(rows, bt->msg_blocks_dev[pm1], 1, src_base, src_write, prev_mlp_edit,
+                         i == 0 ? rb.e[pm1] : nullptr,
+                         message_queries + static_cast<std::size_t>(i) * 4 * k_hidden, 4, nullptr,
+                         nullptr, msgs_buf);
+}
+
+void bind_full_decode_paged(attn::DecodePaged& dp, const State& st, int fi, bool is_spec) noexcept {
+    const auto fiu = static_cast<std::size_t>(fi);
+    dp.k_cache = st.k_full[fiu];
+    dp.v_cache = st.v_full[fiu];
+    dp.aux_cache = st.aux_full[fiu];
+    dp.k_page_stride_bytes = st.k_page_stride_bytes;
+    dp.v_page_stride_bytes = st.v_page_stride_bytes;
+    dp.aux_page_stride_bytes = st.aux_page_stride_bytes;
+    dp.k_sink_base = st.k_sink_at(fi, 0);
+    dp.v_sink_base = st.v_sink_at(fi, 0);
+    dp.sink_slot_stride_bytes =
+        st.seal_sink_slot_stride_elems * static_cast<int64_t>(sizeof(uint16_t));
+    dp.k_win_base = st.k_win_at(fi, 0);
+    dp.v_win_base = st.v_win_at(fi, 0);
+    dp.win_slot_stride_bytes =
+        st.seal_win_slot_stride_elems * static_cast<int64_t>(sizeof(uint16_t));
+    dp.kv_stash = is_spec ? st.full_kv_stash_at(fi) : nullptr;
+    dp.format = st.kv_format;
+    dp.window = 0;
+    dp.log_scaling = true;
+}
 
 void set_gate_weights(dense::Gates& g, const weights::Dense& down, const weights::Dense& forget,
                       const weights::Dense& gain) {
@@ -285,15 +327,8 @@ void Inkling2Runtime::decode_visit_attn(
     if (!c.is_measuring()) {
         dense::Mix msg_mix{};
         if (msgs) {
-            const int i = l - k_loop_start;
-            const auto pm1 = static_cast<std::size_t>(p - 1);
-            const float* src_base = i == 0 ? part : rb.e[pm1];
-            const float* src_write = i == 0 ? y2 : nullptr;
-            const float* mq = weights_->message_queries + static_cast<std::size_t>(i) * 4 * k_hidden;
-            msg_mix = make_mix_args(m, bt->msg_blocks_dev[pm1], 1, src_base, src_write,
-                                    prev_mlp_edit, i == 0 ? rb.e[pm1] : nullptr, mq, 4, nullptr,
-                                    nullptr, msgs_buf);
-            if (i == 0) write = nullptr;
+            msg_mix = make_msg_mix(m, l, p, rb, bt, part, y2, prev_mlp_edit,
+                                   weights_->message_queries, msgs_buf, write);
         }
 
         const float* attn_q = l > 0 ? layer.attn_query : nullptr;
@@ -340,8 +375,6 @@ void Inkling2Runtime::decode_visit_attn(
 
     if (paged_slot != nullptr && layer.full) {
         if (!c.is_measuring()) {
-            const int fi = k_full_index[vu];
-            const auto fiu = static_cast<std::size_t>(fi);
             attn::DecodePaged dp{};
             dp.proj = proj_out;
             dp.slots_dev = paged_slot->slots_dev;
@@ -355,27 +388,11 @@ void Inkling2Runtime::decode_visit_attn(
             dp.conv_k_state_base = state_->conv_k_at(v, 0);
             dp.conv_v_state_base = state_->conv_v_at(v, 0);
             dp.conv_slot_stride_elems = state_->conv_kv_slot_stride_elems;
-            dp.k_cache = state_->k_full[fiu];
-            dp.v_cache = state_->v_full[fiu];
-            dp.aux_cache = state_->aux_full[fiu];
-            dp.k_page_stride_bytes = state_->k_page_stride_bytes;
-            dp.v_page_stride_bytes = state_->v_page_stride_bytes;
-            dp.aux_page_stride_bytes = state_->aux_page_stride_bytes;
-            dp.k_sink_base = state_->k_sink_at(fi, 0);
-            dp.v_sink_base = state_->v_sink_at(fi, 0);
-            dp.sink_slot_stride_bytes =
-                state_->seal_sink_slot_stride_elems * static_cast<int64_t>(sizeof(uint16_t));
-            dp.k_win_base = state_->k_win_at(fi, 0);
-            dp.v_win_base = state_->v_win_at(fi, 0);
-            dp.win_slot_stride_bytes =
-                state_->seal_win_slot_stride_elems * static_cast<int64_t>(sizeof(uint16_t));
             dp.block_tables = state_->dev_block_tables;
             dp.max_pages_per_slot = state_->max_pages_per_slot;
-            dp.format = state_->kv_format;
-            dp.window = 0;
-            dp.log_scaling = true;
             dp.read_only_verify = false;
             dp.out = attn_out.data;
+            bind_full_decode_paged(dp, *state_, k_full_index[vu], false);
             attn::decode_paged(dp, cfg_.facts, p_cfg, c.stream);
         }
     } else {
@@ -844,16 +861,9 @@ void Inkling2Runtime::emit_batch_multi(nn::Ctx& c, const BatchRequest& req,
                     auto mixf = c.alloc<float>(3 * R, k_hidden);
                     auto d_ws_buf = c.alloc_ws(dense_wb.scratch_bytes);
                     if (!c.is_measuring()) {
-                        const int i = l - k_loop_start;
-                        const auto pm1 = static_cast<std::size_t>(p - 1);
-                        const float* src_base = i == 0 ? part.data : rb.e[pm1];
-                        const float* src_write = i == 0 ? y2.data : nullptr;
-                        dense::Mix msg_mix = make_mix_args(
-                            R, bt->msg_blocks_dev[pm1], 1, src_base, src_write, prev_mlp_edit,
-                            i == 0 ? rb.e[pm1] : nullptr,
-                            weights_->message_queries + static_cast<std::size_t>(i) * 4 * k_hidden,
-                            4, nullptr, nullptr, msgs_buf.data);
-                        if (i == 0) write = nullptr;
+                        dense::Mix msg_mix =
+                            make_msg_mix(R, l, p, rb, bt, part.data, y2.data, prev_mlp_edit,
+                                         weights_->message_queries, msgs_buf.data, write);
                         dense::Mix ap = make_mix_args(
                             R, bt->attn_blocks_dev[vu], bt->attn_nblocks[vu], base, write,
                             prev_mlp_edit, partial_out, attn_q, attn_nq, nullptr, nullptr,
@@ -883,17 +893,9 @@ void Inkling2Runtime::emit_batch_multi(nn::Ctx& c, const BatchRequest& req,
                     if (msgs) {
                         auto mixf = c.alloc<float>(3 * R, k_hidden);
                         if (!c.is_measuring()) {
-                            const int i = l - k_loop_start;
-                            const auto pm1 = static_cast<std::size_t>(p - 1);
-                            const float* src_base = i == 0 ? part.data : rb.e[pm1];
-                            const float* src_write = i == 0 ? y2.data : nullptr;
-                            dense::Mix msg_mix = make_mix_args(
-                                R, bt->msg_blocks_dev[pm1], 1, src_base, src_write, prev_mlp_edit,
-                                i == 0 ? rb.e[pm1] : nullptr,
-                                weights_->message_queries +
-                                    static_cast<std::size_t>(i) * 4 * k_hidden,
-                                4, nullptr, nullptr, msgs_buf.data);
-                            if (i == 0) write = nullptr;
+                            dense::Mix msg_mix =
+                                make_msg_mix(R, l, p, rb, bt, part.data, y2.data, prev_mlp_edit,
+                                             weights_->message_queries, msgs_buf.data, write);
                             dense::Mix attn_mix = make_mix_args(
                                 R, bt->attn_blocks_dev[vu], bt->attn_nblocks[vu], base, write,
                                 prev_mlp_edit, partial_out, attn_q, attn_nq, nullptr, nullptr,
@@ -950,13 +952,6 @@ void Inkling2Runtime::emit_batch_multi(nn::Ctx& c, const BatchRequest& req,
                     }
                 } else {
                     auto proj_bf16 = c.alloc<uint16_t>(R, r_rows);
-                    constexpr DensePart k_wproj_parts[5] = {
-                        {k_seg_begin[seg_index(Seg::q)], k_seg_begin[seg_index(Seg::k)], 0},
-                        {k_seg_begin[seg_index(Seg::k)], k_seg_begin[seg_index(Seg::v)], 1},
-                        {k_seg_begin[seg_index(Seg::v)], k_seg_begin[seg_index(Seg::k_dyn)], 2},
-                        {k_seg_begin[seg_index(Seg::k_dyn)], k_seg_begin[seg_index(Seg::v_dyn)], 1},
-                        {k_seg_begin[seg_index(Seg::v_dyn)], k_seg_begin[k_num_segs], 2},
-                    };
                     const DensePart single_part{0, r_rows, 0};
                     const int n_parts = single ? 1 : (layer.full ? 5 : 3);
                     run_dense_prefill(c, layer.wproj, xin.data, single ? 1 : 3, proj_bf16.data,
@@ -992,26 +987,7 @@ void Inkling2Runtime::emit_batch_multi(nn::Ctx& c, const BatchRequest& req,
                 dp.read_only_verify = is_spec;
                 dp.out = attn_out.data;
                 if (layer.full) {
-                    const int fi = k_full_index[vu];
-                    const auto fiu = static_cast<std::size_t>(fi);
-                    dp.k_cache = state_->k_full[fiu];
-                    dp.v_cache = state_->v_full[fiu];
-                    dp.aux_cache = state_->aux_full[fiu];
-                    dp.k_page_stride_bytes = state_->k_page_stride_bytes;
-                    dp.v_page_stride_bytes = state_->v_page_stride_bytes;
-                    dp.aux_page_stride_bytes = state_->aux_page_stride_bytes;
-                    dp.k_sink_base = state_->k_sink_at(fi, 0);
-                    dp.v_sink_base = state_->v_sink_at(fi, 0);
-                    dp.sink_slot_stride_bytes =
-                        state_->seal_sink_slot_stride_elems * static_cast<int64_t>(sizeof(uint16_t));
-                    dp.k_win_base = state_->k_win_at(fi, 0);
-                    dp.v_win_base = state_->v_win_at(fi, 0);
-                    dp.win_slot_stride_bytes =
-                        state_->seal_win_slot_stride_elems * static_cast<int64_t>(sizeof(uint16_t));
-                    dp.kv_stash = is_spec ? state_->full_kv_stash_at(fi) : nullptr;
-                    dp.format = state_->kv_format;
-                    dp.window = 0;
-                    dp.log_scaling = true;
+                    bind_full_decode_paged(dp, *state_, k_full_index[vu], is_spec);
                 } else {
                     const int ri = k_ring_index[vu];
                     dp.k_cache = state_->k_ring_at(ri, 0);
@@ -1319,7 +1295,7 @@ PrefillResult Inkling2Runtime::prefill(const PrefillRequest& req, draft::Drafter
                      "inkling2::prefill: token range exceeds max_ctx_tokens");
     } else {
         SEPPIA_CHECK(req.start_pos >= 0 &&
-                         req.start_pos + total <= static_cast<int>(req.page_ids.size()) * 16,
+                         req.start_pos + total <= static_cast<int>(req.page_ids.size()) * k_page_tokens,
                      "inkling2::prefill: prompt exceeds provided page table");
         set_slot_pages(slot_id, req.page_ids);
     }
@@ -1357,9 +1333,6 @@ PrefillResult Inkling2Runtime::prefill(const PrefillRequest& req, draft::Drafter
 
         processed += t_len;
         if (!paged && slot_id == 0) state_->length = req.start_pos + processed;
-        if (static_cast<std::size_t>(slot_id) < state_->host_slot_pos.size()) {
-            state_->host_slot_pos[static_cast<std::size_t>(slot_id)] = req.start_pos + processed;
-        }
         log::progress("prefill",
                       "done=" + std::to_string(processed) + " total=" + std::to_string(total));
     }
@@ -1585,16 +1558,8 @@ void Inkling2Runtime::prefill_visit_attn(
         if (msgs) {
             auto mixf = c.alloc<float>(3 * t_len, k_hidden);
             if (!c.is_measuring()) {
-                const int i = l - k_loop_start;
-                const auto pm1 = static_cast<std::size_t>(p - 1);
-                const float* src_base = i == 0 ? part : rb.e[pm1];
-                const float* src_write = i == 0 ? y2 : nullptr;
-                dense::Mix msg_mix = make_mix_args(
-                    t_len, bt->msg_blocks_dev[pm1], 1, src_base, src_write, prev_mlp_edit,
-                    i == 0 ? rb.e[pm1] : nullptr,
-                    weights_->message_queries + static_cast<std::size_t>(i) * 4 * k_hidden, 4,
-                    nullptr, nullptr, msgs_buf);
-                if (i == 0) write = nullptr;
+                dense::Mix msg_mix = make_msg_mix(t_len, l, p, rb, bt, part, y2, prev_mlp_edit,
+                                                  weights_->message_queries, msgs_buf, write);
                 dense::Mix attn_mix = make_mix_args(
                     t_len, bt->attn_blocks_dev[vu], bt->attn_nblocks[vu], base, write,
                     prev_mlp_edit, partial_out, attn_q, attn_nq, nullptr, nullptr, mixf.data);
@@ -1623,13 +1588,6 @@ void Inkling2Runtime::prefill_visit_attn(
             ++tap;
         }
 
-        constexpr DensePart k_wproj_parts[5] = {
-            {k_seg_begin[seg_index(Seg::q)], k_seg_begin[seg_index(Seg::k)], 0},
-            {k_seg_begin[seg_index(Seg::k)], k_seg_begin[seg_index(Seg::v)], 1},
-            {k_seg_begin[seg_index(Seg::v)], k_seg_begin[seg_index(Seg::k_dyn)], 2},
-            {k_seg_begin[seg_index(Seg::k_dyn)], k_seg_begin[seg_index(Seg::v_dyn)], 1},
-            {k_seg_begin[seg_index(Seg::v_dyn)], k_seg_begin[k_num_segs], 2},
-        };
         const DensePart single_part{0, r_rows, 0};
         const int n_wproj_parts = single ? 1 : (layer.full ? 5 : 3);
         run_dense_prefill(c, layer.wproj, xin.data, single ? 1 : 3, proj.data, r_rows, t_len,
@@ -1743,7 +1701,7 @@ void Inkling2Runtime::prefill_visit_attn(
                     at.window = 0;
                 } else {
                     const auto& hp = state_->host_slot_pages[static_cast<std::size_t>(slot_id)];
-                    const int n_pages = math::ceil_div(pos0 + t_len, 16);
+                    const int n_pages = math::ceil_div(pos0 + t_len, k_page_tokens);
                     bool identity_pages = static_cast<int>(hp.size()) >= n_pages;
                     for (int pi = 0; pi < n_pages && identity_pages; ++pi) {
                         if (hp[static_cast<std::size_t>(pi)] != pi) identity_pages = false;

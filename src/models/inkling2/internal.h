@@ -252,7 +252,6 @@ struct State {
     std::vector<uint16_t*> batch_conv_attn_stash;
     std::vector<uint16_t*> batch_conv_mlp_stash;
     std::vector<std::vector<int32_t>> host_slot_pages;
-    std::vector<int> host_slot_pos;
     models::Sampler batch_sampler;
 
     void* full_kv_stash_at(int fi) const noexcept {
@@ -752,7 +751,7 @@ class Inkling2Runtime final : public ModelRuntime {
                        const int32_t* block_table = nullptr, float* logits_dst = nullptr);
     std::size_t measure_prefill_scratch(int max_chunk);
     void finalize_single_stream_graphs(int fitted_ctx_tokens);
-    void allocate_batch_state(const PoolConfig& cfg);
+    void allocate_batch_state();
     std::size_t measure_batch_scratch_bytes(int max_rows);
 
     void decode_visit_attn(nn::Ctx& c, int v, int l, int p, int m, const Layer& layer,

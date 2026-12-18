@@ -17,22 +17,6 @@ constexpr int k_pg_nt = 128;
 constexpr int k_pg_nw = k_pg_nt / 32;
 constexpr int k_pg_page = 16;
 
-inline int64_t pack_default_k_stride(kv::Format fmt) noexcept {
-    if (fmt == kv::Format::bf16) return static_cast<int64_t>(k_pg_page) * k_hkv * k_d * 2;
-    if (fmt == kv::Format::fp8) return static_cast<int64_t>(k_pg_page) * k_hkv * k_d;
-    return static_cast<int64_t>(k_hkv) * static_cast<int64_t>(kv::spec(fmt, k_d).k_block_bytes);
-}
-
-inline int64_t pack_default_v_stride(kv::Format fmt) noexcept {
-    if (fmt == kv::Format::bf16) return static_cast<int64_t>(k_pg_page) * k_hkv * k_d * 2;
-    if (fmt == kv::Format::fp8) return static_cast<int64_t>(k_pg_page) * k_hkv * k_d;
-    return static_cast<int64_t>(k_hkv) * static_cast<int64_t>(kv::spec(fmt, k_d).v_block_bytes);
-}
-
-inline int64_t pack_default_aux_stride(kv::Format fmt) noexcept {
-    return static_cast<int64_t>(k_hkv) * static_cast<int64_t>(kv::spec(fmt, k_d).aux_block_bytes);
-}
-
 template <class Codec>
 __global__ void __launch_bounds__(256)
 pack_kv_paged_lb_kernel(const uint16_t* __restrict__ k_src, const uint16_t* __restrict__ v_src,
@@ -268,52 +252,6 @@ pack_kv_paged_seal_blocks_kernel(const uint16_t* __restrict__ k_src,
     char* const aux_dst = aux_cache + static_cast<int64_t>(phys) * aux_page_stride +
                           static_cast<int64_t>(g) * k_seal_aux_bytes;
     attn_encode_seal_block<B>(smc, blk_dst, aux_dst, kv, warp, lane);
-}
-
-__global__ void __launch_bounds__(128)
-seal_commit_slots_kernel(SealCommitSlots args, uint32_t zero_opaque) {
-    const int v = static_cast<int>(blockIdx.x);
-    const int g = static_cast<int>(blockIdx.y);
-    const int b = static_cast<int>(blockIdx.z);
-    const int d = static_cast<int>(threadIdx.x);
-
-    pdl_wait_fenced(zero_opaque);
-    const SlotInput s = args.slots_dev[b];
-    const int acc = (s.slot_id >= 0) ? args.slot_accepted_dev[b] : 0;
-    if (s.slot_id < 0 || acc <= 0 || acc > 1 + s.draft_tokens || d >= k_d) {
-        pdl_launch_dependents();
-        return;
-    }
-    const auto* const stash = static_cast<const uint16_t*>(args.seal_kv_stash[v]);
-    auto* const k_sink = reinterpret_cast<uint16_t*>(
-        static_cast<char*>(args.k_sink_base[v]) +
-        static_cast<int64_t>(s.slot_id) * args.sink_slot_stride_bytes);
-    auto* const v_sink = reinterpret_cast<uint16_t*>(
-        static_cast<char*>(args.v_sink_base[v]) +
-        static_cast<int64_t>(s.slot_id) * args.sink_slot_stride_bytes);
-    auto* const k_win = reinterpret_cast<uint16_t*>(
-        static_cast<char*>(args.k_win_base[v]) +
-        static_cast<int64_t>(s.slot_id) * args.win_slot_stride_bytes);
-    auto* const v_win = reinterpret_cast<uint16_t*>(
-        static_cast<char*>(args.v_win_base[v]) +
-        static_cast<int64_t>(s.slot_id) * args.win_slot_stride_bytes);
-    for (int dt = 0; dt < acc; ++dt) {
-        const int64_t r = static_cast<int64_t>(s.offset_rows + dt);
-        const int64_t t = static_cast<int64_t>(s.seq_tokens) + dt;
-        const uint16_t kk = stash[((r * 2 + 0) * k_hkv + g) * k_d + d];
-        const uint16_t vv = stash[((r * 2 + 1) * k_hkv + g) * k_d + d];
-        if (t < k_seal_sink) {
-            const int64_t off = (static_cast<int64_t>(g) * k_seal_sink + t) * k_d + d;
-            k_sink[off] = kk;
-            v_sink[off] = vv;
-        } else {
-            const int64_t rslot = (t - k_seal_sink) & (k_seal_ring - 1);
-            const int64_t off = (static_cast<int64_t>(g) * k_seal_ring + rslot) * k_d + d;
-            k_win[off] = kk;
-            v_win[off] = vv;
-        }
-    }
-    pdl_launch_dependents();
 }
 
 template <int B>
@@ -623,10 +561,12 @@ void pack_kv_paged_impl(const PackKvPaged& args, Stream stream) {
     SEPPIA_CHECK(args.k && args.v && args.block_table && args.max_pages > 0 && args.k_cache &&
                      args.v_cache,
                  "attn::pack_kv_paged: null pointer");
-    const int64_t ks =
-        args.k_page_stride_bytes > 0 ? args.k_page_stride_bytes : pack_default_k_stride(args.format);
-    const int64_t vs =
-        args.v_page_stride_bytes > 0 ? args.v_page_stride_bytes : pack_default_v_stride(args.format);
+    const int64_t ks = args.k_page_stride_bytes > 0
+                           ? args.k_page_stride_bytes
+                           : static_cast<int64_t>(kv::k_bytes(args.format, k_pg_page));
+    const int64_t vs = args.v_page_stride_bytes > 0
+                           ? args.v_page_stride_bytes
+                           : static_cast<int64_t>(kv::v_bytes(args.format, k_pg_page));
     auto cu_stream = static_cast<cudaStream_t>(stream);
     const int blocks = math::ceil_div(args.tokens * k_hkv, 8);
     if (args.format == kv::Format::bf16) {
@@ -658,8 +598,9 @@ void pack_kv_paged_impl(const PackKvPaged& args, Stream stream) {
     }
     SEPPIA_CHECK(args.aux_cache && args.k_sink && args.v_sink && args.k_win && args.v_win,
                  "attn::pack_kv_paged: sealed requires aux/sink/win");
-    const int64_t as = args.aux_page_stride_bytes > 0 ? args.aux_page_stride_bytes
-                                                      : pack_default_aux_stride(args.format);
+    const int64_t as = args.aux_page_stride_bytes > 0
+                           ? args.aux_page_stride_bytes
+                           : static_cast<int64_t>(kv::aux_bytes(args.format, k_pg_page));
     constexpr int64_t k_sink_blocks = k_seal_sink >> 4;
     const int64_t old_b =
         std::max<int64_t>(k_sink_blocks, kv::seal_boundary(static_cast<int>(args.pos0)) >> 4);
@@ -706,19 +647,6 @@ void pack_kv_paged_impl(const PackKvPaged& args, Stream stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
-void seal_commit_slots_impl(const SealCommitSlots& args, Stream stream) {
-    SEPPIA_CHECK(args.full_visits >= 0 && args.full_visits <= kv::k_max_full_visits &&
-                     args.bucket_slots >= 0 && args.bucket_slots <= k_max_active_slots,
-                 "attn::seal_commit_slots: invalid dimensions");
-    if (args.full_visits == 0 || args.bucket_slots == 0) return;
-    SEPPIA_CHECK(args.slots_dev && args.slot_accepted_dev, "attn::seal_commit_slots: null pointer");
-    auto cu_stream = static_cast<cudaStream_t>(stream);
-    const dim3 grid(static_cast<unsigned>(args.full_visits), static_cast<unsigned>(k_hkv),
-                    static_cast<unsigned>(args.bucket_slots));
-    CUDA_CHECK(pdl_launch(seal_commit_slots_kernel, grid, dim3(k_d), 0, cu_stream,
-                          pdl_device_enabled(), args, 0u));
-}
-
 void seal_step_slots_impl(const SealStepSlots& args, Stream stream) {
     SEPPIA_CHECK(kv::is_sealed(args.format), "attn::seal_step_slots: format must be sealed");
     SEPPIA_CHECK(args.full_visits >= 0 && args.full_visits <= kv::k_max_full_visits &&
@@ -728,9 +656,15 @@ void seal_step_slots_impl(const SealStepSlots& args, Stream stream) {
     SEPPIA_CHECK(args.slots_dev && args.block_tables && args.max_pages_per_slot > 0,
                  "attn::seal_step_slots: null pointer");
     SealStepSlots a = args;
-    if (a.k_page_stride_bytes <= 0) a.k_page_stride_bytes = pack_default_k_stride(a.format);
-    if (a.v_page_stride_bytes <= 0) a.v_page_stride_bytes = pack_default_v_stride(a.format);
-    if (a.aux_page_stride_bytes <= 0) a.aux_page_stride_bytes = pack_default_aux_stride(a.format);
+    if (a.k_page_stride_bytes <= 0) {
+        a.k_page_stride_bytes = static_cast<int64_t>(kv::k_bytes(a.format, k_pg_page));
+    }
+    if (a.v_page_stride_bytes <= 0) {
+        a.v_page_stride_bytes = static_cast<int64_t>(kv::v_bytes(a.format, k_pg_page));
+    }
+    if (a.aux_page_stride_bytes <= 0) {
+        a.aux_page_stride_bytes = static_cast<int64_t>(kv::aux_bytes(a.format, k_pg_page));
+    }
     auto cu_stream = static_cast<cudaStream_t>(stream);
     const bool use_pdl = pdl_device_enabled();
     const int kb = (a.format == kv::Format::seal4 || a.format == kv::Format::seal42)
@@ -804,8 +738,12 @@ void commit_full_kv_slots_impl(const CommitFullKvSlots& args, Stream stream) {
     SEPPIA_CHECK(args.slots_dev && args.slot_accepted_dev && args.kv_stash_base,
                  "attn::commit_full_kv_slots: null pointer");
     CommitFullKvSlots a = args;
-    if (a.k_page_stride_bytes <= 0) a.k_page_stride_bytes = pack_default_k_stride(a.format);
-    if (a.v_page_stride_bytes <= 0) a.v_page_stride_bytes = pack_default_v_stride(a.format);
+    if (a.k_page_stride_bytes <= 0) {
+        a.k_page_stride_bytes = static_cast<int64_t>(kv::k_bytes(a.format, k_pg_page));
+    }
+    if (a.v_page_stride_bytes <= 0) {
+        a.v_page_stride_bytes = static_cast<int64_t>(kv::v_bytes(a.format, k_pg_page));
+    }
     auto cu_stream = static_cast<cudaStream_t>(stream);
     const dim3 grid(static_cast<unsigned>(a.full_visits), static_cast<unsigned>(k_hkv),
                     static_cast<unsigned>(a.bucket_slots));
