@@ -212,11 +212,11 @@ void test_two_image_identical_placeholder_isolation() {
     cfg.grow_step_pages = 16;
     KvPool pool(cfg);
 
-    constexpr int k_tile_px = 40;
+    constexpr image::GridSpec k_grid{.tile_px = 40};
     const PromptImage img1 = make_prompt_image(16, 160, 160, 0x10, 0xAA);
     const PromptImage img2 = make_prompt_image(16, 160, 160, 0x10, 0xBB);
-    const auto dig1 = compute_image_digests(std::span<const PromptImage>(&img1, 1), k_tile_px);
-    const auto dig2 = compute_image_digests(std::span<const PromptImage>(&img2, 1), k_tile_px);
+    const auto dig1 = compute_image_digests(std::span<const PromptImage>(&img1, 1), k_grid);
+    const auto dig2 = compute_image_digests(std::span<const PromptImage>(&img2, 1), k_grid);
     SEPPIA_TEST_EQ(dig1.size(), std::size_t{1});
     SEPPIA_TEST_EQ(dig1[0].token_count, 16);
     SEPPIA_TEST_CHECK(dig1[0].sha256 != dig2[0].sha256);
@@ -243,9 +243,9 @@ void test_two_image_identical_placeholder_isolation() {
     const PromptImage img_at_0_a = make_prompt_image(0, 160, 160, 0x20, 0x01);
     const PromptImage img_at_0_b = make_prompt_image(0, 160, 160, 0x20, 0x02);
     const auto d0_a =
-        compute_image_digests(std::span<const PromptImage>(&img_at_0_a, 1), k_tile_px);
+        compute_image_digests(std::span<const PromptImage>(&img_at_0_a, 1), k_grid);
     const auto d0_b =
-        compute_image_digests(std::span<const PromptImage>(&img_at_0_b, 1), k_tile_px);
+        compute_image_digests(std::span<const PromptImage>(&img_at_0_b, 1), k_grid);
 
     std::vector<int32_t> p0(48, -1);
     for (int i = 16; i < 48; ++i) p0[static_cast<std::size_t>(i)] = 300 + i;

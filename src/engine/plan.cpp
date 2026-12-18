@@ -20,11 +20,6 @@ constexpr std::size_t k_suffix_slot_est_bytes =
     static_cast<std::size_t>(draft::k_slot_suffix_hist_tokens) * (2 * sizeof(int32_t)) +
     static_cast<std::size_t>(draft::k_suffix_buckets) * (sizeof(int32_t) + sizeof(uint32_t));
 
-int image_token_count(const PromptImage& img, int tile_px) noexcept {
-    if (img.height_px <= 0 || img.width_px <= 0 || tile_px <= 0) return 0;
-    return math::ceil_div(img.height_px, tile_px) * math::ceil_div(img.width_px, tile_px);
-}
-
 }  // namespace
 
 PoolPlanResult pool(const PoolPlanInput& in) noexcept {
@@ -297,8 +292,9 @@ PoolPlanResult init_runtime_pool(models::ModelRuntime& runtime, draft::Drafter* 
 }
 
 void validate(const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
-              int max_ctx_tokens, int prefill_chunk_tokens, bool has_vision, int vision_tile_px,
-              bool supports_logprobs) {
+              int max_ctx_tokens, int prefill_chunk_tokens, bool has_vision,
+              const image::GridSpec& vision_grid, bool supports_logprobs,
+              bool allow_sliced_vision) {
     if (prompt.ids.empty()) {
         throw std::invalid_argument("plan::validate: prompt is empty");
     }
@@ -335,11 +331,11 @@ void validate(const Prompt& prompt, int max_new_tokens, const Sampling& sampling
                                    static_cast<std::size_t>(img.width_px) * 3) {
             throw std::invalid_argument("plan::validate: invalid prompt image dimensions");
         }
-        const int img_toks = image_token_count(img, vision_tile_px);
+        const int img_toks = vision_grid.tokens(img.height_px, img.width_px);
         if (img_toks <= 0) {
             throw std::invalid_argument("plan::validate: invalid prompt image token count");
         }
-        if (prefill_chunk_tokens > 0 && img_toks > prefill_chunk_tokens) {
+        if (!allow_sliced_vision && prefill_chunk_tokens > 0 && img_toks > prefill_chunk_tokens) {
             throw std::invalid_argument(
                 "plan::validate: single prompt image exceeds prefill_chunk_tokens");
         }
@@ -356,7 +352,7 @@ void validate(const Prompt& prompt, int max_new_tokens, const Sampling& sampling
     }
     bool covered = (negative_count == total_img_tokens);
     for (const PromptImage& img : prompt.images) {
-        const int img_toks = image_token_count(img, vision_tile_px);
+        const int img_toks = vision_grid.tokens(img.height_px, img.width_px);
         for (int k = 0; covered && k < img_toks; ++k) {
             covered = prompt.ids[static_cast<std::size_t>(img.token_pos + k)] < 0;
         }
@@ -409,12 +405,20 @@ int chunk_tokens(const ChunkInput& in) noexcept {
 
     int end = std::min(in.prompt_tokens, in.start_pos + cap);
     for (const PromptImage& img : in.images) {
-        const int img_toks = image_token_count(img, in.vision_tile_px);
+        const int img_toks = in.vision_grid.tokens(img.height_px, img.width_px);
         if (img_toks <= 0) continue;
         const int img_start = img.token_pos;
         const int img_end = img.token_pos + img_toks;
         if (img_start < end && end < img_end) {
-            if (img_start > in.start_pos) {
+            if (in.allow_sliced_vision) {
+                if (img_toks <= cap) {
+                    if (img_start > in.start_pos) {
+                        end = img_start;
+                    } else {
+                        end = std::min(in.prompt_tokens, img_end);
+                    }
+                }
+            } else if (img_start > in.start_pos) {
                 end = img_start;
             } else {
                 end = std::min(in.prompt_tokens, img_end);

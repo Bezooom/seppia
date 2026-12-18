@@ -208,22 +208,26 @@ DoctorModelReport probe_model_path(const fs::path& path) {
     m.is_gguf = is_primary_gguf;
     if (!m.is_gguf) {
         const fs::path meta_dir = is_dir ? resolved : resolved.parent_path();
-        m.has_config = checkpoint::read_optional_meta_text(resolved, "config.json").has_value();
+        m.has_config = checkpoint::read_optional_meta_text(resolved, "config.json").has_value() ||
+                       checkpoint::read_optional_meta_text(resolved, "params.json").has_value();
         const bool has_tok_json =
             checkpoint::read_optional_meta_text(resolved, "tokenizer.json").has_value();
+        const bool has_tekken =
+            checkpoint::read_optional_meta_text(resolved, "tekken.json").has_value();
         const bool has_tiktoken =
             checkpoint::read_optional_meta_text(resolved, "tiktoken.model").has_value();
-        m.has_tokenizer = has_tok_json || has_tiktoken;
-        m.tokenizer = has_tok_json ? "tokenizer.json" : (has_tiktoken ? "tiktoken.model" : "missing");
+        m.has_tokenizer = has_tok_json || has_tekken || has_tiktoken;
+        m.tokenizer = has_tok_json ? "tokenizer.json"
+                    : (has_tekken ? "tekken.json" : (has_tiktoken ? "tiktoken.model" : "missing"));
         m.chat_template = detect_chat_template(meta_dir);
         const bool mtp_sidecar = fs::is_regular_file(meta_dir / "mtp.safetensors", ec);
         const bool mtp_inline = !mtp_sidecar && has_shard_mtp(meta_dir);
         m.has_mtp = mtp_sidecar || mtp_inline;
         m.mtp = mtp_sidecar ? "mtp.safetensors" : (mtp_inline ? "native" : "none");
         if (!m.has_config) {
-            m.error = "missing config.json";
+            m.error = "missing config.json / params.json";
         } else if (!m.has_tokenizer) {
-            m.error = "missing tokenizer.json / tiktoken.model";
+            m.error = "missing tokenizer.json / tekken.json / tiktoken.model";
         }
     }
     if (m.error.empty()) {

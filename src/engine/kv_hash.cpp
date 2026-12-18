@@ -159,8 +159,8 @@ std::array<uint64_t, 4> sha256_bytes(std::span<const uint8_t> data) noexcept {
 }
 
 std::vector<tier::ImageDigest> compute_image_digests(std::span<const PromptImage> images,
-                                                     int tile_px) {
-    if (tile_px <= 0) {
+                                                     const image::GridSpec& grid) {
+    if (grid.tile_px <= 0) {
         throw std::invalid_argument("compute_image_digests: tile_px must be > 0");
     }
     std::vector<tier::ImageDigest> out;
@@ -174,20 +174,22 @@ std::vector<tier::ImageDigest> compute_image_digests(std::span<const PromptImage
         if (img.rgb->size() != expected_bytes) {
             throw std::invalid_argument("compute_image_digests: RGB buffer size mismatch");
         }
-        const int patch_rows = math::ceil_div(img.height_px, tile_px);
-        const int patch_cols = math::ceil_div(img.width_px, tile_px);
-        const int token_count = patch_rows * patch_cols;
+        const image::GridDims d = grid.dims(img.height_px, img.width_px);
 
         Sha256 h;
         h.update_u32_le(static_cast<uint32_t>(img.width_px));
         h.update_u32_le(static_cast<uint32_t>(img.height_px));
-        h.update_u32_le(static_cast<uint32_t>(patch_rows));
-        h.update_u32_le(static_cast<uint32_t>(patch_cols));
-        h.update_u32_le(static_cast<uint32_t>(tile_px));
+        h.update_u32_le(static_cast<uint32_t>(d.rows));
+        h.update_u32_le(static_cast<uint32_t>(d.cols));
+        h.update_u32_le(static_cast<uint32_t>(grid.tile_px));
+        h.update_u32_le(static_cast<uint32_t>(grid.row_extra_tokens));
+        h.update_u32_le(static_cast<uint32_t>(grid.image_extra_tokens));
+        h.update_u32_le(static_cast<uint32_t>(grid.max_side_px));
+        h.update_u32_le(static_cast<uint32_t>(grid.resize_policy));
         if (!img.rgb->empty()) {
             h.update(img.rgb->data(), img.rgb->size());
         }
-        out.push_back(tier::ImageDigest{img.token_pos, token_count, h.finish()});
+        out.push_back(tier::ImageDigest{img.token_pos, d.tokens, h.finish()});
     }
     return out;
 }

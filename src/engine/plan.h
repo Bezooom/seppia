@@ -59,8 +59,9 @@ PoolPlanResult init_runtime_pool(models::ModelRuntime& runtime, draft::Drafter* 
                                  const RuntimePoolOptions& opts);
 
 void validate(const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
-              int max_ctx_tokens, int prefill_chunk_tokens, bool has_vision, int vision_tile_px,
-              bool supports_logprobs);
+              int max_ctx_tokens, int prefill_chunk_tokens, bool has_vision,
+              const image::GridSpec& vision_grid, bool supports_logprobs,
+              bool allow_sliced_vision = false);
 
 bool can_admit(const KvPoolStats& stats, int page_tokens, int unmatched_tokens,
                int headroom_tokens = 256, double max_active_kv_ratio = 0.92) noexcept;
@@ -74,8 +75,9 @@ struct ChunkInput {
     int active_decode_slots = 0;
     int itl_target_ms = 0;
     double measured_prefill_tok_s = 0.0;
-    int vision_tile_px = 40;
+    image::GridSpec vision_grid{};
     std::span<const PromptImage> images{};
+    bool allow_sliced_vision = false;
 };
 
 int chunk_tokens(const ChunkInput& in) noexcept;

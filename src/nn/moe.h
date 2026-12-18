@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <type_traits>
 
 namespace seppia::nn {
@@ -74,19 +75,19 @@ struct MoE {
                         Tensor<__nv_bfloat16> down_out, Tensor<float> wts_out,
                         const kernels::moe::Workspace& ws = {},
                         const kernels::moe::cache::Table* cache = nullptr,
-                        RouterScore score = RouterScore::sigmoid,
+                        std::optional<RouterScore> score = std::nullopt,
                         const std::uint8_t* alt_bias_mask = nullptr) const;
 
     void prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_logits,
                  Tensor<__nv_bfloat16> out, const kernels::moe::Workspace& ws = {},
                  const kernels::moe::cache::Table* cache = nullptr,
-                 RouterScore score = RouterScore::sigmoid,
+                 std::optional<RouterScore> score = std::nullopt,
                  const std::uint8_t* alt_bias_mask = nullptr) const;
 
     Tensor<__nv_bfloat16> prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_logits,
                                   const kernels::moe::Workspace& ws = {},
                                   const kernels::moe::cache::Table* cache = nullptr,
-                                  RouterScore score = RouterScore::sigmoid,
+                                  std::optional<RouterScore> score = std::nullopt,
                                   const std::uint8_t* alt_bias_mask = nullptr) const {
         auto out = c.alloc<__nv_bfloat16>(x.rows, x.cols);
         prefill(c, x, router_logits, out, ws, cache, score, alt_bias_mask);

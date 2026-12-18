@@ -250,6 +250,7 @@ const text::ChatDialect& chat_dialect() noexcept {
             .param_string_true_attr = {},
             .param_string_false_attr = {},
         },
+        .tool_framing = text::ToolFraming::inline_xml,
     };
     return k_dialect;
 }

@@ -38,13 +38,14 @@ struct Image {
     std::vector<std::uint8_t> rgb;
     std::uint64_t hash = 0;
 
-    [[nodiscard]] int rows() const noexcept { return (height_px + tile_px - 1) / tile_px; }
-    [[nodiscard]] int cols() const noexcept { return (width_px + tile_px - 1) / tile_px; }
-    [[nodiscard]] int tokens() const noexcept {
+    [[nodiscard]] GridDims dims() const noexcept {
         GridSpec g = grid;
         g.tile_px = tile_px;
-        return g.tokens(height_px, width_px);
+        return g.dims(height_px, width_px);
     }
+    [[nodiscard]] int rows() const noexcept { return dims().rows; }
+    [[nodiscard]] int cols() const noexcept { return dims().cols; }
+    [[nodiscard]] int tokens() const noexcept { return dims().tokens; }
 };
 
 [[nodiscard]] inline int tokens(int height_px, int width_px, int tile_px = k_tile_px) noexcept {
@@ -70,6 +71,9 @@ struct Image {
 
 [[nodiscard]] std::vector<std::uint8_t> reduce(std::span<const std::uint8_t> rgb, int height_px, int width_px,
                                                int out_height_px, int out_width_px);
+
+[[nodiscard]] std::vector<float> resize_bicubic_opencv(std::span<const std::uint8_t> rgb, int height_px, int width_px,
+                                                       int out_height_px, int out_width_px);
 
 [[nodiscard]] std::uint64_t hash_pixels(int width_px, int height_px, std::span<const std::uint8_t> rgb) noexcept;
 

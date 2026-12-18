@@ -258,6 +258,19 @@ std::string_view quantized_effort(const Json& effort, bool thinking) {
     return "high";
 }
 
+std::string_view three_tier_lhm_effort(const Json& effort, bool thinking) {
+    if (!thinking) return "low";
+    if (effort.is_number()) {
+        const double v = effort.get<double>();
+        return v < 0.4 ? "low" : v < 0.8 ? "high" : "max";
+    }
+    if (!effort.is_string()) return "high";
+    const std::string& level = effort.get_ref<const std::string&>();
+    if (level == "none" || level == "minimal" || level == "low") return "low";
+    if (level == "xhigh" || level == "max") return "max";
+    return "high";
+}
+
 std::vector<int32_t> encode_prompt(const detail::FormatData& fmt, const std::string& text) {
     detail::RenderCache& cache = *fmt.cache;
     std::deque<std::shared_ptr<const detail::RenderCache::Entry>> entries;
@@ -319,10 +332,24 @@ std::vector<int32_t> encode_prompt(const detail::FormatData& fmt, const std::str
 
 template <class DialectArg>
 ChatFormat load_from_gguf(const gguf::File& file, DialectArg&& dialect_arg) {
+    Tokenizer tok = Tokenizer::from_gguf(file);
     const auto tmpl = file.kv_string("tokenizer.chat_template");
-    if (!tmpl || tmpl->empty()) throw std::invalid_argument("gguf: missing tokenizer.chat_template");
-    return ChatFormat::from_parts(Tokenizer::from_gguf(file), std::string(*tmpl),
-                                  std::forward<DialectArg>(dialect_arg));
+    const std::string tmpl_str = tmpl ? std::string(*tmpl) : std::string();
+    if constexpr (std::is_same_v<std::decay_t<DialectArg>, ChatDialect>) {
+        if (tmpl_str.empty() && dialect_arg.fallback_template.empty()) {
+            throw std::invalid_argument("gguf: missing tokenizer.chat_template");
+        }
+        return ChatFormat::from_parts(std::move(tok), tmpl_str, dialect_arg);
+    } else {
+        const ChatDialect* matched = ChatFormat::match_dialect(tok, dialect_arg);
+        if (matched == nullptr) {
+            throw std::invalid_argument("tokenizer does not match any registered chat dialect");
+        }
+        if (tmpl_str.empty() && matched->fallback_template.empty()) {
+            throw std::invalid_argument("gguf: missing tokenizer.chat_template");
+        }
+        return ChatFormat::from_parts(std::move(tok), tmpl_str, *matched);
+    }
 }
 
 template <class DialectArg>
@@ -434,9 +461,18 @@ ChatFormat ChatFormat::from_parts(Tokenizer tokenizer, const std::string& chat_t
         if (!dialect.tool_close.empty()) {
             if (const auto id = tok.token_id(dialect.tool_close)) data->tool_close_id = *id;
         }
+        if (!dialect.tool_args_sep.empty()) {
+            if (const auto id = tok.token_id(dialect.tool_args_sep)) data->tool_args_id = *id;
+        }
+        if (!dialect.tool_call_id_sep.empty()) {
+            if (const auto id = tok.token_id(dialect.tool_call_id_sep)) data->tool_call_id_id = *id;
+        }
         if (data->think_open_id >= 0) data->content_kind[data->think_open_id] = 1;
         if (data->think_close_id >= 0) data->content_kind[data->think_close_id] = 2;
-        if (data->tool_open_id >= 0) data->content_kind[data->tool_open_id] = 4;
+        if (data->tool_open_id >= 0) {
+            data->content_kind[data->tool_open_id] =
+                data->effective_tool_framing() == ToolFraming::control_token_json ? 5 : 4;
+        }
         if (data->tool_close_id >= 0) data->content_kind[data->tool_close_id] = 2;
     } else {
         if (!dialect.turn_open.empty()) data->turn_open_id = require_id(tok, dialect.turn_open);
@@ -545,6 +581,9 @@ ChatFormat::GrammarSpec ChatFormat::grammar_spec() const {
     spec.tool_open = data_->tool_open_tag();
     spec.tool_close = data_->tool_close_tag();
     spec.tag_tools = data_->dialect.tag_tools;
+    spec.tool_framing = data_->effective_tool_framing();
+    if (data_->tool_args_id >= 0) spec.tool_args_sep_token = data_->tool_args_id;
+    if (data_->tool_call_id_id >= 0) spec.tool_call_id_sep_token = data_->tool_call_id_id;
     if (data_->is_inline_tags()) {
         if (data_->think_open_id >= 0) spec.think_open_token = data_->think_open_id;
         if (data_->think_close_id >= 0) {
@@ -578,6 +617,7 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
     if (!tools.is_null() && !tools.is_array()) throw ChatError("'tools' must be a list", "tools");
     const ChatDialect& d = data_->dialect;
     const bool quant_effort = d.effort_policy == EffortPolicy::quantized_four_tier;
+    const bool lhm_effort = d.effort_policy == EffortPolicy::three_tier_lhm;
     const bool effort_off_alias =
         quant_effort && options.reasoning_effort.is_string() &&
         uni::py_lower(uni::py_strip(options.reasoning_effort.get_ref<const std::string&>())) ==
@@ -626,9 +666,16 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
     context["tools"] = std::move(tool_schemas);
     context["documents"] = nullptr;
     context["add_generation_prompt"] = d.add_generation_prompt;
+    if (const auto bos = data_->tokenizer.bos_token_id()) {
+        context["bos_token"] = std::string(data_->tokenizer.token_bytes_view(*bos));
+    }
+    if (const auto eos = data_->tokenizer.eos_token_id()) {
+        context["eos_token"] = std::string(data_->tokenizer.token_bytes_view(*eos));
+    }
     context["reasoning_effort"] =
-        (!quant_effort && !py::truthy(options.enable_thinking) && effort.is_null()) ? Json("none")
-                                                                                    : effort;
+        (!quant_effort && !lhm_effort && !py::truthy(options.enable_thinking) && effort.is_null())
+            ? Json("none")
+            : effort;
 
     if (d.normalize_content_parts) {
         for (Json& m : context["messages"]) {
@@ -642,6 +689,9 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
         tier_level = quantized_effort(effort, py::truthy(options.enable_thinking));
         context["enable_thinking"] = tier_level != "off";
         context["reasoning_effort"] = std::string(tier_level);
+    } else if (lhm_effort) {
+        tier_level = three_tier_lhm_effort(effort, py::truthy(options.enable_thinking));
+        context["reasoning_effort"] = std::string(tier_level);
     }
     try {
         prompt.text = data_->chat_template.render(context);
@@ -649,20 +699,23 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
         throw ChatError(std::string("chat template error: ") + e.what());
     }
     bool appended_gen_prompt = false;
-    if (data_->is_inline_tags()) {
-        if (data_->think_open_id >= 0 && data_->think_close_id >= 0) {
-            const bool thinking_off =
-                quant_effort ? (tier_level == "off") : !py::truthy(options.enable_thinking);
-            prompt.prefill_ids =
-                thinking_off ? no_thinking_prefill() : std::vector<int32_t>{data_->think_open_id};
-        }
-    } else if (!py::truthy(options.enable_thinking) && !options.force_tool_call && !has_tools) {
+    if (!data_->is_inline_tags() && !py::truthy(options.enable_thinking) &&
+        !options.force_tool_call && !has_tools) {
         prompt.text += d.turn_open;
         prompt.text += d.text_channel;
         prompt.prefill_ids = no_thinking_prefill();
         appended_gen_prompt = true;
     }
     prompt.ids = encode_prompt(*data_, prompt.text);
+    if (data_->is_inline_tags() && data_->think_open_id >= 0 && data_->think_close_id >= 0) {
+        if (!prompt.ids.empty() && prompt.ids.back() == data_->think_open_id) {
+            prompt.prefill_ids = {data_->think_open_id};
+        } else if (prompt.ids.size() >= 2 &&
+                   prompt.ids[prompt.ids.size() - 2] == data_->think_open_id &&
+                   prompt.ids.back() == data_->think_close_id) {
+            prompt.prefill_ids = no_thinking_prefill();
+        }
+    }
     if ((d.add_generation_prompt || appended_gen_prompt) && data_->turn_open_id >= 0 &&
         prompt.ids.size() > 1) {
         constexpr std::size_t k_max_gen_prompt_scan = 32;

@@ -1,5 +1,6 @@
 #include "core/perf.h"
 #include "models/common/spec_helpers.h"
+#include "models/nemochonk/prompt.h"
 #include "text/chat.h"
 #include "text/grammar.h"
 #include "inkling2_chat_fixture.h"
@@ -9,6 +10,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -1087,6 +1089,74 @@ void test_thinking_guard_solo_gate_boundaries() {
     seppia::perf::state().reset();
 }
 
+void test_control_token_json_and_optional_think() {
+    seppia::test::TempDir tmp("seppia_nc_gram");
+    nlohmann::json tj;
+    tj["config"] = {
+        {"pattern", "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s+"},
+        {"num_vocab_tokens", 131072},
+        {"default_vocab_size", 1024},
+        {"default_num_special_tokens", 1000},
+        {"version", "v15"},
+    };
+    tj["special_tokens"] = nlohmann::json::array({
+        {{"rank", 0}, {"token_str", "<unk>"}, {"is_control", true}},
+        {{"rank", 1}, {"token_str", "<s>"}, {"is_control", true}},
+        {{"rank", 2}, {"token_str", "</s>"}, {"is_control", true}},
+        {{"rank", 3}, {"token_str", "[INST]"}, {"is_control", true}},
+        {{"rank", 4}, {"token_str", "[/INST]"}, {"is_control", true}},
+        {{"rank", 5}, {"token_str", "[TOOL_CALLS]"}, {"is_control", true}},
+        {{"rank", 6}, {"token_str", "[CALL_ID]"}, {"is_control", true}},
+        {{"rank", 7}, {"token_str", "[ARGS]"}, {"is_control", true}},
+        {{"rank", 34}, {"token_str", "[THINK]"}, {"is_control", true}},
+        {{"rank", 35}, {"token_str", "[/THINK]"}, {"is_control", true}},
+    });
+    auto& vocab = tj["vocab"];
+    vocab = nlohmann::json::array();
+    auto b64_byte = [](uint8_t b) -> std::string {
+        static constexpr char k_t[] =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out(4, '=');
+        out[0] = k_t[(b >> 2) & 0x3F];
+        out[1] = k_t[(b & 0x03) << 4];
+        return out;
+    };
+    for (int i = 0; i < 256; ++i) {
+        vocab.push_back({{"rank", i}, {"token_bytes", b64_byte(static_cast<uint8_t>(i))}});
+    }
+    {
+        std::ofstream ofs(tmp.child("tekken.json"));
+        ofs << tj.dump();
+    }
+
+    const Tokenizer tok = Tokenizer::load(tmp.path());
+    const ChatDialect& dial = seppia::models::nemochonk::chat_dialect();
+    const ChatFormat fmt =
+        ChatFormat::from_parts(tok, std::string(dial.fallback_template), dial);
+    GrammarEngine engine(fmt);
+
+    const nlohmann::ordered_json tools = nlohmann::ordered_json::parse(
+        R"([{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}])");
+    ToolChoice tc{ToolChoiceKind::named, "read"};
+
+    {
+        auto c = engine.create_tool_constraint(tc, tools, false, true, {});
+        SEPPIA_TEST_CHECK(c != nullptr);
+        SEPPIA_TEST_CHECK(accept_sequence(
+            *c, fmt.tokenizer(),
+            "[TOOL_CALLS]read[CALL_ID]abc123456[ARGS]{\"path\":\"/tmp/x\"}</s>"));
+        SEPPIA_TEST_CHECK(!c->is_active());
+    }
+    {
+        auto c = engine.create_tool_constraint(tc, tools, false, true, {});
+        SEPPIA_TEST_CHECK(c != nullptr);
+        SEPPIA_TEST_CHECK(accept_sequence(
+            *c, fmt.tokenizer(),
+            "[THINK]planning[/THINK][TOOL_CALLS]read[CALL_ID]abc123456[ARGS]{\"path\":\"a\"}</s>"));
+        SEPPIA_TEST_CHECK(!c->is_active());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1102,5 +1172,6 @@ int main() {
         test_thinking_guard_close_note_and_rollback();
         test_thinking_guard_mid_round_and_forced_tokens();
         test_thinking_guard_solo_gate_boundaries();
+        test_control_token_json_and_optional_think();
     });
 }

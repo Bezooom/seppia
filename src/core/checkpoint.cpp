@@ -461,7 +461,10 @@ std::filesystem::path resolve_model_path(const std::filesystem::path& path) {
         throw std::runtime_error("model path is not a regular file or directory: " +
                                  os::path_utf8(located));
     }
-    if (fs::is_regular_file(located / "config.json", ec)) return located;
+    if (fs::is_regular_file(located / "config.json", ec) ||
+        fs::is_regular_file(located / "params.json", ec)) {
+        return located;
+    }
 
     std::vector<fs::path> direct = find_primary_checkpoints_in_dir(located);
     if (direct.size() == 1) return direct.front();
@@ -563,17 +566,31 @@ FingerprintSources collect_fingerprint_sources(const std::filesystem::path& mode
     }
     if (fs::is_directory(resolved, ec)) {
         std::vector<fs::path> shards;
+        std::vector<fs::path> meta;
         std::vector<fs::path> fallback;
         for (const auto& entry : fs::directory_iterator(resolved, ec)) {
             if (!entry.is_regular_file(ec)) continue;
+            const std::string fname = os::path_utf8(entry.path().filename());
             const std::string ext = parse::ascii_lower(os::path_utf8(entry.path().extension()));
             if (ext == ".safetensors") {
                 shards.push_back(entry.path());
-            } else if (!os::path_utf8(entry.path().filename()).starts_with('.')) {
+            } else if (fname == "config.json" || fname == "params.json" || fname == "tekken.json") {
+                meta.push_back(entry.path());
+            } else if (!fname.starts_with('.')) {
                 fallback.push_back(entry.path());
             }
         }
-        out.files = shards.empty() ? std::move(fallback) : std::move(shards);
+        if (!shards.empty()) {
+            out.files = std::move(shards);
+            out.files.insert(out.files.end(), std::make_move_iterator(meta.begin()),
+                             std::make_move_iterator(meta.end()));
+        } else if (!meta.empty()) {
+            out.files = std::move(meta);
+            out.files.insert(out.files.end(), std::make_move_iterator(fallback.begin()),
+                             std::make_move_iterator(fallback.end()));
+        } else {
+            out.files = std::move(fallback);
+        }
         std::sort(out.files.begin(), out.files.end(), [](const fs::path& a, const fs::path& b) {
             return os::path_utf8(a.filename()) < os::path_utf8(b.filename());
         });

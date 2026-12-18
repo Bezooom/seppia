@@ -103,4 +103,70 @@ std::vector<std::uint8_t> reduce(std::span<const std::uint8_t> rgb, int height_p
     return out;
 }
 
+std::vector<float> resize_bicubic_opencv(std::span<const std::uint8_t> rgb, int height_px, int width_px,
+                                         int out_height_px, int out_width_px) {
+    if (height_px < 1 || width_px < 1 || out_height_px < 1 || out_width_px < 1 ||
+        rgb.size() != std::size_t(height_px) * std::size_t(width_px) * 3u) {
+        throw std::invalid_argument("image::resize_bicubic_opencv: bad sizes");
+    }
+    const std::size_t out_elems = std::size_t(out_height_px) * std::size_t(out_width_px) * 3u;
+    std::vector<float> out(out_elems);
+    if (height_px == out_height_px && width_px == out_width_px) {
+        constexpr float k_inv_255 = 1.0f / 255.0f;
+        for (std::size_t i = 0; i < out_elems; ++i) {
+            out[i] = static_cast<float>(rgb[i]) * k_inv_255;
+        }
+        return out;
+    }
+
+    struct CubicFilter {
+        int idx[4];
+        float w[4];
+    };
+    const auto build_filters = [](int in_px, int out_px) {
+        std::vector<CubicFilter> result(static_cast<std::size_t>(out_px));
+        const double scale = static_cast<double>(in_px) / static_cast<double>(out_px);
+        constexpr float k_a = -0.75f;
+        for (int i = 0; i < out_px; ++i) {
+            const float pos = static_cast<float>((static_cast<double>(i) + 0.5) * scale - 0.5);
+            const int base = static_cast<int>(std::floor(pos));
+            const float x = pos - static_cast<float>(base);
+            const float y = 1.0f - x;
+            CubicFilter& f = result[static_cast<std::size_t>(i)];
+            for (int j = 0; j < 4; ++j) {
+                f.idx[j] = std::clamp(base + j - 1, 0, in_px - 1);
+            }
+            f.w[0] = k_a * x * y * y;
+            f.w[1] = ((k_a + 2.0f) * x - (k_a + 3.0f)) * x * x + 1.0f;
+            f.w[2] = ((k_a + 2.0f) * y - (k_a + 3.0f)) * y * y + 1.0f;
+            f.w[3] = 1.0f - f.w[0] - f.w[1] - f.w[2];
+        }
+        return result;
+    };
+
+    const std::vector<CubicFilter> cols = build_filters(width_px, out_width_px);
+    const std::vector<CubicFilter> rows = build_filters(height_px, out_height_px);
+    constexpr float k_inv_255 = 1.0f / 255.0f;
+    std::size_t dst_off = 0;
+    for (const CubicFilter& row : rows) {
+        for (const CubicFilter& col : cols) {
+            float acc[3] = {0.0f, 0.0f, 0.0f};
+            for (int j = 0; j < 4; ++j) {
+                const std::size_t row_off = std::size_t(row.idx[j]) * std::size_t(width_px) * 3u;
+                for (int i = 0; i < 4; ++i) {
+                    const std::uint8_t* p = rgb.data() + row_off + std::size_t(col.idx[i]) * 3u;
+                    const float w = col.w[i] * row.w[j];
+                    acc[0] += static_cast<float>(p[0]) * w;
+                    acc[1] += static_cast<float>(p[1]) * w;
+                    acc[2] += static_cast<float>(p[2]) * w;
+                }
+            }
+            out[dst_off++] = acc[0] * k_inv_255;
+            out[dst_off++] = acc[1] * k_inv_255;
+            out[dst_off++] = acc[2] * k_inv_255;
+        }
+    }
+    return out;
+}
+
 }  // namespace seppia::image

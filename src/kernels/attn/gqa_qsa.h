@@ -23,7 +23,8 @@ inline constexpr int k_gqa_seal_halves = 2;
 inline constexpr int k_gqa_max_splits = 128;
 inline constexpr int k_qsa_head_dim = 128;
 inline constexpr int k_qsa_compress_ratio = 4;
-inline constexpr int k_qsa_max_top_blocks = 512;
+inline constexpr int k_qsa_max_top_blocks = 2048;
+inline constexpr int k_qsa_grouped_max_top_blocks = 512;
 
 struct GqaShape {
     int q_heads = 16;
@@ -256,6 +257,7 @@ struct QsaIndexAppend {
     bool save_tail = true;
     const int32_t* block_table = nullptr;
     int max_pages = 0;
+    const float* k_norm_bias = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexAppend>);
 static_assert(!std::is_polymorphic_v<QsaIndexAppend>);
@@ -277,6 +279,7 @@ struct QsaIndexAppendBatch {
     const int32_t* tokens_dev = nullptr;
     const int32_t* block_table = nullptr;
     int max_pages = 0;
+    const float* k_norm_bias[kv::k_max_full_visits]{};
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexAppendBatch>);
 static_assert(!std::is_polymorphic_v<QsaIndexAppendBatch>);
@@ -304,6 +307,8 @@ struct QsaIndexSelect {
     bool sort_output = true;
     const int32_t* block_table = nullptr;
     int max_pages = 0;
+    const uint16_t* q_weights_bf16 = nullptr;
+    float score_scale = 0.0f;
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexSelect>);
 static_assert(!std::is_polymorphic_v<QsaIndexSelect>);
@@ -615,6 +620,7 @@ struct QsaIndexAppendPaged {
     float* k_raw_tail = nullptr;
     uint8_t* k_pool_fp8 = nullptr;
     bool save_tail = true;
+    const float* k_norm_bias = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexAppendPaged>);
 static_assert(!std::is_polymorphic_v<QsaIndexAppendPaged>);
@@ -639,6 +645,7 @@ struct QsaIndexAppendSlots {
     float rope_theta = 10000000.0f;
     int head_dim = k_qsa_head_dim;
     int compress_ratio = k_qsa_compress_ratio;
+    const float* k_norm_bias[kv::k_max_full_visits]{};
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexAppendSlots>);
 static_assert(!std::is_polymorphic_v<QsaIndexAppendSlots>);
@@ -664,6 +671,8 @@ struct QsaIndexSelectSlots {
     int32_t* selected_blocks = nullptr;
     int32_t* selected_counts = nullptr;
     bool sort_output = true;
+    const uint16_t* q_weights_bf16 = nullptr;
+    float score_scale = 0.0f;
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexSelectSlots>);
 static_assert(!std::is_polymorphic_v<QsaIndexSelectSlots>);

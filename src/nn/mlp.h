@@ -10,7 +10,7 @@
 
 namespace seppia::nn {
 
-enum class Activation : std::uint8_t { swiglu, gelu_tanh, gelu_exact, silu };
+enum class Activation : std::uint8_t { swiglu, gelu_tanh, gelu_exact, silu, squared_relu_tanh };
 
 struct Mlp {
     Linear fc1{};
@@ -18,6 +18,7 @@ struct Mlp {
     Linear fc2{};
     Activation act = Activation::swiglu;
     int chunk_rows = 4096;
+    float act_clamp = 0.0f;
 
     constexpr bool is_split_gate() const noexcept { return up.out_features() > 0; }
     constexpr int in_features() const noexcept { return fc1.in_features(); }
