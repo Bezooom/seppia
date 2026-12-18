@@ -231,6 +231,10 @@ ple_dilated_conv_commit_slots_kernel(const __nv_bfloat16* __restrict__ conv_in_s
 
 template <weights::Storage k_fmt>
 __device__ __forceinline__ constexpr int slot_ple_block_bytes() {
+    static_assert(k_fmt == weights::Storage::iq4_nl || k_fmt == weights::Storage::q4_1 ||
+                  k_fmt == weights::Storage::q8_0 || k_fmt == weights::Storage::fp8_e4m3 ||
+                  k_fmt == weights::Storage::bf16);
+    if constexpr (k_fmt == weights::Storage::bf16) return 64;
     if constexpr (k_fmt == weights::Storage::fp8_e4m3) return 32;
     if constexpr (k_fmt == weights::Storage::q8_0) return 34;
     if constexpr (k_fmt == weights::Storage::q4_1) return 20;
@@ -243,6 +247,9 @@ __device__ __forceinline__ __nv_bfloat16 slot_ple_dequant(const uint8_t* bp, int
     if constexpr (k_fmt == weights::Storage::fp8_e4m3) {
         const float2 v = kernels::fp8x::e4m3x2_to_f32x2(static_cast<uint16_t>(bp[off]));
         return __float2bfloat16_rn(v.x * fp8_scale);
+    } else if constexpr (k_fmt == weights::Storage::bf16) {
+        (void)fp8_scale;
+        return __ushort_as_bfloat16(kernels::load_u16_unaligned(bp + off * 2));
     } else {
         (void)fp8_scale;
         const float d = kernels::quant_f16_to_f32(kernels::load_u16_unaligned(bp));
@@ -540,6 +547,13 @@ void ple_uva_gather_dequant_slots(weights::Storage storage, const void* table_de
         case weights::Storage::fp8_e4m3:
             CUDA_CHECK(kernels::pdl_launch(
                 ple_uva_gather_dequant_slots_kernel<weights::Storage::fp8_e4m3>, grid,
+                dim3(k_ple_uva_threads), 0, stream, use_pdl, table_u8, params, tokens_dev,
+                slot_prev_tokens_dev, prev_stride_elems, slots_dev, slot_trees_dev, bucket_slots,
+                max_rows, out_bf16, 0u));
+            return;
+        case weights::Storage::bf16:
+            CUDA_CHECK(kernels::pdl_launch(
+                ple_uva_gather_dequant_slots_kernel<weights::Storage::bf16>, grid,
                 dim3(k_ple_uva_threads), 0, stream, use_pdl, table_u8, params, tokens_dev,
                 slot_prev_tokens_dev, prev_stride_elems, slots_dev, slot_trees_dev, bucket_slots,
                 max_rows, out_bf16, 0u));

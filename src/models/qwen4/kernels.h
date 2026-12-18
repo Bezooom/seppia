@@ -105,7 +105,8 @@ static_assert(!std::is_polymorphic_v<PleDeviceParams>);
 
 constexpr bool supports_ple_uva_storage(weights::Storage storage) noexcept {
     return storage == weights::Storage::iq4_nl || storage == weights::Storage::q4_1 ||
-           storage == weights::Storage::q8_0 || storage == weights::Storage::fp8_e4m3;
+           storage == weights::Storage::q8_0 || storage == weights::Storage::fp8_e4m3 ||
+           storage == weights::Storage::bf16;
 }
 
 void ple_uva_gather_dequant(weights::Storage storage, const void* table_dev,
