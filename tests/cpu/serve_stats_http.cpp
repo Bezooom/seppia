@@ -354,8 +354,10 @@ void test_adversarial_http_and_sse_boundaries() {
                                    chat_req("inkling-2-mini-adv", "hi", {{"stream", true}}).dump(), 200);
     const SseResult deep_res = collect_sse(deep_sse.body);
     SEPPIA_TEST_CHECK(deep_res.done && deep_sse.body.find("x_completion_tokens") == std::string::npos);
-    SEPPIA_TEST_CHECK(deep_res.tool_calls.empty());
-    SEPPIA_TEST_CHECK(!deep_res.content.empty() && deep_res.content.front() == '[');
+    SEPPIA_TEST_EQ(deep_res.tool_calls.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(deep_res.tool_calls[0].at("name").get<std::string>(), "fn");
+    SEPPIA_TEST_CHECK(!deep_res.tool_calls[0].at("arguments").get<std::string>().empty() &&
+                      deep_res.tool_calls[0].at("arguments").get<std::string>().front() == '[');
     SEPPIA_TEST_EQ(deep_res.finish, "length");
     emit_deep_tool = false;
 

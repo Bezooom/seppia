@@ -115,7 +115,8 @@ SyncResponse parse_sync_chat(const Json& body) {
     return out;
 }
 
-void assert_sync_and_sse_parity(const SyncResponse& sync_res, const CollectedSse& sse_res) {
+void assert_sync_and_sse_parity(const SyncResponse& sync_res, const CollectedSse& sse_res,
+                                bool require_valid_json = true) {
     SEPPIA_TEST_EQ(sync_res.finish_reason, sse_res.finish_reason);
     SEPPIA_TEST_EQ(sync_res.reasoning, sse_res.reasoning);
     SEPPIA_TEST_EQ(sync_res.content, sse_res.content);
@@ -123,10 +124,16 @@ void assert_sync_and_sse_parity(const SyncResponse& sync_res, const CollectedSse
     for (std::size_t i = 0; i < sync_res.tool_calls.size(); ++i) {
         SEPPIA_TEST_EQ(sync_res.tool_calls[i].at("name").get<std::string>(),
                        sse_res.tool_calls[i].at("name").get<std::string>());
-        const Json a = Json::parse(sync_res.tool_calls[i].at("arguments").get<std::string>());
-        const Json b = Json::parse(sse_res.tool_calls[i].at("arguments").get<std::string>());
-        SEPPIA_TEST_CHECK(a.is_object());
-        SEPPIA_TEST_EQ(a, b);
+        const std::string& raw_a = sync_res.tool_calls[i].at("arguments").get_ref<const std::string&>();
+        const std::string& raw_b = sse_res.tool_calls[i].at("arguments").get_ref<const std::string&>();
+        if (require_valid_json) {
+            const Json a = Json::parse(raw_a);
+            const Json b = Json::parse(raw_b);
+            SEPPIA_TEST_CHECK(a.is_object());
+            SEPPIA_TEST_EQ(a, b);
+        } else {
+            SEPPIA_TEST_EQ(raw_a, raw_b);
+        }
     }
 }
 
@@ -141,7 +148,7 @@ Json tool_schemas() {
 
 std::string prompt_key_from_text(const std::string& rendered) {
     for (const char* tag : {"CASE_CLEAN", "CASE_EMBEDDED", "CASE_TRUNC_EOF", "CASE_TRUNC_STOP",
-                            "CASE_MIXED", "CASE_PARALLEL", "CASE_SELF_CORRECT"}) {
+                            "CASE_NAMELESS", "CASE_MIXED", "CASE_PARALLEL", "CASE_SELF_CORRECT"}) {
         if (rendered.find(tag) != std::string::npos) return tag;
     }
     return "CASE_CLEAN";
@@ -175,6 +182,9 @@ std::vector<int32_t> mistral_reply_for_case(const text::ChatFormat& fmt, const s
     if (key == "CASE_TRUNC_STOP") {
         return enc_special(
             R"([TOOL_CALLS]write_file[ARGS]{"path":"a.py","items":[1,2</s>)");
+    }
+    if (key == "CASE_NAMELESS") {
+        return enc_special("[TOOL_CALLS]plain fallback text</s>");
     }
     if (key == "CASE_MIXED") {
         return enc_special(
@@ -221,6 +231,9 @@ std::vector<int32_t> qwen_reply_for_case(const text::ChatFormat& fmt, const std:
         return enc_special(
             R"(</think><tool_call>{"name":"write_file","arguments":{"path":"a.py","items":[1,2<|im_end|>)");
     }
+    if (key == "CASE_NAMELESS") {
+        return enc_special("</think><tool_call>plain fallback text</tool_call><|im_end|>");
+    }
     if (key == "CASE_MIXED") {
         return enc_special(
             R"(</think><tool_call>{"name":"read_file","arguments":{"path":"ok.py"}}</tool_call><tool_call>{"name":"write_file","arguments":{"path":"cut.py","content":"partial)");
@@ -261,7 +274,8 @@ void verify_dialect_http_matrix(const std::string& model_id, const text::ChatFor
     opts.max_queue = 32;
     TestServer ts(std::move(cfg), fmt, opts);
 
-    auto run_pair = [&](const Json& req) -> std::pair<SyncResponse, CollectedSse> {
+    auto run_pair = [&](const Json& req,
+                        bool require_valid_json = true) -> std::pair<SyncResponse, CollectedSse> {
         Json s0 = req;
         s0["stream"] = false;
         const SyncResponse sync_res = parse_sync_chat(post_json(ts.cli, "/v1/chat/completions", s0));
@@ -269,7 +283,7 @@ void verify_dialect_http_matrix(const std::string& model_id, const text::ChatFor
         s1["stream"] = true;
         const CollectedSse sse_res =
             collect_openai_sse(post_raw(ts.cli, "/v1/chat/completions", s1.dump(), 200).body);
-        assert_sync_and_sse_parity(sync_res, sse_res);
+        assert_sync_and_sse_parity(sync_res, sse_res, require_valid_json);
         return {sync_res, sse_res};
     };
 
@@ -308,27 +322,68 @@ void verify_dialect_http_matrix(const std::string& model_id, const text::ChatFor
 
     {
         const Json req = chat_req(model_id, "CASE_TRUNC_EOF", {{"tools", tool_schemas()}});
-        const auto [sr, sse] = run_pair(req);
+        const auto [sr, sse] = run_pair(req, false);
         SEPPIA_TEST_EQ(sr.finish_reason, "length");
-        SEPPIA_TEST_CHECK(sr.tool_calls.empty());
-        SEPPIA_TEST_CHECK(sr.content.find("def f():") != std::string::npos);
+        SEPPIA_TEST_EQ(sr.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(sr.tool_calls[0].at("name").get<std::string>(), "write_file");
+        const std::string raw_trunc = sr.tool_calls[0].at("arguments").get<std::string>();
+        SEPPIA_TEST_CHECK(raw_trunc.find("def f():") != std::string::npos);
+
+        const Json turn2_req = {
+            {"model", model_id},
+            {"tools", tool_schemas()},
+            {"messages",
+             Json::array({
+                 {{"role", "user"}, {"content", "Fix a.py"}},
+                 {{"role", "assistant"},
+                  {"content", nullptr},
+                  {"tool_calls",
+                   Json::array({{{"id", sr.tool_calls[0].at("id")},
+                                 {"type", "function"},
+                                 {"function", {{"name", "write_file"}, {"arguments", raw_trunc}}}}})}},
+                 {{"role", "tool"},
+                  {"tool_call_id", sr.tool_calls[0].at("id")},
+                  {"content", "Error: Unterminated string in JSON arguments"}},
+                 {{"role", "user"}, {"content", "CASE_SELF_CORRECT"}},
+             })},
+        };
+        const auto [t2, t2_sse] = run_pair(turn2_req, true);
+        SEPPIA_TEST_EQ(t2.finish_reason, "tool_calls");
+        SEPPIA_TEST_EQ(t2.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(t2.tool_calls[0].at("name").get<std::string>(), "write_file");
+        SEPPIA_TEST_EQ(Json::parse(t2.tool_calls[0].at("arguments").get<std::string>())
+                           .at("path")
+                           .get<std::string>(),
+                       "fixed.py");
     }
 
     {
         const Json req = chat_req(model_id, "CASE_TRUNC_STOP", {{"tools", tool_schemas()}});
-        const auto [sr, sse] = run_pair(req);
+        const auto [sr, sse] = run_pair(req, false);
+        SEPPIA_TEST_EQ(sr.finish_reason, "tool_calls");
+        SEPPIA_TEST_EQ(sr.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(sr.tool_calls[0].at("name").get<std::string>(), "write_file");
+        SEPPIA_TEST_CHECK(sr.tool_calls[0].at("arguments").get<std::string>().find("items") !=
+                          std::string::npos);
+    }
+
+    {
+        const Json req = chat_req(model_id, "CASE_NAMELESS", {{"tools", tool_schemas()}});
+        const auto [sr, sse] = run_pair(req, true);
         SEPPIA_TEST_EQ(sr.finish_reason, "stop");
         SEPPIA_TEST_CHECK(sr.tool_calls.empty());
-        SEPPIA_TEST_CHECK(sr.content.find("items") != std::string::npos);
+        SEPPIA_TEST_EQ(sr.content, "plain fallback text");
     }
 
     {
         const Json req = chat_req(model_id, "CASE_MIXED", {{"tools", tool_schemas()}});
-        const auto [sr, sse] = run_pair(req);
+        const auto [sr, sse] = run_pair(req, false);
         SEPPIA_TEST_EQ(sr.finish_reason, "length");
-        SEPPIA_TEST_EQ(sr.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(sr.tool_calls.size(), std::size_t{2});
         SEPPIA_TEST_EQ(sr.tool_calls[0].at("name").get<std::string>(), "read_file");
-        SEPPIA_TEST_CHECK(sr.content.find("partial") != std::string::npos);
+        SEPPIA_TEST_EQ(sr.tool_calls[1].at("name").get<std::string>(), "write_file");
+        SEPPIA_TEST_CHECK(sr.tool_calls[1].at("arguments").get<std::string>().find("partial") !=
+                          std::string::npos);
     }
 
     {
@@ -548,7 +603,7 @@ void test_concurrent_tool_server_stress() {
     const Json schemas = tool_schemas();
     const std::array<const char*, 6> cases = {
         "CASE_CLEAN", "CASE_EMBEDDED", "CASE_TRUNC_EOF",
-        "CASE_TRUNC_STOP", "CASE_MIXED", "CASE_PARALLEL",
+        "CASE_NAMELESS", "CASE_MIXED", "CASE_PARALLEL",
     };
 
     std::vector<std::thread> workers;
@@ -639,10 +694,14 @@ void test_concurrent_tool_server_stress() {
                         continue;
                     }
 
+                    const bool allow_raw_args = (mode == 2 || mode == 4);
                     const auto validate_calls = [&](const std::vector<Json>& tcs) -> bool {
                         for (const Json& tc : tcs) {
-                            const Json args = Json::parse(tc.at("arguments").get<std::string>());
-                            if (!args.is_object()) return false;
+                            if (tc.at("name").get<std::string>().empty()) return false;
+                            if (!allow_raw_args) {
+                                const Json args = Json::parse(tc.at("arguments").get<std::string>());
+                                if (!args.is_object()) return false;
+                            }
                         }
                         return true;
                     };
@@ -653,8 +712,12 @@ void test_concurrent_tool_server_stress() {
                             other_failures.fetch_add(1, std::memory_order_relaxed);
                             continue;
                         }
-                        if ((mode == 2 || mode == 3) &&
-                            (!sse.tool_calls.empty() || sse.content.empty())) {
+                        if (mode == 2 && (sse.tool_calls.size() != 1 ||
+                                          sse.tool_calls[0].at("name").get<std::string>() != "write_file")) {
+                            other_failures.fetch_add(1, std::memory_order_relaxed);
+                            continue;
+                        }
+                        if (mode == 3 && (!sse.tool_calls.empty() || sse.content.empty())) {
                             other_failures.fetch_add(1, std::memory_order_relaxed);
                             continue;
                         }
@@ -664,8 +727,12 @@ void test_concurrent_tool_server_stress() {
                             other_failures.fetch_add(1, std::memory_order_relaxed);
                             continue;
                         }
-                        if ((mode == 2 || mode == 3) &&
-                            (!sr.tool_calls.empty() || sr.content.empty())) {
+                        if (mode == 2 && (sr.tool_calls.size() != 1 ||
+                                          sr.tool_calls[0].at("name").get<std::string>() != "write_file")) {
+                            other_failures.fetch_add(1, std::memory_order_relaxed);
+                            continue;
+                        }
+                        if (mode == 3 && (!sr.tool_calls.empty() || sr.content.empty())) {
                             other_failures.fetch_add(1, std::memory_order_relaxed);
                             continue;
                         }

@@ -377,32 +377,65 @@ void test_nemochonk_embedded_tags_and_escapes_matrix() {
 
 void test_nemochonk_truncated_and_invalid_fallbacks() {
     const ChatDialect& dial = models::nemochonk::chat_dialect();
-    struct Case {
+    struct RecoverableCase {
+        std::string name;
+        std::string args;
+    };
+    const std::vector<RecoverableCase> recoverable_cases = {
+        {"write_file", R"({"pa)"},
+        {"write_file", R"({"path":"a.py","content":"def f():\n)"},
+        {"write_file", "{\"path\":\"a.py\",\"content\":\"raw\nnewline\"}"},
+        {"write_file", R"({"path":"a.py","content":"esc\)"},
+        {"write_file", R"({"path":"a.py","nested":{"x":1})"},
+        {"write_file", R"({"items":[1,2)"},
+        {"write_file", R"({bad: json})"},
+        {"write_file", R"({"a":1,})"},
+        {"write_file", R"([1,2,3])"},
+        {"write_file", R"("raw_string")"},
+        {"write_file", R"(42)"},
+        {"write_file", ""},
+    };
+
+    for (const bool with_eos : {false, true}) {
+        for (const RecoverableCase& tc : recoverable_cases) {
+            std::vector<TokenPart> base = {
+                {true, "[TOOL_CALLS]"},
+                {false, tc.name},
+                {true, "[ARGS]"},
+            };
+            if (!tc.args.empty()) base.push_back({false, tc.args});
+            if (with_eos) base.push_back({true, "</s>"});
+
+            for (const ChunkRegime regime : {ChunkRegime::whole, ChunkRegime::fixed_1,
+                                             ChunkRegime::fixed_3}) {
+                const auto enc = make_chunked_encoding(
+                    test::k_nemochonk_specials, dial.fallback_template, dial,
+                    split_parts(base, regime, 77u));
+                const ParsedPair parsed = parse_both_modes(enc.fmt, enc.ids);
+                const Completion& c = parsed.accumulated;
+                SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{1});
+                SEPPIA_TEST_EQ(c.tool_calls[0].name, tc.name);
+                SEPPIA_TEST_EQ(c.tool_calls[0].arguments, tc.args);
+                SEPPIA_TEST_EQ(c.content, "");
+                SEPPIA_TEST_EQ(*c.finish_reason, with_eos ? "tool_calls" : "length");
+            }
+        }
+    }
+
+    struct FallbackCase {
         std::string name;
         bool has_args_sep;
         std::string args;
         std::string expect_substr;
     };
-    const std::vector<Case> cases = {
-        {"write_file", true, R"({"pa)", R"(write_file{"pa)"},
-        {"write_file", true, R"({"path":"a.py","content":"def f():\n)", R"(def f():\n)"},
-        {"write_file", true, R"({"path":"a.py","content":"esc\)", R"(esc\)"},
-        {"write_file", true, R"({"path":"a.py","nested":{"x":1})", R"("nested":{"x":1})"},
-        {"write_file", true, R"({"items":[1,2)", R"("items":[1,2)"},
-        {"write_file", true, R"({bad: json})", R"(write_file{bad: json})"},
-        {"write_file", true, R"({"a":1,})", R"(write_file{"a":1,})"},
-        {"write_file", true, R"([1,2,3])", R"(write_file[1,2,3])"},
-        {"write_file", true, R"("raw_string")", R"(write_file"raw_string")"},
-        {"write_file", true, R"(42)", R"(write_file42)"},
-        {"write_file", true, "", "write_file"},
+    const std::vector<FallbackCase> fallback_cases = {
         {"write_file", false, "", "write_file"},
         {"   ", true, R"({"a":1})", R"({"a":1})"},
+        {"", true, R"({"a":1})", R"({"a":1})"},
     };
-
     for (const bool with_eos : {false, true}) {
-        for (const Case& tc : cases) {
-            std::vector<TokenPart> base;
-            base.push_back({true, "[TOOL_CALLS]"});
+        for (const FallbackCase& tc : fallback_cases) {
+            std::vector<TokenPart> base = {{true, "[TOOL_CALLS]"}};
             if (!tc.name.empty()) base.push_back({false, tc.name});
             if (tc.has_args_sep) base.push_back({true, "[ARGS]"});
             if (!tc.args.empty()) base.push_back({false, tc.args});
@@ -446,12 +479,14 @@ void test_nemochonk_mixed_parallel_and_thinking() {
                 split_parts(mixed_valid_then_trunc, regime, 99u));
             const ParsedPair parsed = parse_both_modes(enc.fmt, enc.ids);
             const Completion& c = parsed.accumulated;
-            SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{1});
+            SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{2});
             SEPPIA_TEST_EQ(c.tool_calls[0].id, "call_0");
             SEPPIA_TEST_EQ(c.tool_calls[0].name, "read_file");
             SEPPIA_TEST_EQ(c.tool_calls[0].arguments, R"({"path":"a.py"})");
-            SEPPIA_TEST_CHECK(c.content.find("write_file") != std::string::npos);
-            SEPPIA_TEST_CHECK(c.content.find("cut off mid string") != std::string::npos);
+            SEPPIA_TEST_EQ(c.tool_calls[1].id, "call_1");
+            SEPPIA_TEST_EQ(c.tool_calls[1].name, "write_file");
+            SEPPIA_TEST_EQ(c.tool_calls[1].arguments, R"({"path":"b.py","content":"cut off mid string)");
+            SEPPIA_TEST_EQ(c.content, "");
             SEPPIA_TEST_EQ(*c.finish_reason, "length");
         }
     }
@@ -472,11 +507,36 @@ void test_nemochonk_mixed_parallel_and_thinking() {
                                                dial, split_parts(mixed_trunc_then_valid, ChunkRegime::fixed_2));
         const ParsedPair parsed = parse_both_modes(enc.fmt, enc.ids);
         const Completion& c = parsed.accumulated;
+        SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{2});
+        SEPPIA_TEST_EQ(c.tool_calls[0].id, "call_0");
+        SEPPIA_TEST_EQ(c.tool_calls[0].name, "broken_fn");
+        SEPPIA_TEST_EQ(c.tool_calls[0].arguments, R"({"a":1)");
+        SEPPIA_TEST_EQ(c.tool_calls[1].id, "call_1");
+        SEPPIA_TEST_EQ(c.tool_calls[1].name, "good_fn");
+        SEPPIA_TEST_EQ(c.tool_calls[1].arguments, "{}");
+        SEPPIA_TEST_EQ(c.content, "");
+        SEPPIA_TEST_EQ(*c.finish_reason, "tool_calls");
+    }
+
+    {
+        const std::vector<TokenPart> mixed_no_args_then_valid = {
+            {true, "[TOOL_CALLS]"},
+            {false, "orphan_text"},
+            {true, "[TOOL_CALLS]"},
+            {false, "good_fn"},
+            {true, "[ARGS]"},
+            {false, R"({})"},
+            {true, "</s>"},
+        };
+        const auto enc = make_chunked_encoding(test::k_nemochonk_specials, dial.fallback_template,
+                                               dial, split_parts(mixed_no_args_then_valid, ChunkRegime::fixed_2));
+        const ParsedPair parsed = parse_both_modes(enc.fmt, enc.ids);
+        const Completion& c = parsed.accumulated;
         SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{1});
         SEPPIA_TEST_EQ(c.tool_calls[0].id, "call_0");
         SEPPIA_TEST_EQ(c.tool_calls[0].name, "good_fn");
         SEPPIA_TEST_EQ(c.tool_calls[0].arguments, "{}");
-        SEPPIA_TEST_EQ(c.content, R"(broken_fn{"a":1)");
+        SEPPIA_TEST_EQ(c.content, "orphan_text");
         SEPPIA_TEST_EQ(*c.finish_reason, "tool_calls");
     }
 
@@ -622,20 +682,46 @@ void test_qwen_embedded_tags_and_fallbacks_matrix() {
                               .find("</tool_call>") != std::string::npos);
     }
 
-    const std::vector<std::string> broken_raws = {
-        R"({"name":"write","arguments":{"path":"a.py","content":"trunc)",
-        R"({"name":"write","arguments":{"path":"a.py","content":"esc\)",
-        R"({"name":"write","arguments":{"items":[1,2)",
-        R"({"name":"write","arguments":"{\"path\":\"a.py\",\"content\":\"trunc"})",
-        R"({"name":"write","arguments":[1,2,3]})",
-        R"({"name":"write","arguments":"[1,2,3]"})",
-        R"(<function=write_file)",
+    const std::vector<std::pair<std::string, std::string>> recoverable_raws = {
+        {R"({"name":"write","arguments":{"path":"a.py","content":"trunc)",
+         R"({"path":"a.py","content":"trunc)"},
+        {R"({"name":"write","arguments":{"path":"a.py","content":"esc\)",
+         R"({"path":"a.py","content":"esc\)"},
+        {R"({"name":"write","arguments":{"items":[1,2)", R"({"items":[1,2)"},
+        {R"({"name":"write","arguments":"{\"path\":\"a.py\",\"content\":\"trunc"})",
+         R"({"path":"a.py","content":"trunc)"},
+        {R"({"name":"write","arguments":[1,2,3]})", "[1,2,3]"},
+        {R"({"name":"write","arguments":"[1,2,3]"})", "[1,2,3]"},
     };
     for (const bool with_eos : {false, true}) {
-        for (const std::string& body : broken_raws) {
+        for (const auto& [body, expect_args] : recoverable_raws) {
             std::vector<TokenPart> parts = {{true, "<tool_call>"}, {false, body}};
             if (with_eos) {
                 if (body.front() == '{' && body.back() == '}') parts.push_back({true, "</tool_call>"});
+                parts.push_back({true, "<|im_end|>"});
+            }
+            const auto enc = make_chunked_encoding(
+                test::k_qwen4_specials, q4.fallback_template, q4,
+                split_parts(parts, ChunkRegime::fixed_3, 55u));
+            const ParsedPair parsed = parse_both_modes(enc.fmt, enc.ids, enc.fmt.no_thinking_prefill());
+            SEPPIA_TEST_EQ(parsed.accumulated.tool_calls.size(), std::size_t{1});
+            SEPPIA_TEST_EQ(parsed.accumulated.tool_calls[0].name, "write");
+            SEPPIA_TEST_EQ(parsed.accumulated.tool_calls[0].arguments, expect_args);
+            SEPPIA_TEST_EQ(*parsed.accumulated.finish_reason, with_eos ? "tool_calls" : "length");
+        }
+    }
+
+    const std::vector<std::string> nameless_raws = {
+        "not a tool call",
+        R"({"no_name":1})",
+        R"({"name":"","arguments":{"a":1}})",
+        R"(<function=write_file)",
+    };
+    for (const bool with_eos : {false, true}) {
+        for (const std::string& body : nameless_raws) {
+            std::vector<TokenPart> parts = {{true, "<tool_call>"}, {false, body}};
+            if (with_eos) {
+                if (body.front() != '<') parts.push_back({true, "</tool_call>"});
                 parts.push_back({true, "<|im_end|>"});
             }
             const auto enc = make_chunked_encoding(
@@ -679,9 +765,23 @@ void test_deepseek_and_inkling2_hardening() {
         const auto enc_t =
             make_chunked_encoding(k_deepseek_specials, ds.fallback_template, ds, ds_trunc);
         const ParsedPair pt = parse_both_modes(enc_t.fmt, enc_t.ids);
-        SEPPIA_TEST_CHECK(pt.accumulated.tool_calls.empty());
-        SEPPIA_TEST_CHECK(pt.accumulated.content.find("trunc") != std::string::npos);
+        SEPPIA_TEST_EQ(pt.accumulated.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(pt.accumulated.tool_calls[0].name, "write");
+        SEPPIA_TEST_EQ(pt.accumulated.tool_calls[0].arguments, R"({"content":"trunc)");
         SEPPIA_TEST_EQ(*pt.accumulated.finish_reason, "length");
+
+        const std::vector<TokenPart> ds_nameless = {
+            {true, std::string(models::deepseek::k_dsml_calls_open)},
+            {false, "plain fallback text"},
+            {true, std::string(models::deepseek::k_dsml_calls_close)},
+            {true, std::string(models::deepseek::k_eos_token)},
+        };
+        const auto enc_n =
+            make_chunked_encoding(k_deepseek_specials, ds.fallback_template, ds, ds_nameless);
+        const ParsedPair pn = parse_both_modes(enc_n.fmt, enc_n.ids);
+        SEPPIA_TEST_CHECK(pn.accumulated.tool_calls.empty());
+        SEPPIA_TEST_EQ(pn.accumulated.content, "plain fallback text");
+        SEPPIA_TEST_EQ(*pn.accumulated.finish_reason, "stop");
     }
 
     {
@@ -713,9 +813,20 @@ void test_deepseek_and_inkling2_hardening() {
         bad_ids.push_back(id_of(models::inkling2::k_end_message));
         bad_ids.push_back(id_of(models::inkling2::k_end_sampling));
         const ParsedPair bad = parse_both_modes(ink, bad_ids);
-        SEPPIA_TEST_CHECK(bad.accumulated.tool_calls.empty());
-        SEPPIA_TEST_CHECK(bad.accumulated.content.find("[1,2,3]") != std::string::npos);
-        SEPPIA_TEST_EQ(*bad.accumulated.finish_reason, "stop");
+        SEPPIA_TEST_EQ(bad.accumulated.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(bad.accumulated.tool_calls[0].name, "broken");
+        SEPPIA_TEST_EQ(bad.accumulated.tool_calls[0].arguments, "[1,2,3]");
+        SEPPIA_TEST_EQ(*bad.accumulated.finish_reason, "tool_calls");
+
+        std::vector<int32_t> nameless_ids = {id_of(models::inkling2::k_message_model),
+                                             id_of(models::inkling2::k_content_invoke_tool_json)};
+        for (int32_t id : encode_raw("not_json_no_header")) nameless_ids.push_back(id);
+        nameless_ids.push_back(id_of(models::inkling2::k_end_message));
+        nameless_ids.push_back(id_of(models::inkling2::k_end_sampling));
+        const ParsedPair nameless = parse_both_modes(ink, nameless_ids);
+        SEPPIA_TEST_CHECK(nameless.accumulated.tool_calls.empty());
+        SEPPIA_TEST_EQ(nameless.accumulated.content, "not_json_no_header");
+        SEPPIA_TEST_EQ(*nameless.accumulated.finish_reason, "stop");
     }
 }
 

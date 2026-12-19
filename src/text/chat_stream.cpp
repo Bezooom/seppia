@@ -64,7 +64,9 @@ std::optional<PrefixMatch> match_tool_prefix(std::string_view s) {
     skip_ws();
     if (!literal(",")) return std::nullopt;
     skip_ws();
-    if (!literal("\"args\"")) return std::nullopt;
+    if (!literal("\"args\"") && !literal("\"arguments\"") && !literal("\"parameters\"")) {
+        return std::nullopt;
+    }
     skip_ws();
     if (!literal(":")) return std::nullopt;
     skip_ws();
@@ -731,21 +733,23 @@ void StreamParser::close_tool(std::vector<Delta>& out) {
     } catch (const py::JsonDecodeError&) {
         obj.reset();
     }
-    if (!obj || !obj->is_object()) {
-        if (!arguments.empty()) emit_content(arguments, out);
-        return;
+    if (obj && obj->is_object()) {
+        const Json* n = detail::get_field(*obj, "name");
+        if (n != nullptr && n->is_string() && !n->get_ref<const std::string&>().empty()) {
+            name = n->get<std::string>();
+        }
+        const Json* args = detail::get_field(*obj, "args");
+        if (detail::is_none(args)) args = detail::get_field(*obj, "arguments");
+        if (detail::is_none(args)) {
+            arguments = "{}";
+        } else if (args->is_object()) {
+            arguments = py::json_dumps(*args);
+        } else if (args->is_string()) {
+            arguments = args->get<std::string>();
+        } else {
+            arguments = py::json_dumps(*args);
+        }
     }
-    const Json* n = detail::get_field(*obj, "name");
-    if (n != nullptr && n->is_string() && !n->get_ref<const std::string&>().empty()) {
-        name = n->get<std::string>();
-    }
-    const Json* args = detail::get_field(*obj, "args");
-    if (detail::is_none(args)) args = detail::get_field(*obj, "arguments");
-    if (!detail::is_none(args) && !args->is_object()) {
-        if (!arguments.empty()) emit_content(arguments, out);
-        return;
-    }
-    arguments = py::json_dumps(!detail::is_none(args) ? *args : Json::object());
     if (name.empty()) {
         const std::string_view raw = uni::py_strip(t.prefix_buf);
         if (!raw.empty()) emit_content(raw, out);
@@ -1000,31 +1004,46 @@ void StreamParser::close_raw(std::string_view body, std::vector<Delta>& out) {
     }
     const Json* name = obj ? detail::get_field(*obj, "name") : nullptr;
     if (name == nullptr || !name->is_string() || name->get_ref<const std::string&>().empty()) {
+        if (const auto m = match_tool_prefix(body)) {
+            std::string parsed_name;
+            try {
+                const Json loaded = py::json_loads(m->name_literal);
+                if (loaded.is_string()) parsed_name = loaded.get<std::string>();
+            } catch (const py::JsonDecodeError&) {
+                parsed_name.clear();
+            }
+            if (!parsed_name.empty()) {
+                ToolState t;
+                t.index = tool_call_count_;
+                t.id = new_id_();
+                t.name = std::move(parsed_name);
+                announce_tool(t, out);
+                emit_tool_args(t, uni::py_strip(body.substr(m->end)), out);
+                if (!parallel_tool_calls_ && tool_call_count_ >= 1) stopped_by_tool_limit_ = true;
+                return;
+            }
+        }
         emit_content(body, out);
         return;
     }
-    Json args = Json::object();
+    std::string serialized_args = "{}";
     for (const char* key : {"arguments", "parameters", "args"}) {
         const Json* a = detail::get_field(*obj, key);
         if (detail::is_none(a)) continue;
         if (a->is_string()) {
             const std::string& raw = a->get_ref<const std::string&>();
             if (raw.empty()) {
-                args = Json::object();
-                break;
-            }
-            try {
-                args = py::json_loads(raw);
-            } catch (const py::JsonDecodeError&) {
-                emit_content(body, out);
-                return;
+                serialized_args = "{}";
+            } else {
+                try {
+                    const Json parsed = py::json_loads(raw);
+                    serialized_args = parsed.is_object() ? py::json_dumps(parsed) : raw;
+                } catch (const py::JsonDecodeError&) {
+                    serialized_args = raw;
+                }
             }
         } else {
-            args = *a;
-        }
-        if (!args.is_object()) {
-            emit_content(body, out);
-            return;
+            serialized_args = py::json_dumps(*a);
         }
         break;
     }
@@ -1033,20 +1052,13 @@ void StreamParser::close_raw(std::string_view body, std::vector<Delta>& out) {
     t.id = new_id_();
     t.name = name->get<std::string>();
     announce_tool(t, out);
-    emit_tool_args(t, py::json_dumps(args), out);
+    emit_tool_args(t, serialized_args, out);
     if (!parallel_tool_calls_ && tool_call_count_ >= 1) stopped_by_tool_limit_ = true;
 }
 
 bool StreamParser::commit_token_json(std::vector<Delta>& out) {
+    if (token_json_.phase != TokenJsonState::Phase::args || token_json_.name.empty()) return false;
     const std::string_view trimmed = uni::py_strip(token_json_.args_buf);
-    if (token_json_.name.empty() || trimmed.empty()) return false;
-    std::optional<Json> parsed;
-    try {
-        parsed = py::json_loads(trimmed);
-    } catch (const py::JsonDecodeError&) {
-        return false;
-    }
-    if (!parsed || !parsed->is_object()) return false;
     if (token_json_.id.empty()) token_json_.id = new_id_();
     const int index = tool_call_count_;
     ++tool_call_count_;
@@ -1054,8 +1066,10 @@ bool StreamParser::commit_token_json(std::vector<Delta>& out) {
         tool_calls_.push_back(ToolCall{token_json_.id, token_json_.name, std::string(trimmed)});
     }
     out.push_back(Delta{.tool_call = ToolCallDelta{index, token_json_.id, token_json_.name, ""}});
-    out.push_back(
-        Delta{.tool_call = ToolCallDelta{index, std::nullopt, std::nullopt, std::string(trimmed)}});
+    if (!trimmed.empty()) {
+        out.push_back(Delta{.tool_call = ToolCallDelta{index, std::nullopt, std::nullopt,
+                                                       std::string(trimmed)}});
+    }
     token_json_ = TokenJsonState{};
     token_json_.phase = TokenJsonState::Phase::between_calls;
     if (!parallel_tool_calls_ && tool_call_count_ >= 1) stopped_by_tool_limit_ = true;
