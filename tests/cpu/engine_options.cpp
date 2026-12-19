@@ -1718,13 +1718,13 @@ void test_models_preset() {
             "model = /m/b.gguf\n"
             "spec = false\n"
             "spec = true\n");
-        const cli::PresetPlan plan = cli::resolve_preset(pf, ap);
-        SEPPIA_TEST_CHECK(plan.cache_isolation == tier::CacheIsolation::tenant);
-        SEPPIA_TEST_CHECK(has(plan.models[0], "--cache-isolation=tenant"));
-        SEPPIA_TEST_CHECK(!has(plan.models[0], "--cache-isolation=TENANT"));
-        SEPPIA_TEST_CHECK(!has(plan.models[0], "--spec"));
-        SEPPIA_TEST_CHECK(has(plan.models[1], "--spec"));
-        const auto specs = cli::build_preset_specs(plan, ap, {}, false);
+        const cli::PresetPlan toggle_plan = cli::resolve_preset(pf, ap);
+        SEPPIA_TEST_CHECK(toggle_plan.cache_isolation == tier::CacheIsolation::tenant);
+        SEPPIA_TEST_CHECK(has(toggle_plan.models[0], "--cache-isolation=tenant"));
+        SEPPIA_TEST_CHECK(!has(toggle_plan.models[0], "--cache-isolation=TENANT"));
+        SEPPIA_TEST_CHECK(!has(toggle_plan.models[0], "--spec"));
+        SEPPIA_TEST_CHECK(has(toggle_plan.models[1], "--spec"));
+        const auto specs = cli::build_preset_specs(toggle_plan, ap, {}, false);
         SEPPIA_TEST_EQ(specs.size(), std::size_t{2});
         SEPPIA_TEST_CHECK(specs[0].engine_options.cache_isolation == tier::CacheIsolation::tenant);
         SEPPIA_TEST_EQ(specs[0].engine_options.model_path, os::path_from_utf8("/m/caf\xC3\xA9.gguf"));
