@@ -179,6 +179,29 @@ void test_lru_in_flight_evict_before_land_and_accepted_only() {
     const std::array<int32_t, 1> hit1{1};
     decay_lru.observe_window(1, 1, hit1, 0, cap_claims);
     SEPPIA_TEST_CHECK(decay_lru.use_count(0) < use_before);
+
+    LayerLruState seed_lru(16, 4, LruPolicyConfig{.admit_uses = 2, .admit_margin = 0});
+    const std::array<int32_t, 5> ranked{12, 13, 12, 14, 15};
+    seed_lru.seed_experts(ranked);
+    SEPPIA_TEST_EQ(seed_lru.slot_to_expert(0), 12);
+    SEPPIA_TEST_EQ(seed_lru.slot_to_expert(1), 13);
+    SEPPIA_TEST_EQ(seed_lru.slot_to_expert(2), 14);
+    SEPPIA_TEST_EQ(seed_lru.slot_to_expert(3), 15);
+    SEPPIA_TEST_EQ(seed_lru.expert_to_slot()[12], 0);
+    SEPPIA_TEST_EQ(seed_lru.expert_to_slot()[15], 3);
+    SEPPIA_TEST_EQ(seed_lru.slot_state(0), SlotState::resident);
+
+    std::vector<PromoClaim> settle_claims;
+    const std::array<int32_t, 1> miss7{7};
+    seed_lru.begin_spec_window();
+    seed_lru.settle_accepted(1, 1, miss7, 0, &settle_claims);
+    SEPPIA_TEST_EQ(seed_lru.use_count(7), 1);
+    SEPPIA_TEST_EQ(settle_claims.size(), std::size_t{0});
+    seed_lru.begin_spec_window();
+    seed_lru.settle_accepted(1, 1, miss7, 0, &settle_claims);
+    SEPPIA_TEST_EQ(seed_lru.use_count(7), 2);
+    SEPPIA_TEST_EQ(settle_claims.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(settle_claims[0].new_expert, 7);
 }
 
 void test_pe128_ranking() {

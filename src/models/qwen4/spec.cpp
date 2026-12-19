@@ -711,7 +711,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 weights_->spill_moe->settle_accepted(accepted + 1);
                 state_->pending_spill_settle_rows = 0;
                 solo_draft_policy_.observe_spill_miss_rate(
-                    weights_->spill_moe->stats(false).miss_frac_ema);
+                    weights_->spill_moe->stats().miss_frac_ema);
             }
             round_gdn_commit = out.tree_commit;
             if (!use_fast_greedy) rng.counter += static_cast<uint64_t>(accepted + 1);
@@ -975,7 +975,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 weights_->spill_moe->settle_accepted(accepted + 1);
                 state_->pending_spill_settle_rows = 0;
                 solo_draft_policy_.observe_spill_miss_rate(
-                    weights_->spill_moe->stats(false).miss_frac_ema);
+                    weights_->spill_moe->stats().miss_frac_ema);
             }
             const auto sync_now = std::chrono::steady_clock::now();
             harvest_tree_meta_after_sync();

@@ -1423,7 +1423,6 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         scfg.max_decode_rows = k_spill_max_decode_rows;
         scfg.is_wddm = os::k_is_windows;
         scfg.use_l2_prefetch = true;
-        scfg.use_side_stream = false;
         scfg.use_vmm = cfg.kv_grow && cuda::vmm_supported();
         scfg.layers = std::move(spill_descs);
         w->spill_moe = SpillMoe::create(scfg, cfg.facts, stream);

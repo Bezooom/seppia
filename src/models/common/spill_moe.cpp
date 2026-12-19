@@ -121,7 +121,6 @@ struct SpillMoe::Impl {
         std::array<cuda::Event, 2> ready_ev;
         std::array<cuda::Event, 2> done_ev;
         std::array<int, 2> bank_layer{-1, -1};
-        std::array<bool, 2> bank_held{false, false};
         std::array<bool, 2> bank_used{false, false};
         std::vector<std::vector<int32_t>> off_experts;
         std::vector<cuda::PinnedHost> pe128_host;
@@ -147,9 +146,6 @@ struct SpillMoe::Impl {
     bool is_fallback_vmm = false;
 
     cuda::OwnedStream copy_stream;
-    cuda::OwnedStream side_stream;
-    cuda::Event side_fork_ev;
-    cuda::Event side_join_ev;
     cuda::Event log_done_ev;
     Stream bound_compute_stream = nullptr;
 
@@ -533,7 +529,6 @@ struct SpillMoe::Impl {
                 prefill.w13_buf[b] = cuda::DeviceBuffer{};
                 prefill.w2_buf[b] = cuda::DeviceBuffer{};
                 prefill.bank_layer[b] = -1;
-                prefill.bank_held[b] = false;
                 prefill.bank_used[b] = false;
             }
             prefill.miss_map_all_dev = cuda::DeviceBuffer{};
@@ -561,16 +556,14 @@ struct SpillMoe::Impl {
                 clear_layer_claims(lr);
                 lr.lru.reset(lr.desc.shape.experts, lr.max_slots, cfg.policy);
                 lr.lru.resize_live_slots(lr.live_slots);
+                lr.lru.seed_experts(ranked);
 
-                int slot = 0;
-                for (int32_t eid : ranked) {
-                    if (slot >= lr.live_slots) break;
-                    PromoClaim c{static_cast<int>(i), eid, -1, slot};
+                for (int slot = 0; slot < lr.live_slots; ++slot) {
+                    const int eid = lr.lru.slot_to_expert(slot);
+                    if (eid < 0) break;
                     copy_expert_to_vram_async(lr, eid, slot, copy_stream.get());
-                    lr.lru.land_claim(c);
-                    ++slot;
+                    any_warm = true;
                 }
-                if (slot > 0) any_warm = true;
             }
             if (any_warm) {
                 cuda::drain_teardown(copy_stream.get());
@@ -601,7 +594,6 @@ struct SpillMoe::Impl {
         if (server_thread.joinable()) server_thread.join();
 
         if (copy_stream) cuda::drain_teardown(copy_stream.get());
-        if (side_stream) cuda::drain_teardown(side_stream.get());
         if (bound_compute_stream != nullptr) cuda::drain_teardown(bound_compute_stream);
     }
 };
@@ -629,7 +621,7 @@ SpillMoe::PrefillGuard& SpillMoe::PrefillGuard::operator=(PrefillGuard&& other) 
     return *this;
 }
 
-kernels::PrefillMissStage SpillMoe::PrefillGuard::stage_layer(int layer_index, bool hold_stage,
+kernels::PrefillMissStage SpillMoe::PrefillGuard::stage_layer(int layer_index,
                                                               Stream compute_stream) {
     SEPPIA_CHECK(is_staged_ && owner_ != nullptr && owner_->impl_ != nullptr,
                  "SpillMoe::PrefillGuard::stage_layer: guard is not staged");
@@ -642,7 +634,7 @@ kernels::PrefillMissStage SpillMoe::PrefillGuard::stage_layer(int layer_index, b
     const int bank = layer_index & 1;
     const int other = bank ^ 1;
     const int next_other_layer = layer_index + 1;
-    if (impl.prefill.bank_used[other] && !impl.prefill.bank_held[other] &&
+    if (impl.prefill.bank_used[other] &&
         next_other_layer < static_cast<int>(impl.layers.size()) &&
         impl.prefill.bank_layer[other] != next_other_layer) {
         impl.prefill.done_ev[other].record(compute_stream);
@@ -659,7 +651,6 @@ kernels::PrefillMissStage SpillMoe::PrefillGuard::stage_layer(int layer_index, b
     }
 
     impl.prefill.ready_ev[bank].wait(compute_stream);
-    impl.prefill.bank_held[bank] = hold_stage;
 
     const auto& lr = impl.layers[static_cast<std::size_t>(layer_index)];
     kernels::PrefillMissStage st{};
@@ -694,27 +685,6 @@ void SpillMoe::PrefillGuard::record_pe128(int layer_index, int tokens, const int
     impl.prefill.pe128_tokens[li] = take;
 }
 
-SpillMoe::SideStreamGuard::SideStreamGuard(SpillMoe& owner, Stream main_stream)
-    : owner_(&owner), main_stream_(main_stream), active_stream_(main_stream) {
-    if (owner.impl_ != nullptr && owner.impl_->cfg.use_side_stream && owner.impl_->side_stream) {
-        cuda::DeviceGuard dev_guard(owner.impl_->cfg.device_id);
-        owner.impl_->side_fork_ev.record(main_stream);
-        owner.impl_->side_fork_ev.wait(owner.impl_->side_stream.get());
-        active_stream_ = owner.impl_->side_stream.get();
-        is_active_ = true;
-    }
-}
-
-SpillMoe::SideStreamGuard::~SideStreamGuard() noexcept {
-    if (!is_active_ || owner_ == nullptr || owner_->impl_ == nullptr) return;
-    try {
-        cuda::DeviceGuard dev_guard(owner_->impl_->cfg.device_id);
-        owner_->impl_->side_join_ev.record(active_stream_);
-        owner_->impl_->side_join_ev.wait(main_stream_);
-    } catch (...) {
-    }
-}
-
 SpillMoe::SpillMoe() noexcept = default;
 
 SpillMoe::~SpillMoe() noexcept {
@@ -740,11 +710,6 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
     const bool use_vmm = cfg.use_vmm && cuda::vmm_supported(cfg.device_id);
     impl.is_fallback_vmm = !use_vmm;
     impl.copy_stream = cuda::OwnedStream::create(false);
-    if (cfg.use_side_stream) {
-        impl.side_stream = cuda::OwnedStream::create(true);
-    }
-    impl.side_fork_ev = cuda::Event::create();
-    impl.side_join_ev = cuda::Event::create();
     impl.log_done_ev = cuda::Event::create();
     for (int i = 0; i < k_pinned_ring_slots; ++i) impl.ring_ev[i] = cuda::Event::create();
     for (int b = 0; b < 2; ++b) {
@@ -1085,11 +1050,10 @@ void SpillMoe::settle_accepted(int accepted_rows) {
                 ++win_misses;
             }
         }
-        lr.lru.settle_accepted(rows, lr.desc.shape.top_k, ids);
-        if (rows > 0 && !lr.promo_in_flight && lr.queued_claims.empty()) {
-            lr.lru.observe_window(rows, lr.desc.shape.top_k, ids, static_cast<int>(i),
-                                  lr.queued_claims);
-        }
+        std::vector<PromoClaim>* const claims_dst =
+            (rows > 0 && !lr.promo_in_flight && lr.queued_claims.empty()) ? &lr.queued_claims
+                                                                          : nullptr;
+        lr.lru.settle_accepted(rows, lr.desc.shape.top_k, ids, static_cast<int>(i), claims_dst);
     }
 
     if (win_hits + win_misses > 0) {
@@ -1168,7 +1132,6 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
             impl.prefill.w13_buf[b] = cuda::DeviceBuffer(max_w13_stage);
             impl.prefill.w2_buf[b] = cuda::DeviceBuffer(max_w2_stage);
             impl.prefill.bank_layer[b] = -1;
-            impl.prefill.bank_held[b] = false;
             impl.prefill.bank_used[b] = false;
         }
         impl.prefill.miss_map_all_dev = cuda::DeviceBuffer(map_all_bytes);
@@ -1247,7 +1210,6 @@ void SpillMoe::recover(Stream compute_stream) {
     cuda::DeviceGuard dev_guard(impl.cfg.device_id);
     if (compute_stream != nullptr) cuda::sync_setup(compute_stream);
     cuda::sync_setup(impl.copy_stream.get());
-    if (impl.side_stream) cuda::sync_setup(impl.side_stream.get());
     impl.wait_server_idle();
 
     impl.log_in_flight = false;
@@ -1284,21 +1246,13 @@ void SpillMoe::set_reservoir(cuda::VmmReservoir* reservoir) noexcept {
     if (impl_ != nullptr) impl_->reservoir = reservoir;
 }
 
-SpillStats SpillMoe::stats(bool reset_request_counters) noexcept {
+SpillStats SpillMoe::stats() const noexcept {
     SpillStats s{};
     if (impl_ == nullptr) return s;
-    const uint64_t hits = reset_request_counters
-                              ? impl_->stat_hits.exchange(0, std::memory_order_relaxed)
-                              : impl_->stat_hits.load(std::memory_order_relaxed);
-    const uint64_t misses = reset_request_counters
-                                ? impl_->stat_misses.exchange(0, std::memory_order_relaxed)
-                                : impl_->stat_misses.load(std::memory_order_relaxed);
-    const uint64_t cpu_m = reset_request_counters
-                               ? impl_->stat_cpu_misses.exchange(0, std::memory_order_relaxed)
-                               : impl_->stat_cpu_misses.load(std::memory_order_relaxed);
-    const uint64_t promos = reset_request_counters
-                                ? impl_->stat_promotions.exchange(0, std::memory_order_relaxed)
-                                : impl_->stat_promotions.load(std::memory_order_relaxed);
+    const uint64_t hits = impl_->stat_hits.load(std::memory_order_relaxed);
+    const uint64_t misses = impl_->stat_misses.load(std::memory_order_relaxed);
+    const uint64_t cpu_m = impl_->stat_cpu_misses.load(std::memory_order_relaxed);
+    const uint64_t promos = impl_->stat_promotions.load(std::memory_order_relaxed);
     s.is_active = true;
     s.mode = SpillMode::hybrid;
     s.hit_pct = (hits + misses > 0) ? (100.0 * static_cast<double>(hits) /

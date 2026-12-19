@@ -196,7 +196,7 @@ std::size_t NemochonkRuntime::finalize_reserve_bytes() const noexcept {
 
 SpillStats NemochonkRuntime::spill_stats() const noexcept {
     if (weights_ != nullptr && weights_->spill_moe != nullptr) {
-        return weights_->spill_moe->stats(false);
+        return weights_->spill_moe->stats();
     }
     return {};
 }

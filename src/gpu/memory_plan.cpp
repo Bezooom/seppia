@@ -970,15 +970,15 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
             if (res_fits) {
                 auto_kv_avail = vram::sat_sub(kv_plus_moe_res, probe_cards[0].expert_vram_bytes);
             } else {
-                const SpillModeDecision pre_dec = resolve_pre_spill_mode(primary, host, fp, req);
-                if (!pre_dec.reject_reason.empty()) {
-                    plan.reject_reason = pre_dec.reject_reason;
+                if (!pre_spill_dec.reject_reason.empty()) {
+                    plan.reject_reason = pre_spill_dec.reject_reason;
                     return plan;
                 }
                 std::size_t mand_moe = 0;
                 const std::size_t layer_vmm_overhead = spilled_layer_vmm_overhead_bytes(fp);
                 for (const LayerExpertFootprint& l : fp.moe_layers) {
-                    const int fs = compute_fetch_scratch_slots(l, req.max_decode_m, pre_dec.mode);
+                    const int fs =
+                        compute_fetch_scratch_slots(l, req.max_decode_m, pre_spill_dec.mode);
                     mand_moe = vram::sat_add(
                         mand_moe,
                         vram::sat_add(vram::mul_div_floor(static_cast<std::size_t>(fs),
@@ -1027,14 +1027,13 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
         plan.cards = std::move(res_cards);
     } else {
         is_spilled_moe = true;
-        const SpillModeDecision dec = resolve_pre_spill_mode(primary, host, fp, req);
-        if (!dec.reject_reason.empty()) {
-            plan.reject_reason = dec.reject_reason;
+        if (!pre_spill_dec.reject_reason.empty()) {
+            plan.reject_reason = pre_spill_dec.reject_reason;
             return plan;
         }
-        eff_spill_mode = dec.mode;
+        eff_spill_mode = pre_spill_dec.mode;
         plan.resolved_spill_mode = eff_spill_mode;
-        plan.spill_mode_fallback_reason = dec.fallback_reason;
+        plan.spill_mode_fallback_reason = pre_spill_dec.fallback_reason;
         if (primary_usable_spill < upfront_base_need) {
             fill_max_startable_by_fmt(
                 fp,

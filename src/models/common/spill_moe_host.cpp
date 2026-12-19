@@ -21,8 +21,8 @@
 namespace seppia::models {
 namespace {
 
-constexpr std::size_t k_mxfp4_block_bytes = 17;
-constexpr int k_mxfp4_qk = 32;
+using detail::k_mxfp4_block_bytes;
+using detail::k_mxfp4_qk;
 constexpr int k_spin_iters = 256;
 
 constexpr std::array<float, 16> k_e2m1_f32 = {
@@ -151,19 +151,32 @@ void LayerLruState::reset(int experts, int slots, LruPolicyConfig cfg) {
 void LayerLruState::seed_initial(int live_slots) {
     const int clamped = std::clamp(live_slots, 0, capacity_slots_);
     live_slots_ = clamped;
+    const int n = std::min(live_slots_, experts_);
+    std::vector<int32_t> initial(static_cast<std::size_t>(n));
+    for (int s = 0; s < n; ++s) initial[static_cast<std::size_t>(s)] = s;
+    seed_experts(initial);
+}
+
+void LayerLruState::seed_experts(std::span<const int32_t> experts) {
     std::fill(expert_to_slot_.begin(), expert_to_slot_.end(), -1);
     std::fill(slot_to_expert_.begin(), slot_to_expert_.end(), -1);
     std::fill(slot_state_.begin(), slot_state_.end(), SlotState::empty);
     std::fill(slot_stamp_.begin(), slot_stamp_.end(), 0);
     std::fill(slot_looks_.begin(), slot_looks_.end(), 0);
     promo_in_flight_ = false;
-    const int n = std::min(live_slots_, experts_);
-    for (int s = 0; s < n; ++s) {
-        expert_to_slot_[static_cast<std::size_t>(s)] = s;
-        slot_to_expert_[static_cast<std::size_t>(s)] = s;
-        slot_state_[static_cast<std::size_t>(s)] = SlotState::resident;
-        slot_stamp_[static_cast<std::size_t>(s)] = ++stamp_clock_;
-        slot_looks_[static_cast<std::size_t>(s)] = 1;
+    int slot = 0;
+    for (int32_t e : experts) {
+        if (slot >= live_slots_) break;
+        if (e < 0 || e >= experts_) continue;
+        const auto eu = static_cast<std::size_t>(e);
+        if (expert_to_slot_[eu] >= 0) continue;
+        const auto su = static_cast<std::size_t>(slot);
+        expert_to_slot_[eu] = slot;
+        slot_to_expert_[su] = e;
+        slot_state_[su] = SlotState::resident;
+        slot_stamp_[su] = ++stamp_clock_;
+        slot_looks_[su] = 1;
+        ++slot;
     }
     is_dirty_ = true;
 }
@@ -366,7 +379,8 @@ void LayerLruState::cancel_in_flight() {
     promo_in_flight_ = false;
 }
 
-void LayerLruState::settle_accepted(int accepted_rows, int top_k, std::span<const int32_t> ids) {
+void LayerLruState::settle_accepted(int accepted_rows, int top_k, std::span<const int32_t> ids,
+                                    int layer_id, std::vector<PromoClaim>* claims_out) {
     if (has_spec_snapshot_) {
         stamp_clock_ = snap_stamp_clock_;
         tokens_seen_ = snap_tokens_seen_;
@@ -378,7 +392,8 @@ void LayerLruState::settle_accepted(int accepted_rows, int top_k, std::span<cons
         has_spec_snapshot_ = false;
     }
     if (accepted_rows > 0 && top_k > 0) {
-        advance_decay_and_stamp(accepted_rows, top_k, ids, false, 0, nullptr);
+        const bool allow_claims = (claims_out != nullptr && !promo_in_flight_);
+        advance_decay_and_stamp(accepted_rows, top_k, ids, allow_claims, layer_id, claims_out);
     }
 }
 
@@ -1088,6 +1103,7 @@ struct ExpertPool::Impl {
 
         const auto [r0, r1] = partition_rows_quarter_tail(job.shape.hidden, job.pd, part_idx);
         const int chunk_rows = r1 - r0;
+        if (chunk_rows <= 0) return;
         const int i_blocks = job.shape.inter / k_mxfp4_qk;
         const std::size_t row_bytes = static_cast<std::size_t>(i_blocks) * k_mxfp4_block_bytes;
         const auto* w2_e = static_cast<const uint8_t*>(job.host_expert.w2) +
@@ -1096,7 +1112,6 @@ struct ExpertPool::Impl {
         const std::size_t warm_bytes = static_cast<std::size_t>(chunk_rows) * row_bytes;
 
         if (!detail::warm_down_until_ready(warm_ptr, warm_bytes, st.ready, epoch_abort)) return;
-        if (chunk_rows <= 0) return;
 
         WorkerScratch& ws = scratches[static_cast<std::size_t>(worker_idx)];
         const bool is_bf16_path =

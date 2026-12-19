@@ -2575,7 +2575,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     if (use_spill_moe) {
         if (!c.is_measuring() && spill_staged_prefill) {
             spill_stage =
-                state_->active_spill_prefill->stage_layer(lw.moe.spill_index, false, c.stream);
+                state_->active_spill_prefill->stage_layer(lw.moe.spill_index, c.stream);
         }
         spill_stage_ptr = &spill_stage;
         spill_top_idx = c.alloc<int32_t>(tokens, shape.top_k);

@@ -144,6 +144,11 @@ BatchSpec Qwen4Runtime::batch_spec() const noexcept {
     s.max_suffix_spec_slots = k_max_active_slots;
     s.max_spec_verify_rows =
         state_->batch_pool_initialized ? state_->fitted_spec_verify_rows : k_max_spec_verify_rows;
+    if (weights_ != nullptr && weights_->spill_moe != nullptr) {
+        s.max_slots = std::min(s.max_slots, k_spill_max_decode_rows);
+        s.max_suffix_spec_slots = std::min(s.max_suffix_spec_slots, k_spill_max_decode_rows);
+        s.max_spec_verify_rows = std::min(s.max_spec_verify_rows, k_spill_max_decode_rows);
+    }
     s.spec_verify_row_bytes = measure_spec_verify_row_bytes();
     if (state_ != nullptr && state_->batch_pool_initialized && state_->max_slots >= 2 &&
         state_->dev_block_tables != nullptr && state_->dev_batch_logits != nullptr &&

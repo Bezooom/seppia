@@ -2604,10 +2604,9 @@ void build_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model
         SpillMoeConfig scfg{};
         scfg.device_id =
             mem_plan.cards.empty() ? 0 : mem_plan.cards[0].device_id;
-        scfg.max_decode_rows = 32;
+        scfg.max_decode_rows = k_spill_max_decode_rows;
         scfg.is_wddm = os::k_is_windows;
         scfg.use_l2_prefetch = true;
-        scfg.use_side_stream = false;
         scfg.use_vmm = cfg.kv_grow;
         std::vector<std::size_t> spill_layer_indices;
         int total_spilled_layers = 0;

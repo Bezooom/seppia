@@ -314,7 +314,7 @@ bool Qwen4Runtime::has_native_mtp() const noexcept {
 
 SpillStats Qwen4Runtime::spill_stats() const noexcept {
     if (weights_ != nullptr && weights_->spill_moe != nullptr) {
-        return weights_->spill_moe->stats(false);
+        return weights_->spill_moe->stats();
     }
     return {};
 }

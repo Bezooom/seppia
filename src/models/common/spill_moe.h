@@ -33,7 +33,6 @@ struct SpillMoeConfig {
     int max_decode_rows = 32;
     bool is_wddm = false;
     bool use_l2_prefetch = true;
-    bool use_side_stream = false;
     bool use_vmm = true;
     LruPolicyConfig policy{};
     std::vector<SpillMoeLayerDesc> layers;
@@ -51,8 +50,7 @@ class SpillMoe {
         PrefillGuard& operator=(const PrefillGuard&) = delete;
 
         bool is_staged() const noexcept { return is_staged_; }
-        kernels::PrefillMissStage stage_layer(int layer_index, bool hold_stage,
-                                              Stream compute_stream);
+        kernels::PrefillMissStage stage_layer(int layer_index, Stream compute_stream);
         void record_pe128(int layer_index, int tokens, const int32_t* ids_dev,
                           Stream compute_stream);
 
@@ -64,22 +62,6 @@ class SpillMoe {
         SpillMoe* owner_ = nullptr;
         Stream stream_ = nullptr;
         bool is_staged_ = false;
-    };
-
-    class SideStreamGuard {
-      public:
-        SideStreamGuard(SpillMoe& owner, Stream main_stream);
-        ~SideStreamGuard() noexcept;
-        SideStreamGuard(const SideStreamGuard&) = delete;
-        SideStreamGuard& operator=(const SideStreamGuard&) = delete;
-
-        Stream stream() const noexcept { return active_stream_; }
-
-      private:
-        SpillMoe* owner_ = nullptr;
-        Stream main_stream_ = nullptr;
-        Stream active_stream_ = nullptr;
-        bool is_active_ = false;
     };
 
     SpillMoe() noexcept;
@@ -109,7 +91,7 @@ class SpillMoe {
 
     std::size_t set_kv_lend_bytes(std::size_t target_lent_bytes, Stream compute_stream);
     void set_reservoir(cuda::VmmReservoir* reservoir) noexcept;
-    SpillStats stats(bool reset_request_counters = false) noexcept;
+    SpillStats stats() const noexcept;
 
     int layer_count() const noexcept;
     int live_slots(int layer_index) const noexcept;

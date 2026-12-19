@@ -342,7 +342,6 @@ void test_draft_policy_batch_tree_nodes() {
     SEPPIA_TEST_EQ(flat.choose_batch_tree_nodes(4, 8, true), det_c4);
 }
 
-<<<<<<< HEAD
 void test_spec_policy_warm_hysteresis_and_reset() {
     draft::SpecPolicy policy{};
     SEPPIA_TEST_EQ(policy.config().min_warm_rounds, draft::k_spec_min_warm_rounds);

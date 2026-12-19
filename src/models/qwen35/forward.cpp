@@ -986,7 +986,7 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
     if (use_spill_moe) {
         if (!c.is_measuring() && spill_staged_prefill) {
             spill_stage =
-                state_->active_spill_prefill->stage_layer(mw.spill_index, false, c.stream);
+                state_->active_spill_prefill->stage_layer(mw.spill_index, c.stream);
         }
         spill_stage_ptr = &spill_stage;
         spill_top_idx = c.alloc<int32_t>(tokens, shape.top_k);

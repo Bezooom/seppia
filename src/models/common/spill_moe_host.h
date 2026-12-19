@@ -59,6 +59,7 @@ class LayerLruState {
 
     void reset(int experts, int slots, LruPolicyConfig cfg = {});
     void seed_initial(int live_slots);
+    void seed_experts(std::span<const int32_t> experts);
     void resize_live_slots(int new_live_slots);
 
     void begin_spec_window();
@@ -66,7 +67,8 @@ class LayerLruState {
                         std::vector<PromoClaim>& claims_out);
     void land_claim(const PromoClaim& claim);
     void cancel_in_flight();
-    void settle_accepted(int accepted_rows, int top_k, std::span<const int32_t> ids);
+    void settle_accepted(int accepted_rows, int top_k, std::span<const int32_t> ids,
+                         int layer_id = 0, std::vector<PromoClaim>* claims_out = nullptr);
 
     std::span<const int32_t> expert_to_slot() const noexcept { return expert_to_slot_; }
     SlotState slot_state(int slot) const noexcept;

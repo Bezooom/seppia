@@ -910,8 +910,8 @@ void NemochonkRuntime::run_latent_moe_exec(
         if (prefetch_guard != nullptr && !c.is_measuring()) {
             prefetch_guard->join();
         }
-        const int max_mxfp4_chunk =
-            std::min(kernels::moe::k_max_decode_m, 160 / std::max(1, mshape.top_k));
+        const int max_mxfp4_chunk = std::min(
+            kernels::moe::k_max_decode_m, kernels::moe::k_mxfp4_max_slots / std::max(1, mshape.top_k));
         if (use_spill_moe && rows > max_mxfp4_chunk) {
             for (int r0 = 0; r0 < rows; r0 += max_mxfp4_chunk) {
                 auto csc = c.scope();
@@ -968,7 +968,7 @@ void NemochonkRuntime::run_latent_moe_exec(
             spill_top_idx = c.alloc<int32_t>(rows, mshape.top_k);
             if (!c.is_measuring() && state_->active_spill_prefill != nullptr) {
                 spill_stage =
-                    state_->active_spill_prefill->stage_layer(moe_w.spill_index, false, c.stream);
+                    state_->active_spill_prefill->stage_layer(moe_w.spill_index, c.stream);
                 spill_stage_ptr = &spill_stage;
             }
         }
@@ -1417,7 +1417,9 @@ void NemochonkRuntime::run_or_replay_step(const StepGraphKey& key,
     const bool is_spec_metric =
         (key.step_kind == StepKind::wide_verify || key.step_kind == StepKind::mtp_propose);
     auto& metric = is_spec_metric ? perf::state().spec_graph : perf::state().decode_graph;
-    if (weights_->spill_moe != nullptr) {
+    const bool use_spill_step =
+        (weights_->spill_moe != nullptr && key.step_kind != StepKind::mtp_propose);
+    if (use_spill_step) {
         if (state_->pending_spill_settle_rows > 0) {
             weights_->spill_moe->settle_accepted(state_->pending_spill_settle_rows);
             state_->pending_spill_settle_rows = 0;
@@ -1425,7 +1427,7 @@ void NemochonkRuntime::run_or_replay_step(const StepGraphKey& key,
         weights_->spill_moe->begin_window(s);
     }
     auto finish_spill = [&]() {
-        if (weights_->spill_moe != nullptr) {
+        if (use_spill_step) {
             weights_->spill_moe->after_graph_launch(s);
             state_->pending_spill_settle_rows = std::max(1, static_cast<int>(key.bucket_rows));
         }

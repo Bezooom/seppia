@@ -170,12 +170,11 @@ struct SyntheticTwoLayerMoe {
         cuda::sync_setup(stream);
     }
 
-    SpillMoeConfig make_config(bool use_vmm = true, bool use_side = false) const {
+    SpillMoeConfig make_config(bool use_vmm = true) const {
         SpillMoeConfig cfg{};
         cfg.device_id = 0;
         cfg.max_decode_rows = 32;
         cfg.use_l2_prefetch = true;
-        cfg.use_side_stream = use_side;
         cfg.use_vmm = use_vmm;
         for (int l = 0; l < 2; ++l) {
             SpillMoeLayerDesc d{};
@@ -281,7 +280,7 @@ void test_hybrid_vs_resident_parity_and_graph_replay(GpuCtx& ctx, bool fast) {
         SEPPIA_TEST_CHECK(err < 1.5e-2);
     }
 
-    const SpillStats st = spill->stats(false);
+    const SpillStats st = spill->stats();
     SEPPIA_TEST_CHECK(st.is_active);
     SEPPIA_TEST_EQ(st.mode, SpillMode::hybrid);
     SEPPIA_TEST_CHECK(st.cpu_misses > 0);
@@ -369,6 +368,31 @@ void test_pinned_ring_wraparound_and_2hit_promotion(GpuCtx& ctx) {
     CUDA_CHECK(cudaMemcpyAsync(d_wts.data(), h_wts.data(), h_wts.size() * sizeof(float),
                                cudaMemcpyHostToDevice, ctx.stream.get()));
 
+    {
+        std::vector<int32_t> one_miss = {0, 1, 2, 11, 0, 1, 2, 15, 0, 1, 2, 15, 0, 1, 2, 15};
+        CUDA_CHECK(cudaMemcpyAsync(d_ids.data(), one_miss.data(), one_miss.size() * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, ctx.stream.get()));
+        spill->begin_window(ctx.stream.get());
+        spill->record_layer_ring(0, 4, static_cast<const int32_t*>(d_ids.data()),
+                                 static_cast<int32_t*>(d_slot_ids.data()),
+                                 static_cast<const uint16_t*>(d_x.data()), ctx.stream.get(), false);
+        run_gpu_resident_decode(ctx, spill->layer_gpu_view(0), syn.shape, 4,
+                                static_cast<const uint16_t*>(d_x.data()),
+                                static_cast<const int32_t*>(d_slot_ids.data()),
+                                static_cast<const float*>(d_wts.data()),
+                                static_cast<float*>(d_out.data()), act_buf, ws_buf, cnt_buf);
+        spill->record_layer_merge(0, 4, static_cast<const int32_t*>(d_ids.data()),
+                                  static_cast<const float*>(d_wts.data()),
+                                  static_cast<float*>(d_out.data()), false, nullptr, 0,
+                                  ctx.stream.get(), false);
+        spill->after_graph_launch(ctx.stream.get());
+        spill->settle_accepted(1);
+        cuda::sync_setup(ctx.stream.get());
+        spill->begin_window(ctx.stream.get());
+        spill->settle_accepted(0);
+        SEPPIA_TEST_EQ(spill->stats().promotions, uint64_t{0});
+    }
+
     for (int w = 0; w < 12; ++w) {
         const int cold = 12 + (w / 3) % 4;
         std::vector<int32_t> h_ids = {0, 1, 2, cold, 0, 1, 2, 15, 0, 1, 2, 15, 0, 1, 2, 15};
@@ -394,7 +418,7 @@ void test_pinned_ring_wraparound_and_2hit_promotion(GpuCtx& ctx) {
     spill->begin_window(ctx.stream.get());
     spill->settle_accepted(0);
 
-    const SpillStats st = spill->stats(false);
+    const SpillStats st = spill->stats();
     SEPPIA_TEST_CHECK(st.promotions >= 1);
 }
 
@@ -462,8 +486,8 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
         auto guard = spill->begin_prefill(spill->crossover_tokens() + 64, 0, ctx.stream.get());
         SEPPIA_TEST_CHECK(guard.is_staged());
 
-        for (bool hold : {true, false}) {
-            const auto st0 = guard.stage_layer(0, hold, ctx.stream.get());
+        const auto st0 = guard.stage_layer(0, ctx.stream.get());
+        {
             nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
             moe_sp0.prefill(
                 c,
@@ -478,7 +502,7 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
         guard.record_pe128(0, tokens, static_cast<const int32_t*>(d_top_idx.data()),
                            ctx.stream.get());
 
-        const auto st1 = guard.stage_layer(1, false, ctx.stream.get());
+        const auto st1 = guard.stage_layer(1, ctx.stream.get());
         nn::Ctx c1 = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
         moe_sp1.prefill(
             c1,
@@ -492,7 +516,7 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
         guard.record_pe128(1, tokens, static_cast<const int32_t*>(d_top_idx.data()),
                            ctx.stream.get());
 
-        const auto st0_chk = guard.stage_layer(0, false, ctx.stream.get());
+        const auto st0_chk = guard.stage_layer(0, ctx.stream.get());
         nn::Ctx c0 = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
         moe_sp0.prefill(
             c0,
@@ -519,6 +543,42 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
     for (std::size_t i = 0; i < h_ref_u16.size(); ++i) {
         ref_f[i] = bf16_bits_to_f32(h_ref_u16[i]);
         stg_f[i] = bf16_bits_to_f32(h_stg_u16[i]);
+    }
+    SEPPIA_TEST_CHECK(rel_l2_err(stg_f, ref_f) < 1e-2);
+
+    {
+        const auto pol = nn::moe_policy(ctx.facts, ctx.paths);
+        const auto wb = kernels::moe::workspace_bytes(pol, 1, 0, syn.shape);
+        cuda::DeviceBuffer ws_b(std::max<std::size_t>(wb.scratch_bytes, 4096));
+        cuda::DeviceBuffer cnt_b(std::max<std::size_t>(wb.counter_bytes, 256));
+        cuda::DeviceBuffer act_b(static_cast<std::size_t>(syn.top_k * syn.inter) * sizeof(uint16_t));
+        cuda::DeviceBuffer d_ids_warm(static_cast<std::size_t>(syn.top_k) * sizeof(int32_t));
+        cuda::DeviceBuffer d_slot_warm(static_cast<std::size_t>(syn.top_k) * sizeof(int32_t));
+        cuda::DeviceBuffer d_wts_warm(static_cast<std::size_t>(syn.top_k) * sizeof(float));
+        cuda::DeviceBuffer d_out_warm(static_cast<std::size_t>(syn.hidden) * sizeof(float));
+        const std::array<int32_t, 4> warm_ids{12, 13, 14, 15};
+        const std::array<float, 4> warm_wts{0.25f, 0.25f, 0.25f, 0.25f};
+        CUDA_CHECK(cudaMemcpyAsync(d_ids_warm.data(), warm_ids.data(), sizeof(warm_ids),
+                                   cudaMemcpyHostToDevice, ctx.stream.get()));
+        CUDA_CHECK(cudaMemcpyAsync(d_wts_warm.data(), warm_wts.data(), sizeof(warm_wts),
+                                   cudaMemcpyHostToDevice, ctx.stream.get()));
+        const uint64_t misses_before = spill->stats().cpu_misses;
+        spill->begin_window(ctx.stream.get());
+        spill->record_layer_ring(0, 1, static_cast<const int32_t*>(d_ids_warm.data()),
+                                 static_cast<int32_t*>(d_slot_warm.data()),
+                                 static_cast<const uint16_t*>(d_x.data()), ctx.stream.get(), false);
+        run_gpu_resident_decode(ctx, spill->layer_gpu_view(0), syn.shape, 1,
+                                static_cast<const uint16_t*>(d_x.data()),
+                                static_cast<const int32_t*>(d_slot_warm.data()),
+                                static_cast<const float*>(d_wts_warm.data()),
+                                static_cast<float*>(d_out_warm.data()), act_b, ws_b, cnt_b);
+        spill->record_layer_merge(0, 1, static_cast<const int32_t*>(d_ids_warm.data()),
+                                  static_cast<const float*>(d_wts_warm.data()),
+                                  static_cast<float*>(d_out_warm.data()), false, nullptr, 0,
+                                  ctx.stream.get(), false);
+        spill->after_graph_launch(ctx.stream.get());
+        spill->settle_accepted(1);
+        SEPPIA_TEST_EQ(spill->stats().cpu_misses, misses_before);
     }
     {
         std::vector<cuda::PinnedHost> h4_w13(4);
@@ -580,7 +640,7 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
             auto g4 = spill4->begin_prefill(spill4->crossover_tokens() + 64, 0, ctx.stream.get());
             SEPPIA_TEST_CHECK(g4.is_staged());
             for (int l = 0; l < 4; ++l) {
-                const auto st = g4.stage_layer(l, false, ctx.stream.get());
+                const auto st = g4.stage_layer(l, ctx.stream.get());
                 const nn::MoE moe_l{spill4->layer_gpu_view(l), nullptr, nullptr, &ctx.facts,
                                     &ctx.paths, syn.shape};
                 nn::Ctx cl =
@@ -770,29 +830,6 @@ void test_abort_recover_and_inflight_teardown(GpuCtx& ctx) {
     }
 }
 
-void test_side_stream_guard_exception_safety(GpuCtx& ctx) {
-    SyntheticTwoLayerMoe syn(ctx.stream.get());
-    auto spill = SpillMoe::create(syn.make_config(/*use_vmm=*/true, /*use_side=*/true), ctx.facts,
-                                  ctx.stream.get());
-    cuda::DeviceBuffer buf(256);
-
-    cudaGraph_t graph = nullptr;
-    CUDA_CHECK(cudaStreamBeginCapture(ctx.stream.get(), cudaStreamCaptureModeRelaxed));
-    bool caught = false;
-    try {
-        SpillMoe::SideStreamGuard guard(*spill, ctx.stream.get());
-        SEPPIA_TEST_CHECK(guard.stream() != ctx.stream.get());
-        CUDA_CHECK(cudaMemsetAsync(buf.data(), 0, buf.bytes(), guard.stream()));
-        throw std::runtime_error("simulated exception during graph capture");
-    } catch (const std::runtime_error&) {
-        caught = true;
-    }
-    SEPPIA_TEST_CHECK(caught);
-    CUDA_CHECK(cudaStreamEndCapture(ctx.stream.get(), &graph));
-    SEPPIA_TEST_CHECK(graph != nullptr);
-    CUDA_CHECK(cudaGraphDestroy(graph));
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -812,6 +849,5 @@ int main(int argc, char** argv) {
         test_prefill_crossover_staged_parity_and_pe128(ctx);
         test_vmm_lend_reclaim_zero_leak_and_two_plane_oom(ctx);
         test_abort_recover_and_inflight_teardown(ctx);
-        test_side_stream_guard_exception_safety(ctx);
     });
 }
