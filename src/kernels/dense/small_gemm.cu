@@ -1,6 +1,7 @@
 #include "core/check.h"
 #include "core/cuda_check.h"
 #include "core/math.h"
+#include "kernels/common/format_predicates.h"
 #include "kernels/dense/dense.h"
 #include "kernels/dense/gemv_common.cuh"
 #include "kernels/dense/s8tc_tiles.cuh"
@@ -24,12 +25,6 @@ __device__ __forceinline__ int dp4a_u4_q8(uint4 a, uint4 b) {
     dp = __dp4a(static_cast<int32_t>(a.y), static_cast<int32_t>(b.y), dp);
     dp = __dp4a(static_cast<int32_t>(a.z), static_cast<int32_t>(b.z), dp);
     return __dp4a(static_cast<int32_t>(a.w), static_cast<int32_t>(b.w), dp);
-}
-
-bool is_split_q8_0_weight(const weights::Dense& w) noexcept {
-    return w.format == weights::DenseFormat::q8_0 && w.layout == weights::DenseLayout::row_major &&
-           w.scales != nullptr && w.row_map == nullptr && w.data != nullptr &&
-           (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u;
 }
 
 template <bool NeedsSum>
@@ -451,16 +446,22 @@ void small_gemm_gated_mix(const void* xn_bf16, int m, int in_cols, const weights
                 part);
         }
         CUDA_CHECK(cudaGetLastError());
+    } else {
+        const detail::Q8ScratchDev q8 = detail::q8_scratch_for_current_device(stream);
+        detail::s8tc_gemv_q8(down_w, m, in_qs, in_ds, nullptr, part, facts.sms, use_pdl, use_l2,
+                             stream, q8.split_partial, q8.split_done);
+    }
 
-        const dim3 rgrid(static_cast<unsigned>(m), static_cast<unsigned>((silu_rows + 255) / 256));
-        small_gemm_silu_q8_emit_kernel<<<rgrid, 256, 0, stream>>>(
-            part, m, down_w.rows, tail_out, lo_qs, lo_ds, silu_rows, tail_rows, lo_nb, pre_scale,
-            tail_scale);
-        CUDA_CHECK(cudaGetLastError());
+    const dim3 rgrid(static_cast<unsigned>(m), static_cast<unsigned>((silu_rows + 255) / 256));
+    small_gemm_silu_q8_emit_kernel<<<rgrid, 256, 0, stream>>>(
+        part, m, down_w.rows, tail_out, lo_qs, lo_ds, silu_rows, tail_rows, lo_nb, pre_scale,
+        tail_scale);
+    CUDA_CHECK(cudaGetLastError());
 
-        const detail::Q8ScratchDev q8_out =
-            emit_q8 ? detail::slot_of(detail::q8_scratch_for_current_device(stream), q8_out_slot)
-                    : detail::Q8ScratchDev{};
+    const detail::Q8ScratchDev q8_out =
+        emit_q8 ? detail::slot_of(detail::q8_scratch_for_current_device(stream), q8_out_slot)
+                : detail::Q8ScratchDev{};
+    if (split_q8) {
         const dim3 mgrid(static_cast<unsigned>(group_dim >> 5), static_cast<unsigned>((m + 7) / 8));
         if (use_l2) {
             small_gemm_q8_0_gated_mix_kernel<l2::Evict::first><<<mgrid, 256, 0, stream>>>(
@@ -479,18 +480,6 @@ void small_gemm_gated_mix(const void* xn_bf16, int m, int in_cols, const weights
         return;
     }
 
-    const detail::Q8ScratchDev q8 = detail::q8_scratch_for_current_device(stream);
-    detail::s8tc_gemv_q8(down_w, m, in_qs, in_ds, nullptr, part, facts.sms, use_pdl, use_l2,
-                         stream, q8.split_partial, q8.split_done);
-
-    const dim3 rgrid(static_cast<unsigned>(m), static_cast<unsigned>((silu_rows + 255) / 256));
-    small_gemm_silu_q8_emit_kernel<<<rgrid, 256, 0, stream>>>(
-        part, m, down_w.rows, tail_out, lo_qs, lo_ds, silu_rows, tail_rows, lo_nb, pre_scale,
-        tail_scale);
-    CUDA_CHECK(cudaGetLastError());
-
-    const detail::Q8ScratchDev q8_out =
-        emit_q8 ? detail::slot_of(q8, q8_out_slot) : detail::Q8ScratchDev{};
     GatedMixSpec mix_spec{};
     mix_spec.groups = groups;
     mix_spec.group_dim = group_dim;

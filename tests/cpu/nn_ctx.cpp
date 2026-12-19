@@ -643,6 +643,7 @@ void test_nn_quant_act_selection_measure_and_chunking() {
                                 weights::DenseLayout::row_major, s0, 0);
         const auto w_b = make_w(weights::DenseFormat::int8, 2048, 2048,
                                 weights::DenseLayout::row_major, s0, 0);
+        SEPPIA_TEST_EQ(nn::preferred_quant_act_kind(w_a, 128, sm86, paths), nn::QuantActKind::int8);
         const nn::QuantAct qa = nn::prepare_quant_act(mc, x128, {&w_a, &w_b}, sm86, paths);
         SEPPIA_TEST_EQ(qa.kind, nn::QuantActKind::int8);
     }
@@ -653,6 +654,8 @@ void test_nn_quant_act_selection_measure_and_chunking() {
                                 weights::DenseLayout::s8tc_16x32);
         const auto w_b = make_w(weights::DenseFormat::q4_k, 1024, 2048,
                                 weights::DenseLayout::s8tc_16x32);
+        SEPPIA_TEST_EQ(nn::preferred_quant_act_kind(w_a, 32, sm86, paths),
+                       nn::QuantActKind::q8_small);
         const nn::QuantAct qa = nn::prepare_quant_act(mc, x32, {&w_a, &w_b}, sm86, paths);
         SEPPIA_TEST_EQ(qa.kind, nn::QuantActKind::q8_small);
         SEPPIA_TEST_CHECK(qa.has_sum);

@@ -525,11 +525,6 @@ __device__ __forceinline__ int swz_u8_64(int row, int chunk) {
     return row * 64 + ((chunk ^ ((row >> 1) & 3)) << 4);
 }
 
-// 2-chunk XOR swizzle on (row >> 2) & 1 spreads 8 consecutive 32B rows across all 32 banks.
-__device__ __forceinline__ int swz_u8_32(int row, int byte_col) {
-    return row * 32 + (byte_col ^ (((row >> 2) & 1) << 4));
-}
-
 template <int MaxBmBlocks, int MaxUnique>
 __device__ __forceinline__ int build_sparse_u8_union_list(
     uint32_t* bitmap, uint32_t* u_list, uint32_t* s_bkt,

@@ -450,50 +450,30 @@ draft::BatchProposeHandle MtpDrafter::propose_slots_begin(draft::Source source,
                                            static_cast<std::size_t>(exec_slots) * sizeof(int32_t),
                                            cudaMemcpyDeviceToHost, s));
                 cuda::sync_download(s);
+                tok_stage_in_flight_ = false;
                 for (int bi = 0; bi < exec_slots; ++bi) {
                     step_toks[static_cast<std::size_t>(bi)] =
                         draft::sanitize_token_id(host_tok_stage_[bi], image_token_id());
                 }
             }
         }
-        CUDA_CHECK(cudaMemcpyAsync(host_params->out.draft_tokens, batch_params_dev_->out.draft_tokens,
-                                   sizeof(host_params->out.draft_tokens), cudaMemcpyDeviceToHost, s));
-        batch_draft_done_.record(s);
-        batch_draft_in_flight_ = true;
-        batch_pending_slots_ = active_count;
-
-        draft::BatchProposeHandle handle{};
-        handle.slot_count = active_count;
-        handle.max_draft_tokens = max_eff_steps;
-        handle.pending = true;
-        handle.draft_tokens_dev = batch_params_dev_->out.draft_tokens;
-        handle.draft_stride_tokens = k_max_mtp_steps;
-        handle.request_to_batch_idx.fill(-1);
-        for (int bi = 0; bi < active_count; ++bi) {
-            const int req_idx = batch_request_indices_[static_cast<std::size_t>(bi)];
-            if (req_idx >= 0 && req_idx < draft::k_max_handle_slots) {
-                handle.request_to_batch_idx[static_cast<std::size_t>(req_idx)] =
-                    static_cast<int8_t>(bi);
+    } else {
+        auto run_pass = [&]() {
+            nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
+            emit_batch_propose(c, exec_slots, max_eff_steps, draft_vocab, any_stochastic);
+        };
+        if (graphs_enabled_) {
+            const MtpGraphKey key{MtpGraphMode::batch_propose, 0, max_eff_steps, draft_vocab,
+                                  nullptr, exec_slots, any_stochastic};
+            const auto replay = model::capture_or_replay(draft_graphs_, key, s, run_pass);
+            if (replay.status == model::GraphReplay::fallback) {
+                perf::state().note("mtp_batch_graph_fallback",
+                                   replay.error ? replay.error : "capture_fallback");
+                run_pass();
             }
-        }
-        return handle;
-    }
-
-    auto run_pass = [&]() {
-        nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
-        emit_batch_propose(c, exec_slots, max_eff_steps, draft_vocab, any_stochastic);
-    };
-    if (graphs_enabled_) {
-        const MtpGraphKey key{MtpGraphMode::batch_propose, 0, max_eff_steps, draft_vocab, nullptr,
-                              exec_slots, any_stochastic};
-        const auto replay = model::capture_or_replay(draft_graphs_, key, s, run_pass);
-        if (replay.status == model::GraphReplay::fallback) {
-            perf::state().note("mtp_batch_graph_fallback",
-                               replay.error ? replay.error : "capture_fallback");
+        } else {
             run_pass();
         }
-    } else {
-        run_pass();
     }
 
     CUDA_CHECK(cudaMemcpyAsync(host_params->out.draft_tokens, batch_params_dev_->out.draft_tokens,

@@ -63,11 +63,7 @@ bool can_native_mxfp8_lt(const weights::Dense& w, int step, const gpu::Facts& fa
            kernels::blas::supports_mxfp8_gemm();
 }
 
-bool can_prefill_fp8_dequant(const weights::Dense& w, int step, const gpu::Facts& facts) noexcept {
-    if (!facts.has_fp8 || step < 64 || w.row_map != nullptr || w.rows < 64 || w.cols < 256 ||
-        (w.cols % 16) != 0) {
-        return false;
-    }
+bool supports_row_dequant_8bit_format(const weights::Dense& w) noexcept {
     switch (w.format) {
         case weights::DenseFormat::q4_0:
         case weights::DenseFormat::q4_1:
@@ -107,6 +103,14 @@ bool can_prefill_fp8_dequant(const weights::Dense& w, int step, const gpu::Facts
     }
 }
 
+bool can_prefill_fp8_dequant(const weights::Dense& w, int step, const gpu::Facts& facts) noexcept {
+    if (!facts.has_fp8 || step < 64 || w.row_map != nullptr || w.rows < 64 || w.cols < 256 ||
+        (w.cols % 16) != 0) {
+        return false;
+    }
+    return supports_row_dequant_8bit_format(w);
+}
+
 bool can_w8a8_linear(const weights::Dense& w) noexcept {
     if (w.row_map != nullptr || w.rows < 512 || (w.cols % 32) != 0) return false;
     if (w.format == weights::DenseFormat::int8) {
@@ -114,44 +118,7 @@ bool can_w8a8_linear(const weights::Dense& w) noexcept {
                w.scales != nullptr && w.zeros == nullptr && w.group_elems == 0 &&
                (w.data == nullptr || (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u);
     }
-    if (w.cols < 1024) return false;
-    switch (w.format) {
-        case weights::DenseFormat::q4_0:
-        case weights::DenseFormat::q5_0:
-        case weights::DenseFormat::q8_0:
-        case weights::DenseFormat::q4_1:
-        case weights::DenseFormat::q5_1:
-        case weights::DenseFormat::iq4_nl:
-            return true;
-        case weights::DenseFormat::q2_0:
-            return (w.cols % 64) == 0;
-        case weights::DenseFormat::mxfp4:
-            return w.layout == weights::DenseLayout::row_major;
-        case weights::DenseFormat::q2_k:
-        case weights::DenseFormat::q3_k:
-        case weights::DenseFormat::q4_k:
-        case weights::DenseFormat::q5_k:
-        case weights::DenseFormat::q6_k:
-        case weights::DenseFormat::iq4_xs:
-        case weights::DenseFormat::iq1_s:
-        case weights::DenseFormat::iq1_m:
-        case weights::DenseFormat::iq2_xxs:
-        case weights::DenseFormat::iq2_xs:
-        case weights::DenseFormat::iq2_s:
-        case weights::DenseFormat::iq3_xxs:
-        case weights::DenseFormat::iq3_s:
-            return (w.cols % 256) == 0;
-        case weights::DenseFormat::int4:
-            return w.layout == weights::DenseLayout::row_major && w.group_elems == 128 &&
-                   w.scales != nullptr && (w.cols % 128) == 0;
-        case weights::DenseFormat::exl3:
-            return w.strip_map == nullptr && (w.rows % 128) == 0 && (w.cols % 128) == 0 &&
-                   (w.exl3_bits == 2 || w.exl3_bits == 3 || w.exl3_bits == 4 || w.exl3_bits == 6 ||
-                    w.exl3_bits == 8) &&
-                   w.exl3_codebook == static_cast<uint8_t>(weights::Exl3Codebook::mcg);
-        default:
-            return false;
-    }
+    return w.cols >= 1024 && supports_row_dequant_8bit_format(w);
 }
 
 LinearPath pick_linear_path(const weights::Dense& w, int step, const gpu::Facts& facts,
@@ -653,6 +620,26 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
 
 }  // namespace
 
+QuantActKind preferred_quant_act_kind(const weights::Dense& w, int rows, const gpu::Facts& facts,
+                                      const gpu::Paths& paths) noexcept {
+    if (rows <= kernels::dense::k_max_decode_m || w.data == nullptr) return QuantActKind::none;
+    switch (pick_linear_path(w, rows, facts, paths, true, nullptr)) {
+        case LinearPath::mxfp8_lt:
+            return QuantActKind::mxfp8;
+        case LinearPath::native_fp8:
+        case LinearPath::fp8_dequant:
+            return QuantActKind::fp8;
+        case LinearPath::q8_tc:
+            return QuantActKind::q8_tc;
+        case LinearPath::w8a8:
+            return QuantActKind::int8;
+        case LinearPath::small_gemm_q8:
+            return QuantActKind::q8_small;
+        default:
+            return QuantActKind::none;
+    }
+}
+
 QuantAct prepare_quant_act(Ctx& c, Tensor<const __nv_bfloat16> x,
                            std::span<const weights::Dense* const> ws, const gpu::Facts& facts,
                            const gpu::Paths& paths) {
@@ -668,25 +655,27 @@ QuantAct prepare_quant_act(Ctx& c, Tensor<const __nv_bfloat16> x,
 
     for (const weights::Dense* w : ws) {
         if (w == nullptr || w->data == nullptr) continue;
-        if (can_native_mxfp8_lt(*w, x.rows, facts)) {
-            ++mx_n;
-        } else if (kernels::dense::supports_block_gemm_120a(*w, x.rows, facts, paths) ||
-                   kernels::dense::supports_mx_mma(*w, x.rows, facts, paths) ||
-                   kernels::dense::supports_fp8_a16(*w, x.rows) ||
-                   kernels::dense::supports_gemv(*w, x.rows)) {
-            continue;
-        } else if (!facts.has_fp8 && kernels::dense::supports_q8_tc_gemm(*w, x.rows, facts)) {
-            ++q8tc_n;
-        } else if (facts.has_fp8 &&
-                   (can_native_fp8(*w, x.rows, facts) ||
-                    can_prefill_fp8_dequant(*w, x.rows, facts))) {
-            ++fp8_n;
-        } else if (facts.cc_major >= 8 && x.rows >= 128 && (x.cols % 32) == 0 &&
-                   can_w8a8_linear(*w)) {
-            ++i8_n;
-        } else if (allow_small && kernels::dense::supports_small_gemm_q8(*w, x.rows)) {
-            ++small_n;
-            small_sum = small_sum || kernels::dense::q8_1_needs_sum(w->format);
+        switch (preferred_quant_act_kind(*w, x.rows, facts, paths)) {
+            case QuantActKind::mxfp8:
+                ++mx_n;
+                break;
+            case QuantActKind::q8_tc:
+                ++q8tc_n;
+                break;
+            case QuantActKind::fp8:
+                ++fp8_n;
+                break;
+            case QuantActKind::int8:
+                if ((x.cols % 32) == 0) ++i8_n;
+                break;
+            case QuantActKind::q8_small:
+                if (allow_small) {
+                    ++small_n;
+                    small_sum = small_sum || kernels::dense::q8_1_needs_sum(w->format);
+                }
+                break;
+            case QuantActKind::none:
+                break;
         }
     }
 

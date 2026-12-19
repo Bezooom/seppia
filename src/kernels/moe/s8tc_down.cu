@@ -376,13 +376,6 @@ moe_down_s8tc_m1_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __
                                                     conv_hist, nullptr, hidden);
 }
 
-__device__ __forceinline__ int dp4a_u4_down(uint4 a, uint4 b) {
-    int dp = __dp4a(static_cast<int32_t>(a.x), static_cast<int32_t>(b.x), 0);
-    dp = __dp4a(static_cast<int32_t>(a.y), static_cast<int32_t>(b.y), dp);
-    dp = __dp4a(static_cast<int32_t>(a.z), static_cast<int32_t>(b.z), dp);
-    return __dp4a(static_cast<int32_t>(a.w), static_cast<int32_t>(b.w), dp);
-}
-
 template <ExpertFormat k_fmt, l2::Evict E>
 __global__ void __launch_bounds__(128, 8)
 moe_down_shared_s8tc_kernel(const S8tcWorklist* __restrict__ wl,
@@ -435,14 +428,14 @@ moe_down_shared_s8tc_kernel(const S8tcWorklist* __restrict__ wl,
                     const uint4 xq00 = pdl_load_gpu_relaxed_u4(sh_inter_qs + xb0 * 8u);
                     const uint4 xq01 = pdl_load_gpu_relaxed_u4(sh_inter_qs + xb0 * 8u + 4u);
                     const float xd0 = pdl_load_gpu_relaxed_f32(&sh_inter_ds[xb0].x);
-                    const int dp0 = dp4a_u4_down(wq0, xq00) + dp4a_u4_down(wq1, xq01);
+                    const int dp0 = dp4a_u4(wq0, xq00) + dp4a_u4(wq1, xq01);
                     a0 = fmaf(wd * xd0, static_cast<float>(dp0), a0);
                     if (has1) {
                         const std::size_t xb1 = static_cast<std::size_t>(m0 + 1) * sh_blks + kb;
                         const uint4 xq10 = pdl_load_gpu_relaxed_u4(sh_inter_qs + xb1 * 8u);
                         const uint4 xq11 = pdl_load_gpu_relaxed_u4(sh_inter_qs + xb1 * 8u + 4u);
                         const float xd1 = pdl_load_gpu_relaxed_f32(&sh_inter_ds[xb1].x);
-                        const int dp1 = dp4a_u4_down(wq0, xq10) + dp4a_u4_down(wq1, xq11);
+                        const int dp1 = dp4a_u4(wq0, xq10) + dp4a_u4(wq1, xq11);
                         a1 = fmaf(wd * xd1, static_cast<float>(dp1), a1);
                     }
                 }
@@ -634,12 +627,6 @@ void launch_down_s8tc_fmt(const uint16_t* act_bf16, int m, const int32_t* idx, c
                        active_tree_mask, policy, use_tree, shape, stream);
 }
 
-bool is_split_q8_0_aligned(const weights::Dense& d) noexcept {
-    return d.format == weights::DenseFormat::q8_0 && d.layout == weights::DenseLayout::row_major &&
-           d.scales != nullptr && d.row_map == nullptr && d.data != nullptr &&
-           (reinterpret_cast<std::uintptr_t>(d.data) & 15u) == 0u;
-}
-
 }  // namespace
 
 bool supports_fused_s8tc_decode(const Expert& expert, int m, const Shape& shape) noexcept {
@@ -678,8 +665,8 @@ bool supports_fused_s8tc_shared_decode(const Expert& expert, const SharedExpert&
     if (shared.gate.rows != shared_inter || shared.gate.cols != shape.hidden) return false;
     if (shared.up.rows != shared_inter || shared.up.cols != shape.hidden) return false;
     if (shared.down.rows != shape.hidden || shared.down.cols != shared_inter) return false;
-    return is_split_q8_0_aligned(shared.gate) && is_split_q8_0_aligned(shared.up) &&
-           is_split_q8_0_aligned(shared.down);
+    return is_split_q8_0_weight(shared.gate) && is_split_q8_0_weight(shared.up) &&
+           is_split_q8_0_weight(shared.down);
 }
 
 const float* up_down_s8tc_slots(const uint16_t* x_bf16, int m, const int32_t* idx,

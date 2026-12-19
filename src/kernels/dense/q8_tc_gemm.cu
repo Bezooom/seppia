@@ -351,7 +351,8 @@ q8_tc_gemm_bf16_kernel(const uint8_t* __restrict__ x_i8, const float* __restrict
     __syncthreads();
 
     const int n_rem = n - bn * k_bn;
-    const bool vec_ok = (n_rem >= k_bn) && ((ldy & 7) == 0) && (((bn * k_bn) & 7) == 0);
+    const bool vec_ok = (n_rem >= k_bn) && ((ldy & 7) == 0) && (((bn * k_bn) & 7) == 0) &&
+                        ((reinterpret_cast<std::uintptr_t>(y_bf16) & 15u) == 0u);
     if (vec_ok) {
         const int row0 = tid >> 3;
         const int col8 = (tid & 7) * 8;
@@ -401,6 +402,9 @@ void quantize_act_q8_tc(const void* x_bf16, int m, int k, int8_t* out_i8, float*
     if (m == 0) return;
     SEPPIA_CHECK(x_bf16 != nullptr && out_i8 != nullptr && out_d != nullptr,
                  "dense::quantize_act_q8_tc: null pointer");
+    SEPPIA_CHECK((reinterpret_cast<std::uintptr_t>(x_bf16) & 15u) == 0u &&
+                     (reinterpret_cast<std::uintptr_t>(out_i8) & 7u) == 0u,
+                 "dense::quantize_act_q8_tc: misaligned activation pointers");
     const int64_t total_blocks = static_cast<int64_t>(m) * (k / 32);
     const unsigned grid = static_cast<unsigned>((total_blocks + 63) / 64);
     quantize_act_q8_tc_kernel<<<grid, 256, 0, stream>>>(

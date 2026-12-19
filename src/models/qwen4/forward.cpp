@@ -60,61 +60,9 @@ bool is_native_fp8_prefill_w(const weights::Dense& w, int m) noexcept {
 nn::QuantActKind gdn_out_fused_quant_kind(const weights::Dense& w, int tokens,
                                           const gpu::Facts& facts,
                                           const gpu::Paths& paths) noexcept {
-    if (kernels::dense::supports_mxfp8_cublaslt_shape(w, tokens, facts) &&
-        kernels::blas::supports_mxfp8_gemm()) {
-        return nn::QuantActKind::none;
-    }
-    if (facts.has_fp8) {
-        if (is_native_fp8_prefill_w(w, tokens)) return nn::QuantActKind::fp8;
-        if (tokens >= 64 && w.row_map == nullptr && w.rows >= 64 && w.cols >= 256 &&
-            (w.cols % 16) == 0) {
-            switch (w.format) {
-                case weights::DenseFormat::q4_0:
-                case weights::DenseFormat::q4_1:
-                case weights::DenseFormat::q5_0:
-                case weights::DenseFormat::q5_1:
-                case weights::DenseFormat::q8_0:
-                case weights::DenseFormat::iq4_nl:
-                case weights::DenseFormat::mxfp4:
-                    if ((w.cols % 32) == 0) return nn::QuantActKind::fp8;
-                    break;
-                case weights::DenseFormat::q2_k:
-                case weights::DenseFormat::q3_k:
-                case weights::DenseFormat::q4_k:
-                case weights::DenseFormat::q5_k:
-                case weights::DenseFormat::q6_k:
-                case weights::DenseFormat::iq4_xs:
-                case weights::DenseFormat::iq1_s:
-                case weights::DenseFormat::iq1_m:
-                case weights::DenseFormat::iq2_xxs:
-                case weights::DenseFormat::iq2_xs:
-                case weights::DenseFormat::iq2_s:
-                case weights::DenseFormat::iq3_xxs:
-                case weights::DenseFormat::iq3_s:
-                    if ((w.cols % 256) == 0) return nn::QuantActKind::fp8;
-                    break;
-                case weights::DenseFormat::exl3:
-                    if (w.strip_map == nullptr && (w.rows % 128) == 0 && (w.cols % 128) == 0 &&
-                        (w.exl3_bits == 2 || w.exl3_bits == 3 || w.exl3_bits == 4 ||
-                         w.exl3_bits == 6 || w.exl3_bits == 8) &&
-                        w.exl3_codebook == static_cast<uint8_t>(weights::Exl3Codebook::mcg)) {
-                        return nn::QuantActKind::fp8;
-                    }
-                    break;
-                default:
-                    break;
-            }
-        }
-    }
-    if (facts.cc_major >= 8 && tokens >= 128 && w.format == weights::DenseFormat::int8 &&
-        w.layout == weights::DenseLayout::row_major && w.row_map == nullptr &&
-        w.scales != nullptr && w.zeros == nullptr && w.group_elems == 0 && w.rows >= 512 &&
-        w.cols >= 512 && (w.cols % 32) == 0 &&
-        (w.data == nullptr || (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u) &&
-        !kernels::dense::supports_native_wide_gemv(w, tokens)) {
-        return nn::QuantActKind::int8;
-    }
-    (void)paths;
+    const nn::QuantActKind kind = nn::preferred_quant_act_kind(w, tokens, facts, paths);
+    if (kind == nn::QuantActKind::fp8) return kind;
+    if (kind == nn::QuantActKind::int8 && w.format == weights::DenseFormat::int8) return kind;
     return nn::QuantActKind::none;
 }
 

@@ -10,7 +10,7 @@ namespace seppia::kernels::attn::detail::i8tc {
 inline constexpr int k_i8_nw = k_pf_u8_nw;
 inline constexpr int k_i8_nt = k_pf_u8_nt;
 inline constexpr int k_i8_kv_tile = 64;
-inline constexpr int k_i8_max_bm_blocks = 32256;
+inline constexpr int k_i8_max_bm_blocks = k_gqa_i8tc_max_bm_blocks;
 inline constexpr int k_i8_max_unique = k_pf_u8_max_unique;
 
 struct GqaSparseU8I8Smem {

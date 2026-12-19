@@ -34,6 +34,9 @@ struct QuantAct {
 static_assert(std::is_trivially_copyable_v<QuantAct>);
 static_assert(!std::is_polymorphic_v<QuantAct>);
 
+QuantActKind preferred_quant_act_kind(const weights::Dense& w, int rows, const gpu::Facts& facts,
+                                      const gpu::Paths& paths) noexcept;
+
 QuantAct prepare_quant_act(Ctx& c, Tensor<const __nv_bfloat16> x,
                            std::span<const weights::Dense* const> ws, const gpu::Facts& facts,
                            const gpu::Paths& paths);

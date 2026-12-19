@@ -1274,6 +1274,10 @@ void test_qwen4_mtp_window_and_batch_keys() {
     q8_raw.scales = nullptr;
     SEPPIA_TEST_CHECK(kernels::supports_q8_tc_gemm_shape(q8_raw, sm86));
 
+    weights::Dense q8_raw_bad_align = q8_raw;
+    q8_raw_bad_align.data = dummy_data + 2;
+    SEPPIA_TEST_CHECK(!kernels::supports_q8_tc_gemm_shape(q8_raw_bad_align, sm86));
+
     weights::Dense q8_bad_align = q8_split;
     q8_bad_align.data = dummy_data + 1;
     SEPPIA_TEST_CHECK(!kernels::supports_q8_tc_gemm_shape(q8_bad_align, sm86));

@@ -351,20 +351,22 @@ void MtpDrafter::allocate_scratch() {
 
     std::size_t bytes =
         std::max({m_greedy.total_bytes(), m_stoch.total_bytes(), std::size_t{4096}});
-    if (slot_count_ > 1) {
-        const int max_exec = bucket_mtp_batch_slots(std::min(slot_count_, k_mtp_max_batch_slots));
-        for (int exec_m : {max_exec, std::min(8, max_exec)}) {
-            if (exec_m <= 1) continue;
-            for (bool stoch : {false, true}) {
-                nn::Ctx m_b = nn::Ctx::measure();
-                emit_batch_propose(m_b, exec_m, 1, vocab, stoch);
-                bytes = std::max(bytes, m_b.total_bytes());
-            }
+    const int max_exec = bucket_mtp_batch_slots(std::min(slot_count_, k_mtp_max_batch_slots));
+    for (int exec_m : {1, 2, 4, 8, 12, 16}) {
+        if (exec_m > max_exec) continue;
+        for (bool stoch : {false, true}) {
+            nn::Ctx m_b = nn::Ctx::measure();
+            emit_batch_propose(m_b, exec_m, 1, vocab, stoch);
+            bytes = std::max(bytes, m_b.total_bytes());
         }
-        for (int obs_m : {8, 16, 32, 64}) {
+    }
+    if (slot_count_ > 1) {
+        const int obs_slots = std::min(slot_count_, k_mtp_max_batch_slots);
+        for (int obs_m : {8, 9, 16, 17, 32, 48, 49, 64}) {
             nn::Ctx m_obs = nn::Ctx::measure();
-            emit_kv_only_slots(m_obs, obs_m, std::min(slot_count_, k_mtp_max_batch_slots), nullptr,
-                               {nullptr, obs_m, hc_dim}, nullptr, nullptr);
+            auto sc = m_obs.scope();
+            auto hc_in = m_obs.alloc<__nv_bfloat16>(obs_m, hc_dim);
+            emit_kv_only_slots(m_obs, obs_m, obs_slots, nullptr, hc_in, nullptr, nullptr);
             bytes = std::max(bytes, m_obs.total_bytes());
         }
     }
@@ -381,7 +383,7 @@ void MtpDrafter::allocate_kv_pool(int slot0_ctx, int slot_count, Stream stream) 
     constexpr int k_mtp_extra_slot_ctx = 4096;
     const int capped_ctx =
         math::align_up(std::min(slot0_ctx, k_mtp_max_ctx_tokens), kernels::attn::k_kv_page_tokens);
-    const int clamped_slots = std::clamp(slot_count, 1, 32);
+    const int clamped_slots = std::clamp(slot_count, 1, k_mtp_max_neural_slots);
     const int extra_ctx = math::align_up(std::min(capped_ctx, k_mtp_extra_slot_ctx),
                                          kernels::attn::k_kv_page_tokens);
     if (max_ctx_tokens_ == capped_ctx && slot_count_ == clamped_slots &&

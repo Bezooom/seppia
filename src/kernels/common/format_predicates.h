@@ -48,6 +48,12 @@ constexpr bool supports_s8tc_decode_shape(ExpertFormat w13_fmt, ExpertFormat w2_
            supports_moe_s8tc(w2_fmt, hidden, inter);
 }
 
+inline bool is_split_q8_0_weight(const weights::Dense& w) noexcept {
+    return w.format == weights::DenseFormat::q8_0 && w.layout == weights::DenseLayout::row_major &&
+           w.scales != nullptr && w.row_map == nullptr && w.data != nullptr &&
+           (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u;
+}
+
 inline bool supports_q8_tc_gemm_shape(const weights::Dense& w, const gpu::Facts& facts) noexcept {
     if (facts.cc_major < 8) return false;
     if (w.format != weights::DenseFormat::q8_0 || w.layout != weights::DenseLayout::row_major) {
@@ -57,8 +63,12 @@ inline bool supports_q8_tc_gemm_shape(const weights::Dense& w, const gpu::Facts&
         return false;
     }
     if (w.rows < 64 || w.cols < 256 || (w.cols % 64) != 0) return false;
-    if (w.scales != nullptr && ((reinterpret_cast<std::uintptr_t>(w.data) & 15u) != 0u ||
-                                (reinterpret_cast<std::uintptr_t>(w.scales) & 3u) != 0u)) {
+    if (w.scales != nullptr) {
+        if ((reinterpret_cast<std::uintptr_t>(w.data) & 15u) != 0u ||
+            (reinterpret_cast<std::uintptr_t>(w.scales) & 3u) != 0u) {
+            return false;
+        }
+    } else if ((reinterpret_cast<std::uintptr_t>(w.data) & 3u) != 0u) {
         return false;
     }
     return true;

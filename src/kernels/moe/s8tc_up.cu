@@ -89,6 +89,7 @@ moe_up_s8tc_m1_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
                       float swiglu_limit) {
     constexpr int k_warps = 8;
     constexpr std::size_t k_tile_bytes = moe_s8tc_tile_bytes(k_fmt);
+    static_assert(k_max_decode_m <= 8);
 
     extern __shared__ __align__(16) uint8_t dyn_smem[];
     __shared__ int uexp[k_s8tc_m1_max_slots];
@@ -300,6 +301,7 @@ __device__ __forceinline__ void moe_up_run_sb(const uint8_t* __restrict__ w_stri
                                               int m_chunk, int n_x_blks, int sb_begin, int sb_end,
                                               int lane, int gid, int gth, float (&acc)[BT][4]) {
     constexpr std::size_t k_tile_bytes = moe_s8tc_tile_bytes(k_fmt);
+    static_assert(k_max_decode_m <= 8);
     const int t0 = 2 * gth;
     const int n_x_q = n_x_blks * 8;
     if constexpr (k_precompute_off) {
@@ -364,6 +366,7 @@ moe_up_s8tc_persistent_kernel(S8tcWorklist* __restrict__ wl, const int32_t* __re
     static_assert(MaxBT == 1 || MaxBT == 2);
     static_assert(!k_fuse_wl || MaxBT == 1);
     constexpr std::size_t k_tile_bytes = moe_s8tc_tile_bytes(k_fmt);
+    static_assert(k_max_decode_m <= 8);
 
     __shared__ int s_tok[MaxBT * 8];
     __shared__ int s_slot[MaxBT * 8];
@@ -587,13 +590,6 @@ moe_up_s8tc_persistent_kernel(S8tcWorklist* __restrict__ wl, const int32_t* __re
     pdl_trigger();
 }
 
-__device__ __forceinline__ int dp4a_u4(uint4 a, uint4 b) {
-    int dp = __dp4a(static_cast<int32_t>(a.x), static_cast<int32_t>(b.x), 0);
-    dp = __dp4a(static_cast<int32_t>(a.y), static_cast<int32_t>(b.y), dp);
-    dp = __dp4a(static_cast<int32_t>(a.z), static_cast<int32_t>(b.z), dp);
-    return __dp4a(static_cast<int32_t>(a.w), static_cast<int32_t>(b.w), dp);
-}
-
 __global__ void __launch_bounds__(256)
 s8tc_quantize_x_q8_kernel(const uint16_t* __restrict__ x_bf16, int m, int hidden,
                           uint32_t* __restrict__ x_qs, float2* __restrict__ x_ds) {
@@ -623,6 +619,7 @@ moe_up_shared_s8tc_kernel(S8tcWorklist* __restrict__ wl, const int32_t* __restri
                           const uint16_t* __restrict__ sh_up_ds, int shared_inter,
                           uint32_t* __restrict__ sh_inter_qs, float2* __restrict__ sh_inter_ds) {
     constexpr std::size_t k_tile_bytes = moe_s8tc_tile_bytes(k_fmt);
+    static_assert(k_max_decode_m <= 8);
 
     __shared__ int s_tok[8];
     __shared__ int s_slot[8];
@@ -668,14 +665,6 @@ moe_up_shared_s8tc_kernel(S8tcWorklist* __restrict__ wl, const int32_t* __restri
                     const float xd0 = pdl_load_gpu_relaxed_f32(&x_ds[xb0].x);
                     g0 = fmaf(gd * xd0, static_cast<float>(dp4a_u4(gq0, xq00) + dp4a_u4(gq1, xq01)),
                               g0);
-                    if (has1) {
-                        const std::size_t xb1 = static_cast<std::size_t>(m0 + 1) * n_x_blks + kb;
-                        const uint4 xq10 = pdl_load_gpu_relaxed_u4(x_qs + xb1 * 8u);
-                        const uint4 xq11 = pdl_load_gpu_relaxed_u4(x_qs + xb1 * 8u + 4u);
-                        const float xd1 = pdl_load_gpu_relaxed_f32(&x_ds[xb1].x);
-                        g1 = fmaf(gd * xd1,
-                                  static_cast<float>(dp4a_u4(gq0, xq10) + dp4a_u4(gq1, xq11)), g1);
-                    }
                     const uint4 uq0 = l2::ld_stream<E>(sh_up_qs + row_q_off + kb * 32, pol);
                     const uint4 uq1 = l2::ld_stream<E>(sh_up_qs + row_q_off + kb * 32 + 16, pol);
                     const float ud = quant_f16_to_f32(ld_ro_weight_u16(sh_up_ds + row_d_off + kb));
@@ -686,6 +675,8 @@ moe_up_shared_s8tc_kernel(S8tcWorklist* __restrict__ wl, const int32_t* __restri
                         const uint4 xq10 = pdl_load_gpu_relaxed_u4(x_qs + xb1 * 8u);
                         const uint4 xq11 = pdl_load_gpu_relaxed_u4(x_qs + xb1 * 8u + 4u);
                         const float xd1 = pdl_load_gpu_relaxed_f32(&x_ds[xb1].x);
+                        g1 = fmaf(gd * xd1,
+                                  static_cast<float>(dp4a_u4(gq0, xq10) + dp4a_u4(gq1, xq11)), g1);
                         u1 = fmaf(ud * xd1,
                                   static_cast<float>(dp4a_u4(uq0, xq10) + dp4a_u4(uq1, xq11)), u1);
                     }

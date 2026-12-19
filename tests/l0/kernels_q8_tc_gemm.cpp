@@ -167,11 +167,41 @@ bool test_unhappy_paths(const GpuContext& ctx) {
     bad_sc.scales = reinterpret_cast<const uint8_t*>(d_sc) + 1;
     SEPPIA_TEST_CHECK(!dense::supports_q8_tc_gemm_shape(bad_sc, ctx.facts));
 
+    weights::Dense bad_raw = w;
+    bad_raw.scales = nullptr;
+    bad_raw.data = d_raw + 2;
+    SEPPIA_TEST_CHECK(!dense::supports_q8_tc_gemm_shape(bad_raw, ctx.facts));
+
     SEPPIA_TEST_THROWS(
         dense::q8_tc_gemm(dense::Q8TcGemm{.x_i8 = nullptr, .x_d = nullptr, .w = &w, .y_bf16 = d_raw,
                                           .ldy = 256, .m = 64},
                           ctx.facts, ctx.stream.get()),
         std::runtime_error);
+
+    {
+        constexpr int m = 64, n = 128, k = 256, col_off = 4;
+        Rng rng(991122u);
+        const DenseMat raw = make_dense(rng, n, k, weights::DenseFormat::q8_0, 0.05);
+        const weights::Dense w_raw = raw.desc();
+        const std::vector<float> x = randn_bf16(rng, sz(m, k), 0.5);
+        DeviceArray<uint16_t> dx(to_bf16(x));
+        DeviceArray<int8_t> dx_i8(sz(m, k));
+        DeviceArray<float> dx_d(sz(m, k / 32));
+        DeviceArray<uint16_t> dy(sz(m, n) + col_off);
+        dense::quantize_act_q8_tc(dx.get(), m, k, dx_i8.get(), dx_d.get(), ctx.stream.get());
+        dense::q8_tc_gemm(dense::Q8TcGemm{.x_i8 = dx_i8.get(),
+                                          .x_d = dx_d.get(),
+                                          .w = &w_raw,
+                                          .y_bf16 = dy.get() + col_off,
+                                          .ldy = n,
+                                          .m = m},
+                          ctx.facts, ctx.stream.get());
+        ctx.sync();
+        const auto got_raw = dy.download();
+        std::vector<float> got(sz(m, n));
+        for (std::size_t i = 0; i < got.size(); ++i) got[i] = bf16_to_f32(got_raw[i + col_off]);
+        SEPPIA_TEST_CHECK(rel_l2_err(got, matmul_fp64_ref(raw, x, m)) < 8e-3);
+    }
     return true;
 }
 

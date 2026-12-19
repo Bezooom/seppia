@@ -22,6 +22,13 @@ static_assert(sizeof(MoeS8tcTileQ3_K) == 16u * sizeof(BlockQ3_K));
 inline constexpr int k_s8tc_m1_max_slots = 64;
 inline constexpr int k_s8tc_max_slots = 512;
 
+__device__ __forceinline__ int dp4a_u4(uint4 a, uint4 b) {
+    int dp = __dp4a(static_cast<int32_t>(a.x), static_cast<int32_t>(b.x), 0);
+    dp = __dp4a(static_cast<int32_t>(a.y), static_cast<int32_t>(b.y), dp);
+    dp = __dp4a(static_cast<int32_t>(a.z), static_cast<int32_t>(b.z), dp);
+    return __dp4a(static_cast<int32_t>(a.w), static_cast<int32_t>(b.w), dp);
+}
+
 struct alignas(16) S8tcWorklist {
     int32_t n_active;
     int32_t pad[3];
