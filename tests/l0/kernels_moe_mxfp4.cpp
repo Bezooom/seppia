@@ -696,7 +696,412 @@ void test_nn_moe_prefill_dispatch(const GpuContext& ctx) {
     SEPPIA_TEST_CHECK(m.cos_sim > 0.999);
 }
 
-enum class RunMode : uint8_t { test, bench, ncu_bf16, ncu_q8 };
+void test_decode_misses_and_overlap(const GpuContext& ctx) {
+    struct Case {
+        int hidden;
+        int inter;
+        int experts;
+        int top_k;
+        weights::GateUpLayout layout;
+        kmoe::MoeAct act;
+        float act_clamp;
+        int sms_override;
+    };
+    const Case cases[] = {
+        {768, 1024, 32, 10, weights::GateUpLayout::nongated, kmoe::MoeAct::squared_relu_tanh,
+         16.0f, 82},
+        {768, 1024, 32, 10, weights::GateUpLayout::nongated, kmoe::MoeAct::squared_relu_tanh,
+         16.0f, 128},
+        {768, 1024, 32, 10, weights::GateUpLayout::nongated, kmoe::MoeAct::squared_relu_tanh,
+         16.0f, 188},
+        {512, 256, 16, 4, weights::GateUpLayout::split, kmoe::MoeAct::swiglu, 0.0f, 82},
+        {2048, 512, 16, 8, weights::GateUpLayout::split, kmoe::MoeAct::swiglu, 0.0f, 188},
+    };
+    enum class MissPattern { none, mixed, all_miss };
+
+    for (const Case& tc : cases) {
+        LockGen gen(0x4F4D5500ULL ^
+                    static_cast<uint64_t>(tc.hidden * 11 + tc.inter * 19 + tc.sms_override * 37));
+        const int w13_r = kernels::w13_rows(tc.layout, tc.inter);
+        const auto h_w13 = make_mxfp4_matrix(gen, tc.experts * w13_r, tc.hidden);
+        const auto h_w2 = make_mxfp4_matrix(gen, tc.experts * tc.hidden, tc.inter);
+        const auto w13_ref = dequant_mxfp4_f64(h_w13, tc.experts * w13_r, tc.hidden);
+        const auto w2_ref = dequant_mxfp4_f64(h_w2, tc.experts * tc.hidden, tc.inter);
+        DeviceArray<uint8_t> d_w13(h_w13), d_w2(h_w2);
+
+        weights::Expert ex{};
+        ex.w13 = d_w13.get();
+        ex.w2 = d_w2.get();
+        ex.w13_format = weights::ExpertFormat::mxfp4;
+        ex.w2_format = weights::ExpertFormat::mxfp4;
+        ex.gate_up = tc.layout;
+
+        kmoe::Shape shape{};
+        shape.hidden = tc.hidden;
+        shape.inter = tc.inter;
+        shape.experts = tc.experts;
+        shape.top_k = tc.top_k;
+        shape.softcap_act = false;
+        shape.act = tc.act;
+        shape.act_clamp = tc.act_clamp;
+
+        kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+        pol.sms = tc.sms_override;
+        const auto wb = kmoe::workspace_bytes(pol, 8, 0, shape);
+        DeviceArray<uint8_t> d_scratch(std::max<std::size_t>(wb.scratch_bytes, 256));
+        DeviceArray<uint32_t> d_counters(
+            std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 64));
+        d_counters.zero(ctx.stream.get());
+        kmoe::Workspace ws{d_scratch.get(), d_scratch.bytes(), d_counters.get(), d_counters.bytes()};
+
+        const std::vector<int> ms =
+            (tc.top_k <= 10) ? std::vector<int>{1, 2, 3, 4, 8, 16} : std::vector<int>{1, 2, 4, 8};
+        for (int m : ms) {
+            if (m * tc.top_k > kmoe::k_mxfp4_max_slots) continue;
+            for (MissPattern pat : {MissPattern::none, MissPattern::mixed, MissPattern::all_miss}) {
+                if (pat != MissPattern::none && tc.sms_override != 128 && m > 4) continue;
+                const int nslots = m * tc.top_k;
+                const auto h_xf = gen.vec_bf16(static_cast<std::size_t>(m) * tc.hidden, 0.45f);
+                std::vector<uint16_t> h_xb(h_xf.size());
+                for (std::size_t i = 0; i < h_xf.size(); ++i) h_xb[i] = f32_to_bf16(h_xf[i]);
+
+                std::vector<int32_t> h_idx(static_cast<std::size_t>(nslots));
+                std::vector<float> h_wts(static_cast<std::size_t>(nslots));
+                for (int t = 0; t < m; ++t) {
+                    for (int k = 0; k < tc.top_k; ++k) {
+                        const int sl = t * tc.top_k + k;
+                        // Heavy MTP/C=4 overlap: first ~60% of k share experts across tokens.
+                        int e = (k * 2 < tc.top_k) ? ((k * 3 + (t / 4)) % tc.experts)
+                                                   : ((k * 5 + t * 2) % tc.experts);
+                        if (pat == MissPattern::all_miss) {
+                            e = -1;
+                        } else if (pat == MissPattern::mixed) {
+                            if (sl == 0 || sl == nslots - 1 || ((t + k) % 3 == 0)) e = -1;
+                        }
+                        h_idx[static_cast<std::size_t>(sl)] = e;
+                        h_wts[static_cast<std::size_t>(sl)] =
+                            (e < 0) ? 0.0f : (0.7f + 0.05f * static_cast<float>(k)) / tc.top_k;
+                    }
+                }
+
+                DeviceArray<uint16_t> d_x(h_xb);
+                DeviceArray<int32_t> d_idx(h_idx);
+                DeviceArray<float> d_wts(h_wts);
+                DeviceArray<uint16_t> d_act(static_cast<std::size_t>(nslots) * tc.inter);
+                DeviceArray<float> d_out(static_cast<std::size_t>(m) * tc.hidden);
+                d_act.poison(0xA5, ctx.stream.get());
+                d_out.poison_nan(ctx.stream.get());
+
+                kmoe::up(d_x.get(), m, d_idx.get(), ex, d_act.get(), pol, ctx.stream.get(), shape,
+                         nullptr, &ws);
+                kmoe::down(d_act.get(), m, d_idx.get(), d_wts.get(), ex, nullptr, nullptr,
+                           d_out.get(), nullptr, ws, pol, ctx.stream.get(), shape);
+                ctx.sync();
+
+                const auto got_out = d_out.download();
+                if (pat == MissPattern::all_miss) {
+                    for (float v : got_out) SEPPIA_TEST_CHECK(v == 0.0f);
+                    continue;
+                }
+
+                std::vector<double> ref_out(static_cast<std::size_t>(m) * tc.hidden, 0.0);
+                for (int t = 0; t < m; ++t) {
+                    for (int k = 0; k < tc.top_k; ++k) {
+                        const int sl = t * tc.top_k + k;
+                        const int e = h_idx[static_cast<std::size_t>(sl)];
+                        if (e < 0) continue;
+                        std::vector<double> act_row(static_cast<std::size_t>(tc.inter), 0.0);
+                        for (int i = 0; i < tc.inter; ++i) {
+                            double av = 0.0;
+                            if (tc.layout == weights::GateUpLayout::nongated) {
+                                const std::size_t r = static_cast<std::size_t>(e) * tc.inter + i;
+                                double acc = 0.0;
+                                for (int h = 0; h < tc.hidden; ++h) {
+                                    acc += static_cast<double>(
+                                               h_xf[static_cast<std::size_t>(t) * tc.hidden + h]) *
+                                           w13_ref[r * tc.hidden + h];
+                                }
+                                av = sqrelu_tanh_f64(acc, static_cast<double>(tc.act_clamp));
+                            } else {
+                                const std::size_t rg =
+                                    static_cast<std::size_t>(e) * (2 * tc.inter) + i;
+                                const std::size_t ru = rg + tc.inter;
+                                double g = 0.0, u = 0.0;
+                                for (int h = 0; h < tc.hidden; ++h) {
+                                    const double xv = static_cast<double>(
+                                        h_xf[static_cast<std::size_t>(t) * tc.hidden + h]);
+                                    g += xv * w13_ref[rg * tc.hidden + h];
+                                    u += xv * w13_ref[ru * tc.hidden + h];
+                                }
+                                const double gb = static_cast<double>(
+                                    bf16_to_f32(f32_to_bf16(static_cast<float>(g))));
+                                const double ub = static_cast<double>(
+                                    bf16_to_f32(f32_to_bf16(static_cast<float>(u))));
+                                av = silu_f64(gb) * ub;
+                            }
+                            act_row[static_cast<std::size_t>(i)] = static_cast<double>(
+                                bf16_to_f32(f32_to_bf16(static_cast<float>(av))));
+                        }
+                        const double wt = static_cast<double>(h_wts[static_cast<std::size_t>(sl)]);
+                        for (int h = 0; h < tc.hidden; ++h) {
+                            const std::size_t r = static_cast<std::size_t>(e) * tc.hidden + h;
+                            double acc = 0.0;
+                            for (int i = 0; i < tc.inter; ++i) {
+                                acc += act_row[static_cast<std::size_t>(i)] * w2_ref[r * tc.inter + i];
+                            }
+                            ref_out[static_cast<std::size_t>(t) * tc.hidden + h] += wt * acc;
+                        }
+                    }
+                }
+                const double err = rel_l2_err(got_out, ref_out);
+                if (!(err < 2e-3)) {
+                    std::fprintf(stderr,
+                                 "FAIL mxfp4 miss/overlap H=%d I=%d sms=%d M=%d pat=%d err=%.6f\n",
+                                 tc.hidden, tc.inter, tc.sms_override, m, static_cast<int>(pat),
+                                 err);
+                }
+                SEPPIA_TEST_CHECK(err < 2e-3);
+            }
+        }
+    }
+
+    // Cross-M CUDA Graph replay sharing one counter buffer (M=1 -> M=4 -> M=8 -> M=1).
+    {
+        LockGen gen(0x4F4DAAAAULL);
+        const int hidden = 768, inter = 1024, experts = 32, top_k = 10;
+        const auto h_w13 = make_mxfp4_matrix(gen, experts * inter, hidden);
+        const auto h_w2 = make_mxfp4_matrix(gen, experts * hidden, inter);
+        DeviceArray<uint8_t> d_w13(h_w13), d_w2(h_w2);
+        weights::Expert ex{};
+        ex.w13 = d_w13.get();
+        ex.w2 = d_w2.get();
+        ex.w13_format = weights::ExpertFormat::mxfp4;
+        ex.w2_format = weights::ExpertFormat::mxfp4;
+        ex.gate_up = weights::GateUpLayout::nongated;
+
+        kmoe::Shape shape{};
+        shape.hidden = hidden;
+        shape.inter = inter;
+        shape.experts = experts;
+        shape.top_k = top_k;
+        shape.act = kmoe::MoeAct::squared_relu_tanh;
+        shape.act_clamp = 16.0f;
+
+        const kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+        const auto wb = kmoe::workspace_bytes(pol, 8, 0, shape);
+        DeviceArray<uint8_t> d_scratch(std::max<std::size_t>(wb.scratch_bytes, 256));
+        DeviceArray<uint32_t> d_counters(
+            std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 64));
+        d_counters.zero(ctx.stream.get());
+        kmoe::Workspace ws{d_scratch.get(), d_scratch.bytes(), d_counters.get(), d_counters.bytes()};
+
+        const auto h_xf = gen.vec_bf16(static_cast<std::size_t>(8) * hidden, 0.5f);
+        std::vector<uint16_t> h_xb(h_xf.size());
+        for (std::size_t i = 0; i < h_xf.size(); ++i) h_xb[i] = f32_to_bf16(h_xf[i]);
+        std::vector<int32_t> h_idx(8 * top_k);
+        std::vector<float> h_wts(8 * top_k, 1.0f / top_k);
+        for (int t = 0; t < 8; ++t) {
+            for (int k = 0; k < top_k; ++k) {
+                h_idx[static_cast<std::size_t>(t * top_k + k)] = (k * 3 + (t & 1)) % experts;
+            }
+        }
+        DeviceArray<uint16_t> d_x(h_xb);
+        DeviceArray<int32_t> d_idx(h_idx);
+        DeviceArray<float> d_wts(h_wts);
+        DeviceArray<uint16_t> d_act(static_cast<std::size_t>(8 * top_k) * inter);
+        DeviceArray<float> d_out1(hidden), d_out4(4 * hidden), d_out8(8 * hidden);
+
+        auto run_seq = [&] {
+            kmoe::up(d_x.get(), 1, d_idx.get(), ex, d_act.get(), pol, ctx.stream.get(), shape,
+                     nullptr, &ws);
+            kmoe::down(d_act.get(), 1, d_idx.get(), d_wts.get(), ex, nullptr, nullptr, d_out1.get(),
+                       nullptr, ws, pol, ctx.stream.get(), shape);
+            kmoe::up(d_x.get(), 4, d_idx.get(), ex, d_act.get(), pol, ctx.stream.get(), shape,
+                     nullptr, &ws);
+            kmoe::down(d_act.get(), 4, d_idx.get(), d_wts.get(), ex, nullptr, nullptr, d_out4.get(),
+                       nullptr, ws, pol, ctx.stream.get(), shape);
+            kmoe::up(d_x.get(), 8, d_idx.get(), ex, d_act.get(), pol, ctx.stream.get(), shape,
+                     nullptr, &ws);
+            kmoe::down(d_act.get(), 8, d_idx.get(), d_wts.get(), ex, nullptr, nullptr, d_out8.get(),
+                       nullptr, ws, pol, ctx.stream.get(), shape);
+        };
+        run_seq();
+        ctx.sync();
+        const auto ref1 = d_out1.download();
+        const auto ref4 = d_out4.download();
+        const auto ref8 = d_out8.download();
+
+        cuda::Graph graph;
+        graph.capture(ctx.stream.get(), run_seq);
+        graph.instantiate(ctx.stream.get());
+        for (int r = 0; r < 4; ++r) {
+            d_out1.poison_nan(ctx.stream.get());
+            d_out4.poison_nan(ctx.stream.get());
+            d_out8.poison_nan(ctx.stream.get());
+            graph.launch(ctx.stream.get());
+            ctx.sync();
+            const auto g1 = d_out1.download();
+            const auto g4 = d_out4.download();
+            const auto g8 = d_out8.download();
+            for (std::size_t i = 0; i < ref1.size(); ++i) SEPPIA_TEST_NEAR(g1[i], ref1[i], 1e-5);
+            for (std::size_t i = 0; i < ref4.size(); ++i) SEPPIA_TEST_NEAR(g4[i], ref4[i], 1e-5);
+            for (std::size_t i = 0; i < ref8.size(); ++i) SEPPIA_TEST_NEAR(g8[i], ref8[i], 1e-5);
+        }
+    }
+}
+
+void run_decode_bench(const GpuContext& ctx) {
+    struct BenchCfg {
+        const char* name;
+        int hidden;
+        int inter;
+        int experts;
+        int top_k;
+        weights::GateUpLayout layout;
+        kmoe::MoeAct act;
+        int sms_override;
+        int overlap_pct;
+    };
+    const BenchCfg cfgs[] = {
+        {"NemoChonk-sms82", 768, 4096, 128, 10, weights::GateUpLayout::nongated,
+         kmoe::MoeAct::squared_relu_tanh, 82, 50},
+        {"NemoChonk-native", 768, 4096, 128, 10, weights::GateUpLayout::nongated,
+         kmoe::MoeAct::squared_relu_tanh, 0, 50},
+        {"NemoChonk-sms188", 768, 4096, 128, 10, weights::GateUpLayout::nongated,
+         kmoe::MoeAct::squared_relu_tanh, 188, 50},
+        {"NemoChonk-0overlap", 768, 4096, 128, 10, weights::GateUpLayout::nongated,
+         kmoe::MoeAct::squared_relu_tanh, 0, 0},
+        {"Qwen4-native", 2048, 512, 128, 8, weights::GateUpLayout::split, kmoe::MoeAct::swiglu, 0,
+         50},
+    };
+    const int ms[] = {1, 2, 3, 4, 8, 16};
+    cuda::Event ev0 = cuda::Event::create(0);
+    cuda::Event ev1 = cuda::Event::create(0);
+
+    for (const BenchCfg& cfg : cfgs) {
+        LockGen gen(0x4F4DDEC0ULL ^
+                    static_cast<uint64_t>(cfg.hidden + cfg.inter * 3 + cfg.sms_override * 7));
+        const int w13_r = kernels::w13_rows(cfg.layout, cfg.inter);
+        const std::size_t one_e_up =
+            static_cast<std::size_t>(w13_r) * (cfg.hidden / 32) * sizeof(kernels::BlockMXFP4);
+        const std::size_t one_e_dn =
+            static_cast<std::size_t>(cfg.hidden) * (cfg.inter / 32) * sizeof(kernels::BlockMXFP4);
+        // Ensure total expert table exceeds max(192 MiB, 3 * L2) for Cold-L2 rotating expert sets.
+        const std::size_t target_bytes =
+            std::max<std::size_t>(192ULL << 20, static_cast<std::size_t>(ctx.facts.l2_bytes) * 3u);
+        const int total_experts =
+            std::max(cfg.experts, static_cast<int>(target_bytes / std::max(one_e_up, one_e_dn)) + 1);
+        const auto h_w13 = make_mxfp4_matrix(gen, total_experts * w13_r, cfg.hidden);
+        const auto h_w2 = make_mxfp4_matrix(gen, total_experts * cfg.hidden, cfg.inter);
+        DeviceArray<uint8_t> d_w13(h_w13), d_w2(h_w2);
+
+        weights::Expert ex{};
+        ex.w13 = d_w13.get();
+        ex.w2 = d_w2.get();
+        ex.w13_format = weights::ExpertFormat::mxfp4;
+        ex.w2_format = weights::ExpertFormat::mxfp4;
+        ex.gate_up = cfg.layout;
+
+        kmoe::Shape shape{};
+        shape.hidden = cfg.hidden;
+        shape.inter = cfg.inter;
+        shape.experts = total_experts;
+        shape.top_k = cfg.top_k;
+        shape.softcap_act = false;
+        shape.act = cfg.act;
+        shape.act_clamp = (cfg.act == kmoe::MoeAct::squared_relu_tanh) ? 16.0f : 0.0f;
+
+        kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+        if (cfg.sms_override > 0) pol.sms = cfg.sms_override;
+        const auto wb = kmoe::workspace_bytes(pol, 8, 0, shape);
+        DeviceArray<uint8_t> d_scratch(std::max<std::size_t>(wb.scratch_bytes, 256));
+        DeviceArray<uint32_t> d_counters(
+            std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 64));
+        d_counters.zero(ctx.stream.get());
+        kmoe::Workspace ws{d_scratch.get(), d_scratch.bytes(), d_counters.get(), d_counters.bytes()};
+
+        std::printf("\n=== Cold-L2 Decode Graph: %s (H=%d I=%d K=%d sms=%d ov=%d%% E_pool=%d) ===\n",
+                    cfg.name, cfg.hidden, cfg.inter, cfg.top_k, pol.sms, cfg.overlap_pct,
+                    total_experts);
+        std::printf("  M  | uniq | up_us  | dn_us  | tot_us | eff_GBs(up/dn)\n");
+
+        for (int m : ms) {
+            if (m * cfg.top_k > kmoe::k_mxfp4_max_slots) continue;
+            const int nslots = m * cfg.top_k;
+            constexpr int k_rot = 8;
+            std::vector<DeviceArray<int32_t>> d_idxs;
+            d_idxs.reserve(k_rot);
+            int uniq_cnt = 0;
+            for (int r = 0; r < k_rot; ++r) {
+                std::vector<int32_t> h_idx(static_cast<std::size_t>(nslots));
+                const int base_e = (r * (total_experts / k_rot)) % total_experts;
+                const int shared_k = (cfg.top_k * cfg.overlap_pct) / 100;
+                int next_u = shared_k;
+                for (int t = 0; t < m; ++t) {
+                    for (int k = 0; k < cfg.top_k; ++k) {
+                        int rel = (k < shared_k) ? k : (next_u++);
+                        h_idx[static_cast<std::size_t>(t * cfg.top_k + k)] =
+                            (base_e + rel) % total_experts;
+                    }
+                }
+                if (r == 0) {
+                    std::vector<int32_t> sorted = h_idx;
+                    std::sort(sorted.begin(), sorted.end());
+                    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+                    uniq_cnt = static_cast<int>(sorted.size());
+                }
+                d_idxs.emplace_back(h_idx);
+            }
+
+            const auto h_xf = gen.vec_bf16(static_cast<std::size_t>(m) * cfg.hidden, 0.5f);
+            std::vector<uint16_t> h_xb(h_xf.size());
+            for (std::size_t i = 0; i < h_xf.size(); ++i) h_xb[i] = f32_to_bf16(h_xf[i]);
+            DeviceArray<uint16_t> d_x(h_xb);
+            DeviceArray<float> d_wts(std::vector<float>(static_cast<std::size_t>(nslots),
+                                                        1.0f / static_cast<float>(cfg.top_k)));
+            DeviceArray<uint16_t> d_act(static_cast<std::size_t>(nslots) * cfg.inter);
+            DeviceArray<float> d_out(static_cast<std::size_t>(m) * cfg.hidden);
+
+            auto bench_graph = [&](auto&& body) -> double {
+                cuda::Graph g;
+                g.capture(ctx.stream.get(), [&] {
+                    for (int r = 0; r < k_rot; ++r) body(d_idxs[static_cast<std::size_t>(r)].get());
+                });
+                g.instantiate(ctx.stream.get());
+                for (int w = 0; w < 4; ++w) g.launch(ctx.stream.get());
+                constexpr int k_iters = 16;
+                ev0.record(ctx.stream.get());
+                for (int it = 0; it < k_iters; ++it) g.launch(ctx.stream.get());
+                ev1.record(ctx.stream.get());
+                cuda::sync_diagnostic(ev1);
+                float ms_el = 0.0f;
+                CUDA_CHECK(cudaEventElapsedTime(&ms_el, ev0.get(), ev1.get()));
+                return static_cast<double>(ms_el) * 1000.0 / (k_iters * k_rot);
+            };
+
+            const double up_us = bench_graph([&](const int32_t* idp) {
+                kmoe::up(d_x.get(), m, idp, ex, d_act.get(), pol, ctx.stream.get(), shape, nullptr,
+                         &ws);
+            });
+            const double dn_us = bench_graph([&](const int32_t* idp) {
+                kmoe::down(d_act.get(), m, idp, d_wts.get(), ex, nullptr, nullptr, d_out.get(),
+                           nullptr, ws, pol, ctx.stream.get(), shape);
+            });
+            const double tot_us = bench_graph([&](const int32_t* idp) {
+                kmoe::up(d_x.get(), m, idp, ex, d_act.get(), pol, ctx.stream.get(), shape, nullptr,
+                         &ws);
+                kmoe::down(d_act.get(), m, idp, d_wts.get(), ex, nullptr, nullptr, d_out.get(),
+                           nullptr, ws, pol, ctx.stream.get(), shape);
+            });
+            const double up_gbs = (static_cast<double>(uniq_cnt) * one_e_up) / (up_us * 1e3);
+            const double dn_gbs = (static_cast<double>(uniq_cnt) * one_e_dn) / (dn_us * 1e3);
+            std::printf("  %2d | %4d | %6.1f | %6.1f | %6.1f | %6.1f / %6.1f\n", m, uniq_cnt, up_us,
+                        dn_us, tot_us, up_gbs, dn_gbs);
+        }
+    }
+}
+
+enum class RunMode : uint8_t { test, bench, bench_decode, ncu_bf16, ncu_q8 };
 
 void run_bench_or_ncu(const GpuContext& ctx, RunMode mode, int ncu_m, int ncu_inter,
                       bool ncu_nongated) {
@@ -900,11 +1305,17 @@ int main(int argc, char** argv) {
         const std::string_view arg(argv[i]);
         if (arg == "--fast") fast = true;
         else if (arg == "--bench") mode = RunMode::bench;
+        else if (arg == "--bench-decode") mode = RunMode::bench_decode;
         else if (arg == "--ncu-bf16") mode = RunMode::ncu_bf16;
         else if (arg == "--ncu-q8") mode = RunMode::ncu_q8;
         else if (arg == "--nongated") ncu_nongated = true;
         else if (arg == "--M" && i + 1 < argc) ncu_m = std::atoi(argv[++i]);
         else if (arg == "--inter" && i + 1 < argc) ncu_inter = std::atoi(argv[++i]);
+    }
+    if (mode == RunMode::bench_decode) {
+        GpuContext ctx;
+        run_decode_bench(ctx);
+        return 0;
     }
     if (mode != RunMode::test) {
         GpuContext ctx;
@@ -921,6 +1332,7 @@ int main(int argc, char** argv) {
                         0.0f, {1, 4, 7}, true, false);
         run_decode_case(ctx, 512, 256, 16, 4, weights::GateUpLayout::interleaved,
                         kmoe::MoeAct::swiglu, 0.0f, {1, 4}, true, false);
+        test_decode_misses_and_overlap(ctx);
         test_graph_replay_split_u4(ctx);
         test_wgemm_mxfp4_prefill(ctx);
         const std::vector<int> ms_small = fast ? std::vector<int>{16, 64}

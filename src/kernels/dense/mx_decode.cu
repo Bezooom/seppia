@@ -351,6 +351,282 @@ mx_gemv_m1_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict
     }
 }
 
+__device__ __forceinline__ int swz_narrow_u4(int v, int values_per_lane) {
+    return (values_per_lane == 16) ? (v ^ ((v >> 3) & 1)) : v;
+}
+
+template <DenseFormat k_fmt, int Values, int Slots, bool UseSmem>
+__device__ __forceinline__ void accum_mx_narrow(const MxPack<k_fmt, Values> (&codes)[Slots],
+                                                const float (&scales)[Slots],
+                                                const uint4 (*s_x)[32 * Values / 8],
+                                                const __nv_bfloat16* x_phase, int cols,
+                                                int active_m, int lane, float (&acc)[Slots][4]) {
+    constexpr int k_chunks = Values / 8;
+    float d[Slots][4];
+#pragma unroll
+    for (int s = 0; s < Slots; ++s) {
+#pragma unroll
+        for (int t = 0; t < 4; ++t) d[s][t] = 0.0f;
+    }
+#pragma unroll
+    for (int ch = 0; ch < k_chunks; ++ch) {
+        const int u4_idx = swz_narrow_u4(lane * k_chunks + ch, Values);
+        float wf[Slots][8];
+#pragma unroll
+        for (int s = 0; s < Slots; ++s) {
+            if constexpr (k_fmt == DenseFormat::nvfp4) {
+                uint32_t bf2[4];
+                nvfp4::bf16x2_from_e2m1x4(codes[s].words[ch], bf2);
+                wf[s][0] = bf16_lo_to_f32(bf2[0]);
+                wf[s][1] = bf16_hi_to_f32(bf2[0]);
+                wf[s][2] = bf16_lo_to_f32(bf2[1]);
+                wf[s][3] = bf16_hi_to_f32(bf2[1]);
+                wf[s][4] = bf16_lo_to_f32(bf2[2]);
+                wf[s][5] = bf16_hi_to_f32(bf2[2]);
+                wf[s][6] = bf16_lo_to_f32(bf2[3]);
+                wf[s][7] = bf16_hi_to_f32(bf2[3]);
+            } else {
+                const float2 p0 = mx_e4m3x2_to_f32x2(codes[s].words[ch * 2 + 0], false);
+                const float2 p1 = mx_e4m3x2_to_f32x2(codes[s].words[ch * 2 + 0], true);
+                const float2 p2 = mx_e4m3x2_to_f32x2(codes[s].words[ch * 2 + 1], false);
+                const float2 p3 = mx_e4m3x2_to_f32x2(codes[s].words[ch * 2 + 1], true);
+                wf[s][0] = p0.x;
+                wf[s][1] = p0.y;
+                wf[s][2] = p1.x;
+                wf[s][3] = p1.y;
+                wf[s][4] = p2.x;
+                wf[s][5] = p2.y;
+                wf[s][6] = p3.x;
+                wf[s][7] = p3.y;
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            if (t < active_m) {
+                const uint4 xv =
+                    UseSmem ? s_x[t][u4_idx]
+                            : pdl_load_gpu_relaxed_u4(
+                                  x_phase + static_cast<std::size_t>(t) * cols +
+                                  static_cast<std::size_t>(lane * Values + ch * 8));
+                const float a0 = bf16_lo_to_f32(xv.x);
+                const float a1 = bf16_hi_to_f32(xv.x);
+                const float a2 = bf16_lo_to_f32(xv.y);
+                const float a3 = bf16_hi_to_f32(xv.y);
+                const float a4 = bf16_lo_to_f32(xv.z);
+                const float a5 = bf16_hi_to_f32(xv.z);
+                const float a6 = bf16_lo_to_f32(xv.w);
+                const float a7 = bf16_hi_to_f32(xv.w);
+#pragma unroll
+                for (int s = 0; s < Slots; ++s) {
+                    float dt = d[s][t];
+                    dt = fmaf(wf[s][0], a0, dt);
+                    dt = fmaf(wf[s][1], a1, dt);
+                    dt = fmaf(wf[s][2], a2, dt);
+                    dt = fmaf(wf[s][3], a3, dt);
+                    dt = fmaf(wf[s][4], a4, dt);
+                    dt = fmaf(wf[s][5], a5, dt);
+                    dt = fmaf(wf[s][6], a6, dt);
+                    dt = fmaf(wf[s][7], a7, dt);
+                    d[s][t] = dt;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int s = 0; s < Slots; ++s) {
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            if (t < active_m) acc[s][t] = fmaf(d[s][t], scales[s], acc[s][t]);
+        }
+    }
+}
+
+template <DenseFormat k_fmt, int RowWarps, int ValuesPerLane, int KSplit, l2::Evict E, bool k_pair>
+__global__ void __launch_bounds__(128, 4)
+mx_gemv_narrow_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
+                      const uint8_t* __restrict__ w0, const void* __restrict__ s0, float gs0,
+                      const uint8_t* __restrict__ w1, const void* __restrict__ s1, float gs1,
+                      int rows, int cols, __nv_bfloat16* __restrict__ out_bf16,
+                      uint32_t zero_opaque) {
+    static_assert(RowWarps * KSplit == 4);
+    static_assert(ValuesPerLane == 8 || ValuesPerLane == 16);
+    constexpr bool k_is_nvfp4 = (k_fmt == DenseFormat::nvfp4);
+    constexpr bool k_use_smem = (RowWarps > 1);
+    constexpr int k_slots = k_pair ? 2 : 1;
+    constexpr int k_phase_elems = 32 * ValuesPerLane;
+    constexpr int k_phase_u4 = k_phase_elems / 8;
+    constexpr int k_phase_u4_shift = (ValuesPerLane == 16) ? 6 : 5;
+    constexpr int k_blks_per_phase = k_is_nvfp4 ? (k_phase_elems / 16) : (k_phase_elems / 32);
+    constexpr int k_lane_blk_shift =
+        k_is_nvfp4 ? ((ValuesPerLane == 16) ? 0 : 1) : ((ValuesPerLane == 16) ? 1 : 2);
+    constexpr int k_slice_threads = RowWarps * 32;
+
+    __shared__ alignas(16) uint4 s_x[k_use_smem ? KSplit : 1][4][k_use_smem ? k_phase_u4 : 1];
+    __shared__ float sm_red[KSplit > 1 ? KSplit : 1][RowWarps][k_slots][4];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int row_warp = warp % RowWarps;
+    const int k_slice = warp / RowWarps;
+    const int slice_tid = row_warp * 32 + lane;
+    const int out_row = static_cast<int>(blockIdx.x) * RowWarps + row_warp;
+    const bool valid = out_row < rows;
+    const int safe_row = valid ? out_row : 0;
+
+    const int total_phases = cols / k_phase_elems;
+    const int p_beg = (total_phases * k_slice) / KSplit;
+    const int p_end = (total_phases * (k_slice + 1)) / KSplit;
+    const int n_blks = k_is_nvfp4 ? (cols >> 4) : (cols >> 5);
+    const int n_k128 = (cols + 127) >> 7;
+    const uint64_t wpol = l2::policy<E>();
+    const std::size_t row_bytes =
+        k_is_nvfp4 ? (static_cast<std::size_t>(cols) >> 1) : static_cast<std::size_t>(cols);
+
+    const uint8_t* const w0_ptr = w0 + static_cast<std::size_t>(safe_row) * row_bytes;
+    const uint8_t* const w1_ptr =
+        k_pair ? (w1 + static_cast<std::size_t>(safe_row) * row_bytes) : nullptr;
+
+    using Pack = MxPack<k_fmt, ValuesPerLane>;
+    auto load_phase = [&](int phase, Pack (&dst)[k_slots], float (&sc_dst)[k_slots]) {
+        const std::size_t elem_off = static_cast<std::size_t>(phase) * k_phase_elems +
+                                     static_cast<std::size_t>(lane) * ValuesPerLane;
+        const std::size_t col_off = k_is_nvfp4 ? (elem_off >> 1) : elem_off;
+        const int blk = phase * k_blks_per_phase + (lane >> k_lane_blk_shift);
+        if (valid) {
+            dst[0] = load_mx_pack<k_fmt, E, ValuesPerLane>(w0_ptr + col_off, wpol);
+            sc_dst[0] = load_block_scale<k_fmt>(s0, safe_row, rows, n_blks, n_k128, blk);
+            if constexpr (k_pair) {
+                dst[1] = load_mx_pack<k_fmt, E, ValuesPerLane>(w1_ptr + col_off, wpol);
+                sc_dst[1] = load_block_scale<k_fmt>(s1, safe_row, rows, n_blks, n_k128, blk);
+            }
+        } else {
+#pragma unroll
+            for (int s = 0; s < k_slots; ++s) {
+                dst[s] = Pack{};
+                sc_dst[s] = 0.0f;
+            }
+        }
+    };
+
+    float acc[k_slots][4] = {};
+    Pack cur_pack[k_slots];
+    float cur_sc[k_slots];
+    if (p_beg < p_end) load_phase(p_beg, cur_pack, cur_sc);
+    pdl_wait_fenced(zero_opaque);
+    pdl_launch_dependents();
+
+    const int n_phases = p_end - p_beg;
+    if constexpr (k_use_smem) {
+        const int stage_items = active_m * k_phase_u4;
+#pragma unroll 1
+        for (int pi = 0; pi < n_phases; ++pi) {
+            const int phase = p_beg + pi;
+            const std::size_t phase_col = static_cast<std::size_t>(phase) * k_phase_elems;
+            for (int idx = slice_tid; idx < stage_items; idx += k_slice_threads) {
+                const int tok = idx >> k_phase_u4_shift;
+                const int v = idx & (k_phase_u4 - 1);
+                const int sv = swz_narrow_u4(v, ValuesPerLane);
+                s_x[k_slice][tok][sv] = pdl_load_gpu_relaxed_u4(
+                    x + static_cast<std::size_t>(tok) * cols + phase_col +
+                    static_cast<std::size_t>(v) * 8u);
+            }
+            __syncthreads();
+            Pack next_pack[k_slots];
+            float next_sc[k_slots];
+            if (pi + 1 < n_phases) load_phase(phase + 1, next_pack, next_sc);
+            accum_mx_narrow<k_fmt, ValuesPerLane, k_slots, true>(
+                cur_pack, cur_sc, s_x[k_slice], nullptr, cols, active_m, lane, acc);
+            if (pi + 1 < n_phases) {
+                __syncthreads();
+#pragma unroll
+                for (int s = 0; s < k_slots; ++s) {
+                    cur_pack[s] = next_pack[s];
+                    cur_sc[s] = next_sc[s];
+                }
+            }
+        }
+    } else {
+        const __nv_bfloat16* const act = pdl_coherent(x);
+#pragma unroll 1
+        for (int pi = 0; pi < n_phases; ++pi) {
+            const int phase = p_beg + pi;
+            Pack next_pack[k_slots];
+            float next_sc[k_slots];
+            if (pi + 1 < n_phases) load_phase(phase + 1, next_pack, next_sc);
+            const std::size_t phase_col = static_cast<std::size_t>(phase) * k_phase_elems;
+            accum_mx_narrow<k_fmt, ValuesPerLane, k_slots, false>(
+                cur_pack, cur_sc, nullptr, act + phase_col, cols, active_m, lane, acc);
+            if (pi + 1 < n_phases) {
+#pragma unroll
+                for (int s = 0; s < k_slots; ++s) {
+                    cur_pack[s] = next_pack[s];
+                    cur_sc[s] = next_sc[s];
+                }
+            }
+        }
+    }
+
+    float totals[k_slots][4];
+#pragma unroll
+    for (int s = 0; s < k_slots; ++s) {
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            totals[s][t] = (t < active_m) ? warp_reduce_sum(acc[s][t]) : 0.0f;
+        }
+    }
+
+    if constexpr (KSplit > 1) {
+        if (lane == 0) {
+#pragma unroll
+            for (int s = 0; s < k_slots; ++s) {
+#pragma unroll
+                for (int t = 0; t < 4; ++t) sm_red[k_slice][row_warp][s][t] = totals[s][t];
+            }
+        }
+        __syncthreads();
+        if (k_slice != 0) return;
+#pragma unroll
+        for (int s = 0; s < k_slots; ++s) {
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                float sum = sm_red[0][row_warp][s][t];
+#pragma unroll
+                for (int ks = 1; ks < KSplit; ++ks) sum += sm_red[ks][row_warp][s][t];
+                totals[s][t] = sum;
+            }
+        }
+    }
+
+    if (lane < active_m && valid) {
+        if constexpr (k_pair) {
+            float gv = totals[0][0];
+            float uv = totals[1][0];
+#pragma unroll
+            for (int t = 1; t < 4; ++t) {
+                if (lane == t) {
+                    gv = totals[0][t];
+                    uv = totals[1][t];
+                }
+            }
+            if constexpr (k_is_nvfp4) {
+                gv *= gs0;
+                uv *= gs1;
+            }
+            out_bf16[static_cast<std::size_t>(lane) * rows + out_row] =
+                swiglu_bf16_from_f32(gv, uv);
+        } else {
+            float v = totals[0][0];
+#pragma unroll
+            for (int t = 1; t < 4; ++t) {
+                if (lane == t) v = totals[0][t];
+            }
+            if constexpr (k_is_nvfp4) v *= gs0;
+            out_bf16[static_cast<std::size_t>(lane) * rows + out_row] = __float2bfloat16_rn(v);
+        }
+    }
+}
+
 template <DenseFormat k_fmt, l2::Evict E, bool k_pair, bool SplitKOut>
 __global__ void __launch_bounds__(128, 4)
 mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
@@ -1091,6 +1367,47 @@ void launch_mx_m1_vals(const __nv_bfloat16* x, const uint8_t* w0, const void* s0
         x, w0, s0, gs0, w1, s1, gs1, rows, cols, out_bf16, use_pdl, stream);
 }
 
+template <DenseFormat k_fmt, int RowWarps, int ValuesPerLane, int KSplit, l2::Evict E, bool k_pair>
+void launch_mx_narrow_cfg(const __nv_bfloat16* x, int m, const uint8_t* w0, const void* s0,
+                          float gs0, const uint8_t* w1, const void* s1, float gs1, int rows,
+                          int cols, __nv_bfloat16* out_bf16, bool use_pdl, cudaStream_t stream) {
+    const dim3 grid(static_cast<unsigned>((rows + RowWarps - 1) / RowWarps));
+    CUDA_CHECK(pdl_launch(
+        mx_gemv_narrow_kernel<k_fmt, RowWarps, ValuesPerLane, KSplit, E, k_pair>, grid, dim3(128),
+        0, stream, use_pdl, x, m, w0, s0, gs0, w1, s1, gs1, rows, cols, out_bf16, 0u));
+}
+
+template <DenseFormat k_fmt, int ValuesPerLane, l2::Evict E, bool k_pair>
+void launch_mx_narrow_vals(const __nv_bfloat16* x, int m, const uint8_t* w0, const void* s0,
+                           float gs0, const uint8_t* w1, const void* s1, float gs1, int rows,
+                           int cols, __nv_bfloat16* out_bf16, int sms, bool use_pdl,
+                           cudaStream_t stream) {
+    const int total_phases = cols / (32 * ValuesPerLane);
+    const int target = (sms > 0) ? (sms * 2) : 256;
+    if (rows <= target * 2 && (total_phases % 4) == 0) {
+        launch_mx_narrow_cfg<k_fmt, 1, ValuesPerLane, 4, E, k_pair>(
+            x, m, w0, s0, gs0, w1, s1, gs1, rows, cols, out_bf16, use_pdl, stream);
+        return;
+    }
+    if (rows <= target * 4 && (total_phases % 2) == 0) {
+        launch_mx_narrow_cfg<k_fmt, 2, ValuesPerLane, 2, E, k_pair>(
+            x, m, w0, s0, gs0, w1, s1, gs1, rows, cols, out_bf16, use_pdl, stream);
+        return;
+    }
+    launch_mx_narrow_cfg<k_fmt, 4, ValuesPerLane, 1, E, k_pair>(
+        x, m, w0, s0, gs0, w1, s1, gs1, rows, cols, out_bf16, use_pdl, stream);
+}
+
+bool use_mx_narrow_path(DenseFormat fmt, int rows, int cols, int m, int sms) noexcept {
+    if (m < 2 || m > 4 || cols < 256 || (cols % 256) != 0) return false;
+    const int row_tiles16 = (rows + 15) >> 4;
+    const int target = (sms > 0) ? sms : 128;
+    if (fmt == DenseFormat::nvfp4) {
+        return row_tiles16 < target && m <= 3;
+    }
+    return row_tiles16 <= target;
+}
+
 template <DenseFormat k_fmt, l2::Evict E, bool k_pair>
 void launch_mx_fast(const __nv_bfloat16* x, int m, const weights::Dense& w0,
                     const weights::Dense* w1, __nv_bfloat16* out_bf16, const MxMmaWorkspace& ws,
@@ -1108,6 +1425,19 @@ void launch_mx_fast(const __nv_bfloat16* x, int m, const weights::Dense& w0,
         } else {
             launch_mx_m1_vals<k_fmt, 8, E, k_pair>(x, w0_u8, w0.scales, gs0, w1_u8, s1_ptr, gs1,
                                                    w0.rows, w0.cols, out_bf16, use_pdl, stream);
+        }
+        return;
+    }
+
+    if (use_mx_narrow_path(k_fmt, w0.rows, w0.cols, m, sms)) {
+        if ((w0.cols % 512) == 0) {
+            launch_mx_narrow_vals<k_fmt, 16, E, k_pair>(x, m, w0_u8, w0.scales, gs0, w1_u8, s1_ptr,
+                                                        gs1, w0.rows, w0.cols, out_bf16, sms,
+                                                        use_pdl, stream);
+        } else {
+            launch_mx_narrow_vals<k_fmt, 8, E, k_pair>(x, m, w0_u8, w0.scales, gs0, w1_u8, s1_ptr,
+                                                       gs1, w0.rows, w0.cols, out_bf16, sms,
+                                                       use_pdl, stream);
         }
         return;
     }
