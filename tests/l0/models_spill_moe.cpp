@@ -520,7 +520,107 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
         ref_f[i] = bf16_bits_to_f32(h_ref_u16[i]);
         stg_f[i] = bf16_bits_to_f32(h_stg_u16[i]);
     }
-    SEPPIA_TEST_CHECK(rel_l2_err(stg_f, ref_f) < 1e-2);
+    {
+        std::vector<cuda::PinnedHost> h4_w13(4);
+        std::vector<cuda::PinnedHost> h4_w2(4);
+        std::vector<cuda::DeviceBuffer> r4_w13(4);
+        std::vector<cuda::DeviceBuffer> r4_w2(4);
+        std::vector<kernels::Expert> ref4(4);
+        SpillMoeConfig cfg4{};
+        cfg4.device_id = 0;
+        cfg4.max_decode_rows = 32;
+        const std::size_t w13_tot = static_cast<std::size_t>(syn.experts) * syn.w13_stride;
+        const std::size_t w2_tot = static_cast<std::size_t>(syn.experts) * syn.w2_stride;
+        for (int l = 0; l < 4; ++l) {
+            auto v13 = make_random_mxfp4_matrix(syn.experts, 2 * syn.inter, syn.hidden,
+                                                9000u + static_cast<uint32_t>(l) * 19u);
+            auto v2 = make_random_mxfp4_matrix(syn.experts, syn.hidden, syn.inter,
+                                               9500u + static_cast<uint32_t>(l) * 23u);
+            auto p13 = cuda::try_pin(w13_tot);
+            auto p2 = cuda::try_pin(w2_tot);
+            SEPPIA_TEST_CHECK(p13.has_value() && p2.has_value());
+            h4_w13[l] = std::move(*p13);
+            h4_w2[l] = std::move(*p2);
+            std::memcpy(h4_w13[l].data(), v13.data(), w13_tot);
+            std::memcpy(h4_w2[l].data(), v2.data(), w2_tot);
+            r4_w13[l] = cuda::DeviceBuffer(w13_tot);
+            r4_w2[l] = cuda::DeviceBuffer(w2_tot);
+            CUDA_CHECK(cudaMemcpyAsync(r4_w13[l].data(), h4_w13[l].data(), w13_tot,
+                                       cudaMemcpyHostToDevice, ctx.stream.get()));
+            CUDA_CHECK(cudaMemcpyAsync(r4_w2[l].data(), h4_w2[l].data(), w2_tot,
+                                       cudaMemcpyHostToDevice, ctx.stream.get()));
+            kernels::Expert ex{};
+            ex.w13 = h4_w13[l].data();
+            ex.w2 = h4_w2[l].data();
+            ex.w13_format = kernels::ExpertFormat::mxfp4;
+            ex.w2_format = kernels::ExpertFormat::mxfp4;
+            ex.gate_up = kernels::GateUpLayout::interleaved;
+            ex.w13_layout = kernels::ExpertLayout::row_major;
+            ex.w2_layout = kernels::ExpertLayout::row_major;
+            SpillMoeLayerDesc ld{};
+            ld.layer = l;
+            ld.vram_slots = 4 + (l % 4);
+            ld.w13_stride_bytes = syn.w13_stride;
+            ld.w2_stride_bytes = syn.w2_stride;
+            ld.host_experts = ex;
+            ld.shape = syn.shape;
+            cfg4.layers.push_back(ld);
+            ex.w13 = r4_w13[l].data();
+            ex.w2 = r4_w2[l].data();
+            ref4[l] = ex;
+        }
+        cuda::sync_setup(ctx.stream.get());
+        auto spill4 = SpillMoe::create(cfg4, ctx.facts, ctx.stream.get());
+        std::vector<cuda::DeviceBuffer> d_out4(4);
+        for (int l = 0; l < 4; ++l) {
+            d_out4[l] = cuda::DeviceBuffer(static_cast<std::size_t>(tokens * syn.hidden) *
+                                           sizeof(uint16_t));
+        }
+        {
+            auto g4 = spill4->begin_prefill(spill4->crossover_tokens() + 64, 0, ctx.stream.get());
+            SEPPIA_TEST_CHECK(g4.is_staged());
+            for (int l = 0; l < 4; ++l) {
+                const auto st = g4.stage_layer(l, false, ctx.stream.get());
+                const nn::MoE moe_l{spill4->layer_gpu_view(l), nullptr, nullptr, &ctx.facts,
+                                    &ctx.paths, syn.shape};
+                nn::Ctx cl =
+                    nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
+                moe_l.prefill(
+                    cl,
+                    nn::Tensor<const __nv_bfloat16>{
+                        reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens, syn.hidden},
+                    static_cast<const float*>(d_logits.data()),
+                    nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out4[l].data()),
+                                              tokens, syn.hidden},
+                    {}, nullptr, RouterScore::softmax, nullptr, &st,
+                    static_cast<int32_t*>(d_top_idx.data()));
+            }
+        }
+        for (int l = 0; l < 4; ++l) {
+            const nn::MoE moe_r{ref4[l], nullptr, nullptr, &ctx.facts, &ctx.paths, syn.shape};
+            nn::Ctx cr = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
+            moe_r.prefill(
+                cr,
+                nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.data()),
+                                                tokens, syn.hidden},
+                static_cast<const float*>(d_logits.data()),
+                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out_ref.data()),
+                                          tokens, syn.hidden},
+                {}, nullptr, RouterScore::softmax);
+            CUDA_CHECK(cudaMemcpyAsync(h_ref_u16.data(), d_out_ref.data(),
+                                       h_ref_u16.size() * sizeof(uint16_t),
+                                       cudaMemcpyDeviceToHost, ctx.stream.get()));
+            CUDA_CHECK(cudaMemcpyAsync(h_stg_u16.data(), d_out4[l].data(),
+                                       h_stg_u16.size() * sizeof(uint16_t),
+                                       cudaMemcpyDeviceToHost, ctx.stream.get()));
+            cuda::sync_download(ctx.stream.get());
+            for (std::size_t i = 0; i < h_ref_u16.size(); ++i) {
+                ref_f[i] = bf16_bits_to_f32(h_ref_u16[i]);
+                stg_f[i] = bf16_bits_to_f32(h_stg_u16[i]);
+            }
+            SEPPIA_TEST_CHECK(rel_l2_err(stg_f, ref_f) < 1e-2);
+        }
+    }
 }
 
 void test_vmm_lend_reclaim_zero_leak_and_two_plane_oom(GpuCtx& ctx) {
@@ -699,6 +799,11 @@ int main(int argc, char** argv) {
     bool fast = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--fast") fast = true;
+    }
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+        (void)cudaGetLastError();
+        return 77;
     }
     return seppia::test::run("models_spill_moe", [fast] {
         GpuCtx ctx;

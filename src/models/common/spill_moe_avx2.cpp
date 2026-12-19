@@ -24,12 +24,11 @@ inline int32_t dot_u8_i8_avx2(__m256i wu, __m256i xi, __m256i ones16) noexcept {
     return _mm_cvtsi128_si32(sum);
 }
 
-inline __m256i decode_mxfp4_u8_avx2(const uint8_t* qs, __m256i lut, __m128i mask_lo) noexcept {
-    const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs));
-    const __m128i lo = _mm_and_si128(raw, mask_lo);
-    const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask_lo);
-    const __m256i idx = _mm256_set_m128i(hi, lo);
-    return _mm256_shuffle_epi8(lut, idx);
+inline __m256i unpack_u8_nibbles(const uint8_t* blk_ptr, __m256i lut, __m128i mask_lo) noexcept {
+    const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk_ptr + 1));
+    return _mm256_shuffle_epi8(
+        lut, _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(raw, 4), mask_lo),
+                              _mm_and_si128(raw, mask_lo)));
 }
 
 }  // namespace
@@ -56,8 +55,8 @@ void mxfp4_matvec_avx2(const uint8_t* w_base, int row_begin, int row_end, int co
                 const uint8_t* blk1 = w1 + static_cast<std::size_t>(b) * k_mxfp4_block_bytes;
                 const float sc0 = k_e8m0_half_lut[blk0[0]];
                 const float sc1 = k_e8m0_half_lut[blk1[0]];
-                const __m256i wu0 = decode_mxfp4_u8_avx2(blk0 + 1, lut, mask_lo);
-                const __m256i wu1 = decode_mxfp4_u8_avx2(blk1 + 1, lut, mask_lo);
+                const __m256i wu0 = unpack_u8_nibbles(blk0, lut, mask_lo);
+                const __m256i wu1 = unpack_u8_nibbles(blk1, lut, mask_lo);
                 for (int dt = 0; dt < sub_nt; ++dt) {
                     const Q8Block& xb =
                         x_q8[static_cast<std::size_t>(t0 + dt) * x_blk_stride + b];
@@ -81,7 +80,7 @@ void mxfp4_matvec_avx2(const uint8_t* w_base, int row_begin, int row_end, int co
             for (int b = 0; b < nblocks; ++b) {
                 const uint8_t* blk0 = w0 + static_cast<std::size_t>(b) * k_mxfp4_block_bytes;
                 const float sc0 = k_e8m0_half_lut[blk0[0]];
-                const __m256i wu0 = decode_mxfp4_u8_avx2(blk0 + 1, lut, mask_lo);
+                const __m256i wu0 = unpack_u8_nibbles(blk0, lut, mask_lo);
                 for (int dt = 0; dt < sub_nt; ++dt) {
                     const Q8Block& xb =
                         x_q8[static_cast<std::size_t>(t0 + dt) * x_blk_stride + b];

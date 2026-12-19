@@ -102,8 +102,8 @@ moe_ring_kernel(SpillRingArgs args, uint32_t zero_opaque) {
     }
 
     if (tid == 0) {
-        // Monotonic seq_dev prevents a stale merge_state_dev race on abort.
-        uint32_t next_seq = *args.seq_dev + 1u;
+        // Monotonic 30-bit seq_dev prevents stale merge_state_dev race on abort and wraparound.
+        uint32_t next_seq = (*args.seq_dev + 1u) & 0x3FFFFFFFu;
         if (next_seq == 0u) next_seq = 1u;
         *args.seq_dev = next_seq;
         sh_ticket = next_seq;
@@ -186,7 +186,6 @@ moe_merge_kernel(SpillMergeArgs args, int warm_ctas, int ch_tiles, std::size_t s
     }
 
     const int merge_block = bid - warm_ctas;
-    const bool is_poller_cta = (merge_block == 0);
 
     bool need_merge = false;
     int target_row = 0;
@@ -206,62 +205,56 @@ moe_merge_kernel(SpillMergeArgs args, int warm_ctas, int ch_tiles, std::size_t s
         }
     }
 
-    if (is_poller_cta) {
-        const bool any_miss = layer_has_any_miss(args, tid, lane, sh_any_miss);
-        if (!any_miss) {
-            pdl_launch_dependents();
-            return;
-        }
-        if (tid == 0) {
-            const uint32_t expected = *args.seq_dev;
-            uint32_t aborted = 0u;
-            if (expected == 0u || bell_load_acquire_sys(&args.bell_dev->abort) != 0u) {
-                aborted = 1u;
-            } else {
-                while (bell_load_acquire_sys(&args.bell_dev->done_ticket) != expected) {
-                    if (bell_load_acquire_sys(&args.bell_dev->abort) != 0u) {
-                        aborted = 1u;
-                        break;
-                    }
-                    gpu_spin_pause();
-                }
-            }
-            // Single-CTA PCIe poll broadcasts completion/abort to peer merge CTAs via L2.
-            gpu_store_release_u32(args.merge_state_dev, (expected << 1) | aborted);
-            sh_abort = aborted;
-        }
-        __syncthreads();
-        if (sh_abort != 0u || !need_merge) {
-            pdl_launch_dependents();
-            return;
-        }
-    } else {
-        if (!need_merge) {
-            pdl_launch_dependents();
-            return;
-        }
-        if (tid == 0) {
-            const uint32_t expected = *args.seq_dev;
-            uint32_t aborted = 0u;
-            if (expected == 0u) {
-                aborted = 1u;
-            } else {
-                for (;;) {
-                    const uint32_t state = gpu_load_acquire_u32(args.merge_state_dev);
-                    if ((state >> 1) == expected) {
+    if (!need_merge) {
+        pdl_launch_dependents();
+        return;
+    }
+
+    if (tid == 0) {
+        const uint32_t expected = *args.seq_dev;
+        uint32_t aborted = 0u;
+        if (expected == 0u) {
+            aborted = 1u;
+        } else {
+            const uint32_t claim_val = (expected << 2) | 1u;
+            bool is_poller = false;
+            for (;;) {
+                const uint32_t state = gpu_load_acquire_u32(args.merge_state_dev);
+                if ((state >> 2) == expected) {
+                    if ((state & 2u) != 0u) {
                         aborted = state & 1u;
                         break;
                     }
                     gpu_spin_pause();
+                    continue;
+                }
+                // First resident merge CTA wins election to poll PCIe (avoids fixed-CTA deadlock).
+                if (atomicCAS(args.merge_state_dev, state, claim_val) == state) {
+                    is_poller = true;
+                    break;
                 }
             }
-            sh_abort = aborted;
+            if (is_poller) {
+                if (bell_load_acquire_sys(&args.bell_dev->abort) != 0u) {
+                    aborted = 1u;
+                } else {
+                    while (bell_load_acquire_sys(&args.bell_dev->done_ticket) != expected) {
+                        if (bell_load_acquire_sys(&args.bell_dev->abort) != 0u) {
+                            aborted = 1u;
+                            break;
+                        }
+                        gpu_spin_pause();
+                    }
+                }
+                gpu_store_release_u32(args.merge_state_dev, (expected << 2) | 2u | aborted);
+            }
         }
-        __syncthreads();
-        if (sh_abort != 0u) {
-            pdl_launch_dependents();
-            return;
-        }
+        sh_abort = aborted;
+    }
+    __syncthreads();
+    if (sh_abort != 0u) {
+        pdl_launch_dependents();
+        return;
     }
 
     const int ch = (merge_block % ch_tiles) * k_merge_threads + tid;

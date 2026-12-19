@@ -173,14 +173,14 @@ std::set<int> parse_cpu_list(std::string_view text) noexcept {
     return out;
 }
 
-bool cgroup_has_cpu_controller(std::string_view controllers) noexcept {
-    while (!controllers.empty()) {
-        const std::size_t comma = controllers.find(',');
-        const std::string_view tok =
-            (comma == std::string_view::npos) ? controllers : controllers.substr(0, comma);
-        if (tok == "cpu") return true;
-        if (comma == std::string_view::npos) break;
-        controllers.remove_prefix(comma + 1);
+bool cgroup_has_controller(std::string_view controllers, std::string_view wanted) noexcept {
+    for (std::size_t pos = 0; pos <= controllers.size();) {
+        const std::size_t next = controllers.find(',', pos);
+        const std::size_t len =
+            (next == std::string_view::npos) ? (controllers.size() - pos) : (next - pos);
+        if (controllers.substr(pos, len) == wanted) return true;
+        if (next == std::string_view::npos) break;
+        pos = next + 1;
     }
     return false;
 }
@@ -201,7 +201,7 @@ int read_cgroup_cpu_quota_linux() noexcept {
             const std::string_view rel = parse::trim_ascii(std::string_view(line).substr(c2 + 1));
             if (controllers.empty()) {
                 v2_rel = std::string(rel);
-            } else if (cgroup_has_cpu_controller(controllers)) {
+            } else if (cgroup_has_controller(controllers, "cpu")) {
                 v1_rel = std::string(rel);
             }
         }

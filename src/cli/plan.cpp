@@ -27,7 +27,7 @@ PlanHardware probe_live_hardware(const Options& opt) {
         .page_bytes = os::page_size_bytes(),
         .has_pin_limit_override = os::has_host_pin_limit_override(),
         .is_windows = os::k_is_windows,
-        .supports_avx2 = cpu_feat.has_avx2,
+        .supports_avx2 = cpu_feat.has_avx2 && cpu_feat.has_fma && cpu_feat.has_f16c,
         .usable_physical_cores = cpu_topo.usable_physical_cores,
     };
     return hw;

@@ -117,15 +117,13 @@ struct SpillMoe::Impl {
         Stream stream = nullptr;
         std::array<cuda::DeviceBuffer, 2> w13_buf;
         std::array<cuda::DeviceBuffer, 2> w2_buf;
-        std::array<cuda::DeviceBuffer, 2> miss_map_dev;
-        std::array<cuda::PinnedHost, 2> miss_map_host;
+        cuda::DeviceBuffer miss_map_all_dev;
         std::array<cuda::Event, 2> ready_ev;
         std::array<cuda::Event, 2> done_ev;
         std::array<int, 2> bank_layer{-1, -1};
         std::array<bool, 2> bank_held{false, false};
         std::array<bool, 2> bank_used{false, false};
         std::vector<std::vector<int32_t>> off_experts;
-        std::vector<std::vector<int32_t>> miss_slot_maps;
         std::vector<cuda::PinnedHost> pe128_host;
         std::vector<int> pe128_tokens;
         std::size_t lent_before_prefill = 0;
@@ -176,6 +174,8 @@ struct SpillMoe::Impl {
 
     std::mutex server_mu;
     std::condition_variable server_cv;
+    std::condition_variable server_idle_cv;
+    bool server_in_window = false;
     std::atomic<bool> window_active{false};
     std::atomic<bool> stop_server{false};
     std::atomic<uint32_t> last_served_ticket{0};
@@ -226,12 +226,15 @@ struct SpillMoe::Impl {
         while (true) {
             {
                 std::unique_lock lk(server_mu);
+                server_in_window = false;
+                server_idle_cv.notify_all();
                 server_cv.wait(lk, [&]() noexcept {
                     return stop_server.load(std::memory_order_acquire) ||
                            window_active.load(std::memory_order_acquire);
                 });
+                if (stop_server.load(std::memory_order_acquire)) break;
+                server_in_window = true;
             }
-            if (stop_server.load(std::memory_order_acquire)) break;
 
             while (window_active.load(std::memory_order_acquire) &&
                    !stop_server.load(std::memory_order_acquire)) {
@@ -320,15 +323,48 @@ struct SpillMoe::Impl {
                                    cudaMemcpyHostToDevice, stream));
     }
 
+    void wait_server_idle() noexcept {
+        std::unique_lock lk(server_mu);
+        server_idle_cv.wait(lk, [&]() noexcept { return !server_in_window; });
+    }
+
+    static void clear_layer_claims(LayerRuntime& lr) noexcept {
+        lr.lru.cancel_in_flight();
+        lr.promo_in_flight = false;
+        lr.queued_claims.clear();
+        lr.active_claims.clear();
+    }
+
+    static std::size_t slot_granule_delta(const LayerRuntime& lr, int lo_slots,
+                                          int hi_slots) noexcept {
+        const std::size_t g13 = lr.w13_heap.granularity_bytes();
+        const std::size_t g2 = lr.w2_heap.granularity_bytes();
+        const std::size_t lo13 =
+            math::align_up(static_cast<std::size_t>(lo_slots) * lr.desc.w13_stride_bytes, g13);
+        const std::size_t hi13 =
+            math::align_up(static_cast<std::size_t>(hi_slots) * lr.desc.w13_stride_bytes, g13);
+        const std::size_t lo2 =
+            math::align_up(static_cast<std::size_t>(lo_slots) * lr.desc.w2_stride_bytes, g2);
+        const std::size_t hi2 =
+            math::align_up(static_cast<std::size_t>(hi_slots) * lr.desc.w2_stride_bytes, g2);
+        return (hi13 > lo13 ? hi13 - lo13 : 0) + (hi2 > lo2 ? hi2 - lo2 : 0);
+    }
+
+    std::pair<std::size_t, std::size_t> compute_stage_plane_bytes() const noexcept {
+        std::size_t max_w13 = 0;
+        std::size_t max_w2 = 0;
+        for (const LayerRuntime& lr : layers) {
+            const std::size_t off_n =
+                static_cast<std::size_t>(std::max(0, lr.desc.shape.experts - lr.live_slots));
+            max_w13 = std::max(max_w13, std::max<std::size_t>(1, off_n) * lr.desc.w13_stride_bytes);
+            max_w2 = std::max(max_w2, std::max<std::size_t>(1, off_n) * lr.desc.w2_stride_bytes);
+        }
+        return {max_w13, max_w2};
+    }
+
     void prefetch_prefill_bank(int bank, int layer_idx) {
         const LayerRuntime& lr = layers[static_cast<std::size_t>(layer_idx)];
         const auto& off = prefill.off_experts[static_cast<std::size_t>(layer_idx)];
-        const auto& map_host = prefill.miss_slot_maps[static_cast<std::size_t>(layer_idx)];
-        auto* map_pin = reinterpret_cast<int32_t*>(prefill.miss_map_host[bank].data());
-        std::memcpy(map_pin, map_host.data(), map_host.size() * sizeof(int32_t));
-        CUDA_CHECK(cudaMemcpyAsync(prefill.miss_map_dev[bank].data(), map_pin,
-                                   map_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice,
-                                   copy_stream.get()));
         auto* dst_w13 = static_cast<std::byte*>(prefill.w13_buf[bank].data());
         auto* dst_w2 = static_cast<std::byte*>(prefill.w2_buf[bank].data());
         const auto* src_w13 = static_cast<const std::byte*>(lr.desc.host_experts.w13);
@@ -357,7 +393,8 @@ struct SpillMoe::Impl {
         return total;
     }
 
-    std::size_t mutate_kv_lend(std::size_t target_lent_bytes, Stream compute_stream) {
+    std::size_t mutate_kv_lend(std::size_t target_lent_bytes, Stream compute_stream,
+                               bool deposit_to_reservoir = true) {
         if (is_fallback_vmm || layers.empty()) return 0;
         cuda::DeviceGuard dev_guard(cfg.device_id);
         const std::size_t cur_lent = lent_bytes;
@@ -384,20 +421,7 @@ struct SpillMoe::Impl {
                 if (best < 0) break;
                 const auto bi = static_cast<std::size_t>(best);
                 --next_live[bi];
-                const std::size_t g13 = layers[bi].w13_heap.granularity_bytes();
-                const std::size_t g2 = layers[bi].w2_heap.granularity_bytes();
-                const std::size_t cur_m13 = math::align_up(
-                    static_cast<std::size_t>(next_live[bi] + 1) * layers[bi].desc.w13_stride_bytes,
-                    g13);
-                const std::size_t nxt_m13 = math::align_up(
-                    static_cast<std::size_t>(next_live[bi]) * layers[bi].desc.w13_stride_bytes, g13);
-                const std::size_t cur_m2 = math::align_up(
-                    static_cast<std::size_t>(next_live[bi] + 1) * layers[bi].desc.w2_stride_bytes,
-                    g2);
-                const std::size_t nxt_m2 = math::align_up(
-                    static_cast<std::size_t>(next_live[bi]) * layers[bi].desc.w2_stride_bytes, g2);
-                est_freed += (cur_m13 > nxt_m13 ? cur_m13 - nxt_m13 : 0) +
-                             (cur_m2 > nxt_m2 ? cur_m2 - nxt_m2 : 0);
+                est_freed += slot_granule_delta(layers[bi], next_live[bi], next_live[bi] + 1);
             }
 
             bool any_change = false;
@@ -412,13 +436,11 @@ struct SpillMoe::Impl {
             cuda::sync_setup(copy_stream.get());
             if (compute_stream != nullptr) cuda::sync_setup(compute_stream);
 
+            cuda::VmmReservoir* const dst_res = deposit_to_reservoir ? reservoir : nullptr;
             for (std::size_t i = 0; i < layers.size(); ++i) {
                 LayerRuntime& lr = layers[i];
                 if (next_live[i] >= lr.live_slots) continue;
-                lr.lru.cancel_in_flight();
-                lr.promo_in_flight = false;
-                lr.queued_claims.clear();
-                lr.active_claims.clear();
+                clear_layer_claims(lr);
                 lr.lru.resize_live_slots(next_live[i]);
                 lr.live_slots = next_live[i];
 
@@ -429,15 +451,15 @@ struct SpillMoe::Impl {
                 if (lr.w13_heap.mapped_bytes() > keep13) {
                     auto chunks = lr.w13_heap.detach_tail_chunks(
                         keep13, lr.w13_heap.mapped_bytes() - keep13);
-                    if (reservoir != nullptr && !chunks.empty()) {
-                        reservoir->deposit(std::move(chunks));
+                    if (dst_res != nullptr && !chunks.empty()) {
+                        dst_res->deposit(std::move(chunks));
                     }
                 }
                 if (lr.w2_heap.mapped_bytes() > keep2) {
                     auto chunks = lr.w2_heap.detach_tail_chunks(
                         keep2, lr.w2_heap.mapped_bytes() - keep2);
-                    if (reservoir != nullptr && !chunks.empty()) {
-                        reservoir->deposit(std::move(chunks));
+                    if (dst_res != nullptr && !chunks.empty()) {
+                        dst_res->deposit(std::move(chunks));
                     }
                 }
             }
@@ -467,23 +489,8 @@ struct SpillMoe::Impl {
                 }
                 if (best < 0) break;
                 const auto bi = static_cast<std::size_t>(best);
-                const std::size_t g13 = layers[bi].w13_heap.granularity_bytes();
-                const std::size_t g2 = layers[bi].w2_heap.granularity_bytes();
-                const std::size_t cur_m13 = math::align_up(
-                    static_cast<std::size_t>(target_live[bi]) * layers[bi].desc.w13_stride_bytes,
-                    g13);
-                const std::size_t nxt_m13 = math::align_up(
-                    static_cast<std::size_t>(target_live[bi] + 1) * layers[bi].desc.w13_stride_bytes,
-                    g13);
-                const std::size_t cur_m2 = math::align_up(
-                    static_cast<std::size_t>(target_live[bi]) * layers[bi].desc.w2_stride_bytes,
-                    g2);
-                const std::size_t nxt_m2 = math::align_up(
-                    static_cast<std::size_t>(target_live[bi] + 1) * layers[bi].desc.w2_stride_bytes,
-                    g2);
+                est_regrow += slot_granule_delta(layers[bi], target_live[bi], target_live[bi] + 1);
                 ++target_live[bi];
-                est_regrow += (nxt_m13 > cur_m13 ? nxt_m13 - cur_m13 : 0) +
-                              (nxt_m2 > cur_m2 ? nxt_m2 - cur_m2 : 0);
             }
         }
 
@@ -519,12 +526,11 @@ struct SpillMoe::Impl {
             for (int b = 0; b < 2; ++b) {
                 prefill.w13_buf[b] = cuda::DeviceBuffer{};
                 prefill.w2_buf[b] = cuda::DeviceBuffer{};
-                prefill.miss_map_dev[b] = cuda::DeviceBuffer{};
-                prefill.miss_map_host[b] = cuda::PinnedHost{};
                 prefill.bank_layer[b] = -1;
                 prefill.bank_held[b] = false;
                 prefill.bank_used[b] = false;
             }
+            prefill.miss_map_all_dev = cuda::DeviceBuffer{};
 
             if (prefill.lent_for_prefill) {
                 (void)mutate_kv_lend(prefill.lent_before_prefill, prefill.stream);
@@ -546,10 +552,7 @@ struct SpillMoe::Impl {
                 const std::vector<int32_t> ranked = rank_experts_pe128(scores, lr.live_slots);
                 if (ranked.empty()) continue;
 
-                lr.lru.cancel_in_flight();
-                lr.promo_in_flight = false;
-                lr.queued_claims.clear();
-                lr.active_claims.clear();
+                clear_layer_claims(lr);
                 lr.lru.reset(lr.desc.shape.experts, lr.max_slots, cfg.policy);
                 lr.lru.resize_live_slots(lr.live_slots);
 
@@ -573,7 +576,6 @@ struct SpillMoe::Impl {
         }
         prefill.pe128_tokens.assign(layers.size(), 0);
         prefill.off_experts.clear();
-        prefill.miss_slot_maps.clear();
         prefill.active = false;
         prefill.stream = nullptr;
     }
@@ -661,7 +663,7 @@ kernels::PrefillMissStage SpillMoe::PrefillGuard::stage_layer(int layer_index, b
     st.slot_table_dev =
         static_cast<const int32_t*>(impl.d_tab_all.data()) + lr.tab_offset;
     st.miss_slot_map_dev =
-        static_cast<const int32_t*>(impl.prefill.miss_map_dev[bank].data());
+        static_cast<const int32_t*>(impl.prefill.miss_map_all_dev.data()) + lr.tab_offset;
     return st;
 }
 
@@ -997,6 +999,7 @@ void SpillMoe::record_layer_merge(int layer_index, int rows, const int32_t* ids_
     args.rows = rows;
     args.top_k = lr.desc.shape.top_k;
     args.hidden = lr.desc.shape.hidden;
+    args.experts = lr.desc.shape.experts;
     args.is_per_slot_output = is_per_slot_output;
     args.slot_table_dev = static_cast<const int32_t*>(impl.d_tab_all.data()) + lr.tab_offset;
     args.ids_dev = ids_dev;
@@ -1126,16 +1129,9 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
         lr.queued_claims.clear();
     }
 
-    std::size_t max_w13_stage = 0;
-    std::size_t max_w2_stage = 0;
-    for (const Impl::LayerRuntime& lr : impl.layers) {
-        const std::size_t off_n =
-            static_cast<std::size_t>(std::max(0, lr.desc.shape.experts - lr.live_slots));
-        max_w13_stage = std::max(max_w13_stage, std::max<std::size_t>(1, off_n) * lr.desc.w13_stride_bytes);
-        max_w2_stage = std::max(max_w2_stage, std::max<std::size_t>(1, off_n) * lr.desc.w2_stride_bytes);
-    }
-    const std::size_t map_bytes = static_cast<std::size_t>(impl.max_experts) * sizeof(int32_t);
-    const std::size_t stage_total_bytes = 2u * (max_w13_stage + max_w2_stage + map_bytes);
+    auto [max_w13_stage, max_w2_stage] = impl.compute_stage_plane_bytes();
+    const std::size_t map_all_bytes = impl.total_tab_elems * sizeof(int32_t);
+    const std::size_t stage_total_bytes = 2u * (max_w13_stage + max_w2_stage) + map_all_bytes;
 
     std::size_t free_vram = 0;
     std::size_t total_vram = 0;
@@ -1148,41 +1144,32 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
     if (got_mem && free_vram < want_vram && !impl.is_fallback_vmm) {
         const std::size_t deficit = want_vram - free_vram;
         const std::size_t prev_lent = impl.lent_bytes;
-        (void)impl.mutate_kv_lend(prev_lent + deficit, compute_stream);
+        (void)impl.mutate_kv_lend(prev_lent + deficit, compute_stream, false);
         if (impl.lent_bytes > prev_lent) {
             impl.prefill.lent_for_prefill = true;
-            max_w13_stage = 0;
-            max_w2_stage = 0;
-            for (const Impl::LayerRuntime& lr : impl.layers) {
-                const std::size_t off_n =
-                    static_cast<std::size_t>(std::max(0, lr.desc.shape.experts - lr.live_slots));
-                max_w13_stage = std::max(max_w13_stage,
-                                         std::max<std::size_t>(1, off_n) * lr.desc.w13_stride_bytes);
-                max_w2_stage = std::max(max_w2_stage,
-                                        std::max<std::size_t>(1, off_n) * lr.desc.w2_stride_bytes);
-            }
+            std::tie(max_w13_stage, max_w2_stage) = impl.compute_stage_plane_bytes();
         }
     }
 
+    cuda::PinnedHost map_all_pin;
     try {
         for (int b = 0; b < 2; ++b) {
             impl.prefill.w13_buf[b] = cuda::DeviceBuffer(max_w13_stage);
             impl.prefill.w2_buf[b] = cuda::DeviceBuffer(max_w2_stage);
-            impl.prefill.miss_map_dev[b] = cuda::DeviceBuffer(map_bytes);
-            auto pin = cuda::try_pin(map_bytes);
-            SEPPIA_CHECK(pin.has_value(), "SpillMoe::begin_prefill: pin exhausted for miss_map");
-            impl.prefill.miss_map_host[b] = std::move(*pin);
             impl.prefill.bank_layer[b] = -1;
             impl.prefill.bank_held[b] = false;
             impl.prefill.bank_used[b] = false;
         }
+        impl.prefill.miss_map_all_dev = cuda::DeviceBuffer(map_all_bytes);
+        auto pin = cuda::try_pin(map_all_bytes);
+        SEPPIA_CHECK(pin.has_value(), "SpillMoe::begin_prefill: pin exhausted for miss_map");
+        map_all_pin = std::move(*pin);
     } catch (...) {
         for (int b = 0; b < 2; ++b) {
             impl.prefill.w13_buf[b] = cuda::DeviceBuffer{};
             impl.prefill.w2_buf[b] = cuda::DeviceBuffer{};
-            impl.prefill.miss_map_dev[b] = cuda::DeviceBuffer{};
-            impl.prefill.miss_map_host[b] = cuda::PinnedHost{};
         }
+        impl.prefill.miss_map_all_dev = cuda::DeviceBuffer{};
         if (impl.prefill.lent_for_prefill) {
             (void)impl.mutate_kv_lend(impl.prefill.lent_before_prefill, compute_stream);
             impl.prefill.lent_for_prefill = false;
@@ -1194,18 +1181,19 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
 
     impl.upload_slot_tables_async(compute_stream);
     impl.prefill.off_experts.assign(impl.layers.size(), {});
-    impl.prefill.miss_slot_maps.assign(impl.layers.size(), {});
     impl.prefill.pe128_tokens.assign(impl.layers.size(), 0);
+    auto* map_all_ptr = reinterpret_cast<int32_t*>(map_all_pin.data());
     for (std::size_t i = 0; i < impl.layers.size(); ++i) {
         const Impl::LayerRuntime& lr = impl.layers[i];
         const std::span<const int32_t> tab = lr.lru.expert_to_slot();
         auto& off = impl.prefill.off_experts[i];
-        auto& map = impl.prefill.miss_slot_maps[i];
-        map.assign(static_cast<std::size_t>(lr.desc.shape.experts), -1);
+        int32_t* layer_map = map_all_ptr + lr.tab_offset;
         for (int e = 0; e < lr.desc.shape.experts; ++e) {
             if (tab[static_cast<std::size_t>(e)] < 0) {
-                map[static_cast<std::size_t>(e)] = static_cast<int32_t>(off.size());
+                layer_map[e] = static_cast<int32_t>(off.size());
                 off.push_back(e);
+            } else {
+                layer_map[e] = -1;
             }
         }
         if (!impl.prefill.pe128_host[i]) {
@@ -1217,6 +1205,9 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
             }
         }
     }
+    CUDA_CHECK(cudaMemcpyAsync(impl.prefill.miss_map_all_dev.data(), map_all_ptr, map_all_bytes,
+                               cudaMemcpyHostToDevice, impl.copy_stream.get()));
+    cuda::sync_setup(impl.copy_stream.get());
 
     impl.prefill.active = true;
     impl.prefill.stream = compute_stream;
@@ -1244,6 +1235,7 @@ void SpillMoe::recover(Stream compute_stream) {
     if (compute_stream != nullptr) cuda::sync_setup(compute_stream);
     cuda::sync_setup(impl.copy_stream.get());
     if (impl.side_stream) cuda::sync_setup(impl.side_stream.get());
+    impl.wait_server_idle();
 
     impl.log_in_flight = false;
     {
@@ -1264,10 +1256,7 @@ void SpillMoe::recover(Stream compute_stream) {
                                impl.total_log_elems * sizeof(int32_t), compute_stream));
 
     for (Impl::LayerRuntime& lr : impl.layers) {
-        lr.lru.cancel_in_flight();
-        lr.promo_in_flight = false;
-        lr.queued_claims.clear();
-        lr.active_claims.clear();
+        Impl::clear_layer_claims(lr);
     }
     impl.upload_slot_tables_async(compute_stream);
     cuda::sync_setup(compute_stream);

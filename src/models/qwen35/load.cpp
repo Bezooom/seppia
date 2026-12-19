@@ -1792,11 +1792,14 @@ void init_moe_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& mo
         scfg.use_side_stream = false;
         scfg.use_vmm = cfg.kv_grow;
         std::vector<std::size_t> spill_layer_indices;
+        int total_spilled_layers = 0;
         const auto e_cnt = static_cast<std::size_t>(experts);
         for (std::size_t il = 0; il < w.layers.size(); ++il) {
             LayerWeights& lw = w.layers[il];
             const gpu::LayerExpertPlan lp = layer_expert_plan_for(cfg.memory_plan, lw.idx, experts);
-            if (!is_layer_spilled(lp, experts) || lp.primary_vram_slots <= 0) continue;
+            if (!is_layer_spilled(lp, experts)) continue;
+            ++total_spilled_layers;
+            if (lp.primary_vram_slots <= 0) continue;
             const weights::Expert& ex = lw.moe.experts;
             if (ex.w13_format != weights::ExpertFormat::mxfp4 ||
                 ex.w2_format != weights::ExpertFormat::mxfp4 ||
@@ -1820,7 +1823,8 @@ void init_moe_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& mo
             scfg.layers.push_back(desc);
             spill_layer_indices.push_back(il);
         }
-        if (!scfg.layers.empty()) {
+        if (!scfg.layers.empty() &&
+            static_cast<int>(scfg.layers.size()) == total_spilled_layers) {
             w.spill_moe = SpillMoe::create(scfg, cfg.facts, stream);
             for (std::size_t si = 0; si < spill_layer_indices.size(); ++si) {
                 LayerWeights& lw = w.layers[spill_layer_indices[si]];

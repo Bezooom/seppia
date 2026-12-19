@@ -333,6 +333,10 @@ BatchResult Qwen35Runtime::step_batch(const BatchRequest& req) {
                                                          model_.vocab_size);
             state_->step_in_in_flight = false;
         }
+        if (weights_->spill_moe != nullptr && state_->pending_spill_settle_rows > 0) {
+            weights_->spill_moe->settle_accepted(1);
+            state_->pending_spill_settle_rows = 0;
+        }
         result.was_graph_capture = (replay.status == model::GraphReplay::captured);
         if (req.record_taps) {
             if (num_taps_ > 0 && state_->dev_taps != nullptr) {
@@ -567,6 +571,10 @@ BatchResult Qwen35Runtime::step_batch(const BatchRequest& req) {
     BatchResult result = state_->sampler.download_and_commit(effective_req, stream, lp_logits,
                                                              model_.vocab_size);
     state_->step_in_in_flight = false;
+    if (weights_->spill_moe != nullptr && state_->pending_spill_settle_rows > 0) {
+        weights_->spill_moe->settle_accepted(state_->pending_spill_settle_rows);
+        state_->pending_spill_settle_rows = 0;
+    }
     result.was_graph_capture = (replay.status == model::GraphReplay::captured);
     if (req.record_taps) {
         if (num_taps_ > 0 && state_->dev_taps != nullptr) {
@@ -641,6 +649,7 @@ std::vector<PrefillResult> Qwen35Runtime::prefill_batch(std::span<const PrefillR
                                                         draft::Drafter* drafter) {
     if (reqs.empty()) return {};
     if (reqs.size() == 1) return {prefill(reqs[0], drafter)};
+    if (weights_->spill_moe != nullptr) return ModelRuntime::prefill_batch(reqs, drafter);
     ensure_pool_initialized();
 
     bool any_short_prompt = false;

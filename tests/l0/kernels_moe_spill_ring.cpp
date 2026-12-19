@@ -472,6 +472,83 @@ void test_per_slot_abort_graph_and_warmer(const GpuContext& ctx, bool fast_mode)
     }
 
     {
+        const int wrap_rows = 8;
+        const int wrap_hidden = 512;
+        MappedRingState ring(wrap_rows, top_k, wrap_hidden);
+        DeviceArray<int32_t> d_slot_table(std::vector<int32_t>{0, -1, 1, -1, 2, -1, 3, -1});
+        std::vector<int32_t> h_ids(static_cast<std::size_t>(wrap_rows * top_k));
+        std::vector<float> h_wts(static_cast<std::size_t>(wrap_rows * top_k), 0.5f);
+        for (int p = 0; p < wrap_rows * top_k; ++p) h_ids[p] = p % experts;
+        DeviceArray<int32_t> d_ids(h_ids);
+        DeviceArray<int32_t> d_remapped(wrap_rows * top_k);
+        DeviceArray<uint16_t> d_x(wrap_rows * wrap_hidden);
+        DeviceArray<float> d_wts(h_wts);
+        DeviceArray<uint32_t> d_seq(std::vector<uint32_t>{0x3FFFFFFFu});
+        DeviceArray<uint32_t> d_merge_state(std::vector<uint32_t>{(0x3FFFFFFFu << 2) | 2u});
+        DeviceArray<float> d_slots(std::vector<float>(wrap_rows * top_k * wrap_hidden, 7.0f));
+
+        std::thread server([&]() {
+            auto* ring_t =
+                reinterpret_cast<std::atomic<uint32_t>*>(&ring.bell_host()->ring_ticket);
+            auto* done_t =
+                reinterpret_cast<std::atomic<uint32_t>*>(&ring.bell_host()->done_ticket);
+            uint32_t t = 0;
+            while ((t = ring_t->load(std::memory_order_acquire)) == 0u) os::cpu_relax();
+            for (int p = 0; p < wrap_rows * top_k; ++p) {
+                if (ring.ids_host()[p] >= 0) {
+                    for (int ch = 0; ch < wrap_hidden; ++ch) {
+                        ring.out_host()[static_cast<std::size_t>(p) * wrap_hidden + ch] = 6.0f;
+                    }
+                }
+            }
+            done_t->store(t, std::memory_order_release);
+        });
+
+        kmoe::SpillRingArgs ra{};
+        ra.layer = 0;
+        ra.rows = wrap_rows;
+        ra.top_k = top_k;
+        ra.hidden = wrap_hidden;
+        ra.experts = experts;
+        ra.slot_table_dev = d_slot_table.get();
+        ra.ids_dev = d_ids.get();
+        ra.remapped_ids_dev = d_remapped.get();
+        ra.x_bf16_dev = d_x.get();
+        ra.seq_dev = d_seq.get();
+        ra.bell_dev = ring.bell_dev();
+        ra.ids_host_dev = ring.ids_dev();
+        ra.x_host_dev = ring.x_dev();
+
+        kmoe::SpillMergeArgs ma{};
+        ma.rows = wrap_rows;
+        ma.top_k = top_k;
+        ma.hidden = wrap_hidden;
+        ma.experts = experts;
+        ma.is_per_slot_output = true;
+        ma.slot_table_dev = d_slot_table.get();
+        ma.ids_dev = d_ids.get();
+        ma.wts_dev = d_wts.get();
+        ma.seq_dev = d_seq.get();
+        ma.merge_state_dev = d_merge_state.get();
+        ma.bell_dev = ring.bell_dev();
+        ma.out_host_dev = ring.out_dev();
+        ma.out_f32_dev = d_slots.get();
+
+        kmoe::launch_spill_ring(ra, ctx.stream.get(), pdl);
+        kmoe::launch_spill_merge(ma, ctx.stream.get(), pdl);
+        ctx.sync();
+        server.join();
+
+        SEPPIA_TEST_EQ(d_seq.download()[0], uint32_t{1});
+        const auto got = d_slots.download();
+        for (int p = 0; p < wrap_rows * top_k; ++p) {
+            const float want = (h_ids[p] % 2 == 1) ? 3.0f : 7.0f;
+            SEPPIA_TEST_CHECK(std::fabs(got[static_cast<std::size_t>(p) * wrap_hidden] - want) <
+                              1e-5f);
+        }
+    }
+
+    {
         LockGen gen(0xCAFE9911ULL);
         const int w13_r = 2 * inter;
         const std::size_t w13_stride =

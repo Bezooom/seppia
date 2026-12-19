@@ -308,7 +308,7 @@ void test_mxfp4_quant_and_isa_parity() {
     SplitMix64 rng{0xBEEF0042ULL};
 
     const std::array<std::pair<int, int>, 2> shapes{{{64, 96}, {73, 160}}};
-    const std::array<int, 7> nts{1, 2, 3, 4, 5, 7, 8};
+    const std::array<int, 8> nts{1, 2, 3, 4, 5, 7, 8, 16};
 
     for (const auto& [rows, cols] : shapes) {
         for (bool extreme : {false, true}) {
@@ -400,6 +400,19 @@ void test_mxfp4_quant_and_isa_parity() {
         detail::mxfp4_matvec_avx512_bf16(nan_blk.data(), 0, 1, 32, x_one_bf16.data(), 1, &y_nan, 1);
         SEPPIA_TEST_CHECK(std::isnan(y_nan));
     }
+
+    SEPPIA_TEST_EQ(eval_up_act_host(kernels::UpActMode::nongated_sqrelu_tanh, -3.5f, 0.0f, 0.0f,
+                                    10.0f),
+                   0.0f);
+    SEPPIA_TEST_EQ(
+        eval_up_act_host(kernels::UpActMode::nongated_sqrelu_tanh, 0.0f, 0.0f, 0.0f, 10.0f), 0.0f);
+    SEPPIA_TEST_CHECK(std::isnan(eval_up_act_host(
+        kernels::UpActMode::nongated_sqrelu_tanh, std::numeric_limits<float>::quiet_NaN(), 0.0f,
+        0.0f, 10.0f)));
+    const float pos_sq =
+        eval_up_act_host(kernels::UpActMode::nongated_sqrelu_tanh, 2.0f, 0.0f, 0.0f, 10.0f);
+    const float ref_sq = (10.0f * std::tanh(2.0f / 10.0f)) * (10.0f * std::tanh(2.0f / 10.0f));
+    SEPPIA_TEST_CHECK(std::fabs(pos_sq - ref_sq) < 1e-6f);
 }
 
 void test_expert_pool_end_to_end_and_quarter_tail() {

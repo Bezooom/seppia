@@ -926,10 +926,25 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
                 x_u16, tokens, exec_idx, top_wts.data, mw.experts, mws, mpol, c.stream, shape);
         } else {
             auto* act_u16 = reinterpret_cast<uint16_t*>(up_act.data);
-            kernels::moe::up(x_u16, tokens, exec_idx, mw.experts, act_u16, mpol, c.stream, shape,
-                             nullptr, &mws);
-            kernels::moe::down(act_u16, tokens, exec_idx, top_wts.data, mw.experts, nullptr,
-                               nullptr, moe_acc.data, nullptr, mws, mpol, c.stream, shape);
+            if (use_spill_moe && tokens > kernels::moe::k_max_decode_m) {
+                for (int r0 = 0; r0 < tokens; r0 += kernels::moe::k_max_decode_m) {
+                    const int chunk_m = std::min(kernels::moe::k_max_decode_m, tokens - r0);
+                    const std::size_t p_off =
+                        static_cast<std::size_t>(r0) * static_cast<std::size_t>(shape.top_k);
+                    kernels::moe::up(x_u16 + static_cast<std::size_t>(r0) * shape.hidden, chunk_m,
+                                     exec_idx + p_off, mw.experts, act_u16 + p_off * shape.inter,
+                                     mpol, c.stream, shape, nullptr, &mws);
+                    kernels::moe::down(act_u16 + p_off * shape.inter, chunk_m, exec_idx + p_off,
+                                       top_wts.data + p_off, mw.experts, nullptr, nullptr,
+                                       moe_acc.data + static_cast<std::size_t>(r0) * shape.hidden,
+                                       nullptr, mws, mpol, c.stream, shape);
+                }
+            } else {
+                kernels::moe::up(x_u16, tokens, exec_idx, mw.experts, act_u16, mpol, c.stream, shape,
+                                 nullptr, &mws);
+                kernels::moe::down(act_u16, tokens, exec_idx, top_wts.data, mw.experts, nullptr,
+                                   nullptr, moe_acc.data, nullptr, mws, mpol, c.stream, shape);
+            }
             if (use_spill_moe) {
                 weights_->spill_moe->record_layer_merge(mw.spill_index, tokens, top_idx.data,
                                                         top_wts.data, moe_acc.data, false, nullptr,

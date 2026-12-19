@@ -309,6 +309,10 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
                                                                model_.vocab_size);
             state_->step_in_in_flight = false;
         }
+        if (weights_->spill_moe != nullptr && state_->pending_spill_settle_rows > 0) {
+            weights_->spill_moe->settle_accepted(1);
+            state_->pending_spill_settle_rows = 0;
+        }
         result.was_graph_capture = (replay.status == model::GraphReplay::captured);
         if (req.record_taps) {
             if (wants_raw_hc_ && state_->dev_hc_mid != nullptr) {
@@ -623,6 +627,10 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
     BatchResult result = state_->batch_sampler.download_and_commit(
         effective_req, stream, logits_for_logprobs, model_.vocab_size);
     state_->step_in_in_flight = false;
+    if (weights_->spill_moe != nullptr && state_->pending_spill_settle_rows > 0) {
+        weights_->spill_moe->settle_accepted(state_->pending_spill_settle_rows);
+        state_->pending_spill_settle_rows = 0;
+    }
     result.was_graph_capture = (replay.status == model::GraphReplay::captured);
     if (req.record_taps) {
         if (wants_raw_hc_ && exec_rows <= k_max_step_rows && state_->dev_hc_mid != nullptr) {

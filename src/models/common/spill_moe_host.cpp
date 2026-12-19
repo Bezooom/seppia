@@ -604,6 +604,7 @@ float eval_up_act_host(kernels::UpActMode mode, float gate, float up, float swig
                        float act_clamp) noexcept {
     if (mode == kernels::UpActMode::nongated_sqrelu_tanh) {
         const float x = round_bf16_host(gate);
+        if (x <= 0.0f) return 0.0f;
         const float t = act_clamp > 0.0f ? (act_clamp * std::tanh(x / act_clamp)) : x;
         const float r = t > 0.0f ? t : 0.0f;
         return std::isnan(gate) ? gate : (r * r);
@@ -629,28 +630,32 @@ void mxfp4_matvec_scalar_bf16(const uint8_t* w_base, int row_begin, int row_end,
                               int y_stride) noexcept {
     const int nblocks = cols / k_mxfp4_qk;
     const std::size_t row_bytes = static_cast<std::size_t>(nblocks) * k_mxfp4_block_bytes;
-    for (int r = row_begin; r < row_end; ++r) {
-        const uint8_t* w_row = w_base + static_cast<std::size_t>(r) * row_bytes;
-        float acc[k_spill_tile_nt]{};
-        for (int b = 0; b < nblocks; ++b) {
-            const uint8_t* blk = w_row + static_cast<std::size_t>(b) * k_mxfp4_block_bytes;
-            const float sc = ue8m0_to_f32(blk[0]);
-            const uint8_t* qs = blk + 1;
-            const int x_off = b * k_mxfp4_qk;
-            for (int t = 0; t < nt; ++t) {
-                const uint16_t* xt = x_bf16 + static_cast<std::size_t>(t) * cols + x_off;
-                float dot = 0.0f;
-                for (int j = 0; j < 16; ++j) {
-                    const uint8_t byte = qs[j];
-                    dot += k_e2m1_f32[byte & 0x0Fu] * bf16_to_f32(xt[j]);
-                    dot += k_e2m1_f32[byte >> 4] * bf16_to_f32(xt[j + 16]);
+    for (int t0 = 0; t0 < nt; t0 += k_spill_tile_nt) {
+        const int sub_nt = std::min(k_spill_tile_nt, nt - t0);
+        for (int r = row_begin; r < row_end; ++r) {
+            const uint8_t* w_row = w_base + static_cast<std::size_t>(r) * row_bytes;
+            float acc[k_spill_tile_nt]{};
+            for (int b = 0; b < nblocks; ++b) {
+                const uint8_t* blk = w_row + static_cast<std::size_t>(b) * k_mxfp4_block_bytes;
+                const float sc = ue8m0_to_f32(blk[0]);
+                const uint8_t* qs = blk + 1;
+                const int x_off = b * k_mxfp4_qk;
+                for (int dt = 0; dt < sub_nt; ++dt) {
+                    const uint16_t* xt =
+                        x_bf16 + static_cast<std::size_t>(t0 + dt) * cols + x_off;
+                    float dot = 0.0f;
+                    for (int j = 0; j < 16; ++j) {
+                        const uint8_t byte = qs[j];
+                        dot += k_e2m1_f32[byte & 0x0Fu] * bf16_to_f32(xt[j]);
+                        dot += k_e2m1_f32[byte >> 4] * bf16_to_f32(xt[j + 16]);
+                    }
+                    acc[dt] += dot * sc;
                 }
-                acc[t] += dot * sc;
             }
-        }
-        const int local_r = r - row_begin;
-        for (int t = 0; t < nt; ++t) {
-            y_out[static_cast<std::size_t>(t) * y_stride + local_r] = acc[t];
+            const int local_r = r - row_begin;
+            for (int dt = 0; dt < sub_nt; ++dt) {
+                y_out[static_cast<std::size_t>(t0 + dt) * y_stride + local_r] = acc[dt];
+            }
         }
     }
 }
@@ -660,29 +665,33 @@ void mxfp4_matvec_scalar_q8(const uint8_t* w_base, int row_begin, int row_end, i
                             int y_stride) noexcept {
     const int nblocks = cols / k_mxfp4_qk;
     const std::size_t row_bytes = static_cast<std::size_t>(nblocks) * k_mxfp4_block_bytes;
-    for (int r = row_begin; r < row_end; ++r) {
-        const uint8_t* w_row = w_base + static_cast<std::size_t>(r) * row_bytes;
-        float acc[k_spill_tile_nt]{};
-        for (int b = 0; b < nblocks; ++b) {
-            const uint8_t* blk = w_row + static_cast<std::size_t>(b) * k_mxfp4_block_bytes;
-            const float sc = ue8m0_to_f32_half(blk[0]);
-            const uint8_t* qs = blk + 1;
-            for (int t = 0; t < nt; ++t) {
-                const Q8Block& xb = x_q8[static_cast<std::size_t>(t) * x_blk_stride + b];
-                int32_t idot = 0;
-                for (int j = 0; j < 16; ++j) {
-                    const uint8_t byte = qs[j];
-                    idot += static_cast<int32_t>(k_mxfp4_s8[byte & 0x0Fu]) *
-                            static_cast<int32_t>(xb.qs[j]);
-                    idot += static_cast<int32_t>(k_mxfp4_s8[byte >> 4]) *
-                            static_cast<int32_t>(xb.qs[j + 16]);
+    for (int t0 = 0; t0 < nt; t0 += k_spill_tile_nt) {
+        const int sub_nt = std::min(k_spill_tile_nt, nt - t0);
+        for (int r = row_begin; r < row_end; ++r) {
+            const uint8_t* w_row = w_base + static_cast<std::size_t>(r) * row_bytes;
+            float acc[k_spill_tile_nt]{};
+            for (int b = 0; b < nblocks; ++b) {
+                const uint8_t* blk = w_row + static_cast<std::size_t>(b) * k_mxfp4_block_bytes;
+                const float sc = ue8m0_to_f32_half(blk[0]);
+                const uint8_t* qs = blk + 1;
+                for (int dt = 0; dt < sub_nt; ++dt) {
+                    const Q8Block& xb =
+                        x_q8[static_cast<std::size_t>(t0 + dt) * x_blk_stride + b];
+                    int32_t idot = 0;
+                    for (int j = 0; j < 16; ++j) {
+                        const uint8_t byte = qs[j];
+                        idot += static_cast<int32_t>(k_mxfp4_s8[byte & 0x0Fu]) *
+                                static_cast<int32_t>(xb.qs[j]);
+                        idot += static_cast<int32_t>(k_mxfp4_s8[byte >> 4]) *
+                                static_cast<int32_t>(xb.qs[j + 16]);
+                    }
+                    acc[dt] += static_cast<float>(idot) * (sc * xb.scale);
                 }
-                acc[t] += static_cast<float>(idot) * (sc * xb.scale);
             }
-        }
-        const int local_r = r - row_begin;
-        for (int t = 0; t < nt; ++t) {
-            y_out[static_cast<std::size_t>(t) * y_stride + local_r] = acc[t];
+            const int local_r = r - row_begin;
+            for (int dt = 0; dt < sub_nt; ++dt) {
+                y_out[static_cast<std::size_t>(t0 + dt) * y_stride + local_r] = acc[dt];
+            }
         }
     }
 }

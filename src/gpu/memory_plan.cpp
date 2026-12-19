@@ -663,6 +663,16 @@ bool place_spilled_moe(std::span<const DeviceSnapshot> devices, std::span<const 
     std::size_t rem_vram = primary_budget - mandatory_bytes;
     distribute_weighted_slots(unplaced, fp, layers_out, rem_vram);
 
+    if (eff_spill_mode == SpillMode::hybrid) {
+        for (std::size_t idx : unplaced) {
+            if (layers_out[idx].primary_vram_slots <= 0) {
+                err_out = "primary GPU VRAM too small to hold even 1 LRU slot per spilled layer "
+                          "in hybrid spill mode";
+                return false;
+            }
+        }
+    }
+
     for (std::size_t idx : unplaced) {
         const LayerExpertFootprint& l = fp.moe_layers[idx];
         const LayerExpertPlan& lp = layers_out[idx];
