@@ -112,8 +112,9 @@ inline std::size_t storage_tensor_bytes(const checkpoint::TensorInfo& ti,
 }
 
 inline bool is_embed_tensor_name(std::string_view name) noexcept {
-    return name == "token_embd.weight" || name == "model.embed_tokens.weight" ||
-           name == "embed_tokens.weight" || name == "model.language_model.embed_tokens.weight";
+    return name == "token_embd.weight" || name == "tok_embeddings.weight" ||
+           name == "model.embed_tokens.weight" || name == "embed_tokens.weight" ||
+           name == "model.language_model.embed_tokens.weight";
 }
 
 inline bool is_head_tensor_name(std::string_view name) noexcept {
@@ -124,11 +125,14 @@ inline bool is_head_tensor_name(std::string_view name) noexcept {
 
 inline bool is_vision_tensor_name(std::string_view name) noexcept {
     return name.starts_with("model.visual.") || name.starts_with("visual.") ||
-           name.starts_with("vision_tower.") || name.starts_with("v.");
+           name.starts_with("vision_tower.") || name.starts_with("vision_encoder.") ||
+           name.starts_with("vision_language_adapter.") || name.starts_with("patch_merger.") ||
+           name.starts_with("pre_mm_projector_norm.") || name.starts_with("v.");
 }
 
 inline bool is_drafter_tensor_name(std::string_view name) noexcept {
-    return name.starts_with("mtp.") || name.starts_with("model.mtp.");
+    return name.starts_with("mtp.") || name.starts_with("model.mtp.") ||
+           name.starts_with("mtp_");
 }
 
 inline int parse_layer_index(std::string_view name) noexcept {

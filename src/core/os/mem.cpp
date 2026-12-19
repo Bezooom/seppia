@@ -771,9 +771,20 @@ CgroupMemCap read_cgroup_mem(const fs::path& proc_cgroup_path,
             if (const auto lim = read_cgroup_u64(dir / "memory.max")) {
                 cap.limit_bytes = std::min(cap.limit_bytes, *lim);
                 const std::size_t cur = read_cgroup_u64(dir / "memory.current").value_or(0);
-                const std::size_t inactive_file =
-                    read_cgroup_stat_field(dir / "memory.stat", "inactive_file");
-                const std::size_t used = cur > inactive_file ? cur - inactive_file : std::size_t{0};
+                const fs::path stat_path = dir / "memory.stat";
+                const std::size_t inactive_file = read_cgroup_stat_field(stat_path, "inactive_file");
+                const std::size_t active_file = read_cgroup_stat_field(stat_path, "active_file");
+                const std::size_t file_dirty = read_cgroup_stat_field(stat_path, "file_dirty");
+                const std::size_t file_wb = read_cgroup_stat_field(stat_path, "file_writeback");
+                const std::size_t max_sz = std::numeric_limits<std::size_t>::max();
+                const std::size_t file_cache =
+                    inactive_file <= max_sz - active_file ? inactive_file + active_file : max_sz;
+                const std::size_t unreclaim =
+                    file_dirty <= max_sz - file_wb ? file_dirty + file_wb : max_sz;
+                const std::size_t reclaim_file =
+                    file_cache > unreclaim ? file_cache - unreclaim : std::size_t{0};
+                const std::size_t used =
+                    cur > reclaim_file ? cur - reclaim_file : std::size_t{0};
                 const std::size_t avail = *lim > used ? *lim - used : std::size_t{0};
                 cap.available_bytes = std::min(cap.available_bytes, avail);
             }
