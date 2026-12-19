@@ -482,6 +482,47 @@ void test_nn_ctx_measure_sizing() {
     SEPPIA_TEST_EQ(q4_draft_q8_default, q4_draft_q8_full);
     SEPPIA_TEST_CHECK(q4_draft_q8_pruned < q4_draft_q8_full);
 
+    constexpr std::size_t k_max_draft_ws = std::size_t{64} << 20;
+    static constexpr int32_t k_dummy_row_map = 0;
+    for (weights::DenseFormat fmt :
+         {weights::DenseFormat::bf16, weights::DenseFormat::fp8, weights::DenseFormat::int8,
+          weights::DenseFormat::q8_0, weights::DenseFormat::q4_k, weights::DenseFormat::q5_k,
+          weights::DenseFormat::q6_k, weights::DenseFormat::nvfp4, weights::DenseFormat::mxfp8,
+          weights::DenseFormat::mxfp8_block32, weights::DenseFormat::fp8_block}) {
+        weights::Dense w = make_unembed(248320, 2048, fmt, aligned_ptr);
+        if (fmt == weights::DenseFormat::fp8 || fmt == weights::DenseFormat::int8 ||
+            fmt == weights::DenseFormat::nvfp4 || fmt == weights::DenseFormat::mxfp8 ||
+            fmt == weights::DenseFormat::mxfp8_block32 || fmt == weights::DenseFormat::fp8_block) {
+            w.scales = aligned_ptr;
+        }
+        const std::size_t solo_ws =
+            measure_draft_scratch_bytes(q4_cfg, weights::DenseFormat::int8, w, 248320);
+        const std::size_t batch_ws = measure_draft_scratch_bytes(
+            q4_cfg, weights::DenseFormat::int8, w, 248320, false, 0, 4, 16, false);
+        SEPPIA_TEST_CHECK(solo_ws < k_max_draft_ws);
+        SEPPIA_TEST_CHECK(batch_ws < k_max_draft_ws);
+
+        weights::Dense mapped_w = w;
+        mapped_w.row_map = &k_dummy_row_map;
+        const std::size_t mapped_ws = measure_draft_scratch_bytes(
+            q4_cfg, weights::DenseFormat::int8, mapped_w, 32768, false, 0, 4, 16, false);
+        SEPPIA_TEST_CHECK(mapped_ws < k_max_draft_ws);
+    }
+
+    weights::Dense exl3_unaligned{};
+    exl3_unaligned.data = aligned_ptr;
+    exl3_unaligned.rows = 201024;
+    exl3_unaligned.cols = 2304;
+    exl3_unaligned.format = weights::DenseFormat::exl3;
+    exl3_unaligned.exl3_bits = 4;
+    exl3_unaligned.exl3_codebook = static_cast<uint8_t>(weights::Exl3Codebook::mcg);
+    Config exl3_cfg = cfg;
+    exl3_cfg.vocab_size = 201024;
+    exl3_cfg.valid_vocab_size = 201024;
+    const std::size_t exl3_ws = measure_draft_scratch_bytes(
+        exl3_cfg, weights::DenseFormat::int8, exl3_unaligned, 201024, false, 0, 4, 8, false);
+    SEPPIA_TEST_CHECK(exl3_ws < k_max_draft_ws);
+
     SEPPIA_TEST_THROWS(measure_draft_scratch_bytes(q4_cfg, weights::DenseFormat::bf16, w_q8, -1),
                        std::runtime_error);
     const weights::Dense w_bad = make_unembed(248320, 1024, weights::DenseFormat::bf16, aligned_ptr);

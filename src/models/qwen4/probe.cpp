@@ -99,8 +99,15 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
                                  in.ple_path, in.drafter_path, in.has_drafter,
                                  in.use_pruned_unembed);
     fp.supports_nvme_experts = false;
+    bool is_safetensors = false;
+    if (!in.model_path.empty()) {
+        try {
+            is_safetensors = checkpoint::Bundle(in.model_path).gguf() == nullptr;
+        } catch (...) {
+        }
+    }
     const weights::DenseFormat dense_fmt = in.profile.precision.dense;
-    if (!in.model_path.empty() &&
+    if (is_safetensors &&
         (dense_fmt == weights::DenseFormat::fp8 || dense_fmt == weights::DenseFormat::mxfp8 ||
          dense_fmt == weights::DenseFormat::int8 || dense_fmt == weights::DenseFormat::int4)) {
         const int hidden = cfg.hidden > 0 ? cfg.hidden : k_hidden;
@@ -141,8 +148,37 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
             .fixed_bytes = kv::fixed_bytes(fmt, cfg),
         };
     }
-    fp.has_slot_checkpoints = true;
-    fp.bytes_per_checkpoint = std::size_t{64} << 20;
+    const std::size_t gdn_b =
+        static_cast<std::size_t>(num_gdn_layers(cfg)) *
+        (2u * math::align_up(gdn_conv_layer_elems(cfg), std::size_t{64}) +
+         math::align_up(gdn_rec_layer_elems(cfg), std::size_t{64})) *
+        sizeof(float);
+    const std::size_t ple_b =
+        cfg.ple_layer_idx >= 0
+            ? math::align_up(ple_conv_state_bytes(cfg) / sizeof(float), std::size_t{64}) *
+                  sizeof(float)
+            : std::size_t{0};
+    const kv::Format probe_kv_fmt = is_supported_kv_format(in.profile.precision.kv)
+                                        ? in.profile.precision.kv
+                                        : fp.default_kv_format;
+    const std::size_t seal_b =
+        kv::is_sealed(probe_kv_fmt)
+            ? full_layers * 2u *
+                  (math::align_up(kv::seal_sink_visit_bytes(cfg), std::size_t{256}) +
+                   math::align_up(kv::seal_win_visit_bytes(cfg), std::size_t{256}))
+            : std::size_t{0};
+    const int ratio =
+        cfg.indexer_compress_ratio > 0 ? cfg.indexer_compress_ratio : k_idx_compress;
+    const int idx_hd = cfg.indexer_head_dim > 0 ? cfg.indexer_head_dim : k_idx_head_dim;
+    const std::size_t tail_b =
+        full_layers *
+        math::align_up(static_cast<std::size_t>(ratio) * static_cast<std::size_t>(idx_hd),
+                       std::size_t{64}) *
+        sizeof(float);
+    const std::size_t ckpt_bytes = gdn_b + ple_b + seal_b + tail_b;
+    fp.has_slot_checkpoints = (num_gdn_layers(cfg) > 0 || cfg.ple_layer_idx >= 0);
+    fp.bytes_per_checkpoint = fp.has_slot_checkpoints ? ckpt_bytes : std::size_t{0};
+    fp.bytes_per_slot_state = std::max(fp.bytes_per_slot_state, ckpt_bytes);
     return fp;
 }
 

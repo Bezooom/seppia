@@ -429,37 +429,41 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                     const int aligned = ((v.valid_vocab + 127) / 128) * 128;
                     pruned_hw.rows = std::min(pruned_hw.rows, aligned);
                 }
-                auto logits = c.alloc<float>(num_pred, pruned_hw.rows);
-                auto stage_vals = c.alloc<float>(num_pred, k_topk_chunks * top_k);
-                auto stage_ids = c.alloc<int32_t>(num_pred, k_topk_chunks * top_k);
+                const auto hidden_u = static_cast<std::size_t>(hidden);
+                const auto top_k_u = static_cast<std::size_t>(top_k);
+                auto logits = c.alloc<float>(strip_max, pruned_hw.rows);
+                auto stage_vals = c.alloc<float>(strip_max, k_topk_chunks * top_k);
+                auto stage_ids = c.alloc<int32_t>(strip_max, k_topk_chunks * top_k);
                 if (seppia::kernels::dense::exl3_supports_gemv(pruned_hw, strip_max)) {
                     auto exl3_ws = c.alloc_ws(
                         seppia::kernels::dense::exl3_gemv_scratch_bytes(strip_max, pruned_hw, sms));
                     if (!c.is_measuring()) {
-                        for (int m_off = 0; m_off < num_pred; m_off += 8) {
-                            const int chunk = std::min(8, num_pred - m_off);
+                        for (int m_off = 0; m_off < num_pred; m_off += strip_max) {
+                            const int chunk = std::min(strip_max, num_pred - m_off);
                             seppia::kernels::dense::exl3_gemv(
-                                pred_hidden.data +
-                                    static_cast<std::size_t>(m_off) * static_cast<std::size_t>(hidden),
-                                chunk, pruned_hw,
-                                logits.data +
-                                    static_cast<std::size_t>(m_off) *
-                                        static_cast<std::size_t>(pruned_hw.rows),
-                                nullptr, exl3_ws.data, exl3_ws.bytes, v.lm_head.facts->sms, c.stream);
+                                pred_hidden.data + static_cast<std::size_t>(m_off) * hidden_u,
+                                chunk, pruned_hw, logits.data, nullptr, exl3_ws.data, exl3_ws.bytes,
+                                v.lm_head.facts->sms, c.stream);
+                            kernels::topk_candidates(
+                                logits.data, chunk, v.valid_vocab, logits.cols, top_k,
+                                cfg.output_multiplier, pre_cap, stage_vals.data, stage_ids.data,
+                                cand_ids.data + static_cast<std::size_t>(m_off) * top_k_u,
+                                unary_logits.data + static_cast<std::size_t>(m_off) * top_k_u,
+                                c.stream, nullptr);
                         }
                     }
                 } else {
                     SEPPIA_CHECK(
                         c.is_measuring(),
                         "dflash2: EXL3 lm_head unexpectedly entered BF16 dequant fallback branch");
-                    (void)c.alloc<__nv_bfloat16>(pruned_hw.rows, pruned_hw.cols);
+                    constexpr std::size_t k_dq_tile_budget = std::size_t{16} << 20;
+                    const std::size_t row_b =
+                        static_cast<std::size_t>(std::max(1, pruned_hw.cols)) * sizeof(uint16_t);
+                    const int tile_rows = std::min(
+                        pruned_hw.rows,
+                        std::max(128, static_cast<int>((k_dq_tile_budget / row_b) / 128u) * 128));
+                    (void)c.alloc<__nv_bfloat16>(tile_rows, pruned_hw.cols);
                     (void)c.alloc_ws(k_blas_ws_bytes);
-                }
-                if (!c.is_measuring()) {
-                    kernels::topk_candidates(logits.data, num_pred, v.valid_vocab, logits.cols,
-                                             top_k, cfg.output_multiplier, pre_cap, stage_vals.data,
-                                             stage_ids.data, cand_ids.data, unary_logits.data,
-                                             c.stream, nullptr);
                 }
             }
         } else if (v.compact_q4_dev != nullptr && v.compact_q4_prefix_vocab > 0 &&
@@ -525,38 +529,113 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
             if (v.valid_vocab < pruned_hw.rows) {
                 pruned_hw.rows = v.valid_vocab;
             }
-            auto logits = c.alloc<float>(num_pred, pruned_hw.rows);
-            auto stage_vals = c.alloc<float>(num_pred, k_topk_chunks * top_k);
-            auto stage_ids = c.alloc<int32_t>(num_pred, k_topk_chunks * top_k);
-            if (seppia::kernels::dense::supports_gemv(pruned_hw, num_pred)) {
+            const int gemv_strip = std::min(num_pred, seppia::kernels::dense::k_max_decode_m);
+            const auto hidden_u = static_cast<std::size_t>(hidden);
+            const auto top_k_u = static_cast<std::size_t>(top_k);
+            auto logits = c.alloc<float>(gemv_strip, pruned_hw.rows);
+            auto stage_vals = c.alloc<float>(gemv_strip, k_topk_chunks * top_k);
+            auto stage_ids = c.alloc<int32_t>(gemv_strip, k_topk_chunks * top_k);
+            if (seppia::kernels::dense::supports_gemv(pruned_hw, gemv_strip)) {
                 if (!c.is_measuring()) {
-                    seppia::kernels::dense::gemv(pred_hidden.data, num_pred, hidden, pruned_hw,
-                                                 logits.data, *v.lm_head.facts, *v.lm_head.paths,
-                                                 c.stream);
+                    for (int m_off = 0; m_off < num_pred; m_off += gemv_strip) {
+                        const int chunk = std::min(gemv_strip, num_pred - m_off);
+                        seppia::kernels::dense::gemv(
+                            pred_hidden.data + static_cast<std::size_t>(m_off) * hidden_u, chunk,
+                            hidden, pruned_hw, logits.data, *v.lm_head.facts, *v.lm_head.paths,
+                            c.stream);
+                        kernels::topk_candidates(
+                            logits.data, chunk, v.valid_vocab, logits.cols, top_k,
+                            cfg.output_multiplier, pre_cap, stage_vals.data, stage_ids.data,
+                            cand_ids.data + static_cast<std::size_t>(m_off) * top_k_u,
+                            unary_logits.data + static_cast<std::size_t>(m_off) * top_k_u, c.stream,
+                            hw.row_map);
+                    }
                 }
             } else {
                 const bool need_dequant =
                     pruned_hw.format != weights::DenseFormat::bf16 || pruned_hw.row_map != nullptr;
-                auto w_dq = need_dequant ? c.alloc<__nv_bfloat16>(pruned_hw.rows, pruned_hw.cols)
+                constexpr std::size_t k_dequant_tile_budget_bytes = std::size_t{16} << 20;
+                const std::size_t bf16_row_bytes =
+                    static_cast<std::size_t>(std::max(1, pruned_hw.cols)) * sizeof(uint16_t);
+                const int raw_dq_rows = static_cast<int>(
+                    std::max<std::size_t>(128, k_dequant_tile_budget_bytes / bf16_row_bytes));
+                const int dq_strip_rows =
+                    std::min(pruned_hw.rows, std::max(128, (raw_dq_rows / 128) * 128));
+                const bool can_strip_dequant =
+                    need_dequant && pruned_hw.rows > dq_strip_rows &&
+                    (pruned_hw.row_map != nullptr ||
+                     weights::slice_rows(pruned_hw, 0, dq_strip_rows, true).has_value());
+                const int alloc_dq_rows = can_strip_dequant ? dq_strip_rows : pruned_hw.rows;
+                auto w_dq = need_dequant ? c.alloc<__nv_bfloat16>(alloc_dq_rows, pruned_hw.cols)
                                          : nn::Tensor<__nv_bfloat16>{};
                 auto bws = c.alloc_ws(k_blas_ws_bytes);
                 if (!c.is_measuring()) {
-                    const void* w_bf16 = pruned_hw.data;
-                    if (need_dequant) {
+                    if (!need_dequant) {
+                        for (int m_off = 0; m_off < num_pred; m_off += gemv_strip) {
+                            const int chunk = std::min(gemv_strip, num_pred - m_off);
+                            seppia::kernels::blas::bf16_gemm(
+                                pred_hidden.data + static_cast<std::size_t>(m_off) * hidden_u,
+                                hidden, pruned_hw.data, hidden, logits.data, pruned_hw.rows, true,
+                                chunk, pruned_hw.rows, hidden, bws.data, bws.bytes, c.stream,
+                                v.lm_head.paths->prefill_gemm, v.lm_head.facts->sms);
+                            kernels::topk_candidates(
+                                logits.data, chunk, v.valid_vocab, logits.cols, top_k,
+                                cfg.output_multiplier, pre_cap, stage_vals.data, stage_ids.data,
+                                cand_ids.data + static_cast<std::size_t>(m_off) * top_k_u,
+                                unary_logits.data + static_cast<std::size_t>(m_off) * top_k_u,
+                                c.stream, hw.row_map);
+                        }
+                    } else if (can_strip_dequant) {
+                        for (int m_off = 0; m_off < num_pred; m_off += gemv_strip) {
+                            const int chunk = std::min(gemv_strip, num_pred - m_off);
+                            const __nv_bfloat16* x_ptr =
+                                pred_hidden.data + static_cast<std::size_t>(m_off) * hidden_u;
+                            for (int v_off = 0; v_off < pruned_hw.rows; v_off += dq_strip_rows) {
+                                const int v_chunk = std::min(dq_strip_rows, pruned_hw.rows - v_off);
+                                weights::Dense sub = pruned_hw;
+                                if (pruned_hw.row_map != nullptr) {
+                                    sub.rows = v_chunk;
+                                    sub.row_map = pruned_hw.row_map + v_off;
+                                } else {
+                                    const auto sliced =
+                                        weights::slice_rows(pruned_hw, v_off, v_chunk);
+                                    SEPPIA_CHECK(
+                                        sliced.has_value(),
+                                        "dflash2: failed to slice lm_head rows for dequant");
+                                    sub = *sliced;
+                                }
+                                seppia::kernels::dense::dequant_rows(sub, w_dq.data, c.stream);
+                                seppia::kernels::blas::bf16_gemm(
+                                    x_ptr, hidden, w_dq.data, hidden, logits.data + v_off,
+                                    pruned_hw.rows, true, chunk, v_chunk, hidden, bws.data,
+                                    bws.bytes, c.stream, v.lm_head.paths->prefill_gemm,
+                                    v.lm_head.facts->sms);
+                            }
+                            kernels::topk_candidates(
+                                logits.data, chunk, v.valid_vocab, logits.cols, top_k,
+                                cfg.output_multiplier, pre_cap, stage_vals.data, stage_ids.data,
+                                cand_ids.data + static_cast<std::size_t>(m_off) * top_k_u,
+                                unary_logits.data + static_cast<std::size_t>(m_off) * top_k_u,
+                                c.stream, hw.row_map);
+                        }
+                    } else {
                         seppia::kernels::dense::dequant_rows(pruned_hw, w_dq.data, c.stream);
-                        w_bf16 = w_dq.data;
+                        for (int m_off = 0; m_off < num_pred; m_off += gemv_strip) {
+                            const int chunk = std::min(gemv_strip, num_pred - m_off);
+                            seppia::kernels::blas::bf16_gemm(
+                                pred_hidden.data + static_cast<std::size_t>(m_off) * hidden_u,
+                                hidden, w_dq.data, hidden, logits.data, pruned_hw.rows, true,
+                                chunk, pruned_hw.rows, hidden, bws.data, bws.bytes, c.stream,
+                                v.lm_head.paths->prefill_gemm, v.lm_head.facts->sms);
+                            kernels::topk_candidates(
+                                logits.data, chunk, v.valid_vocab, logits.cols, top_k,
+                                cfg.output_multiplier, pre_cap, stage_vals.data, stage_ids.data,
+                                cand_ids.data + static_cast<std::size_t>(m_off) * top_k_u,
+                                unary_logits.data + static_cast<std::size_t>(m_off) * top_k_u,
+                                c.stream, hw.row_map);
+                        }
                     }
-                    seppia::kernels::blas::bf16_gemm(
-                        pred_hidden.data, hidden, w_bf16, hidden, logits.data, pruned_hw.rows, true,
-                        num_pred, pruned_hw.rows, hidden, bws.data, bws.bytes, c.stream,
-                        v.lm_head.paths->prefill_gemm, v.lm_head.facts->sms);
                 }
-            }
-            if (!c.is_measuring()) {
-                kernels::topk_candidates(logits.data, num_pred, v.valid_vocab, logits.cols, top_k,
-                                         cfg.output_multiplier, pre_cap, stage_vals.data,
-                                         stage_ids.data, cand_ids.data, unary_logits.data,
-                                         c.stream, hw.row_map);
             }
         }
     }

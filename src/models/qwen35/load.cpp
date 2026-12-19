@@ -99,6 +99,10 @@ bool is_layer_spilled(const gpu::LayerExpertPlan& lp, int experts) noexcept {
     return lp.peer_vram_slots == 0 && lp.primary_vram_slots < experts;
 }
 
+bool is_layer_host_backed(const gpu::LayerExpertPlan& lp, int experts) noexcept {
+    return lp.peer_vram_slots == 0 && (lp.primary_vram_slots < experts || lp.ram_slots > 0);
+}
+
 std::size_t pinned_bytes(const std::vector<cuda::PinnedHost>& pool, const void* dev) noexcept {
     if (dev == nullptr) return 0;
     for (const cuda::PinnedHost& m : pool) {
@@ -1980,7 +1984,7 @@ void init_moe_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& mo
     w.moe_cache_planes.reserve(w.layers.size() * 2u);
     for (LayerWeights& lw : w.layers) {
         const gpu::LayerExpertPlan lp = layer_expert_plan_for(cfg.memory_plan, lw.idx, experts);
-        if (!is_layer_spilled(lp, experts)) continue;
+        if (!is_layer_host_backed(lp, experts)) continue;
         if (lp.primary_vram_slots <= 0 && lp.fetch_scratch_slots <= 0) continue;
         const std::size_t b =
             cache_layer(w, lw, experts, lp.primary_vram_slots, lp.fetch_scratch_slots, stream);
@@ -1995,9 +1999,12 @@ void init_moe_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& mo
     }
     cuda::sync_setup(stream);
     if (cached == 0) return;
+    const int decode_m = cfg.enable_spec ? 8 : 1;
+    const int min_live_floor =
+        std::min(std::max(1, experts - 1), std::max(1, decode_m * std::max(1, k_top_k)));
     w.moe_cache_max_slots = min_lru_slots;
     w.moe_cache_live_slots = min_lru_slots;
-    w.moe_cache_floor_slots = has_fetch_scratch ? 0 : std::min(min_lru_slots, k_top_k);
+    w.moe_cache_floor_slots = has_fetch_scratch ? 0 : std::min(min_lru_slots, min_live_floor);
 }
 
 }  // namespace
@@ -2165,14 +2172,16 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     w->resolved_policy.is_embed_host = cfg.policy.is_embed_host;
     w->resolved_policy.dense_fp8_repack = dense_fp8_repack;
 
-    int spilled_layers = 0;
+    int host_backed_layers = 0;
     for (int il = 0; il < model.num_layers; ++il) {
-        if (is_layer_spilled(layer_expert_plan_for(cfg.memory_plan, il, experts), experts)) {
-            ++spilled_layers;
+        if (is_layer_host_backed(layer_expert_plan_for(cfg.memory_plan, il, experts), experts)) {
+            ++host_backed_layers;
         }
     }
-    w->moe_host_layers = spilled_layers;
-    if (spilled_layers > 0) w->moe_pinned.reserve(static_cast<std::size_t>(spilled_layers) * 6u);
+    w->moe_host_layers = host_backed_layers;
+    if (host_backed_layers > 0) {
+        w->moe_pinned.reserve(static_cast<std::size_t>(host_backed_layers) * 6u);
+    }
 
     struct RepackJob {
         int layer = 0;
@@ -2377,7 +2386,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         }
 
         const gpu::LayerExpertPlan layer_plan = layer_expert_plan_for(cfg.memory_plan, il, experts);
-        const bool on_host = is_layer_spilled(layer_plan, experts);
+        const bool on_host = is_layer_host_backed(layer_plan, experts);
         std::vector<cuda::PinnedHost>* host_pool = on_host ? &w->moe_pinned : nullptr;
         const void* w13_host = nullptr;
         const void* w2_host = nullptr;

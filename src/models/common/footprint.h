@@ -157,6 +157,11 @@ inline int parse_layer_index(std::string_view name) noexcept {
     return -1;
 }
 
+inline bool is_embedded_mtp_layer_tensor(std::string_view name, int num_layers) noexcept {
+    if (num_layers <= 0) return false;
+    return parse_layer_index(name) >= num_layers;
+}
+
 inline bool is_moe_expert_tensor_name(std::string_view name) noexcept {
     return name.find("_exps.weight") != std::string_view::npos ||
            name.find(".mlp.experts.") != std::string_view::npos ||
@@ -290,7 +295,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
     fp.prefill_peak_bytes =
         std::max<std::size_t>(std::size_t{128} << 20, prefill_chunk * hidden * 32u);
     fp.graph_overhead_bytes = std::size_t{32} << 20;
-    fp.vmm_plane_overhead_per_layer_bytes = std::size_t{10} << 20;
+    fp.vmm_plane_overhead_per_layer_bytes = std::size_t{4} << 20;
     fp.bytes_per_slot_state = std::size_t{16} << 20;
 
     std::vector<std::filesystem::path> extras;
@@ -316,6 +321,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
     std::optional<weights::Storage> head_storage;
     std::optional<weights::Storage> embed_storage;
     std::size_t embed_raw = 0;
+    std::size_t embedded_drafter_bytes = 0;
     std::vector<std::size_t> layer_expert_total(
         static_cast<std::size_t>(std::max(0, cfg.num_layers)), 0);
     bool has_moe_weight_tensor = false;
@@ -333,8 +339,8 @@ inline gpu::ModelFootprint probe_standard_footprint(
             fp.vision_bytes += math::align_up(ti->bytes, std::size_t{256});
             continue;
         }
-        if (is_drafter_tensor_name(name)) {
-            fp.drafter_bytes += math::align_up(ti->bytes, std::size_t{256});
+        if (is_drafter_tensor_name(name) || is_embedded_mtp_layer_tensor(name, cfg.num_layers)) {
+            embedded_drafter_bytes += math::align_up(ti->bytes, std::size_t{256});
             continue;
         }
         if (is_embed_tensor_name(name)) {
@@ -415,10 +421,17 @@ inline gpu::ModelFootprint probe_standard_footprint(
     if (fp.vision_bytes > 0) {
         fp.vision_dynamic_peak_bytes = fp.vision_bytes + (std::size_t{128} << 20);
     }
-    if (has_drafter && drafter_path.has_value() && !drafter_path->empty()) {
-        if (const std::size_t ext_drafter = probe_external_drafter_bytes(*drafter_path, profile);
-            ext_drafter > 0) {
+    if (has_drafter) {
+        const std::size_t ext_drafter =
+            (drafter_path.has_value() && !drafter_path->empty())
+                ? probe_external_drafter_bytes(*drafter_path, profile)
+                : std::size_t{0};
+        if (ext_drafter > 0) {
             fp.drafter_bytes = ext_drafter;
+        } else if (profile.drafter != draft::Kind::none &&
+                   profile.drafter != draft::Kind::suffix &&
+                   profile.drafter != draft::Kind::dflash2) {
+            fp.drafter_bytes = embedded_drafter_bytes;
         }
     }
 

@@ -4554,6 +4554,69 @@ void test_loop_host_and_disk_async_bg_park_and_fast_stop() {
     SEPPIA_TEST_EQ(sync_park_calls.load(std::memory_order_acquire), 0);
 }
 
+void test_plan_pool_kv_grow_batch_slots_and_solo_checkpoints() {
+    constexpr std::size_t k_mib = std::size_t{1} << 20;
+    const models::BatchSpec q4_spec = make_qwen4_capability_spec();
+
+    {
+        plan::PoolPlanInput in{};
+        in.spec = q4_spec;
+        in.draft_caps = draft::SlotCaps{8, 0, 10u * k_mib};
+        in.requested_max_batch_slots = 3;
+        in.target_ctx_tokens = 524288;
+        in.free_vram_bytes = 1800u * k_mib;
+        in.vram_reserve_bytes = 900u * k_mib;
+        in.host_ram_available_bytes = std::size_t{32} << 30;
+        in.kv_grow = true;
+        in.use_multi_slot_spec = true;
+        in.kv_initial_mapped_pages = 128;
+
+        const plan::PoolPlanResult res = plan::pool(in);
+        SEPPIA_TEST_EQ(res.pool.max_slots, 3);
+        SEPPIA_TEST_EQ(res.pool.initial_kv_pages, 128);
+        SEPPIA_TEST_EQ(res.pool.reserved_kv_pages, 524288 / 16);
+        SEPPIA_TEST_CHECK(res.pool.checkpoint_slots >= 1);
+    }
+
+    {
+        plan::PoolPlanInput in{};
+        in.spec = q4_spec;
+        in.requested_max_batch_slots = 3;
+        in.target_ctx_tokens = 524288;
+        in.free_vram_bytes = 1800u * k_mib;
+        in.vram_reserve_bytes = 900u * k_mib;
+        in.kv_grow = true;
+        in.use_multi_slot_spec = false;
+
+        const plan::PoolPlanResult res = plan::pool(in);
+        SEPPIA_TEST_EQ(res.pool.max_slots, 3);
+        SEPPIA_TEST_EQ(res.pool.initial_kv_pages, 128);
+        SEPPIA_TEST_CHECK(res.pool.checkpoint_slots >= 1);
+    }
+
+    {
+        models::BatchSpec solo_spec = q4_spec;
+        solo_spec.recommended_max_slots = 1;
+        plan::PoolPlanInput in{};
+        in.spec = solo_spec;
+        in.requested_max_batch_slots = 1;
+        in.target_ctx_tokens = 65536;
+        in.free_vram_bytes = 1200u * k_mib;
+        in.vram_reserve_bytes = 900u * k_mib;
+        in.kv_grow = true;
+        in.kv_initial_mapped_pages = 128;
+
+        const plan::PoolPlanResult solo_ckpt = plan::pool(in);
+        SEPPIA_TEST_EQ(solo_ckpt.pool.max_slots, 1);
+        SEPPIA_TEST_CHECK(solo_ckpt.pool.checkpoint_slots >= 1);
+
+        in.requested_checkpoint_slots = 2;
+        const plan::PoolPlanResult two_ckpt = plan::pool(in);
+        SEPPIA_TEST_EQ(two_ckpt.pool.max_slots, 1);
+        SEPPIA_TEST_EQ(two_ckpt.pool.checkpoint_slots, 2);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -4561,6 +4624,7 @@ int main() {
         test_select_head_path_crossover();
         test_plan_pure_functions();
         test_plan_pool_24g_and_32g_qwen4_footprints();
+        test_plan_pool_kv_grow_batch_slots_and_solo_checkpoints();
         test_init_runtime_pool_single_shot_no_poison();
         test_loop_concurrent_c8_and_spec_verify();
         test_loop_slot_error_isolation_and_preemption();

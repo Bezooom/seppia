@@ -1109,27 +1109,70 @@ std::size_t Qwen4Runtime::finalize_reserve_bytes() const noexcept {
     std::size_t total = pruned_unembed_reserve_bytes();
     if (!state_->batch_pool_initialized) {
         total += measure_slot_state_bytes();
-        const int chunk = std::clamp(cfg_.profile.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
-        const int min_chunk = std::min(chunk, k_min_vram_clamped_chunk);
-        const int reserve_batch_rows =
+        const int eff_ctx = std::max(state_->max_ctx, cfg_.max_ctx_tokens);
+        int target_chunk =
+            std::clamp(cfg_.profile.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
+        if (eff_ctx > 0) target_chunk = std::min(target_chunk, eff_ctx);
+        if (state_->has_ple && state_->ple_max_stage_tokens > 0) {
+            target_chunk = std::min(target_chunk, state_->ple_max_stage_tokens);
+        }
+        const std::size_t est_free =
+            !cfg_.memory_plan.cards.empty()
+                ? cfg_.memory_plan.cards[0].estimated_free_vram_bytes
+                : (cfg_.facts.vram_bytes / 4u);
+        const std::size_t plan_scratch =
+            !cfg_.memory_plan.cards.empty()
+                ? cfg_.memory_plan.cards[0].scratch_and_graph_bytes
+                : std::size_t{0};
+        const std::size_t pre_pool_avail =
+            (est_free + plan_scratch) > cfg_.vram_floor_bytes
+                ? ((est_free + plan_scratch) - cfg_.vram_floor_bytes)
+                : std::size_t{0};
+        const bool tight_vram =
+            cfg_.memory_plan.has_spilled_experts || pre_pool_avail < (std::size_t{2} << 30);
+        if (tight_vram) {
+            target_chunk = std::min(target_chunk, 2048);
+        }
+        const int planned_slots = std::max(1, cfg_.memory_plan.recommended_max_slots);
+        const int solo_rows = cfg_.enable_spec ? k_max_decode_m : 1;
+        const int max_verify_cap =
             std::min(k_max_spec_verify_rows, draft::k_batch_max_verify_rows);
-        const int stash_rows = std::max(
-            reserve_batch_rows,
-            static_cast<int>(pick_step_row_bucket(k_max_step_rows, cfg_.facts.vram_bytes)));
-        total += static_cast<std::size_t>(stash_rows) * measure_spec_verify_row_bytes();
+        int reserve_decode_rows =
+            tight_vram ? solo_rows : std::max(solo_rows, planned_slots);
+        if (weights_ != nullptr && weights_->spill_moe != nullptr) {
+            reserve_decode_rows = std::min(reserve_decode_rows, k_spill_max_decode_rows);
+        }
+        reserve_decode_rows = std::min(reserve_decode_rows, max_verify_cap);
+        const int base_stash_rows = std::max(
+            solo_rows,
+            static_cast<int>(pick_step_row_bucket(solo_rows, cfg_.facts.vram_bytes)));
+        total += static_cast<std::size_t>(base_stash_rows) * measure_spec_verify_row_bytes();
         try {
-            total += measure_decode_scratch_bytes(reserve_batch_rows);
-            total += measure_prefill_scratch_bytes(min_chunk);
+            total += measure_decode_scratch_bytes(reserve_decode_rows);
+            total += measure_prefill_scratch_bytes(target_chunk);
         } catch (...) {
             const std::size_t hidden = static_cast<std::size_t>(std::max(1, model_.hidden));
             total += std::max<std::size_t>(std::size_t{128} << 20, hidden * 32768u);
             total += std::max<std::size_t>(std::size_t{256} << 20,
-                                           static_cast<std::size_t>(min_chunk) * hidden * 64u);
+                                           static_cast<std::size_t>(target_chunk) * hidden * 64u);
+        }
+        if (kv::is_sealed(state_->kv_fmt) && eff_ctx >= 65536) {
+            const std::size_t want_seal =
+                eff_ctx >= 262144 ? (std::size_t{512} << 20) : (std::size_t{256} << 20);
+            const std::size_t seal_cap =
+                est_free > cfg_.vram_floor_bytes
+                    ? std::min(want_seal, (est_free - cfg_.vram_floor_bytes) / 3u)
+                    : std::size_t{0};
+            total += seal_cap;
         }
         const std::size_t ple_dev_est = state_->has_ple ? (k_max_ple_ring_bytes * 2u) : 0;
-        const std::size_t vmm_round_est =
-            static_cast<std::size_t>(std::max(0, state_->num_full)) * 4u * (std::size_t{2} << 20);
-        const std::size_t fixed_misc = std::size_t{96} << 20;
+        const std::size_t heaps_per_full =
+            single_layer_kv_bytes(state_->kv_fmt, kernels::attn::k_kv_page_tokens, model_).aux > 0
+                ? 4u
+                : 3u;
+        const std::size_t vmm_round_est = static_cast<std::size_t>(std::max(0, state_->num_full)) *
+                                          heaps_per_full * (std::size_t{2} << 20);
+        const std::size_t fixed_misc = std::size_t{64} << 20;
         total += ple_dev_est + vmm_round_est + fixed_misc;
     }
     return total;

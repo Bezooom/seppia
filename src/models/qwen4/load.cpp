@@ -2485,6 +2485,10 @@ bool is_layer_spilled(const gpu::LayerExpertPlan& lp, int experts) noexcept {
     return lp.peer_vram_slots == 0 && lp.primary_vram_slots < experts;
 }
 
+bool is_layer_host_backed(const gpu::LayerExpertPlan& lp, int experts) noexcept {
+    return lp.peer_vram_slots == 0 && (lp.primary_vram_slots < experts || lp.ram_slots > 0);
+}
+
 std::size_t pinned_bytes(const std::vector<cuda::PinnedHost>& pool, const void* dev) noexcept {
     if (dev == nullptr) return 0;
     for (const cuda::PinnedHost& m : pool) {
@@ -2666,7 +2670,7 @@ void build_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model
     for (std::size_t il = 0; il < w.layers.size(); ++il) {
         const gpu::LayerExpertPlan lp =
             layer_expert_plan_for(mem_plan, static_cast<int>(il), experts);
-        if (!is_layer_spilled(lp, experts)) continue;
+        if (!is_layer_host_backed(lp, experts)) continue;
         if (lp.primary_vram_slots <= 0 && lp.fetch_scratch_slots <= 0) continue;
         const std::size_t b = cache_layer(w, w.layers[il], experts, lp.primary_vram_slots,
                                           lp.fetch_scratch_slots, stream);
@@ -2682,9 +2686,12 @@ void build_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model
     }
     cuda::sync_setup(stream);
     if (cached == 0) return;
+    const int decode_m = cfg.enable_spec ? k_max_decode_m : 1;
+    const int min_live_floor =
+        std::min(std::max(1, experts - 1), std::max(1, decode_m * std::max(1, model.top_k)));
     w.moe_cache_max_slots = min_lru_slots;
     w.moe_cache_live_slots = min_lru_slots;
-    w.moe_cache_floor_slots = has_fetch_scratch ? 0 : std::min(1, min_lru_slots);
+    w.moe_cache_floor_slots = has_fetch_scratch ? 0 : std::min(min_lru_slots, min_live_floor);
     char msg[224];
     std::snprintf(msg, sizeof(msg),
                   "qwen4: moe-cache %d/%d slots x %d layers (%.2f GiB VRAM), %.2f GiB pinned host",
@@ -2953,19 +2960,19 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
     w->resolved_policy.is_embed_host = cfg.policy.is_embed_host;
     w->resolved_policy.dense_fp8_repack = dense_fp8_repack;
 
-    int spilled_layers = 0;
+    int host_backed_layers = 0;
     for (int il = 0; il < model.num_layers; ++il) {
-        if (is_layer_spilled(layer_expert_plan_for(cfg.memory_plan, il, experts), experts)) {
-            ++spilled_layers;
+        if (is_layer_host_backed(layer_expert_plan_for(cfg.memory_plan, il, experts), experts)) {
+            ++host_backed_layers;
         }
     }
-    w->moe_host_layers = spilled_layers;
+    w->moe_host_layers = host_backed_layers;
     w->moe_host_bytes = cfg.memory_plan.expert_ram_bytes;
-    if (spilled_layers > 0) {
-        w->moe_pinned.reserve(static_cast<std::size_t>(spilled_layers) * 6);
+    if (host_backed_layers > 0) {
+        w->moe_pinned.reserve(static_cast<std::size_t>(host_backed_layers) * 6);
         char msg[160];
         std::snprintf(msg, sizeof(msg), "qwen4: moe-host %d/%d layers backed in pinned host RAM",
-                      spilled_layers, model.num_layers);
+                      host_backed_layers, model.num_layers);
         log::info(msg);
     }
 
@@ -3197,7 +3204,7 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
         const gpu::LayerExpertPlan layer_plan =
             layer_expert_plan_for(cfg.memory_plan, il, experts);
         std::vector<cuda::PinnedHost>* host_pool =
-            is_layer_spilled(layer_plan, experts) ? &w->moe_pinned : nullptr;
+            is_layer_host_backed(layer_plan, experts) ? &w->moe_pinned : nullptr;
         if (ld.is_gguf()) {
             lw.moe.router_w = ld.bf16_matrix(gp + "ffn_gate_inp.weight", experts, hidden);
             lw.moe.experts = ld.experts_for_layer(il, experts, moe_inter, hidden, {}, host_pool);

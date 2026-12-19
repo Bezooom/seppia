@@ -1634,10 +1634,22 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             spill_mmap_total_bytes += w1_total + w2_total;
         };
 
+    auto is_layer_elastic_full = [&](int block_idx) noexcept {
+        for (const gpu::LayerExpertPlan& lp : cfg.memory_plan.expert_layers) {
+            if (lp.layer == block_idx) {
+                return lp.peer_vram_slots == 0 && lp.primary_vram_slots >= m.experts &&
+                       lp.ram_slots > 0;
+            }
+        }
+        return false;
+    };
+
     auto init_spilled_expert_cache =
         [&](LayerWeights& lw, weights::Expert& exp, std::size_t w1_stride, std::size_t w2_stride,
             int layer_slots, int fetch_scratch_slots,
-            const std::function<void(std::byte*, std::byte*)>& fill_host) {
+            const std::function<void(std::byte*, std::byte*)>& fill_host,
+            bool force_gpu_cache = false) {
+            const bool layer_use_hybrid = use_hybrid_spill && !force_gpu_cache;
             const std::size_t w1_total = w1_stride * static_cast<std::size_t>(m.experts);
             const std::size_t w2_total = w2_stride * static_cast<std::size_t>(m.experts);
             const std::size_t host_bytes = w1_total + w2_total;
@@ -1648,7 +1660,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             bool is_unpinned = false;
             if (pin.has_value()) {
                 host_buf = std::move(*pin);
-            } else if (use_hybrid_spill) {
+            } else if (layer_use_hybrid) {
                 host_buf = cuda::PinnedHost::unpinned(host_bytes);
                 is_unpinned = true;
                 if (!noted_unpinned_host) {
@@ -1668,7 +1680,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             w->moe_host_layers++;
             w->moe_host_bytes += host_bytes;
 
-            if (use_hybrid_spill) {
+            if (layer_use_hybrid) {
                 exp.w13 = h_w1;
                 exp.w2 = h_w2;
                 push_hybrid_spill_desc(lw, exp, w1_stride, w2_stride,
@@ -1676,7 +1688,9 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 return;
             }
 
-            const int max_lru = std::max(0, m.experts - 1 - fetch_scratch_slots);
+            const int max_lru = fetch_scratch_slots > 0
+                                    ? std::max(0, m.experts - 1 - fetch_scratch_slots)
+                                    : m.experts;
             const int clamped_slots = std::clamp(layer_slots, 0, max_lru);
             const std::size_t total_slots =
                 static_cast<std::size_t>(fetch_scratch_slots + clamped_slots);
@@ -1716,7 +1730,12 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 have_cache_layer ? std::min(w->moe_cache_max_slots, clamped_slots) : clamped_slots;
             have_cache_layer = true;
             w->moe_cache_live_slots = w->moe_cache_max_slots;
-            w->moe_cache_floor_slots = std::min(w->moe_cache_max_slots, spill_plan.floor_slots);
+            const int decode_m = cfg.enable_spec ? 8 : 1;
+            const int min_live_floor =
+                std::min(std::max(1, m.experts - 1), std::max(1, decode_m * std::max(1, m.top_k)));
+            w->moe_cache_floor_slots = std::min(
+                w->moe_cache_max_slots,
+                fetch_scratch_slots > 0 ? 0 : std::max(spill_plan.floor_slots, min_live_floor));
             w->moe_cache_slot_bytes = w1_stride + w2_stride;
         };
 
@@ -1929,9 +1948,10 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 exp.w2_format = *ef2;
 
                 const std::size_t moe_idx = static_cast<std::size_t>(bs.moe_index);
+                const bool layer_elastic = is_layer_elastic_full(b);
                 const bool layer_spilled =
                     spill_experts && spill_plan.layer_vram_slots[moe_idx] < m.experts;
-                if (!layer_spilled) {
+                if (!layer_spilled && !layer_elastic) {
                     void* w1_dev = w->heap.alloc(up_ti->bytes, model::k_align_bytes);
                     void* w2_dev = w->heap.alloc(dn_ti->bytes, model::k_align_bytes);
                     stream_tensor_to_dev(bundle, *up_ti, w1_dev, ctx.uploader, stream);
@@ -1941,18 +1961,21 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 } else {
                     const std::size_t w1_stride = up_ti->bytes / static_cast<std::size_t>(m.experts);
                     const std::size_t w2_stride = dn_ti->bytes / static_cast<std::size_t>(m.experts);
-                    if (use_file_mmap_spill && up_ti->data != nullptr && dn_ti->data != nullptr) {
+                    if (!layer_elastic && use_file_mmap_spill && up_ti->data != nullptr &&
+                        dn_ti->data != nullptr) {
                         register_hybrid_mmap_layer(lw, exp, up_ti->mapped, up_ti->data, w1_stride,
                                                    dn_ti->mapped, dn_ti->data, w2_stride,
                                                    spill_plan.layer_vram_slots[moe_idx]);
                     } else {
                         init_spilled_expert_cache(
-                            lw, exp, w1_stride, w2_stride, spill_plan.layer_vram_slots[moe_idx],
-                            spill_plan.layer_fetch_scratch_slots[moe_idx],
+                            lw, exp, w1_stride, w2_stride,
+                            layer_elastic ? m.experts : spill_plan.layer_vram_slots[moe_idx],
+                            layer_elastic ? 0 : spill_plan.layer_fetch_scratch_slots[moe_idx],
                             [&](std::byte* h_w1, std::byte* h_w2) {
                                 bundle.read_bytes(up_ti->name, h_w1, up_ti->bytes);
                                 bundle.read_bytes(dn_ti->name, h_w2, dn_ti->bytes);
-                            });
+                            },
+                            layer_elastic);
                     }
                 }
             } else if (!ctx.resolve_exl3_stem(pfx + "experts.0.w1.weight").empty()) {
@@ -2017,10 +2040,11 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 };
 
                 const std::size_t moe_idx = static_cast<std::size_t>(bs.moe_index);
+                const bool layer_elastic = is_layer_elastic_full(b);
                 const bool layer_spilled =
                     spill_experts && spill_plan.layer_vram_slots[moe_idx] < m.experts;
-                if (layer_spilled) {
-                    if (use_file_mmap_spill && repacked_st_mmap != nullptr) {
+                if (layer_spilled || layer_elastic) {
+                    if (!layer_elastic && use_file_mmap_spill && repacked_st_mmap != nullptr) {
                         const std::size_t layer_base =
                             sizeof(RepackedMxfp4Header) +
                             repacked_layer_cursor * repacked_layer_stride;
@@ -2033,15 +2057,16 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     } else {
                         init_spilled_expert_cache(
                             lw, exp, w1_exp_bytes, w2_exp_bytes,
-                            spill_plan.layer_vram_slots[moe_idx],
-                            spill_plan.layer_fetch_scratch_slots[moe_idx],
+                            layer_elastic ? m.experts : spill_plan.layer_vram_slots[moe_idx],
+                            layer_elastic ? 0 : spill_plan.layer_fetch_scratch_slots[moe_idx],
                             [&](std::byte* h_w1, std::byte* h_w2) {
                                 for (int e = 0; e < m.experts; ++e) {
                                     repack_expert(
                                         e, h_w1 + static_cast<std::size_t>(e) * w1_exp_bytes,
                                         h_w2 + static_cast<std::size_t>(e) * w2_exp_bytes);
                                 }
-                            });
+                            },
+                            layer_elastic);
                     }
                 } else {
                     const std::size_t w1_total = w1_exp_bytes * static_cast<std::size_t>(m.experts);

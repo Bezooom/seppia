@@ -317,6 +317,7 @@ class LiveEngine final : public Engine {
             .host_ram_available_bytes = os::ram_available_bytes(),
             .kv_grow = cfg.kv_grow,
             .use_multi_slot_spec = resolved.options.use_multi_slot_spec,
+            .kv_initial_mapped_pages = plan.kv_initial_mapped_pages,
         };
         const std::size_t finalize_reserve = runtime_->finalize_reserve_bytes();
         const plan::PoolPlanResult plan_res =

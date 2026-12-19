@@ -433,11 +433,10 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
             }
         }
     }
-    if (shared_weights.unembed.format == weights::DenseFormat::exl3 &&
-        seppia::kernels::dense::exl3_supports_gemv(shared_weights.unembed, max_tokens_)) {
-        SEPPIA_CHECK(draft_ws < (std::size_t{64} << 20),
-                     "dflash2: unexpected EXL3 draft scratch inflation");
-    }
+    constexpr std::size_t k_max_draft_ws_bytes = std::size_t{64} << 20;
+    SEPPIA_CHECK(draft_ws < k_max_draft_ws_bytes,
+                 "dflash2: unexpected draft scratch inflation (" +
+                     std::to_string(draft_ws >> 20) + " MiB >= 64 MiB)");
     std::size_t commit_ws = 0;
     for (int cw : {1, 8, 9, 255, k_ctx_chunk_rows}) {
         if (cw <= k_ctx_chunk_rows) {

@@ -254,7 +254,6 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         const bool is_safetensors = bundle_opt.has_value() && bundle_opt->gguf() == nullptr;
         if (is_safetensors) {
             std::size_t qat_bf16_bytes = 0;
-            std::size_t misclassified_expert_bytes = 0;
             for (std::string_view nm : bundle_opt->names()) {
                 if (nm.ends_with(".qscale_weight")) {
                     const std::string wname =
@@ -263,15 +262,6 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
                     if (const auto* wti = bundle_opt->find(wname);
                         wti != nullptr && wti->storage == weights::Storage::bf16) {
                         qat_bf16_bytes += wti->bytes;
-                    }
-                }
-                if (is_moe_expert_tensor_name(nm)) {
-                    const int raw_l = parse_layer_index(nm);
-                    if (raw_l >= cfg.num_layers) {
-                        if (const auto* ti = bundle_opt->find(nm); ti != nullptr) {
-                            misclassified_expert_bytes +=
-                                storage_tensor_bytes(*ti, probe_profile.precision.dense);
-                        }
                     }
                 }
                 if (!is_exl3 && nm.find(".experts.0.w1.trellis") != std::string_view::npos) {
@@ -295,11 +285,6 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
                  in.profile.precision.dense == weights::DenseFormat::mxfp8)) {
                 const std::size_t saved = (qat_bf16_bytes * 15u) / 32u;
                 if (fp.static_dense_bytes > saved) fp.static_dense_bytes -= saved;
-            }
-            if (misclassified_expert_bytes > 0) {
-                fp.static_dense_bytes = fp.static_dense_bytes > misclassified_expert_bytes
-                                            ? (fp.static_dense_bytes - misclassified_expert_bytes)
-                                            : 0u;
             }
         }
         const std::size_t expected_moe = static_cast<std::size_t>(arch.schedule.num_moe);

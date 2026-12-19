@@ -29,6 +29,8 @@ struct PoolPlanInput {
     std::size_t host_ram_headroom_bytes = std::size_t{512} << 20;
     bool kv_grow = true;
     bool use_multi_slot_spec = true;
+    int kv_initial_mapped_pages = 0;
+    int requested_checkpoint_slots = 0;
 };
 
 struct PoolPlanResult {
@@ -50,6 +52,7 @@ struct RuntimePoolOptions {
     std::size_t host_ram_available_bytes = 0;
     bool kv_grow = true;
     bool use_multi_slot_spec = true;
+    int kv_initial_mapped_pages = 0;
 };
 static_assert(std::is_trivially_copyable_v<RuntimePoolOptions>);
 
