@@ -38,7 +38,7 @@ std::size_t NemochonkRuntime::measure_prefill_scratch_bytes(int target) const {
     key.flags = k_step_sparse_dsa;
 
     std::size_t need = 4096;
-    const std::array<int, 4> probe_lens{t, std::min(t, 127), std::min(t, 64),
+    const std::array<int, 5> probe_lens{t, std::min(t, 127), std::min(t, 64), std::min(t, 63),
                                         std::min(t, k_spill_max_decode_rows)};
     for (int p : probe_lens) {
         const int probe_pos0 =
