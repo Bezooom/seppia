@@ -619,8 +619,10 @@ BatchSpec NemochonkRuntime::batch_spec() const noexcept {
     const std::size_t slot_b = ckpt_b + sampler_slot_b + bt_b + logits_b;
     const int reported_max_slots = st.batch_pool_initialized ? st.max_slots : 32;
     const int reported_ckpt_slots = st.batch_pool_initialized ? st.checkpoint_slots : 16;
+    const int max_verify_cap =
+        weights_->spill_moe != nullptr ? k_spill_max_decode_rows : k_max_step_rows;
     const int reported_verify_rows =
-        st.batch_pool_initialized ? st.batch_logits_rows : k_max_step_rows;
+        st.batch_pool_initialized ? std::min(st.batch_logits_rows, max_verify_cap) : max_verify_cap;
     return BatchSpec{
         .branch_mode = st.num_gdp > 0 ? BranchMode::checkpointed : BranchMode::any_page,
         .page_tokens = pt,

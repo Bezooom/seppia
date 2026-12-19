@@ -765,7 +765,7 @@ void NemochonkRuntime::run_latent_moe_exec(
         use_spill_moe && state_->active_spill_prefill != nullptr &&
         state_->active_spill_prefill->is_staged();
     const bool spill_decode_path =
-        use_spill_moe && !spill_staged_prefill && rows <= k_max_step_rows &&
+        use_spill_moe && !spill_staged_prefill && rows <= k_spill_max_decode_rows &&
         (!is_prefill || !c.is_measuring());
 
     nn::Tensor<const __nv_bfloat16> x_lat_view{};
@@ -1032,7 +1032,7 @@ void NemochonkRuntime::emit_transformer_block(
 
     const bool use_spill_moe = (weights_->spill_moe != nullptr && lw.moe.spill_index >= 0);
     const bool overlap_spill =
-        !is_prefill && pre_moe_shortcut && use_spill_moe && rows <= k_max_step_rows;
+        !is_prefill && pre_moe_shortcut && use_spill_moe && rows <= k_spill_max_decode_rows;
     const bool overlap_prefetch =
         !is_prefill && !overlap_spill && pre_moe_shortcut &&
         state_->prefetch_stream_.get() != nullptr &&
@@ -1371,7 +1371,8 @@ void NemochonkRuntime::measure_and_alloc_decode_scratch() {
     const int max_r = std::clamp(std::max({k_max_decode_m, state_->max_slots,
                                            state_->batch_logits_rows}),
                                  k_max_decode_m, k_max_step_rows);
-    const std::array<int, 3> probe_rows{1, k_max_decode_m, max_r};
+    const std::array<int, 4> probe_rows{1, k_max_decode_m,
+                                        std::min(k_spill_max_decode_rows, max_r), max_r};
     for (int r : probe_rows) {
         for (bool sp : {false, true}) {
             StepGraphKey key{};

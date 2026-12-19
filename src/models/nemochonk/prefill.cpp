@@ -139,7 +139,7 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
 
     int chunk_cap = std::max(64, cfg_.profile.prefill_chunk_tokens);
     if (weights_->spill_moe != nullptr && !spill_guard.is_staged()) {
-        chunk_cap = std::min(chunk_cap, k_max_step_rows);
+        chunk_cap = std::min(chunk_cap, k_spill_max_decode_rows);
     }
     {
         std::size_t free_now = 0;
