@@ -1,3 +1,19 @@
+## Форк Bezooom: Qwen4-35B-A3B на 2×RTX 3090 и RTX 3060 12 ГБ
+
+Ветка [`qwen4-seppia-393k`](https://github.com/Bezooom/seppia/tree/qwen4-seppia-393k) (база upstream `9d62907`) добавляет в Seppia профиль Qwen4-35B-A3B UD-IQ4_XS для 393K контекста на одной 24 ГБ карте и для 12 ГБ карты с 64 ГБ RAM, а также:
+
+- раздельную температуру reasoning/answer: API-пара `thinking_temperature` / `answer_temperature`, CLI-дефолты `--thinking-temperature` / `--answer-temperature` и переменные лаунчера `THINKING_TEMPERATURE` / `ANSWER_TEMPERATURE`; по умолчанию `0.9` / `0.6`;
+- expert-LoRA для Qwen4 `ffn_down_exps` (62 dense-адаптера и 31 expert-адаптер в `Qwen4-35B-A3B-Heretic-LoRA.gguf`), с исправлением индексации адаптеров в spill/cache-пути;
+- быстрый профиль 393K с DFlash2 int8, `--embed-host on` и `--quant kv=seal2`;
+- профиль `--3060`: 32K, `--vram-budget 10gb`, `--ple-io ram` на 64 ГБ RAM;
+- portable bundle с лаунчерами `start_qwen4.sh` и `bench/` (Seppia-1200, 1200 заданий).
+
+Замеры на 393216 контексте, 1×RTX 3090, split 0.9/0.6: без LoRA 340.9 ток/с (1022/1200 raw, 1152/1200 после нормализации, 20 диалогов вручную); с Heretic-LoRA 315.8 ток/с (802/1200 raw, 1147/1200 normalized).
+
+Документация форка: [docs/QWEN4_FORK_393K.md](docs/QWEN4_FORK_393K.md). Код патча и профили лежат в ветке [`qwen4-seppia-393k`](https://github.com/Bezooom/seppia/tree/qwen4-seppia-393k); `.patch` экспортирован в `/run/media/bezoom/Ventoy/seppia-qwen4/patches/qwen4-seppia-393k.patch` на флешке.
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/seppia-banner-dark.png">
