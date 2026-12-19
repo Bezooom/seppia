@@ -949,7 +949,8 @@ void test_loop_sequential_shared_prefix_solo_and_paged_spec() {
     engine::LoopConfig cfg{};
     cfg.prefill_chunk_tokens = 64;
     cfg.use_multi_slot_spec = true;
-    engine::Loop loop(runtime, &drafter, nullptr, cfg);
+    auto loop_owner = std::make_unique<engine::Loop>(runtime, &drafter, nullptr, cfg);
+    engine::Loop& loop = *loop_owner;
 
     std::vector<int32_t> p1(35);
     for (int i = 0; i < 35; ++i) p1[static_cast<std::size_t>(i)] = 100 + i;
@@ -1125,7 +1126,9 @@ void test_loop_3tier_warm_bg_park_force_park_and_restart() {
         FakeBatchRuntime runtime(spec);
         runtime.init_batch_pool({4, 64, 64, 2, 0});
         std::atomic<int> snaps{0}, restores{0};
-        engine::Loop loop(runtime, nullptr, store.get(), cfg, make_ops(*store, snaps, restores));
+        auto loop_owner = std::make_unique<engine::Loop>(runtime, nullptr, store.get(), cfg,
+                                                         make_ops(*store, snaps, restores));
+        engine::Loop& loop = *loop_owner;
         SEPPIA_TEST_CHECK(loop.warm_prefix(warm_pfx, 101).parked);
         SEPPIA_TEST_EQ(store->stats().disk->slots_used, 1);
 
@@ -1140,7 +1143,9 @@ void test_loop_3tier_warm_bg_park_force_park_and_restart() {
         FakeBatchRuntime runtime(spec);
         runtime.init_batch_pool({4, 64, 64, 2, 0});
         std::atomic<int> snaps{0}, restores{0};
-        engine::Loop loop(runtime, nullptr, reopened.get(), cfg, make_ops(*reopened, snaps, restores));
+        auto loop_owner = std::make_unique<engine::Loop>(runtime, nullptr, reopened.get(), cfg,
+                                                         make_ops(*reopened, snaps, restores));
+        engine::Loop& loop = *loop_owner;
 
         std::vector<int32_t> q_warm = warm_pfx;
         q_warm.push_back(999);
@@ -1561,7 +1566,8 @@ void test_batch_draft_overlap_cancel_safety() {
         engine::LoopConfig cfg{};
         cfg.prefill_chunk_tokens = 128;
         cfg.use_multi_slot_spec = true;
-        engine::Loop loop(runtime, &drafter, nullptr, cfg);
+        auto loop_owner = std::make_unique<engine::Loop>(runtime, &drafter, nullptr, cfg);
+        engine::Loop& loop = *loop_owner;
 
         constexpr int k_prompt_len = 16;
         constexpr int k_gen_tokens = 24;
@@ -1636,7 +1642,8 @@ void test_batch_draft_overlap_cancel_safety() {
         engine::LoopConfig cfg{};
         cfg.prefill_chunk_tokens = 128;
         cfg.use_multi_slot_spec = true;
-        engine::Loop loop(runtime, &drafter, nullptr, cfg);
+        auto loop_owner = std::make_unique<engine::Loop>(runtime, &drafter, nullptr, cfg);
+        engine::Loop& loop = *loop_owner;
 
         std::array<std::vector<int32_t>, 2> emitted{};
         std::atomic<int> ready{0};
@@ -1687,7 +1694,8 @@ void test_batch_draft_overlap_cancel_safety() {
         engine::LoopConfig cfg{};
         cfg.prefill_chunk_tokens = 16;
         cfg.use_multi_slot_spec = true;
-        engine::Loop loop(runtime, &drafter, nullptr, cfg);
+        auto loop_owner = std::make_unique<engine::Loop>(runtime, &drafter, nullptr, cfg);
+        engine::Loop& loop = *loop_owner;
 
         std::array<std::vector<int32_t>, 8> emitted{};
         std::array<FinishReason, 8> finishes{};
@@ -1761,7 +1769,8 @@ void test_batch_draft_waits_for_slot0_prompt_ingest() {
     engine::LoopConfig cfg{};
     cfg.prefill_chunk_tokens = 16;
     cfg.use_multi_slot_spec = true;
-    engine::Loop loop(runtime, &drafter, nullptr, cfg);
+    auto loop_owner = std::make_unique<engine::Loop>(runtime, &drafter, nullptr, cfg);
+    engine::Loop& loop = *loop_owner;
 
     std::thread long_prompt([&] {
         std::vector<int32_t> ids(1024);
@@ -1823,7 +1832,9 @@ void test_packed_burst_prefill_scheduling() {
 
         engine::LoopConfig cfg{};
         cfg.prefill_chunk_tokens = 256;
-        engine::Loop loop(runtime, nullptr, nullptr, cfg, std::move(ops), clock);
+        auto loop_owner =
+            std::make_unique<engine::Loop>(runtime, nullptr, nullptr, cfg, std::move(ops), clock);
+        engine::Loop& loop = *loop_owner;
 
         std::vector<std::vector<int32_t>> prompts;
         for (int i = 0; i < 4; ++i) prompts.emplace_back(24, 10 + i);
@@ -1890,7 +1901,9 @@ void test_packed_burst_prefill_scheduling() {
 
         engine::LoopConfig cfg{};
         cfg.prefill_chunk_tokens = 256;
-        engine::Loop loop(runtime, nullptr, nullptr, cfg, std::move(ops), clock);
+        auto loop_owner =
+            std::make_unique<engine::Loop>(runtime, nullptr, nullptr, cfg, std::move(ops), clock);
+        engine::Loop& loop = *loop_owner;
 
         std::vector<std::vector<int32_t>> prompts;
         prompts.emplace_back(90, 21);
@@ -1962,7 +1975,9 @@ void test_packed_burst_prefill_scheduling() {
 
         engine::LoopConfig cfg{};
         cfg.prefill_chunk_tokens = 256;
-        engine::Loop loop(runtime, nullptr, nullptr, cfg, std::move(ops), clock);
+        auto loop_owner =
+            std::make_unique<engine::Loop>(runtime, nullptr, nullptr, cfg, std::move(ops), clock);
+        engine::Loop& loop = *loop_owner;
 
         auto rgb = std::make_shared<std::vector<uint8_t>>(32u * 32u * 3u, 128u);
         std::vector<std::vector<int32_t>> prompts;
@@ -2039,7 +2054,8 @@ void test_packed_burst_prefill_scheduling() {
         engine::LoopConfig cfg{};
         cfg.prefill_chunk_tokens = 256;
         cfg.itl_target_ms = 50;
-        engine::Loop loop(runtime, nullptr, nullptr, cfg);
+        auto loop_owner = std::make_unique<engine::Loop>(runtime, nullptr, nullptr, cfg);
+        engine::Loop& loop = *loop_owner;
 
         std::vector<int32_t> leader_out;
         std::thread t_leader([&] {
@@ -2154,7 +2170,9 @@ void test_packed_burst_midburst_cancel_and_kv_pressure() {
 
         engine::LoopConfig cfg{};
         cfg.prefill_chunk_tokens = 256;
-        engine::Loop loop(runtime, nullptr, nullptr, cfg, std::move(ops), clock);
+        auto loop_owner =
+            std::make_unique<engine::Loop>(runtime, nullptr, nullptr, cfg, std::move(ops), clock);
+        engine::Loop& loop = *loop_owner;
 
         std::array<std::vector<int32_t>, 3> emitted{};
         std::array<GenerateStats, 3> stats{};
@@ -2230,7 +2248,9 @@ void test_packed_burst_midburst_cancel_and_kv_pressure() {
 
         engine::LoopConfig cfg{};
         cfg.prefill_chunk_tokens = 512;
-        engine::Loop loop(runtime, nullptr, nullptr, cfg, std::move(ops), clock);
+        auto loop_owner =
+            std::make_unique<engine::Loop>(runtime, nullptr, nullptr, cfg, std::move(ops), clock);
+        engine::Loop& loop = *loop_owner;
 
         std::array<std::vector<int32_t>, 3> emitted{};
         std::array<GenerateStats, 3> stats{};
@@ -2309,7 +2329,8 @@ void test_loop_constrained_slot_disables_batch_draft() {
     engine::LoopConfig cfg{};
     cfg.prefill_chunk_tokens = 64;
     cfg.use_multi_slot_spec = true;
-    engine::Loop loop(runtime, &drafter, nullptr, cfg);
+    auto loop_owner = std::make_unique<engine::Loop>(runtime, &drafter, nullptr, cfg);
+    engine::Loop& loop = *loop_owner;
 
     auto tc = std::make_shared<DormantThresholdConstraint>();
     tc->active = true;
@@ -2452,7 +2473,8 @@ void test_thinking_budget_single_step_close_no_slot_nuke() {
     engine::LoopConfig cfg{};
     cfg.prefill_chunk_tokens = 64;
     cfg.use_multi_slot_spec = true;
-    engine::Loop loop(runtime, &drafter, nullptr, cfg);
+    auto loop_owner = std::make_unique<engine::Loop>(runtime, &drafter, nullptr, cfg);
+    engine::Loop& loop = *loop_owner;
 
     const std::vector<int32_t> close_seq = {701, 702, 703, 704, 705};
     std::vector<int32_t> emitted_a;
@@ -2518,7 +2540,8 @@ void test_thinking_budget_single_step_close_no_slot_nuke() {
             }
         }
     };
-    engine::Loop dev_loop(dev_rt, &dev_drafter, nullptr, cfg);
+    auto dev_loop_owner = std::make_unique<engine::Loop>(dev_rt, &dev_drafter, nullptr, cfg);
+    engine::Loop& dev_loop = *dev_loop_owner;
     std::vector<int32_t> dev_a;
     std::vector<int32_t> dev_b;
     auto run_dev = [&](int32_t tag, std::vector<int32_t>& out) {
@@ -2953,7 +2976,9 @@ void test_loop_l123_host_spill_disk_restore_and_restart() {
         FakeBatchRuntime runtime(spec);
         runtime.init_batch_pool({4, 256, 256, 1, 0});
         std::atomic<int> corrupt_mismatch{0};
-        engine::Loop loop(runtime, nullptr, &store, cfg, make_ops(store, corrupt_mismatch));
+        auto loop_owner = std::make_unique<engine::Loop>(runtime, nullptr, &store, cfg,
+                                                         make_ops(store, corrupt_mismatch));
+        engine::Loop& loop = *loop_owner;
 
         (void)loop.generate(Prompt{.ids = p_a, .tenant_ns = 10}, 2, Sampling{}, {}, sink);
         auto p_a_l1 = p_a;
@@ -3020,8 +3045,9 @@ void test_loop_l123_host_spill_disk_restore_and_restart() {
         FakeBatchRuntime runtime(spec);
         runtime.init_batch_pool({4, 256, 256, 1, 0});
         std::atomic<int> corrupt_mismatch{0};
-        engine::Loop loop(runtime, nullptr, &reopened_store, cfg,
-                          make_ops(reopened_store, corrupt_mismatch));
+        auto loop_owner = std::make_unique<engine::Loop>(
+            runtime, nullptr, &reopened_store, cfg, make_ops(reopened_store, corrupt_mismatch));
+        engine::Loop& loop = *loop_owner;
 
         auto q_warm = p_warm_short;
         q_warm.push_back(555);
@@ -3075,7 +3101,9 @@ void test_loop_l123_host_spill_disk_restore_and_restart() {
         const engine::LoopConfig zdr_cfg{.prefill_chunk_tokens = 128,
                                          .min_park_tokens = 32,
                                          .cache_isolation = tier::CacheIsolation::off};
-        engine::Loop loop(runtime, nullptr, &store, zdr_cfg, make_ops(store, corrupt_mismatch));
+        auto loop_owner = std::make_unique<engine::Loop>(runtime, nullptr, &store, zdr_cfg,
+                                                         make_ops(store, corrupt_mismatch));
+        engine::Loop& loop = *loop_owner;
 
         SEPPIA_TEST_CHECK(!loop.warm_prefix(p_a, 10).parked);
         (void)loop.generate(Prompt{.ids = p_a, .tenant_ns = 10}, 2, Sampling{}, {}, sink);
@@ -3224,7 +3252,8 @@ void test_loop_terminal_finish_callback_false_matrix() {
         runtime.init_batch_pool({4, 128, 128, 2, 0});
         engine::LoopConfig cfg{};
         cfg.prefill_chunk_tokens = 64;
-        engine::Loop loop(runtime, nullptr, nullptr, cfg);
+        auto loop_owner = std::make_unique<engine::Loop>(runtime, nullptr, nullptr, cfg);
+        engine::Loop& loop = *loop_owner;
 
         const int32_t tag = 30 + static_cast<int32_t>(ci);
         const std::vector<int32_t> prompt = make_prompt(tag, tc.prompt_len);
@@ -3268,7 +3297,8 @@ void test_loop_terminal_finish_callback_false_matrix() {
     batch_rt.init_batch_pool({4, 128, 128, 2, 0});
     engine::LoopConfig cfg{};
     cfg.prefill_chunk_tokens = 64;
-    engine::Loop batch_loop(batch_rt, nullptr, nullptr, cfg);
+    auto batch_loop_owner = std::make_unique<engine::Loop>(batch_rt, nullptr, nullptr, cfg);
+    engine::Loop& batch_loop = *batch_loop_owner;
 
     const std::vector<int32_t> p_stop = make_prompt(50, 24);
     const std::vector<int32_t> p_len = make_prompt(60, 24);
@@ -3574,7 +3604,8 @@ void test_loop_spec_gate_warm_hysteresis_and_request_reset() {
     engine::LoopConfig cfg{};
     cfg.prefill_chunk_tokens = 64;
     cfg.use_multi_slot_spec = true;
-    engine::Loop loop(runtime, &drafter, nullptr, cfg);
+    auto loop_owner = std::make_unique<engine::Loop>(runtime, &drafter, nullptr, cfg);
+    engine::Loop& loop = *loop_owner;
 
     std::vector<int32_t> prompt_bad(20, 11);
     const GenerateStats st_bad = loop.generate(
@@ -3638,7 +3669,8 @@ void test_loop_spec_gate_concurrent_slot_isolation() {
     engine::LoopConfig cfg{};
     cfg.prefill_chunk_tokens = 64;
     cfg.use_multi_slot_spec = true;
-    engine::Loop loop(runtime, &drafter, nullptr, cfg);
+    auto loop_owner = std::make_unique<engine::Loop>(runtime, &drafter, nullptr, cfg);
+    engine::Loop& loop = *loop_owner;
 
     GenerateStats st_bad{};
     GenerateStats st_good{};
@@ -3698,7 +3730,8 @@ void test_loop_spec_gate_confidence_early_stop_cutoff() {
         cfg.prefill_chunk_tokens = 64;
         cfg.use_multi_slot_spec = true;
         cfg.spec_policy.min_confidence = min_conf;
-        engine::Loop loop(runtime, &drafter, nullptr, cfg);
+        auto loop_owner = std::make_unique<engine::Loop>(runtime, &drafter, nullptr, cfg);
+        engine::Loop& loop = *loop_owner;
 
         std::vector<int32_t> p(20, 44);
         const GenerateStats st = loop.generate(
@@ -3764,7 +3797,9 @@ void test_loop_spec_gate_noisy_probe_confirm_with_clock() {
     engine::LoopConfig cfg{};
     cfg.prefill_chunk_tokens = 64;
     cfg.use_multi_slot_spec = true;
-    engine::Loop loop(runtime, &drafter, nullptr, cfg, {}, mock_clock);
+    auto loop_owner = std::make_unique<engine::Loop>(runtime, &drafter, nullptr, cfg,
+                                                     engine::LoopHostOps{}, mock_clock);
+    engine::Loop& loop = *loop_owner;
 
     std::vector<int32_t> p(20, 55);
     const GenerateStats st = loop.generate(
@@ -3880,7 +3915,9 @@ void test_loop_solo_spec_policy_pause_and_paged_run2_renewal() {
     engine::LoopConfig cfg{};
     cfg.prefill_chunk_tokens = 64;
     cfg.use_multi_slot_spec = true;
-    engine::Loop loop(runtime, &drafter, nullptr, cfg, {}, mock_clock);
+    auto loop_owner = std::make_unique<engine::Loop>(runtime, &drafter, nullptr, cfg,
+                                                     engine::LoopHostOps{}, mock_clock);
+    engine::Loop& loop = *loop_owner;
 
     accepted_drafts_per_round.store(1, std::memory_order_release);
     std::vector<int32_t> prompt1(32, 11);
