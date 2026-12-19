@@ -31,12 +31,16 @@ constexpr float k_q_scale = 0.08838834764831844f;
 struct alignas(16) GdpChunkCtrl {
     uint16_t t00_b0[16][16];
     uint16_t t00_b1[16][16];
+    uint16_t t00_b2[16][16];
     uint16_t t11_b0[16][16];
     uint16_t t11_b1[16][16];
+    uint16_t t11_b2[16][16];
     uint16_t l10_b0[16][16];
     uint16_t l10_b1[16][16];
+    uint16_t l10_b2[16][16];
     uint16_t p_b0[16][32];
     uint16_t p_b1[16][32];
+    uint16_t p_b2[16][32];
     float beta[k_l_pad];
     float exp_cg_k[k_l_pad];
     float exp_dec_k[k_l_pad];
@@ -44,7 +48,7 @@ struct alignas(16) GdpChunkCtrl {
     float chunk_decay;
     float pad[3];
 };
-static_assert(sizeof(GdpChunkCtrl) == 5584u);
+static_assert(sizeof(GdpChunkCtrl) == 8144u);
 static_assert((sizeof(GdpChunkCtrl) & 15u) == 0u);
 
 struct alignas(16) GdpPrepSmem {
@@ -147,36 +151,51 @@ __device__ __forceinline__ float sigmoid_f32(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
 
-__device__ __forceinline__ void split_bf16_1(float x, uint16_t& b0, uint16_t& b1) {
+// 3-term BF16 split reproduces all 24 FP32 significand bits across the full FP32 exponent range.
+__device__ __forceinline__ void split_bf16_3(float x, uint16_t& b0, uint16_t& b1, uint16_t& b2) {
     const __nv_bfloat16 h0 = __float2bfloat16_rn(x);
     b0 = *reinterpret_cast<const uint16_t*>(&h0);
-    const __nv_bfloat16 h1 = __float2bfloat16_rn(x - __bfloat162float(h0));
+    const float r1 = x - __bfloat162float(h0);
+    const __nv_bfloat16 h1 = __float2bfloat16_rn(r1);
     b1 = *reinterpret_cast<const uint16_t*>(&h1);
+    const __nv_bfloat16 h2 = __float2bfloat16_rn(r1 - __bfloat162float(h1));
+    b2 = *reinterpret_cast<const uint16_t*>(&h2);
 }
 
-// 2-term BF16 split covers 16 significand bits without dynamic exponent scaling.
-__device__ __forceinline__ void split_bf16x2_2(float x0, float x1, uint32_t& p0, uint32_t& p1) {
+__device__ __forceinline__ void split_bf16x2_3(float x0, float x1, uint32_t& p0, uint32_t& p1,
+                                               uint32_t& p2) {
     const __nv_bfloat162 b0 = __floats2bfloat162_rn(x0, x1);
     p0 = *reinterpret_cast<const uint32_t*>(&b0);
     const float2 f0 = __bfloat1622float2(b0);
-    const __nv_bfloat162 b1 = __floats2bfloat162_rn(x0 - f0.x, x1 - f0.y);
+    const float r0 = x0 - f0.x;
+    const float r1 = x1 - f0.y;
+    const __nv_bfloat162 b1 = __floats2bfloat162_rn(r0, r1);
     p1 = *reinterpret_cast<const uint32_t*>(&b1);
+    const float2 f1 = __bfloat1622float2(b1);
+    const __nv_bfloat162 b2 = __floats2bfloat162_rn(r0 - f1.x, r1 - f1.y);
+    p2 = *reinterpret_cast<const uint32_t*>(&b2);
 }
 
-__device__ __forceinline__ void pack_reg16x8_bf16_2(const float (&y)[4], uint32_t (&b0)[2],
-                                                    uint32_t (&b1)[2]) {
-    uint32_t p0, p1;
-    split_bf16x2_2(y[0], y[1], p0, p1);
+__device__ __forceinline__ void pack_reg16x8_bf16_3(const float (&y)[4], uint32_t (&b0)[2],
+                                                    uint32_t (&b1)[2], uint32_t (&b2)[2]) {
+    uint32_t p0, p1, p2;
+    split_bf16x2_3(y[0], y[1], p0, p1, p2);
     b0[0] = kernels::movmatrix_x1(p0);
     b1[0] = kernels::movmatrix_x1(p1);
-    split_bf16x2_2(y[2], y[3], p0, p1);
+    b2[0] = kernels::movmatrix_x1(p2);
+    split_bf16x2_3(y[2], y[3], p0, p1, p2);
     b0[1] = kernels::movmatrix_x1(p0);
     b1[1] = kernels::movmatrix_x1(p1);
+    b2[1] = kernels::movmatrix_x1(p2);
 }
 
-__device__ __forceinline__ void mma3_bf16(float (&c)[4], const uint32_t (&a0)[4],
-                                          const uint32_t (&a1)[4], const uint32_t (&b0)[2],
-                                          const uint32_t (&b1)[2]) {
+__device__ __forceinline__ void mma6_bf16(float (&c)[4], const uint32_t (&a0)[4],
+                                          const uint32_t (&a1)[4], const uint32_t (&a2)[4],
+                                          const uint32_t (&b0)[2], const uint32_t (&b1)[2],
+                                          const uint32_t (&b2)[2]) {
+    kernels::mma_m16n8k16_bf16(c, a2, b0[0], b0[1]);
+    kernels::mma_m16n8k16_bf16(c, a1, b1[0], b1[1]);
+    kernels::mma_m16n8k16_bf16(c, a0, b2[0], b2[1]);
     kernels::mma_m16n8k16_bf16(c, a1, b0[0], b0[1]);
     kernels::mma_m16n8k16_bf16(c, a0, b1[0], b1[1]);
     kernels::mma_m16n8k16_bf16(c, a0, b0[0], b0[1]);
@@ -399,13 +418,14 @@ gdp_prefill_prepare_kernel(const __nv_bfloat16* __restrict__ qkv,
             if (lane < 16) {
 #pragma unroll
                 for (int r = 0; r < 16; ++r) {
-                    split_bf16_1(tv[r], dst.t00_b0[r][lane], dst.t00_b1[r][lane]);
+                    split_bf16_3(tv[r], dst.t00_b0[r][lane], dst.t00_b1[r][lane],
+                                 dst.t00_b2[r][lane]);
                 }
             }
         } else if (lane < 16) {
 #pragma unroll
             for (int r = 0; r < 16; ++r) {
-                split_bf16_1(tv[r], dst.t11_b0[r][lane], dst.t11_b1[r][lane]);
+                split_bf16_3(tv[r], dst.t11_b0[r][lane], dst.t11_b1[r][lane], dst.t11_b2[r][lane]);
             }
         }
     } else if (wid == 2) {
@@ -419,7 +439,7 @@ gdp_prefill_prepare_kernel(const __nv_bfloat16* __restrict__ qkv,
                     (u_r < k_l) ? (smem.beta[u_r] * smem.inv_k[u_r] * inv_c *
                                    smem.decay_mat[div3_u32(u_r)][t_c] * smem.a_mat[u_r][lane])
                                 : 0.0f;
-                split_bf16_1(val, dst.l10_b0[r][lane], dst.l10_b1[r][lane]);
+                split_bf16_3(val, dst.l10_b0[r][lane], dst.l10_b1[r][lane], dst.l10_b2[r][lane]);
             }
         }
     } else {
@@ -430,7 +450,7 @@ gdp_prefill_prepare_kernel(const __nv_bfloat16* __restrict__ qkv,
             const bool ok = (r < valid) && (lane <= r * k_r + (k_r - 1));
             const float val =
                 ok ? (smem.inv_q[r] * inv_c * smem.decay_mat[r][t_c] * smem.p_mat[r][lane]) : 0.0f;
-            split_bf16_1(val, dst.p_b0[r][lane], dst.p_b1[r][lane]);
+            split_bf16_3(val, dst.p_b0[r][lane], dst.p_b1[r][lane], dst.p_b2[r][lane]);
         }
     }
 }
@@ -646,8 +666,8 @@ gdp_prefill_scan_ring_kernel(const __nv_bfloat16* __restrict__ qkv,
         float qs[4] = {};
 #pragma unroll
         for (int mt = 0; mt < 8; ++mt) {
-            uint32_t sb0[2], sb1[2];
-            pack_reg16x8_bf16_2(s[mt], sb0, sb1);
+            uint32_t sb0[2], sb1[2], sb2[2];
+            pack_reg16x8_bf16_3(s[mt], sb0, sb1, sb2);
 
             uint32_t ak0[4], ak1[4], aq[4];
             const int off0 = kernels::swizzle_chunk<16>(a_row_ld, 2 * mt + a_c2);
@@ -656,6 +676,9 @@ gdp_prefill_scan_ring_kernel(const __nv_bfloat16* __restrict__ qkv,
             kernels::ldmatrix_x4(ak1, cur.k + off1);
             kernels::ldmatrix_x4(aq, cur.q + off0);
 
+            kernels::mma_m16n8k16_bf16(xt0, ak0, sb2[0], sb2[1]);
+            kernels::mma_m16n8k16_bf16(xt1, ak1, sb2[0], sb2[1]);
+            kernels::mma_m16n8k16_bf16(qs, aq, sb2[0], sb2[1]);
             kernels::mma_m16n8k16_bf16(xt0, ak0, sb1[0], sb1[1]);
             kernels::mma_m16n8k16_bf16(xt1, ak1, sb1[0], sb1[1]);
             kernels::mma_m16n8k16_bf16(qs, aq, sb1[0], sb1[1]);
@@ -688,56 +711,60 @@ gdp_prefill_scan_ring_kernel(const __nv_bfloat16* __restrict__ qkv,
             b11 * fmaf(-e11, xt1[3], __bfloat162float(cur.v[u11][v0 + vc + 1])),
         };
 
-        uint32_t y0_b0[2], y0_b1[2];
-        pack_reg16x8_bf16_2(y0, y0_b0, y0_b1);
+        uint32_t y0_b0[2], y0_b1[2], y0_b2[2];
+        pack_reg16x8_bf16_3(y0, y0_b0, y0_b1, y0_b2);
 
         float dt0[4] = {};
         {
-            uint32_t a0[4], a1[4];
+            uint32_t a0[4], a1[4], a2[4];
             kernels::ldmatrix_x4(a0, &cur.ctrl.t00_b0[a_row_ld][8 * a_c2]);
             kernels::ldmatrix_x4(a1, &cur.ctrl.t00_b1[a_row_ld][8 * a_c2]);
-            mma3_bf16(dt0, a0, a1, y0_b0, y0_b1);
+            kernels::ldmatrix_x4(a2, &cur.ctrl.t00_b2[a_row_ld][8 * a_c2]);
+            mma6_bf16(dt0, a0, a1, a2, y0_b0, y0_b1, y0_b2);
         }
 
-        uint32_t d0_b0[2], d0_b1[2];
-        pack_reg16x8_bf16_2(dt0, d0_b0, d0_b1);
+        uint32_t d0_b0[2], d0_b1[2], d0_b2[2];
+        pack_reg16x8_bf16_3(dt0, d0_b0, d0_b1, d0_b2);
 
         float l10_d0[4] = {};
         float intra[4] = {};
         {
-            uint32_t l0[4], l1[4], p0[4], p1[4];
+            uint32_t l0[4], l1[4], l2[4];
             kernels::ldmatrix_x4(l0, &cur.ctrl.l10_b0[a_row_ld][8 * a_c2]);
             kernels::ldmatrix_x4(l1, &cur.ctrl.l10_b1[a_row_ld][8 * a_c2]);
+            kernels::ldmatrix_x4(l2, &cur.ctrl.l10_b2[a_row_ld][8 * a_c2]);
+            mma6_bf16(l10_d0, l0, l1, l2, d0_b0, d0_b1, d0_b2);
+        }
+        {
+            uint32_t p0[4], p1[4], p2[4];
             kernels::ldmatrix_x4(p0, &cur.ctrl.p_b0[a_row_ld][8 * a_c2]);
             kernels::ldmatrix_x4(p1, &cur.ctrl.p_b1[a_row_ld][8 * a_c2]);
-            kernels::mma_m16n8k16_bf16(l10_d0, l1, d0_b0[0], d0_b0[1]);
-            kernels::mma_m16n8k16_bf16(intra, p1, d0_b0[0], d0_b0[1]);
-            kernels::mma_m16n8k16_bf16(l10_d0, l0, d0_b1[0], d0_b1[1]);
-            kernels::mma_m16n8k16_bf16(intra, p0, d0_b1[0], d0_b1[1]);
-            kernels::mma_m16n8k16_bf16(l10_d0, l0, d0_b0[0], d0_b0[1]);
-            kernels::mma_m16n8k16_bf16(intra, p0, d0_b0[0], d0_b0[1]);
+            kernels::ldmatrix_x4(p2, &cur.ctrl.p_b2[a_row_ld][8 * a_c2]);
+            mma6_bf16(intra, p0, p1, p2, d0_b0, d0_b1, d0_b2);
         }
 #pragma unroll
         for (int q_i = 0; q_i < 4; ++q_i) y1[q_i] -= l10_d0[q_i];
 
-        uint32_t y1_b0[2], y1_b1[2];
-        pack_reg16x8_bf16_2(y1, y1_b0, y1_b1);
+        uint32_t y1_b0[2], y1_b1[2], y1_b2[2];
+        pack_reg16x8_bf16_3(y1, y1_b0, y1_b1, y1_b2);
 
         float dt1[4] = {};
         {
-            uint32_t a0[4], a1[4];
+            uint32_t a0[4], a1[4], a2[4];
             kernels::ldmatrix_x4(a0, &cur.ctrl.t11_b0[a_row_ld][8 * a_c2]);
             kernels::ldmatrix_x4(a1, &cur.ctrl.t11_b1[a_row_ld][8 * a_c2]);
-            mma3_bf16(dt1, a0, a1, y1_b0, y1_b1);
+            kernels::ldmatrix_x4(a2, &cur.ctrl.t11_b2[a_row_ld][8 * a_c2]);
+            mma6_bf16(dt1, a0, a1, a2, y1_b0, y1_b1, y1_b2);
         }
 
-        uint32_t d1_b0[2], d1_b1[2];
-        pack_reg16x8_bf16_2(dt1, d1_b0, d1_b1);
+        uint32_t d1_b0[2], d1_b1[2], d1_b2[2];
+        pack_reg16x8_bf16_3(dt1, d1_b0, d1_b1, d1_b2);
         {
-            uint32_t p0[4], p1[4];
+            uint32_t p0[4], p1[4], p2[4];
             kernels::ldmatrix_x4(p0, &cur.ctrl.p_b0[a_row_ld][16 + 8 * a_c2]);
             kernels::ldmatrix_x4(p1, &cur.ctrl.p_b1[a_row_ld][16 + 8 * a_c2]);
-            mma3_bf16(intra, p0, p1, d1_b0, d1_b1);
+            kernels::ldmatrix_x4(p2, &cur.ctrl.p_b2[a_row_ld][16 + 8 * a_c2]);
+            mma6_bf16(intra, p0, p1, p2, d1_b0, d1_b1, d1_b2);
         }
 
         if (gid < valid) {
@@ -762,10 +789,10 @@ gdp_prefill_scan_ring_kernel(const __nv_bfloat16* __restrict__ qkv,
         const float dd0[4] = {dt0[0] * dec00, dt0[1] * dec00, dt0[2] * dec01, dt0[3] * dec01};
         const float dd1[4] = {dt1[0] * dec10, dt1[1] * dec10, dt1[2] * dec11, dt1[3] * dec11};
 
-        uint32_t dd0_b0[2], dd0_b1[2];
-        uint32_t dd1_b0[2], dd1_b1[2];
-        pack_reg16x8_bf16_2(dd0, dd0_b0, dd0_b1);
-        pack_reg16x8_bf16_2(dd1, dd1_b0, dd1_b1);
+        uint32_t dd0_b0[2], dd0_b1[2], dd0_b2[2];
+        uint32_t dd1_b0[2], dd1_b1[2], dd1_b2[2];
+        pack_reg16x8_bf16_3(dd0, dd0_b0, dd0_b1, dd0_b2);
+        pack_reg16x8_bf16_3(dd1, dd1_b0, dd1_b1, dd1_b2);
 
         const float ch_dec = cur.ctrl.chunk_decay;
 #pragma unroll
@@ -777,6 +804,8 @@ gdp_prefill_scan_ring_kernel(const __nv_bfloat16* __restrict__ qkv,
                 a0, cur.k + kernels::swizzle_chunk<16>(b_row_ld, 2 * mt + b_c_ld));
             kernels::ldmatrix_x4_trans(
                 a1, cur.k + kernels::swizzle_chunk<16>(b_row_ld, 2 * (mt + 1) + b_c_ld));
+            kernels::mma_m16n8k16_bf16(upd0, a0, dd0_b2[0], dd0_b2[1]);
+            kernels::mma_m16n8k16_bf16(upd1, a1, dd0_b2[0], dd0_b2[1]);
             kernels::mma_m16n8k16_bf16(upd0, a0, dd0_b1[0], dd0_b1[1]);
             kernels::mma_m16n8k16_bf16(upd1, a1, dd0_b1[0], dd0_b1[1]);
             kernels::mma_m16n8k16_bf16(upd0, a0, dd0_b0[0], dd0_b0[1]);
@@ -786,6 +815,8 @@ gdp_prefill_scan_ring_kernel(const __nv_bfloat16* __restrict__ qkv,
                 a0, cur.k + kernels::swizzle_chunk<16>(16 + b_row_ld, 2 * mt + b_c_ld));
             kernels::ldmatrix_x4_trans(
                 a1, cur.k + kernels::swizzle_chunk<16>(16 + b_row_ld, 2 * (mt + 1) + b_c_ld));
+            kernels::mma_m16n8k16_bf16(upd0, a0, dd1_b2[0], dd1_b2[1]);
+            kernels::mma_m16n8k16_bf16(upd1, a1, dd1_b2[0], dd1_b2[1]);
             kernels::mma_m16n8k16_bf16(upd0, a0, dd1_b1[0], dd1_b1[1]);
             kernels::mma_m16n8k16_bf16(upd1, a1, dd1_b1[0], dd1_b1[1]);
             kernels::mma_m16n8k16_bf16(upd0, a0, dd1_b0[0], dd1_b0[1]);

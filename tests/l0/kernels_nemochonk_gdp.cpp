@@ -1046,6 +1046,131 @@ void test_gdp_prefill_exact_fp32_parity(bool fast_mode, Stream stream) {
             SEPPIA_TEST_EQ(out_bat[i], out_ref[i]);
         }
     }
+
+    {
+        const std::array<int, 3> stress_lens{29, 32, 512};
+        double stress_s_max = 0.0;
+        double stress_s_rel = 0.0;
+        double stress_o_max = 0.0;
+        double stress_o_rel = 0.0;
+        for (int s_tok : stress_lens) {
+            knc::GdpShape sh_s = sh;
+            sh_s.decay_min = (s_tok == 29) ? 0.0f : -4.0f;
+            std::vector<float> base_k(static_cast<std::size_t>(sh_s.heads) * sh_s.qk_dim);
+            for (float& v : base_k) v = static_cast<float>(rng.normal());
+
+            std::vector<uint16_t> qkv_s(static_cast<std::size_t>(s_tok) * ch);
+            std::vector<uint16_t> a_s(static_cast<std::size_t>(s_tok) * sh_s.heads);
+            std::vector<uint16_t> b_s(static_cast<std::size_t>(s_tok) * sh_s.num_updates *
+                                      sh_s.heads);
+            const int k_off_b = sh_s.heads * sh_s.qk_dim;
+            const int v_off_b = (1 + sh_s.num_updates) * sh_s.heads * sh_s.qk_dim;
+            for (int t = 0; t < s_tok; ++t) {
+                const float scale = (t % 7 == 0) ? 50.0f : ((t % 5 == 0) ? 1e-3f : 2.5f);
+                for (int h = 0; h < sh_s.heads; ++h) {
+                    const float a_val = (s_tok == 29 && t == 11)
+                                            ? 12.0f
+                                            : (-3.0f + static_cast<float>(0.4 * rng.normal()));
+                    a_s[static_cast<std::size_t>(t) * sh_s.heads + h] = seppia::f32_to_bf16(a_val);
+                    for (int d = 0; d < sh_s.qk_dim; ++d) {
+                        const float qv =
+                            scale * (0.7f * base_k[static_cast<std::size_t>(h) * sh_s.qk_dim + d] +
+                                     0.3f * static_cast<float>(rng.normal()));
+                        qkv_s[static_cast<std::size_t>(t) * ch +
+                              static_cast<std::size_t>(h) * sh_s.qk_dim + d] =
+                            seppia::f32_to_bf16(qv);
+                    }
+                    for (int j = 0; j < sh_s.num_updates; ++j) {
+                        b_s[static_cast<std::size_t>(t) * sh_s.num_updates * sh_s.heads +
+                            j * sh_s.heads + h] =
+                            seppia::f32_to_bf16(2.5f + static_cast<float>(0.6 * rng.normal()));
+                        for (int d = 0; d < sh_s.qk_dim; ++d) {
+                            const float kv =
+                                scale *
+                                (0.85f * base_k[static_cast<std::size_t>(h) * sh_s.qk_dim + d] +
+                                 0.15f * static_cast<float>(rng.normal()));
+                            qkv_s[static_cast<std::size_t>(t) * ch + k_off_b +
+                                  static_cast<std::size_t>(j * sh_s.heads + h) * sh_s.qk_dim + d] =
+                                seppia::f32_to_bf16(kv);
+                        }
+                        for (int d = 0; d < sh_s.v_dim; ++d) {
+                            const float v_scale =
+                                (d % 16 == 0) ? 45.0f : ((d % 16 == 1) ? 1e-3f : 3.0f);
+                            const float vv = v_scale * static_cast<float>(rng.normal());
+                            qkv_s[static_cast<std::size_t>(t) * ch + v_off_b +
+                                  static_cast<std::size_t>(j * sh_s.heads + h) * sh_s.v_dim + d] =
+                                seppia::f32_to_bf16(vv);
+                        }
+                    }
+                }
+            }
+
+            std::vector<float> st_init(state_elems, 0.0f);
+            if (s_tok != 29) {
+                for (std::size_t i = 0; i < state_elems; ++i) {
+                    st_init[i] = ((i % 31 == 0) ? 35.0f : 1.0f) * static_cast<float>(rng.normal());
+                }
+            }
+            auto d_qkv = upload(qkv_s);
+            auto d_a = upload(a_s);
+            auto d_b = upload(b_s);
+            auto d_st_ref = upload(st_init);
+            auto d_st_got = upload(st_init);
+            cuda::DeviceBuffer d_out_ref(static_cast<std::size_t>(s_tok) * out_dim *
+                                         sizeof(uint16_t));
+            cuda::DeviceBuffer d_out_got(static_cast<std::size_t>(s_tok) * out_dim *
+                                         sizeof(uint16_t));
+            const std::size_t ws_b =
+                knc::gdp_prefill_wy_scratch_bytes(std::min(s_tok, knc::k_wy_strip_tokens), sh_s);
+            cuda::DeviceBuffer d_ws(std::max<std::size_t>(ws_b, 256u));
+
+            knc::gdp_decode(d_qkv.data(), d_a.data(), d_b.data(),
+                            static_cast<const float*>(d_neg_a.data()),
+                            static_cast<const float*>(d_dt.data()),
+                            static_cast<float*>(d_st_ref.data()), d_out_ref.data(), s_tok, sh_s,
+                            true, nullptr, stream);
+            knc::gdp_prefill_wy(d_qkv.data(), d_a.data(), d_b.data(),
+                                static_cast<const float*>(d_neg_a.data()),
+                                static_cast<const float*>(d_dt.data()),
+                                static_cast<float*>(d_st_got.data()), d_out_got.data(), s_tok, sh_s,
+                                d_ws.data(), d_ws.bytes(), stream);
+            CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+
+            const auto st_ref = download<float>(d_st_ref, state_elems);
+            const auto st_got = download<float>(d_st_got, state_elems);
+            const auto out_ref = from_bf16_vec(
+                download<uint16_t>(d_out_ref, static_cast<std::size_t>(s_tok) * out_dim));
+            const auto out_got = from_bf16_vec(
+                download<uint16_t>(d_out_got, static_cast<std::size_t>(s_tok) * out_dim));
+
+            double s_norm = 0.0;
+            double s_err2 = 0.0;
+            for (std::size_t i = 0; i < state_elems; ++i) {
+                const double d =
+                    std::fabs(static_cast<double>(st_ref[i]) - static_cast<double>(st_got[i]));
+                stress_s_max = std::max(stress_s_max, d);
+                s_err2 += d * d;
+                s_norm += static_cast<double>(st_ref[i]) * static_cast<double>(st_ref[i]);
+            }
+            stress_s_rel = std::max(stress_s_rel, std::sqrt(s_err2 / std::max(s_norm, 1e-12)));
+
+            double o_norm = 0.0;
+            double o_err2 = 0.0;
+            for (std::size_t i = 0; i < out_ref.size(); ++i) {
+                const double d =
+                    std::fabs(static_cast<double>(out_ref[i]) - static_cast<double>(out_got[i]));
+                stress_o_max = std::max(stress_o_max, d);
+                o_err2 += d * d;
+                o_norm += static_cast<double>(out_ref[i]) * static_cast<double>(out_ref[i]);
+            }
+            stress_o_rel = std::max(stress_o_rel, std::sqrt(o_err2 / std::max(o_norm, 1e-12)));
+        }
+        std::printf(
+            "[stress] state_max=%.3e state_rel_l2=%.3e out_max=%.3e out_rel_l2=%.3e\n",
+            stress_s_max, stress_s_rel, stress_o_max, stress_o_rel);
+        SEPPIA_TEST_CHECK(stress_s_rel <= 2e-6);
+        SEPPIA_TEST_CHECK(stress_o_rel <= 1e-4);
+    }
 }
 
 void bench_gdp_prefill_and_decode(Stream stream) {
