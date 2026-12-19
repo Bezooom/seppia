@@ -783,21 +783,32 @@ void qsa_run_prefill_slices(nn::Ctx& c, const State& st, const LayerWeights& lw,
                         : std::min(st.max_qsa_blocks, (sl.start_pos + sl.tokens) / d.idx_ratio);
             if (blocks_for_alloc > 0) {
                 auto sel_ws = c.alloc_ws(qsa_select_ws_bytes(sl.tokens, blocks_for_alloc, l2_bytes));
-                const std::size_t score_row_bytes =
+                const int key_stride_u16 = (blocks_for_alloc + 7) & ~7;
+                const std::size_t u16_row_bytes =
+                    static_cast<std::size_t>(key_stride_u16) * sizeof(uint16_t);
+                const std::size_t f32_row_bytes =
                     static_cast<std::size_t>(blocks_for_alloc) * sizeof(float);
                 int sel_slice = sl.tokens;
-                if (pos_dev == nullptr && score_row_bytes > 0) {
-                    const int score_fit =
-                        std::clamp(static_cast<int>(sel_ws.bytes / score_row_bytes), 1, sl.tokens);
-                    if (score_fit > k_min_qsa_sel_slice) {
-                        sel_slice = score_fit;
-                    } else {
-                        const std::size_t bytes_per_tok =
-                            kernels::attn::qsa_index_select_scratch_bytes(1, blocks_for_alloc);
-                        sel_slice = bytes_per_tok > 0
-                                        ? std::clamp(static_cast<int>(sel_ws.bytes / bytes_per_tok),
-                                                     1, sl.tokens)
-                                        : sl.tokens;
+                if (pos_dev == nullptr && u16_row_bytes > 0) {
+                    const int u16_fit =
+                        std::clamp(static_cast<int>(sel_ws.bytes / u16_row_bytes), 1, sl.tokens);
+                    if (u16_fit >= 64) {
+                        sel_slice = u16_fit;
+                    } else if (f32_row_bytes > 0) {
+                        const int score_fit =
+                            std::clamp(static_cast<int>(sel_ws.bytes / f32_row_bytes), 1,
+                                       sl.tokens);
+                        if (score_fit > k_min_qsa_sel_slice) {
+                            sel_slice = score_fit;
+                        } else {
+                            const std::size_t bytes_per_tok =
+                                kernels::attn::qsa_index_select_scratch_bytes(1, blocks_for_alloc);
+                            sel_slice =
+                                bytes_per_tok > 0
+                                    ? std::clamp(static_cast<int>(sel_ws.bytes / bytes_per_tok), 1,
+                                                 sl.tokens)
+                                    : sl.tokens;
+                        }
                     }
                     if (sel_slice >= k_min_qsa_sel_slice && sel_slice < sl.tokens) {
                         sel_slice &= ~(k_min_qsa_sel_slice - 1);
@@ -808,7 +819,7 @@ void qsa_run_prefill_slices(nn::Ctx& c, const State& st, const LayerWeights& lw,
                                       std::min(sel_slice, sl.tokens - sub), sl.start_pos + sub,
                                       pos_dev, blocks_for_alloc, sel_ws,
                                       row_ptr(sel_blocks.data, sub, d.top_blocks), nullptr, false,
-                                      true, sl.block_table, c.stream);
+                                      false, sl.block_table, c.stream);
                 }
             }
         }

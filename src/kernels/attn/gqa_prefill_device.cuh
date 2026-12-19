@@ -595,7 +595,81 @@ __device__ __forceinline__ int build_sparse_u8_union_list(
         }
         __syncthreads();
     }
-    return static_cast<int>(min(s_bkt[16], static_cast<uint32_t>(MaxUnique)));
+    const int n_unique = static_cast<int>(min(s_bkt[16], static_cast<uint32_t>(MaxUnique)));
+    const int b_per_sub = 16 >> cr_shift;
+    if (n_unique < 2 * b_per_sub) return n_unique;
+
+    // Group by half-CTA mask (both first -> locks softmax max early; lo4/hi4 interleaved by sub).
+    if (tid < 3) s_bkt[tid] = 0u;
+    __syncthreads();
+    for (int i = tid; i < n_unique; i += k_pf_u8_nt) {
+        const uint32_t m = u_list[i] & 0xFFu;
+        const int cls = ((m & 0xF0u) == 0u) ? 1 : (((m & 0x0Fu) == 0u) ? 2 : 0);
+        atomicAdd(&s_bkt[cls], 1u);
+    }
+    __syncthreads();
+    const int n_both = static_cast<int>(s_bkt[0]);
+    const int n_lo = static_cast<int>(s_bkt[1]);
+    const int n_hi = static_cast<int>(s_bkt[2]);
+    if (n_lo + n_hi < 2 * b_per_sub) return n_unique;
+
+    if (tid == 0) {
+        s_bkt[3] = 0u;
+        s_bkt[4] = static_cast<uint32_t>(n_both);
+        s_bkt[5] = static_cast<uint32_t>(n_both + n_lo);
+    }
+    __syncthreads();
+    uint32_t* const tmp = bitmap;
+    for (int i = tid; i < n_unique; i += k_pf_u8_nt) {
+        const uint32_t e = u_list[i];
+        const uint32_t m = e & 0xFFu;
+        const int cls = ((m & 0xF0u) == 0u) ? 1 : (((m & 0x0Fu) == 0u) ? 2 : 0);
+        const uint32_t dst = atomicAdd(&s_bkt[3 + cls], 1u);
+        tmp[dst] = e;
+    }
+    __syncthreads();
+
+    const int sub_mask = b_per_sub - 1;
+    const int pad = (b_per_sub - (n_both & sub_mask)) & sub_mask;
+    const int pad_lo = (n_lo >= n_hi) ? min(pad, n_lo) : 0;
+    const int pad_hi = (n_lo >= n_hi) ? min(pad - pad_lo, n_hi) : min(pad, n_hi);
+    const int rem_lo = n_lo - pad_lo;
+    const int rem_hi = n_hi - pad_hi;
+    const int pairs = min(rem_lo / b_per_sub, rem_hi / b_per_sub);
+    const int pair_blks = pairs * b_per_sub;
+    const int base_both = 0;
+    const int base_pad_lo = n_both;
+    const int base_pad_hi = base_pad_lo + pad_lo;
+    const int base_inter = base_pad_hi + pad_hi;
+    const int base_tail_lo = base_inter + 2 * pair_blks;
+    const int base_tail_hi = base_tail_lo + (rem_lo - pair_blks);
+    for (int i = tid; i < n_unique; i += k_pf_u8_nt) {
+        uint32_t e;
+        if (i < n_both) {
+            e = tmp[base_both + i];
+        } else if (i < base_pad_hi) {
+            e = tmp[n_both + (i - base_pad_lo)];
+        } else if (i < base_inter) {
+            e = tmp[n_both + n_lo + (i - base_pad_hi)];
+        } else if (i < base_tail_lo) {
+            const int d = i - base_inter;
+            const int sub_i = d >> (4 - cr_shift);
+            const int in_sub = d & sub_mask;
+            const int k = sub_i >> 1;
+            if ((sub_i & 1) == 0) {
+                e = tmp[n_both + pad_lo + k * b_per_sub + in_sub];
+            } else {
+                e = tmp[n_both + n_lo + pad_hi + k * b_per_sub + in_sub];
+            }
+        } else if (i < base_tail_hi) {
+            e = tmp[n_both + pad_lo + pair_blks + (i - base_tail_lo)];
+        } else {
+            e = tmp[n_both + n_lo + pad_hi + pair_blks + (i - base_tail_hi)];
+        }
+        u_list[i] = e;
+    }
+    __syncthreads();
+    return n_unique;
 }
 
 template <int KvTile = k_pf_u8_kv_tile>

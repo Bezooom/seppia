@@ -1,3 +1,4 @@
+#include "kernels/attn/qsa_prefill_u16.cuh"
 #include "kernels/attn/qsa_radix.cuh"
 
 #include <algorithm>
@@ -10,6 +11,30 @@ namespace seppia::kernels::attn {
 namespace {
 
 using namespace detail;
+
+#ifdef SEPPIA_HAS_SM120A
+int cached_device_cc() {
+    static std::array<std::atomic<int>, k_max_cuda_devices> cache{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= static_cast<int>(cache.size())) {
+        (void)cudaGetLastError();
+        return 80;
+    }
+    int cc = cache[static_cast<std::size_t>(dev)].load(std::memory_order_relaxed);
+    if (cc > 0) return cc;
+    int major = 8;
+    int minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        major = 8;
+        minor = 0;
+    }
+    cc = major * 10 + minor;
+    cache[static_cast<std::size_t>(dev)].store(cc, std::memory_order_relaxed);
+    return cc;
+}
+#endif
 
 int cached_device_sms() {
     static std::array<std::atomic<int>, k_max_cuda_devices> cache{};
@@ -526,19 +551,53 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
         args.max_blocks > 0
             ? args.max_blocks
             : static_cast<int>((args.pos0 + args.m) / args.compress_ratio);
+    auto s = static_cast<cudaStream_t>(stream);
+    const int sms = cached_device_sms();
+    const int grid_blocks =
+        args.pos_dev != nullptr
+            ? max_blocks
+            : std::min<int>(max_blocks,
+                            static_cast<int>((args.pos0 + args.m) / args.compress_ratio));
+
+    const int key_stride_u16 = (max_blocks + 7) & ~7;
+    const std::size_t u16_bytes = static_cast<std::size_t>(args.m) *
+                                  static_cast<std::size_t>(key_stride_u16) * sizeof(uint16_t);
+    const bool use_prefill_u16 =
+        (!args.sort_output && !args.tree_mode && args.m >= qsa_u16::k_u16_min_m &&
+         args.q_heads <= qsa_u16::k_u16_max_q_heads &&
+         top_blocks <= qsa_u16::k_u16_max_top_blocks && args.q_weights_bf16 == nullptr &&
+         args.score_scale <= 0.0f && max_blocks > 0 && args.scratch != nullptr &&
+         args.scratch_bytes >= u16_bytes);
+    if (use_prefill_u16) {
+        int bpp_shift = 0;
+        int bpp_mask = 0;
+        if (args.block_table != nullptr) {
+            const int bpp = k_kv_page_tokens / args.compress_ratio;
+            SEPPIA_CHECK(args.max_pages > 0 && (k_kv_page_tokens % args.compress_ratio) == 0 &&
+                             bpp > 0 && (bpp & (bpp - 1)) == 0,
+                         "qsa_index_select: invalid paged block_table config");
+            while ((1 << bpp_shift) < bpp) ++bpp_shift;
+            bpp_mask = bpp - 1;
+        }
+#ifdef SEPPIA_HAS_SM120A
+        if (cached_device_cc() >= 120) {
+            launch_qsa_prefill_u16_120a(args, max_blocks, grid_blocks, top_blocks, bpp_shift,
+                                        bpp_mask, s);
+            return;
+        }
+#endif
+        qsa_u16::launch_qsa_prefill_u16_impl(args, max_blocks, grid_blocks, top_blocks, bpp_shift,
+                                             bpp_mask, s);
+        return;
+    }
+
     const std::size_t score_bytes =
         static_cast<std::size_t>(args.m) * static_cast<std::size_t>(max_blocks) * sizeof(float);
     const std::size_t need = qsa_index_select_scratch_bytes(args.m, max_blocks);
     SEPPIA_CHECK(max_blocks == 0 || (args.scratch != nullptr && args.scratch_bytes >= score_bytes),
                  "qsa_index_select: insufficient scratch");
 
-    auto s = static_cast<cudaStream_t>(stream);
     auto* const scores = static_cast<float*>(args.scratch);
-    const int grid_blocks =
-        args.pos_dev != nullptr
-            ? max_blocks
-            : std::min<int>(max_blocks,
-                            static_cast<int>((args.pos0 + args.m) / args.compress_ratio));
 
     const bool has_fused_aux =
         (args.m <= k_topk_multi_max_m && grid_blocks > k_fused_part_min_blocks &&
@@ -547,7 +606,6 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
     char* const fused_aux_base =
         has_fused_aux ? (static_cast<char*>(args.scratch) + aux_off) : nullptr;
 
-    const int sms = cached_device_sms();
     if (grid_blocks > 0) {
         launch_qsa_score_blocks(args, max_blocks, grid_blocks, sms, scores, fused_aux_base, s);
     }

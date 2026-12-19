@@ -547,6 +547,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/kernels/attn/qsa_append.cu
     src/kernels/attn/qsa_score.cu
     src/kernels/attn/qsa_select.cu
+    src/kernels/attn/qsa_select_120a.cu
     src/kernels/attn/seal_pack.cu
     src/kernels/attn/sparse_indexer.cu
   )

@@ -732,5 +732,9 @@ __device__ __forceinline__ void select_single_cta_512(
 
 void launch_qsa_score_blocks(const QsaIndexSelect& args, int max_blocks, int grid_blocks, int sms,
                              float* scores, char* fused_aux_base, cudaStream_t stream);
+#ifdef SEPPIA_HAS_SM120A
+void launch_qsa_prefill_u16_120a(const QsaIndexSelect& args, int max_blocks, int grid_blocks,
+                                 int top_blocks, int bpp_shift, int bpp_mask, cudaStream_t stream);
+#endif
 
 }  // namespace seppia::kernels::attn::detail

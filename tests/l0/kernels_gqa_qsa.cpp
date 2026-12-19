@@ -747,7 +747,42 @@ void run_benchmarks(const GpuContext& gpu) {
             std::printf("  T=%4d %-5s (%s): gqa_prefill=%.3f ms\n", T, std::string(kv::name_of(fmt)).c_str(),
                         sp ? "sparse" : "dense ", pm);
         }
-        std::printf("  T=%4d qsa_select: full_m=%.3f ms  slice16=%.3f ms\n", T, qsa_full, qsa_s16);
+        const double qsa_full_u16 = bench_ms(gpu, [&] {
+            attn::qsa_index_select(make_qsa_select(d_qi.get(), d_pool.get(), T, k_qsa_r, k_budget, 0, nullptr,
+                                                   max_b, d_ws.get(), ws_b, d_sel.get(), nullptr, false),
+                                   gpu.stream.get());
+        });
+        std::printf("  T=%4d qsa_select: full_m=%.3f ms  u16_unsorted=%.3f ms  slice16=%.3f ms\n",
+                    T, qsa_full, qsa_full_u16, qsa_s16);
+    }
+
+    for (int ctx : {32768, 131072}) {
+        constexpr int k_m = 2048;
+        const int nb = ctx / k_qsa_r;
+        std::vector<uint8_t> h_pool(static_cast<std::size_t>(nb) * k_qsa_d);
+        uint64_t hst = 0x517CC1B727220A95ULL ^ static_cast<uint64_t>(ctx);
+        for (uint8_t& byte : h_pool) {
+            hst ^= hst >> 12; hst ^= hst << 25; hst ^= hst >> 27;
+            byte = static_cast<uint8_t>((hst * 0x2545F4914F6CDD1DULL) >> 57) & 0x7Eu;
+        }
+        DeviceArray<uint8_t> d_pool(h_pool);
+        DeviceArray<uint16_t> d_qi(to_bf16(randn_bf16(rng, static_cast<std::size_t>(k_m) * k_qsa_hq * k_qsa_d, 0.7)));
+        const std::size_t ws_f32 = attn::qsa_index_select_scratch_bytes(k_m, nb);
+        const std::size_t ws_u16 = static_cast<std::size_t>(k_m) * static_cast<std::size_t>((nb + 7) & ~7) * 2;
+        DeviceArray<uint8_t> d_ws(ws_f32);
+        DeviceArray<int32_t> d_sb(static_cast<std::size_t>(k_m) * k_tb);
+        const double f32_ms = bench_ms(gpu, [&] {
+            attn::qsa_index_select(make_qsa_select(d_qi.get(), d_pool.get(), k_m, k_qsa_r, k_budget, ctx - k_m,
+                                                   nullptr, nb, d_ws.get(), ws_f32, d_sb.get(), nullptr, true),
+                                   gpu.stream.get());
+        }, 2, 5);
+        const double u16_ms = bench_ms(gpu, [&] {
+            attn::qsa_index_select(make_qsa_select(d_qi.get(), d_pool.get(), k_m, k_qsa_r, k_budget, ctx - k_m,
+                                                   nullptr, nb, d_ws.get(), ws_u16, d_sb.get(), nullptr, false),
+                                   gpu.stream.get());
+        }, 2, 5);
+        std::printf("  qsa_prefill ctx=%6d M=%d: f32_sorted=%.3f ms  u16_unsorted=%.3f ms (%.2fx)\n",
+                    ctx, k_m, f32_ms, u16_ms, f32_ms / std::max(u16_ms, 1e-6));
     }
 
     constexpr int k_chunks = 4, k_chunk = 1024, k_tot = k_chunks * k_chunk;
@@ -2063,6 +2098,139 @@ void test_gqa_prefill_sparse_i8tc_vs_fp64_oracle(const GpuContext& gpu, bool fas
     std::printf("  gqa_prefill_sparse_i8tc_vs_fp64_oracle (fast=%d): PASS\n", int(fast));
 }
 
+void test_qsa_prefill_u16_gaussian_and_paged(const GpuContext& gpu, bool paged, uint64_t seed) {
+    Rng rng(seed);
+    constexpr int k_m = 128;
+    constexpr int k_nb = 2500;
+    constexpr int k_tb = 512;
+    constexpr int k_budget = k_tb * k_qsa_r;
+    const int bpp = attn::k_kv_page_tokens / k_qsa_r;
+    const int num_pages = (k_nb + bpp - 1) / bpp;
+    const int alloc_blocks = num_pages * bpp;
+
+    const auto q_idx = randn_bf16(rng, static_cast<std::size_t>(k_m) * k_qsa_hq * k_qsa_d, 0.7);
+    const auto pool_f = randn_bf16(rng, static_cast<std::size_t>(k_nb) * k_qsa_d, 0.7);
+    std::vector<uint8_t> pool_fp8(static_cast<std::size_t>(alloc_blocks) * k_qsa_d, 0u);
+    std::vector<std::array<double, k_qsa_d>> ref_pool(k_nb);
+    std::vector<int32_t> bt(static_cast<std::size_t>(num_pages));
+    for (int p = 0; p < num_pages; ++p) bt[static_cast<std::size_t>(p)] = paged ? (num_pages - 1 - p) : p;
+    for (int b = 0; b < k_nb; ++b) {
+        const int pb = bt[static_cast<std::size_t>(b / bpp)] * bpp + (b % bpp);
+        for (int d = 0; d < k_qsa_d; ++d) {
+            const uint8_t enc = f32_to_e4m3(pool_f[static_cast<std::size_t>(b) * k_qsa_d + d]);
+            pool_fp8[static_cast<std::size_t>(pb) * k_qsa_d + d] = enc;
+            ref_pool[b][d] = fp8_e4m3_to_f32(enc);
+        }
+    }
+
+    const int64_t pos0 = static_cast<int64_t>(k_nb) * k_qsa_r - k_m;
+    DeviceArray<uint16_t> d_q(to_bf16(q_idx));
+    DeviceArray<uint8_t> d_pool(pool_fp8);
+    DeviceArray<int32_t> d_bt(bt);
+    const std::size_t ws_b = static_cast<std::size_t>(k_m) * static_cast<std::size_t>((k_nb + 7) & ~7) * 2;
+    DeviceArray<uint8_t> d_ws(ws_b);
+    DeviceArray<int32_t> d_sel(static_cast<std::size_t>(k_m) * k_tb), d_cnt(k_m);
+
+    auto s = make_qsa_select(d_q.get(), d_pool.get(), k_m, k_qsa_r, k_budget, static_cast<int>(pos0),
+                             nullptr, k_nb, d_ws.get(), ws_b, d_sel.get(), d_cnt.get(), false);
+    if (paged) {
+        s.block_table = d_bt.get();
+        s.max_pages = num_pages;
+    }
+    attn::qsa_index_select(s, gpu.stream.get());
+    gpu.sync();
+
+    const auto got_sel = d_sel.download(), got_cnt = d_cnt.download();
+    double min_recall = 1.0;
+    for (int mi : {0, 1, 63, 64, 127}) {
+        const int n_vis = static_cast<int>((pos0 + mi + 1) / k_qsa_r);
+        SEPPIA_TEST_EQ(got_cnt[mi], k_tb);
+        const int32_t* row = got_sel.data() + static_cast<std::size_t>(mi) * k_tb;
+        for (int i = 0; i < k_tb; ++i) {
+            SEPPIA_TEST_CHECK(row[i] >= 0 && row[i] < n_vis);
+            if (i > 0) SEPPIA_TEST_CHECK(row[i - 1] < row[i]);
+        }
+        const auto scored = score_qsa_row(q_idx, ref_pool, mi, n_vis);
+        std::vector<uint8_t> in_ref(static_cast<std::size_t>(n_vis), 0u);
+        for (int i = 0; i < k_tb; ++i) in_ref[static_cast<std::size_t>(scored[i].second)] = 1u;
+        int hits = 0;
+        for (int i = 0; i < k_tb; ++i) hits += in_ref[static_cast<std::size_t>(row[i])];
+        min_recall = std::min(min_recall, static_cast<double>(hits) / k_tb);
+    }
+    SEPPIA_TEST_CHECK(min_recall >= 0.96);
+    std::printf("  qsa_prefill_u16_gaussian paged=%d: PASS (min_recall=%.4f)\n", int(paged), min_recall);
+}
+
+void test_gqa_sparse_softmax_tile_skip(const GpuContext& gpu, kv::Format fmt, uint64_t seed) {
+    Rng rng(seed);
+    constexpr int k_kv = 1024;
+    constexpr int k_t = 32;
+    constexpr int k_pos0 = k_kv - k_t;
+    constexpr int k_tb = 96;
+    constexpr int k_budget = k_tb * k_qsa_r;
+
+    auto q_h = randn_bf16(rng, static_cast<std::size_t>(k_t) * k_hq * k_d, 0.25);
+    auto k_h = randn_bf16(rng, static_cast<std::size_t>(k_kv) * k_hkv * k_d, 0.25);
+    auto v_h = randn_bf16(rng, static_cast<std::size_t>(k_kv) * k_hkv * k_d, 0.5);
+    for (int t = 0; t < k_t; ++t) {
+        for (int h = 0; h < k_hq; ++h) {
+            for (int d = 0; d < 16; ++d) q_h[(static_cast<std::size_t>(t) * k_hq + h) * k_d + d] = 4.0f;
+        }
+    }
+    for (int j = 0; j < 4; ++j) {
+        for (int g = 0; g < k_hkv; ++g) {
+            for (int d = 0; d < 16; ++d) k_h[(static_cast<std::size_t>(j) * k_hkv + g) * k_d + d] = 8.0f;
+        }
+    }
+
+    std::vector<int32_t> sel_h(static_cast<std::size_t>(k_t) * k_tb);
+    std::vector<std::vector<int>> sparse_keys(k_t);
+    for (int ti = 0; ti < k_t; ++ti) {
+        const int ctx_mi = k_pos0 + ti + 1;
+        const int n_vis = ctx_mi / k_qsa_r;
+        for (int bi = 0; bi < k_tb; ++bi) {
+            const int blk = (bi < 8) ? bi : (8 + ((bi * 2 + (ti & 3)) % (n_vis - 8)));
+            sel_h[static_cast<std::size_t>(ti) * k_tb + bi] = blk;
+        }
+        std::vector<int> blks(sel_h.begin() + static_cast<std::ptrdiff_t>(ti) * k_tb,
+                              sel_h.begin() + static_cast<std::ptrdiff_t>(ti + 1) * k_tb);
+        std::sort(blks.begin(), blks.end());
+        blks.erase(std::unique(blks.begin(), blks.end()), blks.end());
+        for (int b : blks) {
+            for (int r = 0; r < k_qsa_r; ++r) sparse_keys[ti].push_back(b * k_qsa_r + r);
+        }
+        for (int tok = n_vis * k_qsa_r; tok < ctx_mi; ++tok) sparse_keys[ti].push_back(tok);
+    }
+
+    DeviceArray<uint16_t> d_q(to_bf16(q_h)), d_k(to_bf16(k_h)), d_v(to_bf16(v_h)),
+        d_out(static_cast<std::size_t>(k_t) * k_hq * k_d);
+    DeviceArray<int32_t> d_sel(sel_h);
+    PackedKv kv_buf(fmt, k_kv);
+    kv_buf.pack(gpu, fmt, d_k.get(), d_v.get(), k_kv);
+
+    attn::GqaPrefill sp{};
+    sp.q = d_q.get(); sp.format = fmt; kv_buf.bind(sp);
+    sp.tokens = k_t; sp.pos0 = k_pos0; sp.kv_len = k_kv;
+    sp.selected_blocks = d_sel.get(); sp.top_blocks = k_tb;
+    sp.compress_ratio = k_qsa_r; sp.budget_tokens = k_budget;
+    sp.out = d_out.get(); sp.shape = k_shape;
+    attn::gqa_prefill(sp, gpu.stream.get());
+    gpu.sync();
+
+    auto k_ref = k_h, v_ref = v_h;
+    quantize_fp8_ref(fmt, k_ref, v_ref);
+    const auto ref = cpu_gqa_ref(q_h, k_ref, v_ref, nullptr, k_d, k_hq * k_d, k_t, k_pos0, &sparse_keys);
+    const auto got = bf16_download(d_out);
+    const double rel = rel_l2(got, ref), cos = cosine(got, ref);
+    std::printf("  gqa_sparse_tile_skip_%s: rel=%.5f cos=%.6f\n",
+                std::string(kv::name_of(fmt)).c_str(), rel, cos);
+    if (fmt == kv::Format::fp8) {
+        SEPPIA_TEST_CHECK(rel < 0.035 && cos > 0.999);
+    } else {
+        SEPPIA_TEST_CHECK(rel < 1e-2 && cos > 0.9999);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2130,9 +2298,19 @@ int main(int argc, char** argv) {
                  {"multi_20000_asc_ids", 4, 20000, 512, 0, 274, false},
                  {"decode_224k_m1", 1, 57344, 512, 0, 276, false},
                  {"decode_224k_m1_ties", 1, 57344, 512, 2, 277, false},
+                 {"prefill_u16_300", 64, 300, 512, 0, 278, false},
+                 {"prefill_u16_594_ties", 64, 594, 512, 1, 279, false},
+                 {"prefill_u16_2048_ties", 64, 2048, 512, 2, 280, false},
+                 {"prefill_u16_5000_ties", 128, 5000, 512, 1, 281, false},
+                 {"prefill_u16_20000_ties", 64, 20000, 512, 2, 283, false},
+                 {"prefill_u16_5000_all_zero", 64, 5000, 512, 3, 284, false},
              }) {
             test_qsa_fused_topk_exact(gpu, c.tag, c.m, c.nb, c.top, c.tie, c.seed, c.sort);
         }
+        test_qsa_prefill_u16_gaussian_and_paged(gpu, false, 285);
+        test_qsa_prefill_u16_gaussian_and_paged(gpu, true, 286);
+        test_gqa_sparse_softmax_tile_skip(gpu, kv::Format::fp8, 287);
+        test_gqa_sparse_softmax_tile_skip(gpu, kv::Format::int8, 288);
 
         struct SparsePre { kv::Format fmt; int ctx, pos0, budget; bool gate; uint64_t seed; };
         for (const SparsePre& c : {
