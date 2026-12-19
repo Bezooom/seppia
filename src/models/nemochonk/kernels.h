@@ -10,7 +10,7 @@
 
 namespace seppia::models::nemochonk::kernels_nc {
 
-inline constexpr int k_wy_strip_tokens = 256;
+inline constexpr int k_wy_strip_tokens = 1024;
 
 struct GdpShape {
     int heads = 24;

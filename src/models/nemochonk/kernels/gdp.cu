@@ -62,8 +62,68 @@ __device__ __forceinline__ float4 gdp_load_bf16x4(const __nv_bfloat16* ptr) {
     return make_float4(lo.x, lo.y, hi.x, hi.y);
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+__device__ __forceinline__ float2 gdp_mul_f32x2(float2 a, float2 b) {
+    float2 out;
+    asm("{\n\t"
+        ".reg .b64 ra, rb, rd;\n\t"
+        "mov.b64 ra, {%2, %3};\n\t"
+        "mov.b64 rb, {%4, %5};\n\t"
+        "mul.rn.f32x2 rd, ra, rb;\n\t"
+        "mov.b64 {%0, %1}, rd;\n\t"
+        "}"
+        : "=f"(out.x), "=f"(out.y)
+        : "f"(a.x), "f"(a.y), "f"(b.x), "f"(b.y));
+    return out;
+}
+
+__device__ __forceinline__ float2 gdp_fma_f32x2(float2 a, float2 b, float2 c) {
+    float2 out;
+    asm("{\n\t"
+        ".reg .b64 ra, rb, rc, rd;\n\t"
+        "mov.b64 ra, {%2, %3};\n\t"
+        "mov.b64 rb, {%4, %5};\n\t"
+        "mov.b64 rc, {%6, %7};\n\t"
+        "fma.rn.f32x2 rd, ra, rb, rc;\n\t"
+        "mov.b64 {%0, %1}, rd;\n\t"
+        "}"
+        : "=f"(out.x), "=f"(out.y)
+        : "f"(a.x), "f"(a.y), "f"(b.x), "f"(b.y), "f"(c.x), "f"(c.y));
+    return out;
+}
+#endif
+
+__device__ __forceinline__ float4 gdp_scale4(float4 v, float s) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    const float2 sv = make_float2(s, s);
+    const float2 lo = gdp_mul_f32x2(make_float2(v.x, v.y), sv);
+    const float2 hi = gdp_mul_f32x2(make_float2(v.z, v.w), sv);
+    return make_float4(lo.x, lo.y, hi.x, hi.y);
+#else
+    return make_float4(v.x * s, v.y * s, v.z * s, v.w * s);
+#endif
+}
+
+__device__ __forceinline__ float4 gdp_fma4(float4 a, float s, float4 c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    const float2 sv = make_float2(s, s);
+    const float2 lo = gdp_fma_f32x2(make_float2(a.x, a.y), sv, make_float2(c.x, c.y));
+    const float2 hi = gdp_fma_f32x2(make_float2(a.z, a.w), sv, make_float2(c.z, c.w));
+    return make_float4(lo.x, lo.y, hi.x, hi.y);
+#else
+    return make_float4(fmaf(s, a.x, c.x), fmaf(s, a.y, c.y), fmaf(s, a.z, c.z),
+                       fmaf(s, a.w, c.w));
+#endif
+}
+
 __device__ __forceinline__ float dot4(float4 a, float4 b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    const float2 lo = gdp_mul_f32x2(make_float2(a.x, a.y), make_float2(b.x, b.y));
+    const float2 acc = gdp_fma_f32x2(make_float2(a.z, a.w), make_float2(b.z, b.w), lo);
+    return acc.x + acc.y;
+#else
     return fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, a.w * b.w)));
+#endif
 }
 
 template <int RowsPerWarp>
@@ -76,10 +136,7 @@ __device__ __forceinline__ void gdp_step_warp32(
     const float decay = expf(gdp_compute_decay(a_raw, neg_exp_a_val, dt_bias_val, decay_min));
 #pragma unroll
     for (int r = 0; r < RowsPerWarp; ++r) {
-        s[r].x *= decay;
-        s[r].y *= decay;
-        s[r].z *= decay;
-        s[r].w *= decay;
+        s[r] = gdp_scale4(s[r], decay);
     }
 
     const std::size_t k_off_base = static_cast<std::size_t>(heads) * k_gdp_dk;
@@ -92,7 +149,7 @@ __device__ __forceinline__ void gdp_step_warp32(
         const float4 k_raw = gdp_load_bf16x4(kp);
         const float nsq = gdp_warp_sum(dot4(k_raw, k_raw));
         const float inv = rsqrtf(nsq + k_gdp_l2_eps);
-        const float4 kh = make_float4(k_raw.x * inv, k_raw.y * inv, k_raw.z * inv, k_raw.w * inv);
+        const float4 kh = gdp_scale4(k_raw, inv);
 
         const float beta = gdp_sigmoid(gdp_load_bf16(b_row + j * heads + hi));
         const __nv_bfloat16* const vp =
@@ -103,10 +160,7 @@ __device__ __forceinline__ void gdp_step_warp32(
             const float p = gdp_warp_sum(dot4(s[r], kh));
             const float vv = gdp_load_bf16(vp + r);
             const float delta = beta * (vv - p);
-            s[r].x = fmaf(delta, kh.x, s[r].x);
-            s[r].y = fmaf(delta, kh.y, s[r].y);
-            s[r].z = fmaf(delta, kh.z, s[r].z);
-            s[r].w = fmaf(delta, kh.w, s[r].w);
+            s[r] = gdp_fma4(kh, delta, s[r]);
         }
     }
 
@@ -116,7 +170,7 @@ __device__ __forceinline__ void gdp_step_warp32(
         const float4 q_raw = gdp_load_bf16x4(qp);
         const float nsq = gdp_warp_sum(dot4(q_raw, q_raw));
         const float inv = rsqrtf(nsq + k_gdp_l2_eps) * k_gdp_q_scale;
-        const float4 qh = make_float4(q_raw.x * inv, q_raw.y * inv, q_raw.z * inv, q_raw.w * inv);
+        const float4 qh = gdp_scale4(q_raw, inv);
 #pragma unroll
         for (int r = 0; r < RowsPerWarp; ++r) {
             const float o = gdp_warp_sum(dot4(s[r], qh));
@@ -256,14 +310,9 @@ gdp_decode_kernel(const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat16* __
         const float dec = s_decay;
 #pragma unroll
         for (int r = 0; r < RowsPerWarp; ++r) {
-            float4 sv = *reinterpret_cast<const float4*>(st_head + static_cast<std::size_t>(r) *
-                                                                       k_gdp_dk +
-                                                         4 * lane);
-            sv.x *= dec;
-            sv.y *= dec;
-            sv.z *= dec;
-            sv.w *= dec;
-            s[r] = sv;
+            const float4 sv = *reinterpret_cast<const float4*>(
+                st_head + static_cast<std::size_t>(r) * k_gdp_dk + 4 * lane);
+            s[r] = gdp_scale4(sv, dec);
         }
 
 #pragma unroll
@@ -274,10 +323,7 @@ gdp_decode_kernel(const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat16* __
             for (int r = 0; r < RowsPerWarp; ++r) {
                 const float p = gdp_warp_sum(dot4(s[r], kh));
                 const float delta = beta * (s_v[j][v_base + r] - p);
-                s[r].x = fmaf(delta, kh.x, s[r].x);
-                s[r].y = fmaf(delta, kh.y, s[r].y);
-                s[r].z = fmaf(delta, kh.z, s[r].z);
-                s[r].w = fmaf(delta, kh.w, s[r].w);
+                s[r] = gdp_fma4(kh, delta, s[r]);
             }
         }
 
@@ -495,14 +541,8 @@ __device__ __forceinline__ void gdp_commit_step_warp32(
     int warp, int lane, bool do_conv) {
     const float a_raw = gdp_load_bf16(a_row + hi);
     const float decay = expf(gdp_compute_decay(a_raw, neg_exp_a_val, dt_bias_val, decay_min));
-    s[0].x *= decay;
-    s[0].y *= decay;
-    s[0].z *= decay;
-    s[0].w *= decay;
-    s[1].x *= decay;
-    s[1].y *= decay;
-    s[1].z *= decay;
-    s[1].w *= decay;
+    s[0] = gdp_scale4(s[0], decay);
+    s[1] = gdp_scale4(s[1], decay);
 
     const std::size_t k_off_base = static_cast<std::size_t>(heads) * k_gdp_dk;
     const std::size_t v_off_base = static_cast<std::size_t>(1 + k_gdp_r) * heads * k_gdp_dk;
@@ -532,8 +572,7 @@ __device__ __forceinline__ void gdp_commit_step_warp32(
             }
             const float nsq = gdp_warp_sum(dot4(k_raw, k_raw));
             const float inv = rsqrtf(nsq + k_gdp_l2_eps);
-            *reinterpret_cast<float4*>(&s_k[j][4 * lane]) =
-                make_float4(k_raw.x * inv, k_raw.y * inv, k_raw.z * inv, k_raw.w * inv);
+            *reinterpret_cast<float4*>(&s_k[j][4 * lane]) = gdp_scale4(k_raw, inv);
         }
         if (tid < 4) {
             const std::size_t v_ch =
@@ -564,10 +603,7 @@ __device__ __forceinline__ void gdp_commit_step_warp32(
         for (int r = 0; r < 2; ++r) {
             const float p = gdp_warp_sum(dot4(s[r], kh));
             const float delta = beta * (s_v[j][warp * 2 + r] - p);
-            s[r].x = fmaf(delta, kh.x, s[r].x);
-            s[r].y = fmaf(delta, kh.y, s[r].y);
-            s[r].z = fmaf(delta, kh.z, s[r].z);
-            s[r].w = fmaf(delta, kh.w, s[r].w);
+            s[r] = gdp_fma4(kh, delta, s[r]);
         }
     }
     __syncthreads();
