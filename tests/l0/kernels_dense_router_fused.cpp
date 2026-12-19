@@ -318,7 +318,7 @@ void test_fused_router_and_graph_28_calls(const GpuContext& ctx) {
 }
 
 void test_exhaustive_topk_bit_exact(const GpuContext& ctx) {
-    const int expert_counts[] = {32, 64, 128, 256, 512, 768, 1024, 2048};
+    const int expert_counts[] = {1, 13, 31, 32, 64, 128, 256, 512, 768, 1024, 1025, 2048};
     const int top_ks[] = {1, 2, 4, 6, 8, 10, 16, 24, 32};
     const int ms[] = {1, 4, 16, 128};
     const RouterScore scores[] = {
@@ -339,17 +339,25 @@ void test_exhaustive_topk_bit_exact(const GpuContext& ctx) {
                     scores[(static_cast<std::size_t>(experts) + static_cast<std::size_t>(top_k) +
                             static_cast<std::size_t>(m)) %
                            3];
+                const bool zero_bias_case = ((experts + top_k) & 1) == 0;
                 LockGen gen(0xBEEF0001ULL ^ static_cast<uint64_t>(experts * 131 + top_k * 17 + m));
                 std::vector<float> h_logits(static_cast<std::size_t>(m) * experts);
                 std::vector<float> h_bias(static_cast<std::size_t>(experts), 0.0f);
-                for (int e = 0; e < experts; ++e) {
-                    h_bias[e] = (e % 5 == 0) ? 0.0f : 0.125f * gen.unit();
+                if (!zero_bias_case) {
+                    for (int e = 0; e < experts; ++e) {
+                        h_bias[e] = (e % 5 == 0) ? 0.0f : 0.125f * gen.unit();
+                    }
+                }
+                const int tie_ids[] = {0, 3, 31, 32, 35, experts - 1};
+                for (int idx : tie_ids) {
+                    if (idx >= 0 && idx < experts) h_bias[idx] = 0.0f;
                 }
                 for (int r = 0; r < m; ++r) {
                     float* row = h_logits.data() + static_cast<std::size_t>(r) * experts;
                     if (r == 1) {
-                        std::fill(row, row + experts, 1.25f);
-                        for (int e = 0; e < experts; ++e) h_bias[e] = 0.0f;
+                        for (int e = 0; e < experts; ++e) {
+                            row[e] = zero_bias_case ? ((e & 1) == 0 ? -0.0f : +0.0f) : 1.25f;
+                        }
                     } else if (r == 2) {
                         for (int e = 0; e < experts; ++e) {
                             const int tag = e & 7;
@@ -368,12 +376,8 @@ void test_exhaustive_topk_bit_exact(const GpuContext& ctx) {
                         for (int e = 0; e < experts; ++e) {
                             row[e] = std::round(gen.unit() * 16.0f) * 0.25f;
                         }
-                        const int tie_ids[] = {0, 3, 31, 32, 35, experts - 1};
                         for (int idx : tie_ids) {
-                            if (idx >= 0 && idx < experts) {
-                                row[idx] = 6.0f;
-                                h_bias[idx] = 0.0f;
-                            }
+                            if (idx >= 0 && idx < experts) row[idx] = 6.0f;
                         }
                     }
                 }
@@ -420,6 +424,25 @@ void test_exhaustive_topk_bit_exact(const GpuContext& ctx) {
                 }
             }
         }
+    }
+
+    DeviceArray<float> d_dummy_logits(std::vector<float>(8, 0.0f));
+    DeviceArray<int32_t> d_dummy_idx(8);
+    DeviceArray<float> d_dummy_wts(8);
+    kmoe::Shape invalid_shape{};
+    invalid_shape.hidden = 256;
+    invalid_shape.inter = 256;
+    invalid_shape.experts = 4;
+    for (int bad_top_k : {0, 5}) {
+        invalid_shape.top_k = bad_top_k;
+        bool threw = false;
+        try {
+            kmoe::topk(d_dummy_logits.get(), nullptr, 1, d_dummy_idx.get(), d_dummy_wts.get(),
+                       nullptr, ctx.stream.get(), invalid_shape, RouterScore::softmax, 1.0f);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        SEPPIA_TEST_CHECK(threw);
     }
 }
 

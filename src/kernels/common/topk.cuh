@@ -82,32 +82,21 @@ __device__ __forceinline__ float softplus_sqrt_f32(float z) {
     return sqrtf(fmaxf(sp, 0.0f));
 }
 
-template <int Width, bool Desc>
-__device__ __forceinline__ void warp_bitonic_merge_uniform(uint64_t& key, int lane) {
-#pragma unroll
-    for (int j = Width >> 1; j > 0; j >>= 1) {
-        const uint64_t ok = __shfl_xor_sync(0xFFFFFFFFu, key, j);
-        const bool want_hi = ((lane & j) == 0) == Desc;
-        if (want_hi ? (ok > key) : (ok < key)) key = ok;
-    }
+inline constexpr int k_topk_index_bits = 16;
+inline constexpr uint32_t k_topk_index_mask = (1u << k_topk_index_bits) - 1u;
+inline constexpr uint32_t k_topk_nan_ord = 1u;
+
+__device__ __forceinline__ uint64_t pack_topk_key(uint32_t ord, int expert, int experts) {
+    return (static_cast<uint64_t>(ord) << k_topk_index_bits) |
+           static_cast<uint64_t>(experts - 1 - expert);
+}
+
+__device__ __forceinline__ int unpack_topk_expert(uint64_t key, int experts) {
+    return (experts - 1) - static_cast<int>(key & k_topk_index_mask);
 }
 
 template <int Width>
-__device__ __forceinline__ void warp_bitonic_merge_uniform_pair(uint64_t& k_desc, uint64_t& k_asc,
-                                                                int lane) {
-#pragma unroll
-    for (int j = Width >> 1; j > 0; j >>= 1) {
-        const uint64_t od = __shfl_xor_sync(0xFFFFFFFFu, k_desc, j);
-        const uint64_t oa = __shfl_xor_sync(0xFFFFFFFFu, k_asc, j);
-        const bool want_hi = (lane & j) == 0;
-        if (want_hi ? (od > k_desc) : (od < k_desc)) k_desc = od;
-        if (want_hi ? (oa < k_asc) : (oa > k_asc)) k_asc = oa;
-    }
-}
-
-template <int Width, int GroupMask, bool EvenDesc>
-__device__ __forceinline__ void warp_bitonic_merge_grouped(uint64_t& key, int lane) {
-    const bool desc = ((lane & GroupMask) == 0) == EvenDesc;
+__device__ __forceinline__ void warp_bitonic_merge_key(uint64_t& key, int lane, bool desc) {
 #pragma unroll
     for (int j = Width >> 1; j > 0; j >>= 1) {
         const uint64_t ok = __shfl_xor_sync(0xFFFFFFFFu, key, j);
@@ -116,48 +105,34 @@ __device__ __forceinline__ void warp_bitonic_merge_grouped(uint64_t& key, int la
     }
 }
 
-template <int Width, int GroupMask>
-__device__ __forceinline__ void warp_bitonic_merge_grouped_pair(uint64_t& k_even_desc,
-                                                                uint64_t& k_even_asc, int lane) {
-    const bool desc0 = (lane & GroupMask) == 0;
+template <int Width>
+__device__ __forceinline__ void warp_bitonic_merge_pair_key(uint64_t& k_a, uint64_t& k_b, int lane,
+                                                            bool desc_a) {
 #pragma unroll
     for (int j = Width >> 1; j > 0; j >>= 1) {
-        const uint64_t o0 = __shfl_xor_sync(0xFFFFFFFFu, k_even_desc, j);
-        const uint64_t o1 = __shfl_xor_sync(0xFFFFFFFFu, k_even_asc, j);
-        const bool want_hi0 = ((lane & j) == 0) == desc0;
-        if (want_hi0 ? (o0 > k_even_desc) : (o0 < k_even_desc)) k_even_desc = o0;
-        if (want_hi0 ? (o1 < k_even_asc) : (o1 > k_even_asc)) k_even_asc = o1;
+        const uint64_t oa = __shfl_xor_sync(0xFFFFFFFFu, k_a, j);
+        const uint64_t ob = __shfl_xor_sync(0xFFFFFFFFu, k_b, j);
+        const bool want_hi = ((lane & j) == 0) == desc_a;
+        if (want_hi ? (oa > k_a) : (oa < k_a)) k_a = oa;
+        if (want_hi ? (ob < k_b) : (ob > k_b)) k_b = ob;
     }
 }
 
-template <bool Desc>
-__device__ __forceinline__ void warp_bitonic_sort32_key(uint64_t& key, int lane) {
-#pragma unroll
-    for (int k = 2; k <= 32; k <<= 1) {
-        const bool up = ((lane & k) == 0) == Desc;
-#pragma unroll
-        for (int j = k >> 1; j > 0; j >>= 1) {
-            const uint64_t ok = __shfl_xor_sync(0xFFFFFFFFu, key, j);
-            const bool want_hi = ((lane & j) == 0) == up;
-            if (want_hi ? (ok > key) : (ok < key)) key = ok;
-        }
-    }
+__device__ __forceinline__ void warp_bitonic_sort32_desc_key(uint64_t& key, int lane) {
+    warp_bitonic_merge_key<2>(key, lane, (lane & 2) == 0);
+    warp_bitonic_merge_key<4>(key, lane, (lane & 4) == 0);
+    warp_bitonic_merge_key<8>(key, lane, (lane & 8) == 0);
+    warp_bitonic_merge_key<16>(key, lane, (lane & 16) == 0);
+    warp_bitonic_merge_key<32>(key, lane, true);
 }
 
 __device__ __forceinline__ void warp_bitonic_sort32_pair_key(uint64_t& k_desc, uint64_t& k_asc,
                                                              int lane) {
-#pragma unroll
-    for (int k = 2; k <= 32; k <<= 1) {
-        const bool up_d = (lane & k) == 0;
-#pragma unroll
-        for (int j = k >> 1; j > 0; j >>= 1) {
-            const uint64_t od = __shfl_xor_sync(0xFFFFFFFFu, k_desc, j);
-            const uint64_t oa = __shfl_xor_sync(0xFFFFFFFFu, k_asc, j);
-            const bool want_hi_d = ((lane & j) == 0) == up_d;
-            if (want_hi_d ? (od > k_desc) : (od < k_desc)) k_desc = od;
-            if (want_hi_d ? (oa < k_asc) : (oa > k_asc)) k_asc = oa;
-        }
-    }
+    warp_bitonic_merge_pair_key<2>(k_desc, k_asc, lane, (lane & 2) == 0);
+    warp_bitonic_merge_pair_key<4>(k_desc, k_asc, lane, (lane & 4) == 0);
+    warp_bitonic_merge_pair_key<8>(k_desc, k_asc, lane, (lane & 8) == 0);
+    warp_bitonic_merge_pair_key<16>(k_desc, k_asc, lane, (lane & 16) == 0);
+    warp_bitonic_merge_pair_key<32>(k_desc, k_asc, lane, true);
 }
 
 __device__ __forceinline__ uint64_t warp8_argmax_key(uint64_t key) {
@@ -191,8 +166,30 @@ __device__ __forceinline__ void eval_non_softmax_expert(float logit, float b, ui
     const float sel_base = (Score == RouterScore::normalized_sigmoid_logit_bias) ? logit : s;
     const float score = sel_base + b + 0.0f;
     // 0u is the popped/invalid sentinel; 1u is NaN; all IEEE non-NaNs map to >= 0x007FFFFFu.
-    out_ord = (valid_s && !isnan(score)) ? float_order_key(score) : 1u;
+    out_ord = (valid_s && !isnan(score)) ? float_order_key(score) : k_topk_nan_ord;
     out_w = s;
+}
+
+template <RouterScore Score, bool CountExperts>
+__device__ __forceinline__ void store_topk_lane(int lane, int top_k, int32_t expert, float weight,
+                                                float weight_sum, float routed_scaling_factor,
+                                                int32_t* __restrict__ irow,
+                                                float* __restrict__ wrow,
+                                                int32_t* __restrict__ counts) {
+    if (lane >= top_k) return;
+    float scale = 0.0f;
+    if constexpr (Score == RouterScore::softmax) {
+        scale = weight_sum > 0.0f ? (routed_scaling_factor / weight_sum) : 0.0f;
+    } else if constexpr (Score == RouterScore::sigmoid) {
+        scale = (static_cast<float>(top_k) * routed_scaling_factor) / (weight_sum + 1e-20f);
+    } else {
+        scale = routed_scaling_factor / (weight_sum + 1e-20f);
+    }
+    irow[lane] = expert;
+    wrow[lane] = weight * scale;
+    if constexpr (CountExperts) {
+        if (counts != nullptr) atomicAdd(&counts[expert], 1);
+    }
 }
 
 template <RouterScore Score, bool CountExperts, bool UseLdcg = false>
@@ -202,6 +199,7 @@ __device__ __forceinline__ void block_topk_256(const float* __restrict__ lrow,
                                                float* __restrict__ wrow,
                                                int32_t* __restrict__ counts,
                                                float routed_scaling_factor = 1.0f) {
+    if (top_k <= 0) return;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -212,19 +210,16 @@ __device__ __forceinline__ void block_topk_256(const float* __restrict__ lrow,
 
     // Row stride 40 (80 4-byte banks = 16 mod 32) avoids bank conflicts for 8- and 16-wide LDS.64.
     constexpr int k_key_stride = 40;
+    constexpr int k_fast_max_experts = 1024;
     __shared__ uint64_t sh_key[8][k_key_stride];
-    __shared__ float sh_w[1024];
+    __shared__ float sh_w[k_fast_max_experts];
 
-    if (experts <= 1024) {
-        auto make_key = [&](uint32_t ord, int e) -> uint64_t {
-            return (static_cast<uint64_t>(ord) << 16) | static_cast<uint64_t>(experts - 1 - e);
-        };
-
+    if (experts <= k_fast_max_experts) {
         uint64_t keys[4] = {0ULL, 0ULL, 0ULL, 0ULL};
 
         if constexpr (Score == RouterScore::softmax) {
             (void)bias;
-            const float neg_inf = __int_as_float(0xFF800000u);
+            const float neg_inf = __uint_as_float(0xFF800000u);
             float logits[4] = {neg_inf, neg_inf, neg_inf, neg_inf};
             float local_max = neg_inf;
 #pragma unroll
@@ -259,10 +254,10 @@ __device__ __forceinline__ void block_topk_256(const float* __restrict__ lrow,
                         const float raw_p = exps[s] * inv_sum;
                         const float prob = isfinite(raw_p) ? raw_p : 0.0f;
                         sh_w[e] = prob;
-                        keys[s] = make_key(float_order_key(prob + 0.0f), e);
+                        keys[s] = pack_topk_key(float_order_key(prob + 0.0f), e, experts);
                     } else {
                         sh_w[e] = 0.0f;
-                        keys[s] = make_key(1u, e);
+                        keys[s] = pack_topk_key(k_topk_nan_ord, e, experts);
                     }
                 }
             }
@@ -272,23 +267,23 @@ __device__ __forceinline__ void block_topk_256(const float* __restrict__ lrow,
                 const int e = tid + (s << 8);
                 if (e < experts) {
                     const float b = bias ? bias[e] : 0.0f;
-                    uint32_t ord = 1u;
+                    uint32_t ord = k_topk_nan_ord;
                     float w = 0.0f;
                     eval_non_softmax_expert<Score>(ld_logit(e), b, ord, w);
                     sh_w[e] = w;
-                    keys[s] = make_key(ord, e);
+                    keys[s] = pack_topk_key(ord, e, experts);
                 }
             }
         }
 
         uint64_t k0 = keys[0];
         if (experts <= 256) {
-            warp_bitonic_sort32_key<true>(k0, lane);
+            warp_bitonic_sort32_desc_key(k0, lane);
         } else if (experts <= 512) {
             uint64_t k1 = keys[1];
             warp_bitonic_sort32_pair_key(k0, k1, lane);
             if (k1 > k0) k0 = k1;
-            warp_bitonic_merge_uniform<32, true>(k0, lane);
+            warp_bitonic_merge_key<32>(k0, lane, true);
         } else {
             uint64_t k1 = keys[1];
             uint64_t k2 = keys[2];
@@ -297,9 +292,9 @@ __device__ __forceinline__ void block_topk_256(const float* __restrict__ lrow,
             if (k1 > k0) k0 = k1;
             warp_bitonic_sort32_pair_key(k2, k3, lane);
             if (k3 > k2) k2 = k3;
-            warp_bitonic_merge_uniform_pair<32>(k0, k2, lane);
+            warp_bitonic_merge_pair_key<32>(k0, k2, lane, true);
             if (k2 > k0) k0 = k2;
-            warp_bitonic_merge_uniform<32, true>(k0, lane);
+            warp_bitonic_merge_key<32>(k0, lane, true);
         }
 
         sh_key[warp][lane] = k0;
@@ -313,13 +308,13 @@ __device__ __forceinline__ void block_topk_256(const float* __restrict__ lrow,
                 uint64_t a = sh_key[g][l];
                 uint64_t b = sh_key[g + 4][7 - l];
                 if (b > a) a = b;
-                warp_bitonic_merge_grouped<8, 8, true>(a, lane);
+                warp_bitonic_merge_key<8>(a, lane, (lane & 8) == 0);
                 b = __shfl_xor_sync(0xFFFFFFFFu, a, 8);
                 if (b > a) a = b;
-                warp_bitonic_merge_grouped<8, 16, true>(a, lane);
+                warp_bitonic_merge_key<8>(a, lane, (lane & 16) == 0);
                 b = __shfl_xor_sync(0xFFFFFFFFu, a, 16);
                 if (b > a) a = b;
-                warp_bitonic_merge_uniform<8, true>(a, lane);
+                warp_bitonic_merge_key<8>(a, lane, true);
                 merged = a;
             } else if (top_k <= 16) {
                 const int h = lane >> 4;
@@ -330,13 +325,13 @@ __device__ __forceinline__ void block_topk_256(const float* __restrict__ lrow,
                 uint64_t b1 = sh_key[h * 2 + 5][15 - l];
                 if (b0 > a0) a0 = b0;
                 if (b1 > a1) a1 = b1;
-                warp_bitonic_merge_grouped_pair<16, 16>(a0, a1, lane);
+                warp_bitonic_merge_pair_key<16>(a0, a1, lane, (lane & 16) == 0);
 
                 if (a1 > a0) a0 = a1;
-                warp_bitonic_merge_grouped<16, 16, true>(a0, lane);
+                warp_bitonic_merge_key<16>(a0, lane, (lane & 16) == 0);
                 const uint64_t hi = __shfl_xor_sync(0xFFFFFFFFu, a0, 16);
                 if (hi > a0) a0 = hi;
-                warp_bitonic_merge_uniform<16, true>(a0, lane);
+                warp_bitonic_merge_key<16>(a0, lane, true);
                 merged = a0;
             } else {
                 uint64_t cur = sh_key[0][lane];
@@ -344,33 +339,20 @@ __device__ __forceinline__ void block_topk_256(const float* __restrict__ lrow,
                 for (int w = 1; w < 8; ++w) {
                     const uint64_t cand = sh_key[w][31 - lane];
                     if (cand > cur) cur = cand;
-                    warp_bitonic_merge_uniform<32, true>(cur, lane);
+                    warp_bitonic_merge_key<32>(cur, lane, true);
                 }
                 merged = cur;
             }
 
             const int32_t my_e =
-                (lane < top_k) ? ((experts - 1) - static_cast<int>(merged & 0xFFFFu)) : 0;
+                (lane < top_k) ? static_cast<int32_t>(unpack_topk_expert(merged, experts)) : 0;
             const float my_w = (lane < top_k) ? sh_w[my_e] : 0.0f;
             float sum = 0.0f;
             for (int r = 0; r < top_k; ++r) {
                 sum += __shfl_sync(0xFFFFFFFFu, my_w, r);
             }
-            if (lane < top_k) {
-                float scale = 0.0f;
-                if constexpr (Score == RouterScore::softmax) {
-                    scale = sum > 0.0f ? (routed_scaling_factor / sum) : 0.0f;
-                } else if constexpr (Score == RouterScore::sigmoid) {
-                    scale = (static_cast<float>(top_k) * routed_scaling_factor) / (sum + 1e-20f);
-                } else {
-                    scale = routed_scaling_factor / (sum + 1e-20f);
-                }
-                irow[lane] = my_e;
-                wrow[lane] = my_w * scale;
-                if constexpr (CountExperts) {
-                    if (counts != nullptr) atomicAdd(&counts[my_e], 1);
-                }
-            }
+            store_topk_lane<Score, CountExperts>(lane, top_k, my_e, my_w, sum,
+                                                 routed_scaling_factor, irow, wrow, counts);
         }
         return;
     }
@@ -379,7 +361,7 @@ __device__ __forceinline__ void block_topk_256(const float* __restrict__ lrow,
     float inv_sum = 0.0f;
     if constexpr (Score == RouterScore::softmax) {
         (void)bias;
-        const float neg_inf = __int_as_float(0xFF800000u);
+        const float neg_inf = __uint_as_float(0xFF800000u);
         float local_max = neg_inf;
         for (int e = tid; e < experts; e += 256) {
             const float v = ld_logit(e);
@@ -404,14 +386,13 @@ __device__ __forceinline__ void block_topk_256(const float* __restrict__ lrow,
         for (int e = tid; e < experts; e += 256) {
             bool used = false;
             for (int p = 0; p < r; ++p) {
-                const int pe = (experts - 1) - static_cast<int>(sh_key[warp][p] & 0xFFFFu);
-                if (pe == e) {
+                if (unpack_topk_expert(sh_key[warp][p], experts) == e) {
                     used = true;
                     break;
                 }
             }
             if (used) continue;
-            uint32_t o = 1u;
+            uint32_t o = k_topk_nan_ord;
             float w = 0.0f;
             if constexpr (Score == RouterScore::softmax) {
                 const float v = ld_logit(e);
@@ -424,8 +405,7 @@ __device__ __forceinline__ void block_topk_256(const float* __restrict__ lrow,
                 const float b = bias ? bias[e] : 0.0f;
                 eval_non_softmax_expert<Score>(ld_logit(e), b, o, w);
             }
-            const uint64_t key =
-                (static_cast<uint64_t>(o) << 16) | static_cast<uint64_t>(experts - 1 - e);
+            const uint64_t key = pack_topk_key(o, e, experts);
             if (key > best_key) {
                 best_key = key;
                 best_val = w;
@@ -450,7 +430,7 @@ __device__ __forceinline__ void block_topk_256(const float* __restrict__ lrow,
         float sum = 0.0f;
         for (int r = 0; r < top_k; ++r) {
             const uint64_t best_k = warp8_argmax_key(cur_k);
-            const int win_e0 = (experts - 1) - static_cast<int>(best_k & 0xFFFFu);
+            const int win_e0 = unpack_topk_expert(best_k, experts);
             const int win_e = __shfl_sync(0xFFFFFFFFu, win_e0, 0);
             const int win_w = (win_e >> 5) & 7;
             const float win_v = __shfl_sync(0xFFFFFFFFu, cur_v, win_w);
@@ -465,21 +445,8 @@ __device__ __forceinline__ void block_topk_256(const float* __restrict__ lrow,
                 cur_v = (pos < top_k) ? sh_w[lane * k_max_generic_topk + pos] : 0.0f;
             }
         }
-        if (lane < top_k) {
-            float scale = 0.0f;
-            if constexpr (Score == RouterScore::softmax) {
-                scale = sum > 0.0f ? (routed_scaling_factor / sum) : 0.0f;
-            } else if constexpr (Score == RouterScore::sigmoid) {
-                scale = (static_cast<float>(top_k) * routed_scaling_factor) / (sum + 1e-20f);
-            } else {
-                scale = routed_scaling_factor / (sum + 1e-20f);
-            }
-            irow[lane] = my_e;
-            wrow[lane] = my_w * scale;
-            if constexpr (CountExperts) {
-                if (counts != nullptr) atomicAdd(&counts[my_e], 1);
-            }
-        }
+        store_topk_lane<Score, CountExperts>(lane, top_k, my_e, my_w, sum, routed_scaling_factor,
+                                             irow, wrow, counts);
     }
 }
 
