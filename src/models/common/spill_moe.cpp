@@ -354,8 +354,11 @@ struct SpillMoe::Impl {
         std::size_t max_w13 = 0;
         std::size_t max_w2 = 0;
         for (const LayerRuntime& lr : layers) {
-            const std::size_t off_n =
-                static_cast<std::size_t>(std::max(0, lr.desc.shape.experts - lr.live_slots));
+            const std::span<const int32_t> tab = lr.lru.expert_to_slot();
+            std::size_t off_n = 0;
+            for (int32_t s : tab) {
+                if (s < 0) ++off_n;
+            }
             max_w13 = std::max(max_w13, std::max<std::size_t>(1, off_n) * lr.desc.w13_stride_bytes);
             max_w2 = std::max(max_w2, std::max<std::size_t>(1, off_n) * lr.desc.w2_stride_bytes);
         }
@@ -365,6 +368,9 @@ struct SpillMoe::Impl {
     void prefetch_prefill_bank(int bank, int layer_idx) {
         const LayerRuntime& lr = layers[static_cast<std::size_t>(layer_idx)];
         const auto& off = prefill.off_experts[static_cast<std::size_t>(layer_idx)];
+        SEPPIA_CHECK(off.size() * lr.desc.w13_stride_bytes <= prefill.w13_buf[bank].bytes() &&
+                         off.size() * lr.desc.w2_stride_bytes <= prefill.w2_buf[bank].bytes(),
+                     "SpillMoe::prefetch_prefill_bank: stage bank overflow");
         auto* dst_w13 = static_cast<std::byte*>(prefill.w13_buf[bank].data());
         auto* dst_w2 = static_cast<std::byte*>(prefill.w2_buf[bank].data());
         const auto* src_w13 = static_cast<const std::byte*>(lr.desc.host_experts.w13);
@@ -1126,7 +1132,7 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
             lr.active_claims.clear();
             lr.promo_in_flight = false;
         }
-        lr.queued_claims.clear();
+        Impl::clear_layer_claims(lr);
     }
 
     auto [max_w13_stage, max_w2_stage] = impl.compute_stage_plane_bytes();
