@@ -1,6 +1,5 @@
 #include "l0_common.h"
 
-#include "core/perf.h"
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/moe/moe.h"
 #include "nn/moe.h"
@@ -449,7 +448,6 @@ void test_unhappy_paths(const GpuContext& ctx) {
     }
     SEPPIA_TEST_CHECK(threw);
 
-    // wgemm_q8 MXFP4 predicate & alignment unhappy paths.
     const kmoe::Shape sh_ok{4096, 1536, 8, 4, false, 0.0f, kmoe::MoeAct::swiglu, 0.0f};
     const kmoe::Shape sh_ng{4096, 1536, 8, 4, false, 0.0f, kmoe::MoeAct::squared_relu_tanh, 16.0f};
     const kmoe::Shape sh_bad_k{192, 256, 4, 2, false};
@@ -664,7 +662,6 @@ void test_nn_moe_prefill_dispatch(const GpuContext& ctx) {
     nn::Ctx ectx = nn::Ctx::over(d_arena.get(), d_arena.bytes(), ctx.stream.get());
     mod.prefill(ectx, x_view, d_logits.get(), out_view, mws, nullptr, RouterScore::softmax);
 
-    // Reference via explicit topk + route + BF16-TC wgemm + combine.
     DeviceArray<int32_t> d_idx(static_cast<std::size_t>(tokens) * top_k);
     DeviceArray<float> d_wts(static_cast<std::size_t>(tokens) * top_k);
     DeviceArray<uint8_t> d_rws(kmoe::route_scratch_bytes(tokens, shape));
@@ -699,8 +696,10 @@ void test_nn_moe_prefill_dispatch(const GpuContext& ctx) {
     SEPPIA_TEST_CHECK(m.cos_sim > 0.999);
 }
 
-void run_bench_or_ncu(const GpuContext& ctx, int mode, int ncu_m, int ncu_inter, bool ncu_nongated) {
-    // mode: 1 = bench matrix, 2 = ncu bf16, 3 = ncu q8
+enum class RunMode : uint8_t { test, bench, ncu_bf16, ncu_q8 };
+
+void run_bench_or_ncu(const GpuContext& ctx, RunMode mode, int ncu_m, int ncu_inter,
+                      bool ncu_nongated) {
     struct BenchCase {
         const char* name;
         int hidden;
@@ -712,7 +711,7 @@ void run_bench_or_ncu(const GpuContext& ctx, int mode, int ncu_m, int ncu_inter,
         std::vector<int> ms;
     };
     std::vector<BenchCase> cases;
-    if (mode == 1) {
+    if (mode == RunMode::bench) {
         cases.push_back({"NemoChonk-gated-I1536", 4096, 1536, 16, 4, weights::GateUpLayout::split,
                          kmoe::MoeAct::swiglu, {16, 64, 256, 512, 1024, 2048}});
         cases.push_back({"NemoChonk-nongated-I3072", 4096, 3072, 16, 4,
@@ -729,9 +728,8 @@ void run_bench_or_ncu(const GpuContext& ctx, int mode, int ncu_m, int ncu_inter,
     }
 
     const kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
-    cudaEvent_t ev0{}, ev1{};
-    CUDA_CHECK(cudaEventCreate(&ev0));
-    CUDA_CHECK(cudaEventCreate(&ev1));
+    cuda::Event ev0 = cuda::Event::create(0);
+    cuda::Event ev1 = cuda::Event::create(0);
 
     for (const auto& tc : cases) {
         LockGen gen(0x4F4DBECCULL ^ static_cast<uint64_t>(tc.hidden + tc.inter * 7));
@@ -756,7 +754,7 @@ void run_bench_or_ncu(const GpuContext& ctx, int mode, int ncu_m, int ncu_inter,
         shape.act = tc.act;
         shape.act_clamp = (tc.act == kmoe::MoeAct::squared_relu_tanh) ? 16.0f : 0.0f;
 
-        if (mode == 1) {
+        if (mode == RunMode::bench) {
             std::printf("\n=== %s (H=%d, I=%d, w13_N=%d, E=%d, K=%d) ===\n", tc.name, tc.hidden,
                         tc.inter, w13_r, tc.experts, tc.top_k);
             std::printf(
@@ -793,7 +791,7 @@ void run_bench_or_ncu(const GpuContext& ctx, int mode, int ncu_m, int ncu_inter,
             DeviceArray<float> d_act_ds(static_cast<std::size_t>(nslots) * (tc.inter / 32) * 2);
             DeviceArray<uint16_t> d_dn_q8(static_cast<std::size_t>(nslots) * tc.hidden);
 
-            if (mode == 2) {
+            if (mode == RunMode::ncu_bf16) {
                 kmoe::wgemm_gate_up(ex, d_x.get(), tokens, rw, d_act_bf.get(), pol,
                                     ctx.stream.get());
                 kmoe::wgemm_down(ex, d_act_bf.get(), tokens, rw, d_dn_bf.get(), pol,
@@ -801,7 +799,7 @@ void run_bench_or_ncu(const GpuContext& ctx, int mode, int ncu_m, int ncu_inter,
                 ctx.sync();
                 continue;
             }
-            if (mode == 3) {
+            if (mode == RunMode::ncu_q8) {
                 kmoe::quantize_q8(d_x.get(), tokens, tc.hidden, d_x_i8.get(), d_x_ds.get(),
                                   ctx.stream.get());
                 kmoe::wgemm_gate_up_q8(ex, d_x_i8.get(), d_x_ds.get(), tokens, rw, d_act_q8.get(),
@@ -814,7 +812,6 @@ void run_bench_or_ncu(const GpuContext& ctx, int mode, int ncu_m, int ncu_inter,
                 continue;
             }
 
-            // Accuracy check first.
             kmoe::wgemm_gate_up(ex, d_x.get(), tokens, rw, d_act_bf.get(), pol, ctx.stream.get());
             kmoe::wgemm_down(ex, d_act_bf.get(), tokens, rw, d_dn_bf.get(), pol, ctx.stream.get());
             kmoe::quantize_q8(d_x.get(), tokens, tc.hidden, d_x_i8.get(), d_x_ds.get(),
@@ -833,12 +830,12 @@ void run_bench_or_ncu(const GpuContext& ctx, int mode, int ncu_m, int ncu_inter,
                 constexpr int k_warm = 5;
                 constexpr int k_iters = 20;
                 for (int i = 0; i < k_warm; ++i) fn();
-                CUDA_CHECK(cudaEventRecord(ev0, ctx.stream.get()));
+                ev0.record(ctx.stream.get());
                 for (int i = 0; i < k_iters; ++i) fn();
-                CUDA_CHECK(cudaEventRecord(ev1, ctx.stream.get()));
-                CUDA_CHECK(cudaEventSynchronize(ev1));
+                ev1.record(ctx.stream.get());
+                cuda::sync_diagnostic(ev1);
                 float ms = 0.0f;
-                CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+                CUDA_CHECK(cudaEventElapsedTime(&ms, ev0.get(), ev1.get()));
                 return static_cast<double>(ms) * 1000.0 / k_iters;
             };
 
@@ -888,15 +885,13 @@ void run_bench_or_ncu(const GpuContext& ctx, int mode, int ncu_m, int ncu_inter,
                 bf_tot / q8_tot, up_m.rel_l2, dn_m.rel_l2);
         }
     }
-    CUDA_CHECK(cudaEventDestroy(ev0));
-    CUDA_CHECK(cudaEventDestroy(ev1));
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
-    int mode = 0;
+    RunMode mode = RunMode::test;
     bool fast = false;
     int ncu_m = 1024;
     int ncu_inter = 1536;
@@ -904,14 +899,14 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "--fast") fast = true;
-        else if (arg == "--bench") mode = 1;
-        else if (arg == "--ncu-bf16") mode = 2;
-        else if (arg == "--ncu-q8") mode = 3;
+        else if (arg == "--bench") mode = RunMode::bench;
+        else if (arg == "--ncu-bf16") mode = RunMode::ncu_bf16;
+        else if (arg == "--ncu-q8") mode = RunMode::ncu_q8;
         else if (arg == "--nongated") ncu_nongated = true;
         else if (arg == "--M" && i + 1 < argc) ncu_m = std::atoi(argv[++i]);
         else if (arg == "--inter" && i + 1 < argc) ncu_inter = std::atoi(argv[++i]);
     }
-    if (mode != 0) {
+    if (mode != RunMode::test) {
         GpuContext ctx;
         run_bench_or_ncu(ctx, mode, ncu_m, ncu_inter, ncu_nongated);
         return 0;
