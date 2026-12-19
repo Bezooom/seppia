@@ -273,6 +273,7 @@ mx_gemv_m1_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict
     float cur_sc[k_slots];
     if (p_beg < p_end) load_phase(p_beg, cur_pack, cur_sc);
     pdl_wait_fenced(zero_opaque);
+    pdl_launch_dependents();
 
     if constexpr (RowWarps > 1) {
         if (cols <= k_max_sm_x_cols) {
@@ -368,8 +369,6 @@ mx_gemv_m1_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict
             }
         }
     }
-    __syncwarp();
-    pdl_launch_dependents();
 }
 
 template <DenseFormat k_fmt, l2::Evict E, bool k_pair, bool SplitKOut>
@@ -573,6 +572,7 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
 
     if (g_beg < g_end) stage_codes(0, g_beg * k_group_k);
     pdl_wait_fenced(zero_opaque);
+    pdl_launch_dependents();
 
     if (g_beg < g_end) {
         stage_acts(0, g_beg * k_group_k);
@@ -639,8 +639,6 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
         dst_tile[(tok0 + 1) * 16 + gid] = s1_v;
         dst_tile[tok0 * 16 + gid + 8] = s2_v;
         dst_tile[(tok0 + 1) * 16 + gid + 8] = s3_v;
-        __syncwarp();
-        pdl_launch_dependents();
         return;
     }
 
@@ -677,8 +675,6 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
             }
         }
     }
-    __syncwarp();
-    pdl_launch_dependents();
 }
 
 template <bool k_pair>
@@ -690,6 +686,7 @@ mx_splitk_reduce_kernel(const float* __restrict__ split_partial, int split_k, in
     const int row0 = k_pair ? (bx * 8) : (bx * 16);
 
     pdl_wait();
+    pdl_launch_dependents();
     const float* const tile_base =
         split_partial + static_cast<std::size_t>(bx) * split_k * 128u;
     if constexpr (k_pair) {
@@ -726,7 +723,6 @@ mx_splitk_reduce_kernel(const float* __restrict__ split_partial, int split_k, in
             out_bf16[static_cast<std::size_t>(tok) * rows + r] = __float2bfloat16_rn(sum);
         }
     }
-    pdl_launch_dependents();
 }
 
 __device__ __forceinline__ uint32_t shfl_e4m3_bf16x2(uint2 u, int src_lane, int gth) {
