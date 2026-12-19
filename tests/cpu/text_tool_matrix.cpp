@@ -227,30 +227,28 @@ ParsedPair parse_both_modes(const ChatFormat& fmt, std::span<const int32_t> ids,
     return ParsedPair{acc_res, reconstructed, std::move(str_deltas)};
 }
 
+constexpr std::array<std::string_view, 8> k_qwen35_specials = {
+    models::qwen35::k_endoftext,  models::qwen35::k_im_start,    models::qwen35::k_im_end,
+    models::qwen35::k_think_open, models::qwen35::k_think_close, models::qwen35::k_tool_open,
+    models::qwen35::k_tool_close, models::qwen35::k_image_pad,
+};
+
+constexpr std::array<std::string_view, 9> k_deepseek_specials = {
+    models::deepseek::k_bos_token,       models::deepseek::k_eos_token,
+    models::deepseek::k_user_token,      models::deepseek::k_assistant_token,
+    models::deepseek::k_think_open,      models::deepseek::k_think_close,
+    models::deepseek::k_dsml_calls_open, models::deepseek::k_dsml_calls_close,
+    models::deepseek::k_image_placeholder,
+};
+
 ChatFormat make_qwen35_format() {
-    static constexpr std::array<std::string_view, 8> k_specials = {
-        models::qwen35::k_endoftext,  models::qwen35::k_im_start,   models::qwen35::k_im_end,
-        models::qwen35::k_think_open, models::qwen35::k_think_close,models::qwen35::k_tool_open,
-        models::qwen35::k_tool_close, models::qwen35::k_image_pad,
-    };
     const ChatDialect& dial = models::qwen35::chat_dialect();
-    return test::make_chat_format(k_specials, dial.fallback_template, dial);
+    return test::make_chat_format(k_qwen35_specials, dial.fallback_template, dial);
 }
 
 ChatFormat make_deepseek_format() {
-    static constexpr std::array<std::string_view, 9> k_specials = {
-        models::deepseek::k_bos_token,
-        models::deepseek::k_eos_token,
-        models::deepseek::k_user_token,
-        models::deepseek::k_assistant_token,
-        models::deepseek::k_think_open,
-        models::deepseek::k_think_close,
-        models::deepseek::k_dsml_calls_open,
-        models::deepseek::k_dsml_calls_close,
-        models::deepseek::k_image_placeholder,
-    };
     const ChatDialect& dial = models::deepseek::chat_dialect();
-    return test::make_chat_format(k_specials, dial.fallback_template, dial);
+    return test::make_chat_format(k_deepseek_specials, dial.fallback_template, dial);
 }
 
 void test_nemochonk_embedded_tags_and_escapes_matrix() {
@@ -613,13 +611,8 @@ void test_qwen_embedded_tags_and_fallbacks_matrix() {
             {true, "<|im_end|>"},
         };
         const ChatDialect& d35 = models::qwen35::chat_dialect();
-        static constexpr std::array<std::string_view, 8> k_q35_specials = {
-            models::qwen35::k_endoftext,  models::qwen35::k_im_start,   models::qwen35::k_im_end,
-            models::qwen35::k_think_open, models::qwen35::k_think_close,models::qwen35::k_tool_open,
-            models::qwen35::k_tool_close, models::qwen35::k_image_pad,
-        };
         const auto enc35 = make_chunked_encoding(
-            k_q35_specials, d35.fallback_template, d35, split_parts(q35_seq, ChunkRegime::fixed_2));
+            k_qwen35_specials, d35.fallback_template, d35, split_parts(q35_seq, ChunkRegime::fixed_2));
         const std::vector<int32_t> prefill35 = {*enc35.fmt.tokenizer().token_id("<think>")};
         const ParsedPair p35 = parse_both_modes(enc35.fmt, enc35.ids, prefill35);
         SEPPIA_TEST_EQ(p35.accumulated.tool_calls.size(), std::size_t{1});
@@ -662,13 +655,6 @@ void test_qwen_embedded_tags_and_fallbacks_matrix() {
 void test_deepseek_and_inkling2_hardening() {
     {
         const ChatDialect& ds = models::deepseek::chat_dialect();
-        static constexpr std::array<std::string_view, 9> k_ds_specials = {
-            models::deepseek::k_bos_token,      models::deepseek::k_eos_token,
-            models::deepseek::k_user_token,     models::deepseek::k_assistant_token,
-            models::deepseek::k_think_open,     models::deepseek::k_think_close,
-            models::deepseek::k_dsml_calls_open,models::deepseek::k_dsml_calls_close,
-            models::deepseek::k_image_placeholder,
-        };
         const std::vector<TokenPart> ds_embedded = {
             {true, std::string(models::deepseek::k_dsml_calls_open)},
             {false, R"({"name":"write","arguments":{"content":"end tag )"},
@@ -678,7 +664,7 @@ void test_deepseek_and_inkling2_hardening() {
             {true, std::string(models::deepseek::k_eos_token)},
         };
         const auto enc = make_chunked_encoding(
-            k_ds_specials, ds.fallback_template, ds, split_parts(ds_embedded, ChunkRegime::fixed_2));
+            k_deepseek_specials, ds.fallback_template, ds, split_parts(ds_embedded, ChunkRegime::fixed_2));
         const ParsedPair parsed = parse_both_modes(enc.fmt, enc.ids);
         SEPPIA_TEST_EQ(parsed.accumulated.tool_calls.size(), std::size_t{1});
         SEPPIA_TEST_EQ(parsed.accumulated.tool_calls[0].name, "write");
@@ -690,7 +676,8 @@ void test_deepseek_and_inkling2_hardening() {
             {true, std::string(models::deepseek::k_dsml_calls_open)},
             {false, R"({"name":"write","arguments":{"content":"trunc)"},
         };
-        const auto enc_t = make_chunked_encoding(k_ds_specials, ds.fallback_template, ds, ds_trunc);
+        const auto enc_t =
+            make_chunked_encoding(k_deepseek_specials, ds.fallback_template, ds, ds_trunc);
         const ParsedPair pt = parse_both_modes(enc_t.fmt, enc_t.ids);
         SEPPIA_TEST_CHECK(pt.accumulated.tool_calls.empty());
         SEPPIA_TEST_CHECK(pt.accumulated.content.find("trunc") != std::string::npos);

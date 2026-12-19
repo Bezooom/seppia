@@ -2,6 +2,7 @@
 #include "nemochonk_chat_fixture.h"
 #include "qwen4_chat_fixture.h"
 #include "serve/http.h"
+#include "serve/reactor.h"
 #include "serve/router.h"
 #include "serve_test_helpers.h"
 #include "test_support.h"
@@ -10,6 +11,7 @@
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <atomic>
 #include <barrier>
 #include <cstddef>
@@ -721,6 +723,65 @@ void test_concurrent_tool_server_stress() {
     server.stop();
 }
 
+void test_concurrent_server_stop_teardown() {
+    for (int iter = 0; iter < 4; ++iter) {
+        std::barrier stop_gate(3);
+        std::atomic<bool> work_entered{false};
+        serve::AsyncServer* srv_ptr = nullptr;
+
+        serve::AsyncServerOptions opts;
+        opts.reactor_shards = 2;
+        opts.parse_threads = 2;
+        serve::AsyncServer srv(
+            opts,
+            [](const serve::HttpRequest& req) { return req.path == "/health"; },
+            [](const serve::HttpRequest&) {
+                serve::HttpResponse res;
+                res.body = R"({"status":"ok"})";
+                return res;
+            },
+            [&](serve::HttpRequest, serve::AsyncResponseHandle handle) {
+                work_entered.store(true, std::memory_order_release);
+                stop_gate.arrive_and_wait();
+                (void)srv_ptr->stats();
+                serve::HttpResponse res;
+                res.body = R"({"ok":true})";
+                handle.send(std::move(res));
+            });
+        srv_ptr = &srv;
+        SEPPIA_TEST_CHECK(srv.bind("127.0.0.1", 0));
+        const int port = srv.port();
+
+        std::thread runner([&] { srv.run(); });
+        {
+            httplib::Client probe("127.0.0.1", port);
+            probe.set_read_timeout(5, 0);
+            for (int tries = 0; tries < 50; ++tries) {
+                const auto h = probe.Get("/health");
+                if (h != nullptr && h->status == 200) break;
+            }
+        }
+        std::thread inflight([port] {
+            httplib::Client cli("127.0.0.1", port);
+            cli.set_read_timeout(2, 0);
+            (void)cli.Post("/work", "{}", "application/json");
+        });
+        std::thread stopper1([&] {
+            stop_gate.arrive_and_wait();
+            srv.stop();
+        });
+        std::thread stopper2([&] {
+            stop_gate.arrive_and_wait();
+            srv.stop();
+        });
+        runner.join();
+        stopper1.join();
+        stopper2.join();
+        inflight.join();
+        SEPPIA_TEST_CHECK(work_entered.load(std::memory_order_acquire));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -728,5 +789,6 @@ int main() {
         verify_dialect_http_matrix("mistral-http", make_nemochonk_chat_format(), true);
         verify_dialect_http_matrix("qwen4-http", make_qwen4_chat_format(), false);
         test_concurrent_tool_server_stress();
+        test_concurrent_server_stop_teardown();
     });
 }

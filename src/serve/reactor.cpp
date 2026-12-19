@@ -596,7 +596,8 @@ struct AsyncServer::Impl {
     ~Impl() noexcept { stop(); }
 
     bool bind(std::string_view host, int port) {
-        std::lock_guard lk(life_mu);
+        std::unique_lock lk(life_mu);
+        stop_cv.wait(lk, [&] { return !stopping; });
         if (listen_fd != os::k_invalid_socket) {
             os::close_socket(listen_fd);
             listen_fd = os::k_invalid_socket;
@@ -1092,7 +1093,8 @@ struct AsyncServer::Impl {
     }
 
     void start() {
-        std::lock_guard lk(life_mu);
+        std::unique_lock lk(life_mu);
+        stop_cv.wait(lk, [&] { return !stopping; });
         if (running.load(std::memory_order_acquire)) return;
         if (listen_fd == os::k_invalid_socket) {
             throw std::logic_error("AsyncServer::start: bind() must succeed before start()");
@@ -1128,7 +1130,6 @@ struct AsyncServer::Impl {
             stopping = true;
             stop_requested.store(true, std::memory_order_release);
             running.store(false, std::memory_order_release);
-            stop_cv.notify_all();
             for (auto& s : shards) {
                 if (s && s->inbox) s->inbox->reactor.wake();
                 if (s && s->thread.joinable() && join_count < join_threads.size()) {
@@ -1142,12 +1143,17 @@ struct AsyncServer::Impl {
             local_shards = std::move(shards);
             pool = std::move(parse_pool);
             lfd = std::exchange(listen_fd, os::k_invalid_socket);
-            stopping = false;
-            stop_cv.notify_all();
         }
         if (pool) pool->stop();
         if (lfd != os::k_invalid_socket) os::close_socket(lfd);
         total_conns.store(0, std::memory_order_relaxed);
+        pool.reset();
+        local_shards.clear();
+        {
+            std::lock_guard lk(life_mu);
+            stopping = false;
+            stop_cv.notify_all();
+        }
     }
 
     ServerStats stats() const noexcept {
@@ -1169,7 +1175,7 @@ struct AsyncServer::Impl {
 
     void wait_until_stopped() {
         std::unique_lock lk(life_mu);
-        stop_cv.wait(lk, [&] { return !running.load(std::memory_order_acquire); });
+        stop_cv.wait(lk, [&] { return !running.load(std::memory_order_acquire) && !stopping; });
     }
 };
 
