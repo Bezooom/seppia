@@ -1827,6 +1827,36 @@ bool test_s8tc_q8_0_dequant_1pass(const GpuContext& ctx, Rng& rng) {
                     rows, cols, i8_max_err);
         ok &= i8_ok;
     }
+    {
+        constexpr int rows = 32;
+        constexpr int cols = 256;
+        const std::vector<uint8_t> h_zero(dense::s8tc_matrix_bytes(F::q8_0, rows, cols), 0u);
+        DeviceArray<uint8_t> d_zero(h_zero.size());
+        d_zero.upload(h_zero);
+        const weights::Dense w{.data = d_zero.get(),
+                               .rows = rows,
+                               .cols = cols,
+                               .format = F::q8_0,
+                               .layout = weights::DenseLayout::s8tc_16x32};
+        DeviceArray<uint8_t> d_fp8(sz(rows, cols));
+        DeviceArray<float> d_fp8_s(sz(rows));
+        dense::dequant_fp8_rows(w, d_fp8.get(), d_fp8_s.get(), ctx.stream.get());
+        DeviceArray<int8_t> d_i8(sz(rows, cols));
+        DeviceArray<float> d_i8_s(sz(rows));
+        dense::dequant_int8_rows(w, d_i8.get(), d_i8_s.get(), ctx.stream.get());
+        ctx.sync();
+        const auto h_fp8 = d_fp8.download();
+        const auto h_fp8_s = d_fp8_s.download();
+        const auto h_i8 = d_i8.download();
+        const auto h_i8_s = d_i8_s.download();
+        bool zero_ok = true;
+        for (float s : h_fp8_s) zero_ok &= (s == 0.0f);
+        for (float s : h_i8_s) zero_ok &= (s == 0.0f);
+        for (uint8_t q : h_fp8) zero_ok &= (q == 0u);
+        for (int8_t q : h_i8) zero_ok &= (q == 0);
+        std::printf("%s s8tc_q8_0_1pass all-zero [%d,%d]\n", zero_ok ? "PASS" : "FAIL", rows, cols);
+        ok &= zero_ok;
+    }
     return ok;
 }
 

@@ -688,12 +688,8 @@ dequant_s8tc_8bit_q8_0_kernel(const uint8_t* __restrict__ w_tiles, uint8_t* __re
 
     const float s0 = amax0 * (1.0f / k_qmax);
     const float s1 = amax1 * (1.0f / k_qmax);
-    const float inv0 = (blks_per_part >= n_blks)
-                           ? ((amax0 > 0.0f) ? (k_qmax / amax0) : 0.0f)
-                           : ((s0 > 0.0f) ? (1.0f / s0) : 0.0f);
-    const float inv1 = (blks_per_part >= n_blks)
-                           ? ((amax1 > 0.0f) ? (k_qmax / amax1) : 0.0f)
-                           : ((s1 > 0.0f) ? (1.0f / s1) : 0.0f);
+    const float inv0 = (amax0 > 0.0f) ? (k_qmax / amax0) : 0.0f;
+    const float inv1 = (amax1 > 0.0f) ? (k_qmax / amax1) : 0.0f;
     if (blockIdx.y == 0 && wid == 0 && gth == 0) {
         if (r0 < rows) out_scales[r0] = s0;
         if (r1 < rows) out_scales[r1] = s1;

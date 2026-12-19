@@ -14,11 +14,10 @@ constexpr std::size_t k_min_l2_persist_cache_bytes = std::size_t{32} << 20;
 constexpr std::size_t k_min_l2_persist_max_bytes = std::size_t{16} << 20;
 constexpr int k_min_ctx_tokens = 16;
 constexpr int k_default_prefill_chunk_tokens = 2048;
-constexpr int k_wide_moe_24g_prefill_chunk_tokens = 4096;
+constexpr int k_hc_24g_prefill_chunk_tokens = 4096;
 
 constexpr int default_24g_prefill_chunk(const ModelConfig& model) noexcept {
-    return model.hc_count > 1 ? k_wide_moe_24g_prefill_chunk_tokens
-                              : k_default_prefill_chunk_tokens;
+    return model.hc_count > 1 ? k_hc_24g_prefill_chunk_tokens : k_default_prefill_chunk_tokens;
 }
 
 constexpr bool supports_l2_persist(const Facts& facts) noexcept {
