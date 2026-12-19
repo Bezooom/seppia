@@ -16,6 +16,7 @@ constexpr int wgemm_q8_k_align(ExpertFormat fmt) noexcept {
     switch (fmt) {
         case ExpertFormat::q8_0:
         case ExpertFormat::iq4_nl:
+        case ExpertFormat::mxfp4:
             return 128;
         case ExpertFormat::iq4_xs:
         case ExpertFormat::q4_k:
@@ -31,7 +32,13 @@ constexpr int wgemm_q8_k_align(ExpertFormat fmt) noexcept {
 constexpr bool wgemm_q8_supported_shape(ExpertFormat fmt, GateUpLayout layout, bool is_up, int m,
                                         int n, int k, bool is_swiglu = true) noexcept {
     if (m <= 0 || n <= 0 || k <= 0) return false;
-    if (is_up && (layout == GateUpLayout::nongated || !is_swiglu)) return false;
+    if (is_up) {
+        if (layout == GateUpLayout::nongated) {
+            if (fmt != ExpertFormat::mxfp4 || is_swiglu) return false;
+        } else if (!is_swiglu) {
+            return false;
+        }
+    }
     const int k_align = wgemm_q8_k_align(fmt);
     if (k_align == 0) return false;
     return (k % k_align) == 0 && (n % k_wgemm_q8_tn) == 0;

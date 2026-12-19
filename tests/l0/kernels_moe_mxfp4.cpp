@@ -11,8 +11,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -84,6 +87,32 @@ double rel_l2_err(const std::vector<float>& got, const std::vector<double>& ref)
         den += ref[i] * ref[i];
     }
     return den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+}
+
+struct CompareMetrics {
+    double rel_l2 = 0.0;
+    double cos_sim = 1.0;
+};
+
+CompareMetrics compare_bf16(const std::vector<uint16_t>& got_u16,
+                            const std::vector<uint16_t>& ref_u16) noexcept {
+    double num = 0.0;
+    double den_g = 0.0;
+    double den_r = 0.0;
+    double dot = 0.0;
+    for (std::size_t i = 0; i < ref_u16.size(); ++i) {
+        const double g = static_cast<double>(bf16_to_f32(got_u16[i]));
+        const double r = static_cast<double>(bf16_to_f32(ref_u16[i]));
+        const double d = g - r;
+        num += d * d;
+        den_g += g * g;
+        den_r += r * r;
+        dot += g * r;
+    }
+    const double rel = den_r > 0.0 ? std::sqrt(num / den_r) : std::sqrt(num);
+    const double cos =
+        (den_g > 0.0 && den_r > 0.0) ? (dot / std::sqrt(den_g * den_r)) : 1.0;
+    return {rel, cos};
 }
 
 void run_decode_case(const GpuContext& ctx, int hidden, int inter, int experts, int top_k,
@@ -419,13 +448,475 @@ void test_unhappy_paths(const GpuContext& ctx) {
         threw = true;
     }
     SEPPIA_TEST_CHECK(threw);
+
+    // wgemm_q8 MXFP4 predicate & alignment unhappy paths.
+    const kmoe::Shape sh_ok{4096, 1536, 8, 4, false, 0.0f, kmoe::MoeAct::swiglu, 0.0f};
+    const kmoe::Shape sh_ng{4096, 1536, 8, 4, false, 0.0f, kmoe::MoeAct::squared_relu_tanh, 16.0f};
+    const kmoe::Shape sh_bad_k{192, 256, 4, 2, false};
+    const kmoe::Shape sh_bad_n{256, 192, 4, 2, false, 0.0f, kmoe::MoeAct::squared_relu_tanh, 16.0f};
+    kmoe::LaunchPolicy pol_sm75 = pol;
+    pol_sm75.cc = 75;
+    SEPPIA_TEST_CHECK(
+        kmoe::wgemm_q8_supported(weights::ExpertFormat::mxfp4, weights::GateUpLayout::split, true,
+                                 pol, sh_ok));
+    SEPPIA_TEST_CHECK(kmoe::wgemm_q8_supported(weights::ExpertFormat::mxfp4,
+                                               weights::GateUpLayout::interleaved, true, pol,
+                                               sh_ok));
+    SEPPIA_TEST_CHECK(kmoe::wgemm_q8_supported(weights::ExpertFormat::mxfp4,
+                                               weights::GateUpLayout::nongated, true, pol, sh_ng));
+    SEPPIA_TEST_CHECK(!kmoe::wgemm_q8_supported(weights::ExpertFormat::mxfp4,
+                                                weights::GateUpLayout::nongated, true, pol, sh_ok));
+    SEPPIA_TEST_CHECK(!kmoe::wgemm_q8_supported(weights::ExpertFormat::mxfp4,
+                                                weights::GateUpLayout::split, true, pol, sh_ng));
+    SEPPIA_TEST_CHECK(!kmoe::wgemm_q8_supported(weights::ExpertFormat::mxfp4,
+                                                weights::GateUpLayout::split, true, pol, sh_bad_k));
+    SEPPIA_TEST_CHECK(!kmoe::wgemm_q8_supported(
+        weights::ExpertFormat::mxfp4, weights::GateUpLayout::nongated, true, pol, sh_bad_n));
+    SEPPIA_TEST_CHECK(!kmoe::wgemm_q8_supported(
+        weights::ExpertFormat::mxfp4, weights::GateUpLayout::split, true, pol_sm75, sh_ok));
+
+    weights::Expert mis_ex{};
+    mis_ex.w13 = reinterpret_cast<const void*>(0x1001);
+    mis_ex.w2 = reinterpret_cast<const void*>(0x1001);
+    mis_ex.w13_format = weights::ExpertFormat::mxfp4;
+    mis_ex.w2_format = weights::ExpertFormat::mxfp4;
+    mis_ex.gate_up = weights::GateUpLayout::split;
+    kmoe::RouteWork dummy_rw{};
+    dummy_rw.shape = sh_ok;
+    dummy_rw.tiles_n = reinterpret_cast<int32_t*>(0x1000);
+    dummy_rw.tiles = reinterpret_cast<kmoe::TileDesc*>(0x1000);
+    dummy_rw.pair_token = reinterpret_cast<int32_t*>(0x1000);
+    dummy_rw.pair_dst = reinterpret_cast<int32_t*>(0x1000);
+    SEPPIA_TEST_THROWS(
+        kmoe::wgemm_gate_up_q8(mis_ex, reinterpret_cast<const int8_t*>(0x1000),
+                               reinterpret_cast<const float*>(0x1000), 16, dummy_rw,
+                               reinterpret_cast<uint16_t*>(0x1000), pol, ctx.stream.get()),
+        std::runtime_error);
+}
+
+void run_q8_prefill_case(const GpuContext& ctx, int hidden, int inter, int experts, int top_k,
+                         weights::GateUpLayout layout, kmoe::MoeAct act, bool softcap,
+                         float swiglu_limit, float act_clamp, const std::vector<int>& m_values,
+                         bool extreme_ue8m0) {
+    LockGen gen(0x4F4D8800ULL ^
+                static_cast<uint64_t>(hidden * 13 + inter * 29 + experts * 7 +
+                                      static_cast<int>(layout) * 101));
+    const int w13_r = kernels::w13_rows(layout, inter);
+    const auto h_w13 = make_mxfp4_matrix(gen, experts * w13_r, hidden, extreme_ue8m0);
+    const auto h_w2 = make_mxfp4_matrix(gen, experts * hidden, inter, extreme_ue8m0);
+    DeviceArray<uint8_t> d_w13(h_w13), d_w2(h_w2);
+
+    weights::Expert ex{};
+    ex.w13 = d_w13.get();
+    ex.w2 = d_w2.get();
+    ex.w13_format = weights::ExpertFormat::mxfp4;
+    ex.w2_format = weights::ExpertFormat::mxfp4;
+    ex.gate_up = layout;
+
+    kmoe::Shape shape{};
+    shape.hidden = hidden;
+    shape.inter = inter;
+    shape.experts = experts;
+    shape.top_k = top_k;
+    shape.softcap_act = softcap;
+    shape.swiglu_limit = swiglu_limit;
+    shape.act = act;
+    shape.act_clamp = act_clamp;
+
+    const kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+    SEPPIA_TEST_CHECK(kmoe::wgemm_q8_supported(weights::ExpertFormat::mxfp4, layout, true, pol,
+                                               shape));
+    SEPPIA_TEST_CHECK(kmoe::wgemm_q8_supported(weights::ExpertFormat::mxfp4,
+                                               weights::GateUpLayout::interleaved, false, pol,
+                                               shape));
+
+    for (int tokens : m_values) {
+        const int nslots = tokens * top_k;
+        const float x_amp = 2.0f / std::sqrt(static_cast<float>(hidden));
+        const auto h_xf = gen.vec_bf16(static_cast<std::size_t>(tokens) * hidden, x_amp);
+        std::vector<uint16_t> h_xb(h_xf.size());
+        for (std::size_t i = 0; i < h_xf.size(); ++i) h_xb[i] = f32_to_bf16(h_xf[i]);
+        std::vector<int32_t> h_idx(static_cast<std::size_t>(nslots));
+        for (int t = 0; t < tokens; ++t) {
+            for (int k = 0; k < top_k; ++k) {
+                h_idx[static_cast<std::size_t>(t * top_k + k)] = (t * 5 + k * 3) % experts;
+            }
+        }
+
+        DeviceArray<uint16_t> d_x(h_xb);
+        DeviceArray<int32_t> d_idx(h_idx);
+        DeviceArray<uint8_t> d_rws(kmoe::route_scratch_bytes(tokens, shape));
+        kmoe::Workspace rws{d_rws.get(), d_rws.bytes(), nullptr, 0};
+        const kmoe::RouteWork rw = kmoe::bind_route_work(rws, tokens, shape);
+        kmoe::route(d_idx.get(), tokens, rw, ctx.stream.get());
+
+        DeviceArray<uint16_t> d_act_ref(static_cast<std::size_t>(nslots) * inter);
+        DeviceArray<uint16_t> d_dn_ref(static_cast<std::size_t>(nslots) * hidden);
+        d_act_ref.poison(0xA5, ctx.stream.get());
+        d_dn_ref.poison(0xA5, ctx.stream.get());
+        kmoe::wgemm_gate_up(ex, d_x.get(), tokens, rw, d_act_ref.get(), pol, ctx.stream.get());
+        kmoe::wgemm_down(ex, d_act_ref.get(), tokens, rw, d_dn_ref.get(), pol, ctx.stream.get());
+
+        DeviceArray<int8_t> d_x_i8(static_cast<std::size_t>(tokens) * hidden);
+        DeviceArray<float> d_x_ds(static_cast<std::size_t>(tokens) * (hidden / 32) * 2);
+        DeviceArray<uint16_t> d_act_q8(static_cast<std::size_t>(nslots) * inter);
+        DeviceArray<int8_t> d_act_i8(static_cast<std::size_t>(nslots) * inter);
+        DeviceArray<float> d_act_ds(static_cast<std::size_t>(nslots) * (inter / 32) * 2);
+        DeviceArray<uint16_t> d_dn_q8(static_cast<std::size_t>(nslots) * hidden);
+        DeviceArray<uint16_t> d_dn_chain(static_cast<std::size_t>(nslots) * hidden);
+        d_act_q8.poison(0x5A, ctx.stream.get());
+        d_dn_q8.poison(0x5A, ctx.stream.get());
+        d_dn_chain.poison(0x5A, ctx.stream.get());
+
+        kmoe::quantize_q8(d_x.get(), tokens, hidden, d_x_i8.get(), d_x_ds.get(), ctx.stream.get());
+        kmoe::wgemm_gate_up_q8(ex, d_x_i8.get(), d_x_ds.get(), tokens, rw, d_act_q8.get(), pol,
+                               ctx.stream.get());
+        kmoe::quantize_q8(d_act_ref.get(), nslots, inter, d_act_i8.get(), d_act_ds.get(),
+                          ctx.stream.get());
+        kmoe::wgemm_down_q8(ex, d_act_i8.get(), d_act_ds.get(), tokens, rw, d_dn_q8.get(), pol,
+                            ctx.stream.get());
+        kmoe::quantize_q8(d_act_q8.get(), nslots, inter, d_act_i8.get(), d_act_ds.get(),
+                          ctx.stream.get());
+        kmoe::wgemm_down_q8(ex, d_act_i8.get(), d_act_ds.get(), tokens, rw, d_dn_chain.get(), pol,
+                            ctx.stream.get());
+        ctx.sync();
+
+        const auto h_act_ref = d_act_ref.download();
+        const auto h_dn_ref = d_dn_ref.download();
+        const auto up_m = compare_bf16(d_act_q8.download(), h_act_ref);
+        const auto dn_m = compare_bf16(d_dn_q8.download(), h_dn_ref);
+        const auto ch_m = compare_bf16(d_dn_chain.download(), h_dn_ref);
+        if (up_m.rel_l2 >= 1e-2 || up_m.cos_sim <= 0.999 || dn_m.rel_l2 >= 1e-2 ||
+            dn_m.cos_sim <= 0.999 || ch_m.rel_l2 >= 1.5e-2 || ch_m.cos_sim <= 0.999) {
+            std::fprintf(stderr,
+                         "FAIL mxfp4 i8tc H=%d I=%d E=%d K=%d lay=%d M=%d "
+                         "up(rel=%.5f cos=%.6f) dn(rel=%.5f cos=%.6f) ch(rel=%.5f cos=%.6f)\n",
+                         hidden, inter, experts, top_k, static_cast<int>(layout), tokens,
+                         up_m.rel_l2, up_m.cos_sim, dn_m.rel_l2, dn_m.cos_sim, ch_m.rel_l2,
+                         ch_m.cos_sim);
+        }
+        SEPPIA_TEST_CHECK(up_m.rel_l2 < 1e-2);
+        SEPPIA_TEST_CHECK(up_m.cos_sim > 0.999);
+        SEPPIA_TEST_CHECK(dn_m.rel_l2 < 1e-2);
+        SEPPIA_TEST_CHECK(dn_m.cos_sim > 0.999);
+        SEPPIA_TEST_CHECK(ch_m.rel_l2 < 1.5e-2);
+        SEPPIA_TEST_CHECK(ch_m.cos_sim > 0.999);
+    }
+}
+
+void test_nn_moe_prefill_dispatch(const GpuContext& ctx) {
+    LockGen gen(0x4F4D1234ULL);
+    const int hidden = 512;
+    const int inter = 512;
+    const int experts = 8;
+    const int top_k = 4;
+    const int tokens = 64;
+
+    const auto h_w13 = make_mxfp4_matrix(gen, experts * 2 * inter, hidden);
+    const auto h_w2 = make_mxfp4_matrix(gen, experts * hidden, inter);
+    DeviceArray<uint8_t> d_w13(h_w13), d_w2(h_w2);
+
+    weights::Expert ex{};
+    ex.w13 = d_w13.get();
+    ex.w2 = d_w2.get();
+    ex.w13_format = weights::ExpertFormat::mxfp4;
+    ex.w2_format = weights::ExpertFormat::mxfp4;
+    ex.gate_up = weights::GateUpLayout::split;
+
+    kmoe::Shape shape{};
+    shape.hidden = hidden;
+    shape.inter = inter;
+    shape.experts = experts;
+    shape.top_k = top_k;
+    shape.softcap_act = false;
+    shape.act = kmoe::MoeAct::swiglu;
+
+    nn::MoE mod{};
+    mod.experts = ex;
+    mod.shape = shape;
+    mod.facts = &ctx.facts;
+    mod.paths = &ctx.paths;
+    mod.router_score = RouterScore::softmax;
+
+    const float x_amp = 2.0f / std::sqrt(static_cast<float>(hidden));
+    const auto h_xf = gen.vec_bf16(static_cast<std::size_t>(tokens) * hidden, x_amp);
+    std::vector<uint16_t> h_xb(h_xf.size());
+    for (std::size_t i = 0; i < h_xf.size(); ++i) h_xb[i] = f32_to_bf16(h_xf[i]);
+    const auto h_logits = gen.vec_bf16(static_cast<std::size_t>(tokens) * experts, 1.0f);
+
+    DeviceArray<uint16_t> d_x(h_xb);
+    DeviceArray<float> d_logits(h_logits);
+    DeviceArray<uint16_t> d_out(static_cast<std::size_t>(tokens) * hidden);
+    d_out.poison(0xA5, ctx.stream.get());
+
+    const auto wb = mod.workspace_bytes(1, tokens);
+    DeviceArray<uint8_t> d_ws(std::max<std::size_t>(wb.scratch_bytes, 256));
+    kmoe::Workspace mws{d_ws.get(), d_ws.bytes(), nullptr, 0};
+
+    auto x_view = nn::Tensor<const __nv_bfloat16>{
+        reinterpret_cast<const __nv_bfloat16*>(d_x.get()), tokens, hidden};
+    auto out_view =
+        nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out.get()), tokens, hidden};
+
+    nn::Ctx mctx = nn::Ctx::measure();
+    mod.prefill(mctx, x_view, d_logits.get(), out_view, mws, nullptr, RouterScore::softmax);
+    DeviceArray<uint8_t> d_arena(std::max<std::size_t>(mctx.peak_bytes, 256));
+    nn::Ctx ectx = nn::Ctx::over(d_arena.get(), d_arena.bytes(), ctx.stream.get());
+    mod.prefill(ectx, x_view, d_logits.get(), out_view, mws, nullptr, RouterScore::softmax);
+
+    // Reference via explicit topk + route + BF16-TC wgemm + combine.
+    DeviceArray<int32_t> d_idx(static_cast<std::size_t>(tokens) * top_k);
+    DeviceArray<float> d_wts(static_cast<std::size_t>(tokens) * top_k);
+    DeviceArray<uint8_t> d_rws(kmoe::route_scratch_bytes(tokens, shape));
+    kmoe::Workspace rws{d_rws.get(), d_rws.bytes(), nullptr, 0};
+    const kmoe::RouteWork rw = kmoe::bind_route_work(rws, tokens, shape);
+    kmoe::topk(d_logits.get(), nullptr, tokens, d_idx.get(), d_wts.get(), rw.counts,
+               ctx.stream.get(), shape, RouterScore::softmax);
+    kmoe::route(d_idx.get(), tokens, rw, ctx.stream.get());
+    const kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+    DeviceArray<uint16_t> d_act(static_cast<std::size_t>(tokens * top_k) * inter);
+    DeviceArray<uint16_t> d_dn(static_cast<std::size_t>(tokens * top_k) * hidden);
+    DeviceArray<uint16_t> d_ref(static_cast<std::size_t>(tokens) * hidden);
+    kmoe::wgemm_gate_up(ex, d_x.get(), tokens, rw, d_act.get(), pol, ctx.stream.get());
+    kmoe::wgemm_down(ex, d_act.get(), tokens, rw, d_dn.get(), pol, ctx.stream.get());
+    kmoe::combine(d_dn.get(), d_wts.get(), tokens, d_ref.get(), ctx.stream.get(), shape);
+    ctx.sync();
+
+    const auto m = compare_bf16(d_out.download(), d_ref.download());
+    if (m.rel_l2 >= 1.5e-2 || m.cos_sim <= 0.999) {
+        std::fprintf(stderr, "FAIL nn::MoE::prefill mxfp4 rel=%.5f cos=%.6f peak=%zu\n",
+                     m.rel_l2, m.cos_sim, mctx.peak_bytes);
+    }
+    if (ctx.facts.cc() >= 80 && ctx.facts.cc() < 120) {
+        const std::size_t q8_extra =
+            static_cast<std::size_t>(tokens * top_k) * inter +
+            static_cast<std::size_t>(tokens * top_k) * (inter / 32) * 2 * sizeof(float);
+        const std::size_t base_min =
+            static_cast<std::size_t>(tokens * top_k) * (inter + hidden) * sizeof(uint16_t);
+        SEPPIA_TEST_CHECK(mctx.peak_bytes >= base_min + q8_extra);
+    }
+    SEPPIA_TEST_CHECK(m.rel_l2 < 1.5e-2);
+    SEPPIA_TEST_CHECK(m.cos_sim > 0.999);
+}
+
+void run_bench_or_ncu(const GpuContext& ctx, int mode, int ncu_m, int ncu_inter, bool ncu_nongated) {
+    // mode: 1 = bench matrix, 2 = ncu bf16, 3 = ncu q8
+    struct BenchCase {
+        const char* name;
+        int hidden;
+        int inter;
+        int experts;
+        int top_k;
+        weights::GateUpLayout layout;
+        kmoe::MoeAct act;
+        std::vector<int> ms;
+    };
+    std::vector<BenchCase> cases;
+    if (mode == 1) {
+        cases.push_back({"NemoChonk-gated-I1536", 4096, 1536, 16, 4, weights::GateUpLayout::split,
+                         kmoe::MoeAct::swiglu, {16, 64, 256, 512, 1024, 2048}});
+        cases.push_back({"NemoChonk-nongated-I3072", 4096, 3072, 16, 4,
+                         weights::GateUpLayout::nongated, kmoe::MoeAct::squared_relu_tanh,
+                         {16, 64, 256, 512, 1024, 2048}});
+        cases.push_back({"Qwen4-gated-I512", 2048, 512, 32, 8, weights::GateUpLayout::split,
+                         kmoe::MoeAct::swiglu, {64, 256, 1024, 2048}});
+    } else {
+        cases.push_back({ncu_nongated ? "NCU-nongated" : "NCU-gated", 4096, ncu_inter, 16, 4,
+                         ncu_nongated ? weights::GateUpLayout::nongated
+                                      : weights::GateUpLayout::split,
+                         ncu_nongated ? kmoe::MoeAct::squared_relu_tanh : kmoe::MoeAct::swiglu,
+                         {ncu_m}});
+    }
+
+    const kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+    cudaEvent_t ev0{}, ev1{};
+    CUDA_CHECK(cudaEventCreate(&ev0));
+    CUDA_CHECK(cudaEventCreate(&ev1));
+
+    for (const auto& tc : cases) {
+        LockGen gen(0x4F4DBECCULL ^ static_cast<uint64_t>(tc.hidden + tc.inter * 7));
+        const int w13_r = kernels::w13_rows(tc.layout, tc.inter);
+        const auto h_w13 = make_mxfp4_matrix(gen, tc.experts * w13_r, tc.hidden);
+        const auto h_w2 = make_mxfp4_matrix(gen, tc.experts * tc.hidden, tc.inter);
+        DeviceArray<uint8_t> d_w13(h_w13), d_w2(h_w2);
+
+        weights::Expert ex{};
+        ex.w13 = d_w13.get();
+        ex.w2 = d_w2.get();
+        ex.w13_format = weights::ExpertFormat::mxfp4;
+        ex.w2_format = weights::ExpertFormat::mxfp4;
+        ex.gate_up = tc.layout;
+
+        kmoe::Shape shape{};
+        shape.hidden = tc.hidden;
+        shape.inter = tc.inter;
+        shape.experts = tc.experts;
+        shape.top_k = tc.top_k;
+        shape.softcap_act = false;
+        shape.act = tc.act;
+        shape.act_clamp = (tc.act == kmoe::MoeAct::squared_relu_tanh) ? 16.0f : 0.0f;
+
+        if (mode == 1) {
+            std::printf("\n=== %s (H=%d, I=%d, w13_N=%d, E=%d, K=%d) ===\n", tc.name, tc.hidden,
+                        tc.inter, w13_r, tc.experts, tc.top_k);
+            std::printf(
+                "  M    | BF16 up/dn/tot (us)      | Q8 up/dn/tot+q (us)      | TFLOPS B->Q  | "
+                "Speedup | rel_l2(up/dn)\n");
+        }
+
+        for (int tokens : tc.ms) {
+            const int nslots = tokens * tc.top_k;
+            const auto h_xf = gen.vec_bf16(static_cast<std::size_t>(tokens) * tc.hidden, 0.35f);
+            std::vector<uint16_t> h_xb(h_xf.size());
+            for (std::size_t i = 0; i < h_xf.size(); ++i) h_xb[i] = f32_to_bf16(h_xf[i]);
+            std::vector<int32_t> h_idx(static_cast<std::size_t>(nslots));
+            for (int t = 0; t < tokens; ++t) {
+                for (int k = 0; k < tc.top_k; ++k) {
+                    h_idx[static_cast<std::size_t>(t * tc.top_k + k)] =
+                        (t * 7 + k * 3) % tc.experts;
+                }
+            }
+
+            DeviceArray<uint16_t> d_x(h_xb);
+            DeviceArray<int32_t> d_idx(h_idx);
+            DeviceArray<uint8_t> d_rws(kmoe::route_scratch_bytes(tokens, shape));
+            kmoe::Workspace rws{d_rws.get(), d_rws.bytes(), nullptr, 0};
+            const kmoe::RouteWork rw = kmoe::bind_route_work(rws, tokens, shape);
+            kmoe::route(d_idx.get(), tokens, rw, ctx.stream.get());
+
+            DeviceArray<uint16_t> d_act_bf(static_cast<std::size_t>(nslots) * tc.inter);
+            DeviceArray<uint16_t> d_dn_bf(static_cast<std::size_t>(nslots) * tc.hidden);
+            DeviceArray<int8_t> d_x_i8(static_cast<std::size_t>(tokens) * tc.hidden);
+            DeviceArray<float> d_x_ds(static_cast<std::size_t>(tokens) * (tc.hidden / 32) * 2);
+            DeviceArray<uint16_t> d_act_q8(static_cast<std::size_t>(nslots) * tc.inter);
+            DeviceArray<int8_t> d_act_i8(static_cast<std::size_t>(nslots) * tc.inter);
+            DeviceArray<float> d_act_ds(static_cast<std::size_t>(nslots) * (tc.inter / 32) * 2);
+            DeviceArray<uint16_t> d_dn_q8(static_cast<std::size_t>(nslots) * tc.hidden);
+
+            if (mode == 2) {
+                kmoe::wgemm_gate_up(ex, d_x.get(), tokens, rw, d_act_bf.get(), pol,
+                                    ctx.stream.get());
+                kmoe::wgemm_down(ex, d_act_bf.get(), tokens, rw, d_dn_bf.get(), pol,
+                                 ctx.stream.get());
+                ctx.sync();
+                continue;
+            }
+            if (mode == 3) {
+                kmoe::quantize_q8(d_x.get(), tokens, tc.hidden, d_x_i8.get(), d_x_ds.get(),
+                                  ctx.stream.get());
+                kmoe::wgemm_gate_up_q8(ex, d_x_i8.get(), d_x_ds.get(), tokens, rw, d_act_q8.get(),
+                                       pol, ctx.stream.get());
+                kmoe::quantize_q8(d_act_q8.get(), nslots, tc.inter, d_act_i8.get(), d_act_ds.get(),
+                                  ctx.stream.get());
+                kmoe::wgemm_down_q8(ex, d_act_i8.get(), d_act_ds.get(), tokens, rw, d_dn_q8.get(),
+                                    pol, ctx.stream.get());
+                ctx.sync();
+                continue;
+            }
+
+            // Accuracy check first.
+            kmoe::wgemm_gate_up(ex, d_x.get(), tokens, rw, d_act_bf.get(), pol, ctx.stream.get());
+            kmoe::wgemm_down(ex, d_act_bf.get(), tokens, rw, d_dn_bf.get(), pol, ctx.stream.get());
+            kmoe::quantize_q8(d_x.get(), tokens, tc.hidden, d_x_i8.get(), d_x_ds.get(),
+                              ctx.stream.get());
+            kmoe::wgemm_gate_up_q8(ex, d_x_i8.get(), d_x_ds.get(), tokens, rw, d_act_q8.get(), pol,
+                                   ctx.stream.get());
+            kmoe::quantize_q8(d_act_q8.get(), nslots, tc.inter, d_act_i8.get(), d_act_ds.get(),
+                              ctx.stream.get());
+            kmoe::wgemm_down_q8(ex, d_act_i8.get(), d_act_ds.get(), tokens, rw, d_dn_q8.get(), pol,
+                                ctx.stream.get());
+            ctx.sync();
+            const auto up_m = compare_bf16(d_act_q8.download(), d_act_bf.download());
+            const auto dn_m = compare_bf16(d_dn_q8.download(), d_dn_bf.download());
+
+            auto time_us = [&](auto&& fn) -> double {
+                constexpr int k_warm = 5;
+                constexpr int k_iters = 20;
+                for (int i = 0; i < k_warm; ++i) fn();
+                CUDA_CHECK(cudaEventRecord(ev0, ctx.stream.get()));
+                for (int i = 0; i < k_iters; ++i) fn();
+                CUDA_CHECK(cudaEventRecord(ev1, ctx.stream.get()));
+                CUDA_CHECK(cudaEventSynchronize(ev1));
+                float ms = 0.0f;
+                CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+                return static_cast<double>(ms) * 1000.0 / k_iters;
+            };
+
+            const double bf_up = time_us([&] {
+                kmoe::wgemm_gate_up(ex, d_x.get(), tokens, rw, d_act_bf.get(), pol,
+                                    ctx.stream.get());
+            });
+            const double bf_dn = time_us([&] {
+                kmoe::wgemm_down(ex, d_act_bf.get(), tokens, rw, d_dn_bf.get(), pol,
+                                 ctx.stream.get());
+            });
+            const double q8_up = time_us([&] {
+                kmoe::wgemm_gate_up_q8(ex, d_x_i8.get(), d_x_ds.get(), tokens, rw, d_act_q8.get(),
+                                       pol, ctx.stream.get());
+            });
+            const double q8_dn = time_us([&] {
+                kmoe::wgemm_down_q8(ex, d_act_i8.get(), d_act_ds.get(), tokens, rw, d_dn_q8.get(),
+                                    pol, ctx.stream.get());
+            });
+            const double q8_tot = time_us([&] {
+                kmoe::quantize_q8(d_x.get(), tokens, tc.hidden, d_x_i8.get(), d_x_ds.get(),
+                                  ctx.stream.get());
+                kmoe::wgemm_gate_up_q8(ex, d_x_i8.get(), d_x_ds.get(), tokens, rw, d_act_q8.get(),
+                                       pol, ctx.stream.get());
+                kmoe::quantize_q8(d_act_q8.get(), nslots, tc.inter, d_act_i8.get(), d_act_ds.get(),
+                                  ctx.stream.get());
+                kmoe::wgemm_down_q8(ex, d_act_i8.get(), d_act_ds.get(), tokens, rw, d_dn_q8.get(),
+                                    pol, ctx.stream.get());
+            });
+            const double bf_tot = time_us([&] {
+                kmoe::wgemm_gate_up(ex, d_x.get(), tokens, rw, d_act_bf.get(), pol,
+                                    ctx.stream.get());
+                kmoe::wgemm_down(ex, d_act_bf.get(), tokens, rw, d_dn_bf.get(), pol,
+                                 ctx.stream.get());
+            });
+            const double flops_up =
+                2.0 * static_cast<double>(nslots) * static_cast<double>(w13_r) * tc.hidden;
+            const double flops_dn =
+                2.0 * static_cast<double>(nslots) * static_cast<double>(tc.hidden) * tc.inter;
+            const double flops_tot = flops_up + flops_dn;
+            const double tf_bf = flops_tot / (bf_tot * 1e6);
+            const double tf_q8 = flops_tot / (q8_tot * 1e6);
+            std::printf(
+                "%5d | %6.1f / %6.1f / %6.1f | %6.1f / %6.1f / %6.1f | %5.1f->%5.1f | %5.2fx  | "
+                "%.4f/%.4f\n",
+                tokens, bf_up, bf_dn, bf_tot, q8_up, q8_dn, q8_tot, tf_bf, tf_q8,
+                bf_tot / q8_tot, up_m.rel_l2, dn_m.rel_l2);
+        }
+    }
+    CUDA_CHECK(cudaEventDestroy(ev0));
+    CUDA_CHECK(cudaEventDestroy(ev1));
 }
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
-    return seppia::test::run("kernels_moe_mxfp4", [] {
+    int mode = 0;
+    bool fast = false;
+    int ncu_m = 1024;
+    int ncu_inter = 1536;
+    bool ncu_nongated = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "--fast") fast = true;
+        else if (arg == "--bench") mode = 1;
+        else if (arg == "--ncu-bf16") mode = 2;
+        else if (arg == "--ncu-q8") mode = 3;
+        else if (arg == "--nongated") ncu_nongated = true;
+        else if (arg == "--M" && i + 1 < argc) ncu_m = std::atoi(argv[++i]);
+        else if (arg == "--inter" && i + 1 < argc) ncu_inter = std::atoi(argv[++i]);
+    }
+    if (mode != 0) {
+        GpuContext ctx;
+        run_bench_or_ncu(ctx, mode, ncu_m, ncu_inter, ncu_nongated);
+        return 0;
+    }
+    return seppia::test::run("kernels_moe_mxfp4", [fast] {
         GpuContext ctx;
         run_decode_case(ctx, 768, 512, 64, 10, weights::GateUpLayout::nongated,
                         kmoe::MoeAct::squared_relu_tanh, 16.0f, {1, 2, 3, 4, 8}, true, true);
@@ -437,6 +928,27 @@ int main() {
                         kmoe::MoeAct::swiglu, 0.0f, {1, 4}, true, false);
         test_graph_replay_split_u4(ctx);
         test_wgemm_mxfp4_prefill(ctx);
+        const std::vector<int> ms_small = fast ? std::vector<int>{16, 64}
+                                               : std::vector<int>{16, 64, 256, 1024};
+        run_q8_prefill_case(ctx, 512, 256, 8, 4, weights::GateUpLayout::split, kmoe::MoeAct::swiglu,
+                            false, 0.0f, 0.0f, ms_small, true);
+        run_q8_prefill_case(ctx, 512, 256, 8, 4, weights::GateUpLayout::interleaved,
+                            kmoe::MoeAct::swiglu, true, 0.0f, 0.0f, {16, 64}, false);
+        run_q8_prefill_case(ctx, 512, 256, 8, 4, weights::GateUpLayout::split, kmoe::MoeAct::swiglu,
+                            false, 7.0f, 0.0f, {64}, false);
+        run_q8_prefill_case(ctx, 512, 256, 8, 4, weights::GateUpLayout::nongated,
+                            kmoe::MoeAct::squared_relu_tanh, false, 0.0f, 16.0f, ms_small, true);
+        if (!fast) {
+            run_q8_prefill_case(ctx, 2048, 512, 16, 4, weights::GateUpLayout::split,
+                                kmoe::MoeAct::swiglu, false, 0.0f, 0.0f, {64, 1024}, false);
+            run_q8_prefill_case(ctx, 4096, 1536, 8, 4, weights::GateUpLayout::split,
+                                kmoe::MoeAct::swiglu, false, 0.0f, 0.0f, {16, 64, 256, 1024, 2048},
+                                false);
+            run_q8_prefill_case(ctx, 4096, 1536, 8, 4, weights::GateUpLayout::nongated,
+                                kmoe::MoeAct::squared_relu_tanh, false, 0.0f, 16.0f,
+                                {64, 1024, 2048}, false);
+        }
+        test_nn_moe_prefill_dispatch(ctx);
         test_unhappy_paths(ctx);
     });
 }

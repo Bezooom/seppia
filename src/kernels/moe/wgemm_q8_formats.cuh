@@ -18,7 +18,8 @@ struct WgemmQ8Cfg {
     static constexpr bool k_sub16 =
         (k_fmt == ExpertFormat::q6_k || k_fmt == ExpertFormat::q3_k);
     static constexpr bool k_blk32 =
-        (k_fmt == ExpertFormat::q8_0 || k_fmt == ExpertFormat::iq4_nl);
+        (k_fmt == ExpertFormat::q8_0 || k_fmt == ExpertFormat::iq4_nl ||
+         k_fmt == ExpertFormat::mxfp4);
     static constexpr int k_wstride_bytes =
         (k_fmt == ExpertFormat::q8_0)
             ? 144
@@ -32,12 +33,59 @@ struct WgemmQ8Cfg {
     static_assert(k_tm == 32 || k_tm == 64);
     static_assert(k_fmt != ExpertFormat::q8_0 || k_tm == 32);
     static_assert(k_smem_bytes <= 49152);
+    static_assert(k_smem_bytes >= k_tm * 136 * static_cast<int>(sizeof(uint16_t)));
 };
 
 __device__ __forceinline__ uint32_t dec_q3k_word(uint32_t qw, uint32_t hw, int sub, int shift) {
     const uint32_t lo = (qw >> shift) & 0x03030303u;
     const uint32_t hi = ((sub <= 2) ? (hw << (2 - sub)) : (hw >> (sub - 2))) & 0x04040404u;
     return ((lo | hi) + 0x7C7C7C7Cu) ^ 0x80808080u;
+}
+
+__device__ __forceinline__ uint32_t mxfp4_sel_to_s8x4(uint32_t sel) {
+    constexpr uint32_t k_pos_lo = 0x03020100u;
+    constexpr uint32_t k_pos_hi = 0x0C080604u;
+    constexpr uint32_t k_neg_lo = 0xFDFEFF00u;
+    constexpr uint32_t k_neg_hi = 0xF4F8FAFCu;
+    const uint32_t sel7 = sel & 0x7777u;
+    const uint32_t pos = __byte_perm(k_pos_lo, k_pos_hi, sel7);
+    const uint32_t neg = __byte_perm(k_neg_lo, k_neg_hi, sel7);
+    const uint32_t smask = __byte_perm(0x0000FF00u, 0u, (sel >> 3) & 0x1111u);
+    return (pos & ~smask) | (neg & smask);
+}
+
+__device__ __forceinline__ void mxfp4_u32_to_s8x4_pair(uint32_t q32, uint32_t& lo_out,
+                                                       uint32_t& hi_out) {
+    const uint32_t q4 = q32 >> 4;
+    const uint32_t p_lo = (q32 & 0x000F000Fu) | (q4 & 0x00F000F0u);
+    const uint32_t p_hi = (q4 & 0x000F000Fu) | ((q32 >> 8) & 0x00F000F0u);
+    lo_out = mxfp4_sel_to_s8x4(__byte_perm(p_lo, 0u, 0x4420u));
+    hi_out = mxfp4_sel_to_s8x4(__byte_perm(p_hi, 0u, 0x4420u));
+}
+
+__device__ __forceinline__ void load_w_mxfp4_half(unsigned char* ws, int tid, const uint8_t* wbase0,
+                                                  const uint8_t* wbase1, int row_bytes, int ks) {
+    constexpr int k_wstride = 80;
+    const int ks_off = ks * 68;
+    const int grp = tid >> 4;
+    const int col_off = (tid & 15) * 4;
+    const std::size_t base_off = static_cast<std::size_t>(grp) * row_bytes + ks_off + col_off;
+    const std::size_t step16 = static_cast<std::size_t>(16) * row_bytes;
+    const uint8_t* p0 = wbase0 + base_off;
+    const uint8_t* p1 = wbase1 + base_off;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int r = grp + i * 16;
+        cp_async4(ws + r * k_wstride + col_off, p0);
+        cp_async4(ws + (64 + r) * k_wstride + col_off, p1);
+        p0 += step16;
+        p1 += step16;
+    }
+    if (tid < 128) {
+        const uint8_t* tb = (tid < 64) ? wbase0 : wbase1;
+        cp_async4(ws + tid * k_wstride + 64,
+                  tb + static_cast<std::size_t>(tid & 63) * row_bytes + ks_off + 64);
+    }
 }
 
 template <ExpertFormat k_fmt, bool k_s8tc = false>
@@ -132,6 +180,8 @@ __device__ __forceinline__ void load_w_half_q8(unsigned char* w_smem, uint32_t s
             cp_async16(ws + r * k_wstride + c16, p0);
             cp_async16(ws + (64 + r) * k_wstride + c16, p1);
         }
+    } else if constexpr (k_fmt == ExpertFormat::mxfp4) {
+        load_w_mxfp4_half(ws, tid, wbase0, wbase1, row_bytes, ks);
     } else if constexpr (k_fmt == ExpertFormat::iq4_nl) {
         const int r = tid >> 2;
         const int b = tid & 3;
@@ -250,6 +300,9 @@ __device__ __forceinline__ void decode_q8_scale(const unsigned char* ws, int col
               static_cast<float>(sc);
         s_b = __half2float(__ushort_as_half(static_cast<uint16_t>(hdr.x >> 16))) *
               static_cast<float>(mv);
+    } else if constexpr (k_fmt == ExpertFormat::mxfp4) {
+        s_a = quant_e8m0_to_f32_half(row_blk[kk_g * 17]);
+        s_b = 0.0f;
     } else if constexpr (k_fmt == ExpertFormat::iq4_nl || k_fmt == ExpertFormat::q8_0) {
         s_a = quant_f16_to_f32(*reinterpret_cast<const uint16_t*>(row_blk + kk_g * 2));
         s_b = 0.0f;
@@ -332,7 +385,17 @@ __device__ __forceinline__ void decode_w_half_q8(const unsigned char* ws, int wa
             const int base_n = (k_mode == WgemmMode::up && k_split) ? (nt * 64 + warp * 8)
                                                                     : (warp * 16 + nt * 8);
             const unsigned char* rb = ws + (base_n + g) * k_wstride;
-            if constexpr (k_fmt == ExpertFormat::iq4_xs || k_fmt == ExpertFormat::iq4_nl) {
+            if constexpr (k_fmt == ExpertFormat::mxfp4) {
+                const int off = kk * 17 + 1 + c * 4;
+                const int w_idx = off >> 2;
+                const unsigned rem = static_cast<unsigned>((kk + 1) & 3);
+                const auto* rw = reinterpret_cast<const uint32_t*>(rb);
+                const uint32_t w0 = rw[w_idx];
+                const uint32_t q32 =
+                    (rem == 0u) ? w0 : __funnelshift_r(w0, rw[w_idx + 1], rem * 8u);
+                mxfp4_u32_to_s8x4_pair(q32, b0[nt], b1[nt]);
+                asm volatile("" : "+r"(b0[nt]), "+r"(b1[nt]));
+            } else if constexpr (k_fmt == ExpertFormat::iq4_xs || k_fmt == ExpertFormat::iq4_nl) {
                 const uint32_t q32 = *reinterpret_cast<const uint32_t*>(rb + 16 + kk * 16 + c * 4);
                 b0[nt] = iq4_lo_to_s8x4(q32);
                 b1[nt] = iq4_hi_to_s8x4(q32);

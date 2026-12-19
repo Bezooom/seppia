@@ -36,6 +36,10 @@ constexpr int smem_for_tile(int tile_m) noexcept {
 }
 
 constexpr int q8_smem_bytes(int tile_m, ExpertFormat fmt) noexcept {
+    static_assert(WgemmQ8Cfg<32, ExpertFormat::mxfp4>::k_smem_bytes ==
+                  WgemmQ8Cfg<32, ExpertFormat::q4_k>::k_smem_bytes);
+    static_assert(WgemmQ8Cfg<64, ExpertFormat::mxfp4>::k_smem_bytes ==
+                  WgemmQ8Cfg<64, ExpertFormat::q4_k>::k_smem_bytes);
     if (fmt == ExpertFormat::q8_0) return smem_for_tile<ExpertFormat::q8_0>(32);
     if (fmt == ExpertFormat::q5_k || fmt == ExpertFormat::q6_k) {
         return smem_for_tile<ExpertFormat::q5_k>(tile_m);
@@ -165,9 +169,9 @@ __device__ __forceinline__ void run_q8_stage(const unsigned char* ws, uint32_t a
             } else if (mt + 1 < k_mt) {
                 ldmatrix_x4(an, a_kk + static_cast<uint32_t>((mt + 1) * 16 * C::k_bk));
             }
-            const float2 ar0 = ads_stage[(mt * 16 + g) * 4 + kk_sw];
-            const float2 ar8 = ads_stage[(mt * 16 + g + 8) * 4 + kk_sw];
             if constexpr (C::k_sub16) {
+                const float ar0x = ads_stage[(mt * 16 + g) * 4 + kk_sw].x;
+                const float ar8x = ads_stage[(mt * 16 + g + 8) * 4 + kk_sw].x;
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
                     const int src_lane = (nt * 4 + kk) * 4 + c;
@@ -177,34 +181,36 @@ __device__ __forceinline__ void run_q8_stage(const unsigned char* ws, uint32_t a
                     mma_m16n8k32_s8_bias(t, ac, b0[nt], 0u);
                     acc[mt][nt][0] =
                         fmaf(__uint_as_float(static_cast<uint32_t>(t[0])) - 12582912.0f,
-                             sa0 * ar0.x, acc[mt][nt][0]);
+                             sa0 * ar0x, acc[mt][nt][0]);
                     acc[mt][nt][1] =
                         fmaf(__uint_as_float(static_cast<uint32_t>(t[1])) - 12582912.0f,
-                             sa1 * ar0.x, acc[mt][nt][1]);
+                             sa1 * ar0x, acc[mt][nt][1]);
                     acc[mt][nt][2] =
                         fmaf(__uint_as_float(static_cast<uint32_t>(t[2])) - 12582912.0f,
-                             sa0 * ar8.x, acc[mt][nt][2]);
+                             sa0 * ar8x, acc[mt][nt][2]);
                     acc[mt][nt][3] =
                         fmaf(__uint_as_float(static_cast<uint32_t>(t[3])) - 12582912.0f,
-                             sa1 * ar8.x, acc[mt][nt][3]);
+                             sa1 * ar8x, acc[mt][nt][3]);
                     const float sb0 = __shfl_sync(0xFFFFFFFFu, s0_b, src_lane);
                     const float sb1 = __shfl_sync(0xFFFFFFFFu, s1_b, src_lane);
                     mma_m16n8k32_s8_bias(t, ac, 0u, b1[nt]);
                     acc[mt][nt][0] =
                         fmaf(__uint_as_float(static_cast<uint32_t>(t[0])) - 12582912.0f,
-                             sb0 * ar0.x, acc[mt][nt][0]);
+                             sb0 * ar0x, acc[mt][nt][0]);
                     acc[mt][nt][1] =
                         fmaf(__uint_as_float(static_cast<uint32_t>(t[1])) - 12582912.0f,
-                             sb1 * ar0.x, acc[mt][nt][1]);
+                             sb1 * ar0x, acc[mt][nt][1]);
                     acc[mt][nt][2] =
                         fmaf(__uint_as_float(static_cast<uint32_t>(t[2])) - 12582912.0f,
-                             sb0 * ar8.x, acc[mt][nt][2]);
+                             sb0 * ar8x, acc[mt][nt][2]);
                     acc[mt][nt][3] =
                         fmaf(__uint_as_float(static_cast<uint32_t>(t[3])) - 12582912.0f,
-                             sb1 * ar8.x, acc[mt][nt][3]);
+                             sb1 * ar8x, acc[mt][nt][3]);
                     asm volatile("" : "+f"(acc[mt][nt][0]), "+f"(acc[mt][nt][3]));
                 }
             } else if constexpr (C::k_has_min) {
+                const float2 ar0 = ads_stage[(mt * 16 + g) * 4 + kk_sw];
+                const float2 ar8 = ads_stage[(mt * 16 + g + 8) * 4 + kk_sw];
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
                     const int src_lane = (nt * 4 + kk) * 4 + c;
@@ -231,26 +237,42 @@ __device__ __forceinline__ void run_q8_stage(const unsigned char* ws, uint32_t a
                         fmaf(__uint_as_float(static_cast<uint32_t>(t[3])) - 12582912.0f,
                              sa1 * ar8.x, acc[mt][nt][3]);
                 }
+            } else if constexpr (k_fmt == ExpertFormat::mxfp4) {
+                const float ar0x = ads_stage[(mt * 16 + g) * 4 + kk_sw].x;
+                const float ar8x = ads_stage[(mt * 16 + g + 8) * 4 + kk_sw].x;
+                int32_t t[4];
+                mma_m16n8k32_s8_z(t, ac, b0[0], b1[0]);
+                acc[mt][0][0] = fmaf(__int2float_rn(t[0]), sa[0][0] * ar0x, acc[mt][0][0]);
+                acc[mt][0][1] = fmaf(__int2float_rn(t[1]), sa[0][1] * ar0x, acc[mt][0][1]);
+                acc[mt][0][2] = fmaf(__int2float_rn(t[2]), sa[0][0] * ar8x, acc[mt][0][2]);
+                acc[mt][0][3] = fmaf(__int2float_rn(t[3]), sa[0][1] * ar8x, acc[mt][0][3]);
+                mma_m16n8k32_s8_z(t, ac, b0[1], b1[1]);
+                acc[mt][1][0] = fmaf(__int2float_rn(t[0]), sa[1][0] * ar0x, acc[mt][1][0]);
+                acc[mt][1][1] = fmaf(__int2float_rn(t[1]), sa[1][1] * ar0x, acc[mt][1][1]);
+                acc[mt][1][2] = fmaf(__int2float_rn(t[2]), sa[1][0] * ar8x, acc[mt][1][2]);
+                acc[mt][1][3] = fmaf(__int2float_rn(t[3]), sa[1][1] * ar8x, acc[mt][1][3]);
             } else {
+                const float ar0x = ads_stage[(mt * 16 + g) * 4 + kk_sw].x;
+                const float ar8x = ads_stage[(mt * 16 + g + 8) * 4 + kk_sw].x;
                 int32_t t[4];
                 mma_m16n8k32_s8_bias(t, ac, b0[0], b1[0]);
                 acc[mt][0][0] = fmaf(__uint_as_float(static_cast<uint32_t>(t[0])) - 12582912.0f,
-                                     sa[0][0] * ar0.x, acc[mt][0][0]);
+                                     sa[0][0] * ar0x, acc[mt][0][0]);
                 acc[mt][0][1] = fmaf(__uint_as_float(static_cast<uint32_t>(t[1])) - 12582912.0f,
-                                     sa[0][1] * ar0.x, acc[mt][0][1]);
+                                     sa[0][1] * ar0x, acc[mt][0][1]);
                 acc[mt][0][2] = fmaf(__uint_as_float(static_cast<uint32_t>(t[2])) - 12582912.0f,
-                                     sa[0][0] * ar8.x, acc[mt][0][2]);
+                                     sa[0][0] * ar8x, acc[mt][0][2]);
                 acc[mt][0][3] = fmaf(__uint_as_float(static_cast<uint32_t>(t[3])) - 12582912.0f,
-                                     sa[0][1] * ar8.x, acc[mt][0][3]);
+                                     sa[0][1] * ar8x, acc[mt][0][3]);
                 mma_m16n8k32_s8_bias(t, ac, b0[1], b1[1]);
                 acc[mt][1][0] = fmaf(__uint_as_float(static_cast<uint32_t>(t[0])) - 12582912.0f,
-                                     sa[1][0] * ar0.x, acc[mt][1][0]);
+                                     sa[1][0] * ar0x, acc[mt][1][0]);
                 acc[mt][1][1] = fmaf(__uint_as_float(static_cast<uint32_t>(t[1])) - 12582912.0f,
-                                     sa[1][1] * ar0.x, acc[mt][1][1]);
+                                     sa[1][1] * ar0x, acc[mt][1][1]);
                 acc[mt][1][2] = fmaf(__uint_as_float(static_cast<uint32_t>(t[2])) - 12582912.0f,
-                                     sa[1][0] * ar8.x, acc[mt][1][2]);
+                                     sa[1][0] * ar8x, acc[mt][1][2]);
                 acc[mt][1][3] = fmaf(__uint_as_float(static_cast<uint32_t>(t[3])) - 12582912.0f,
-                                     sa[1][1] * ar8.x, acc[mt][1][3]);
+                                     sa[1][1] * ar8x, acc[mt][1][3]);
             }
             // Scheduling barrier prevents ptxas from overlapping mt tiles and spilling acc.
             asm volatile("" : "+f"(acc[mt][0][0]), "+f"(acc[mt][1][0]));
@@ -298,9 +320,11 @@ __device__ __forceinline__ void wgemm_q8_kloop(unsigned char* smem, int tid, int
 }
 
 template <ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, int k_tm, bool k_softcap,
-          bool k_s8tc = false>
+          bool k_s8tc = false, bool k_nongated = false>
 __global__ void __launch_bounds__(k_nt, 2)
 wgemm_q8_kernel(const WgemmQ8Args g) {
+    static_assert(!(k_split && k_nongated));
+    static_assert(!k_nongated || k_mode == WgemmMode::up);
     using C = WgemmQ8Cfg<k_tm, k_fmt>;
 
     extern __shared__ __align__(128) unsigned char smem[];
@@ -311,7 +335,7 @@ wgemm_q8_kernel(const WgemmQ8Args g) {
     const int warp = tid >> 5;
     const int c = lane & 3;
 
-    const int ne = k_mode == WgemmMode::up ? (2 * g.inter) : g.hidden;
+    const int ne = k_mode == WgemmMode::up ? (k_nongated ? g.inter : (2 * g.inter)) : g.hidden;
     const int ntiles_n = ne / k_tn;
     const int init_tile_idx = static_cast<int>(blockIdx.x) / ntiles_n;
     if (init_tile_idx >= *g.w.tiles_n) return;
@@ -404,25 +428,29 @@ wgemm_q8_kernel(const WgemmQ8Args g) {
 
         __syncthreads();
         const int epi_n0 = tile_hdr[3] * k_tn;
-        store_wgemm_smem_epilogue<k_mode, k_split, k_tm, k_softcap, false>(
+        store_wgemm_smem_epilogue<k_mode, k_split, k_tm, k_softcap, false, k_nongated>(
             smem, acc, mact, n, pb, epi_n0, tid, warp, lane, c, g.hidden, g.inter, nullptr, g.w,
             g.out);
     }
 }
 
-template <ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, bool k_softcap, bool k_s8tc>
+template <ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, bool k_softcap, bool k_s8tc,
+          bool k_nongated = false>
 void launch_wgemm_q8_tile(int tile_m, int grid, cudaStream_t stream, const WgemmQ8Args& g) {
     if constexpr (k_fmt == ExpertFormat::q8_0 || (k_fmt == ExpertFormat::q3_k && k_s8tc) ||
                   (k_softcap && !k_s8tc)) {
         (void)tile_m;
-        launch_dyn_smem(wgemm_q8_kernel<k_fmt, k_mode, k_split, 32, k_softcap, k_s8tc>, grid,
-                        WgemmQ8Cfg<32, k_fmt>::k_smem_bytes, stream, g);
+        launch_dyn_smem(
+            wgemm_q8_kernel<k_fmt, k_mode, k_split, 32, k_softcap, k_s8tc, k_nongated>, grid,
+            WgemmQ8Cfg<32, k_fmt>::k_smem_bytes, stream, g);
     } else if (tile_m == 32) {
-        launch_dyn_smem(wgemm_q8_kernel<k_fmt, k_mode, k_split, 32, k_softcap, k_s8tc>, grid,
-                        WgemmQ8Cfg<32, k_fmt>::k_smem_bytes, stream, g);
+        launch_dyn_smem(
+            wgemm_q8_kernel<k_fmt, k_mode, k_split, 32, k_softcap, k_s8tc, k_nongated>, grid,
+            WgemmQ8Cfg<32, k_fmt>::k_smem_bytes, stream, g);
     } else {
-        launch_dyn_smem(wgemm_q8_kernel<k_fmt, k_mode, k_split, 64, k_softcap, k_s8tc>, grid,
-                        WgemmQ8Cfg<64, k_fmt>::k_smem_bytes, stream, g);
+        launch_dyn_smem(
+            wgemm_q8_kernel<k_fmt, k_mode, k_split, 64, k_softcap, k_s8tc, k_nongated>, grid,
+            WgemmQ8Cfg<64, k_fmt>::k_smem_bytes, stream, g);
     }
 }
 
@@ -463,15 +491,21 @@ void run_wgemm_q8(const void* codes, ExpertFormat fmt, GateUpLayout layout,
                      work.tiles_n != nullptr && work.tiles != nullptr &&
                      (k_is_up ? work.pair_token != nullptr : work.pair_dst != nullptr),
                  tag);
+    if (fmt == ExpertFormat::mxfp4) {
+        SEPPIA_CHECK(exp_layout == ExpertLayout::row_major &&
+                         (reinterpret_cast<std::uintptr_t>(codes) & 3u) == 0u,
+                     tag);
+    }
     const Shape& s = work.shape;
     const int tr = work.tile_rows > 0 ? work.tile_rows : tile_rows(tokens);
     SEPPIA_CHECK(tr == 32 || tr == 128, tag);
     const int k = k_is_up ? s.hidden : s.inter;
-    const int ne = k_is_up ? (2 * s.inter) : s.hidden;
+    const int ne = k_is_up ? w13_rows(layout, s.inter) : s.hidden;
     const int row_tiles = (tokens * s.top_k + tr - 1) / tr + s.experts;
     const int grid = (ne / k_tn) * row_tiles;
     const bool split = k_is_up && layout == GateUpLayout::split;
-    const bool softcap = k_is_up && s.softcap_act;
+    const bool nongated = k_is_up && layout == GateUpLayout::nongated;
+    const bool softcap = k_is_up && !nongated && s.softcap_act;
 
     const int tile_m = (tr == 32 || fmt == ExpertFormat::q8_0) ? 32 : 64;
     const WgemmQ8Args g{static_cast<const uint8_t*>(codes), a_i8,
@@ -480,6 +514,17 @@ void run_wgemm_q8(const void* codes, ExpertFormat fmt, GateUpLayout layout,
     const bool is_s8tc = exp_layout == ExpertLayout::s8tc_16x256;
 
     switch (fmt) {
+        case ExpertFormat::mxfp4:
+            if constexpr (k_mode == WgemmMode::up) {
+                if (nongated) {
+                    launch_wgemm_q8_tile<ExpertFormat::mxfp4, WgemmMode::up, false, false, false,
+                                         true>(tile_m, grid, stream, g);
+                    break;
+                }
+            }
+            launch_wgemm_q8_fmt<ExpertFormat::mxfp4, k_mode, false>(split, softcap, tile_m, grid,
+                                                                    stream, g);
+            break;
         case ExpertFormat::iq4_xs:
             dispatch_bool(is_s8tc, [&](auto s8_c) {
                 launch_wgemm_q8_fmt<ExpertFormat::iq4_xs, k_mode,
@@ -527,8 +572,9 @@ void run_wgemm_q8(const void* codes, ExpertFormat fmt, GateUpLayout layout,
 bool wgemm_q8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
                         const LaunchPolicy& policy, const Shape& shape) noexcept {
     if (policy.cc < 80) return false;
+    if (is_up && !is_supported_moe_act_layout(layout, shape.act)) return false;
     const int k = is_up ? shape.hidden : shape.inter;
-    const int n = is_up ? (2 * shape.inter) : shape.hidden;
+    const int n = is_up ? w13_rows(layout, shape.inter) : shape.hidden;
     if (!wgemm_q8_supported_shape(format, layout, is_up, 1, n, k, shape.act == MoeAct::swiglu)) {
         return false;
     }

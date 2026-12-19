@@ -1294,6 +1294,23 @@ void test_qwen4_mtp_window_and_batch_keys() {
         kernels::ExpertFormat::q8_0, kernels::GateUpLayout::interleaved, false, 33, 256, 128));
     SEPPIA_TEST_CHECK(!kernels::wgemm_q8_supported_shape(
         kernels::ExpertFormat::q8_0, kernels::GateUpLayout::nongated, true, 33, 256, 256));
+    SEPPIA_TEST_CHECK(kernels::wgemm_q8_supported_shape(
+        kernels::ExpertFormat::mxfp4, kernels::GateUpLayout::split, true, 33, 3072, 4096, true));
+    SEPPIA_TEST_CHECK(kernels::wgemm_q8_supported_shape(
+        kernels::ExpertFormat::mxfp4, kernels::GateUpLayout::interleaved, true, 33, 3072, 4096,
+        true));
+    SEPPIA_TEST_CHECK(kernels::wgemm_q8_supported_shape(
+        kernels::ExpertFormat::mxfp4, kernels::GateUpLayout::nongated, true, 33, 1536, 4096,
+        false));
+    SEPPIA_TEST_CHECK(!kernels::wgemm_q8_supported_shape(
+        kernels::ExpertFormat::mxfp4, kernels::GateUpLayout::nongated, true, 33, 1536, 4096, true));
+    SEPPIA_TEST_CHECK(!kernels::wgemm_q8_supported_shape(
+        kernels::ExpertFormat::mxfp4, kernels::GateUpLayout::split, true, 33, 3072, 4096, false));
+    SEPPIA_TEST_CHECK(kernels::wgemm_q8_supported_shape(
+        kernels::ExpertFormat::mxfp4, kernels::GateUpLayout::interleaved, false, 33, 4096, 1536,
+        false));
+    SEPPIA_TEST_CHECK(!kernels::wgemm_q8_supported_shape(
+        kernels::ExpertFormat::mxfp4, kernels::GateUpLayout::split, true, 33, 3072, 192, true));
     SEPPIA_TEST_CHECK(kernels::supports_s8tc_decode_shape(
         kernels::ExpertFormat::iq4_xs, kernels::ExpertFormat::iq4_xs,
         kernels::GateUpLayout::interleaved, 64, 2048, 512, 256, 8));

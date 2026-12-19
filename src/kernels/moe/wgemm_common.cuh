@@ -312,13 +312,16 @@ __device__ __forceinline__ float maybe_scale(float v, float s) {
     return v;
 }
 
-template <WgemmMode k_mode, bool k_split, int k_tm, bool k_softcap, bool k_has_a_scales>
+template <WgemmMode k_mode, bool k_split, int k_tm, bool k_softcap, bool k_has_a_scales,
+          bool k_nongated = false>
 __device__ __forceinline__ void store_wgemm_smem_epilogue(
     unsigned char* smem, const float (&acc)[k_tm / 16][2][4], int mact, int n, int pb, int n0,
     int tid, int warp, int lane, int c, int hidden, int inter, const float* a_scales,
     const RouteWork& w, uint16_t* out) {
+    static_assert(!(k_split && k_nongated));
+    static_assert(!k_nongated || k_mode == WgemmMode::up);
     constexpr bool k_is_up = (k_mode == WgemmMode::up);
-    constexpr int k_epi_stride = k_is_up ? 72 : 136;
+    constexpr int k_epi_stride = (k_is_up && !k_nongated) ? 72 : 136;
     if constexpr (!k_has_a_scales) (void)a_scales;
     if constexpr (k_is_up) {
         (void)hidden;
@@ -347,6 +350,16 @@ __device__ __forceinline__ void store_wgemm_smem_epilogue(
                     pack_bf16x2(swiglu_act<k_softcap>(g0, u0, w.shape.swiglu_limit),
                                 swiglu_act<k_softcap>(g1, u1, w.shape.swiglu_limit));
                 *reinterpret_cast<uint32_t*>(epi + row * k_epi_stride + warp * 8 + c * 2) = packed;
+            } else if constexpr (k_is_up && k_nongated) {
+#pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    const int cl = warp * 16 + nt * 8 + c * 2;
+                    const float c0 = maybe_scale<k_has_a_scales>(acc[mt][nt][2 * half], xs);
+                    const float c1 = maybe_scale<k_has_a_scales>(acc[mt][nt][2 * half + 1], xs);
+                    *reinterpret_cast<uint32_t*>(epi + row * k_epi_stride + cl) =
+                        pack_bf16x2(squared_relu_tanh_act(c0, w.shape.act_clamp),
+                                    squared_relu_tanh_act(c1, w.shape.act_clamp));
+                }
             } else if constexpr (k_is_up) {
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
@@ -367,7 +380,8 @@ __device__ __forceinline__ void store_wgemm_smem_epilogue(
             }
         }
     }
-    flush_wgemm_smem_epilogue<k_mode>(epi, k_epi_stride, n, pb, n0, tid, hidden, inter, w, out);
+    flush_wgemm_smem_epilogue<k_mode, k_nongated>(epi, k_epi_stride, n, pb, n0, tid, hidden, inter,
+                                                  w, out);
 }
 
 __device__ __forceinline__ void mma_m16n8k32_s8_bias(int32_t (&d)[4], const uint32_t (&a)[4],
