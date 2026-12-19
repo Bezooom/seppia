@@ -171,6 +171,10 @@ mxfp4_up_staged_768_kernel(const uint16_t* __restrict__ x, const int32_t* __rest
     const int slot = static_cast<int>(blockIdx.y);
     const int nslots = k_m1 ? top_k : (m * top_k);
     const int e = pdl_load_dep_i32(idx + slot);
+    if (e < 0) {
+        pdl_trigger();
+        return;
+    }
 
     uint32_t match_bits[k_mask_words] = {0u, 0u, 0u, 0u, 0u};
     if constexpr (!k_m1) {
