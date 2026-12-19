@@ -77,6 +77,47 @@ bool layer_wants_input_q8(const LayerWeights& lw, int tokens) noexcept {
                                     &lw.gdn.a});
 }
 
+std::size_t dense_l2_warm_bytes(const weights::Dense& d) noexcept {
+    if (d.data == nullptr || d.rows <= 0 || d.cols <= 0) return 0;
+    const weights::FormatSpec spec = weights::dense_spec(d.format);
+    if (spec.qk <= 0 || (d.cols % spec.qk) != 0) return 0;
+    if (d.layout == weights::DenseLayout::row_major && spec.block_bytes > 0) {
+        return static_cast<std::size_t>(d.rows) * static_cast<std::size_t>(d.cols / spec.qk) *
+               spec.block_bytes;
+    }
+    if (d.layout == weights::DenseLayout::s8tc_16x32 && spec.s8tc_tile_bytes > 0 &&
+        (d.rows % 16) == 0) {
+        return static_cast<std::size_t>(d.rows / 16) *
+               static_cast<std::size_t>(d.cols / spec.qk) * spec.s8tc_tile_bytes;
+    }
+    return 0;
+}
+
+std::pair<const void*, std::size_t> next_layer_dense_prefetch(const Weights& weights,
+                                                              const MoeWeights& mw) noexcept {
+    const std::size_t n_layers = weights.layers.size();
+    for (std::size_t i = 0; i < n_layers; ++i) {
+        if (&weights.layers[i].moe != &mw) continue;
+        const weights::Dense* target = nullptr;
+        if (i + 1 < n_layers) {
+            const LayerWeights& next = weights.layers[i + 1];
+            if (next.full_attn) {
+                target = next.attn.has_fused_qkv() ? &next.attn.qkv : &next.attn.q;
+            } else {
+                target = (next.gdn.qkv_z.data != nullptr) ? &next.gdn.qkv_z : &next.gdn.qkv;
+            }
+        } else {
+            target = &weights.lm_head;
+        }
+        if (target != nullptr) {
+            const std::size_t bytes = dense_l2_warm_bytes(*target);
+            if (bytes > 0) return {target->data, bytes};
+        }
+        break;
+    }
+    return {nullptr, 0};
+}
+
 }  // namespace
 
 void Qwen35Runtime::run_dense_proj(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
@@ -872,13 +913,16 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
                                      mw.shared_gate_inp.data != nullptr);
         Stream main_stream = c.stream;
         const bool fork_shared = static_cast<bool>(state_->aux_stream);
-        if (fork_shared) {
+        auto launch_forked_shared = [&]() {
             state_->fork_event.record(main_stream);
             state_->fork_event.wait(state_->aux_stream.get());
             c.stream = state_->aux_stream.get();
             run_shared(piggyback_gate);
             state_->join_event.record(state_->aux_stream.get());
             c.stream = main_stream;
+        };
+        if (fork_shared && !use_spill_moe) {
+            launch_forked_shared();
         }
 
         kernels::dense::router(
@@ -906,6 +950,9 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
                                                    slot_idx.data,
                                                    reinterpret_cast<const uint16_t*>(x.data),
                                                    c.stream, use_pdl);
+            if (fork_shared) {
+                launch_forked_shared();
+            }
         } else if (cache.active()) {
             kernels::moe::cache::remap(cache, top_idx.data, tokens * shape.top_k, slot_idx.data,
                                        c.stream, use_pdl);
@@ -946,15 +993,19 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
                                    nullptr, moe_acc.data, nullptr, mws, mpol, c.stream, shape);
             }
             if (use_spill_moe) {
+                if (!fork_shared) {
+                    run_shared(piggyback_gate);
+                }
+                const auto [next_ptr, next_bytes] = next_layer_dense_prefetch(*weights_, mw);
                 weights_->spill_moe->record_layer_merge(mw.spill_index, tokens, top_idx.data,
-                                                        top_wts.data, moe_acc.data, false, nullptr,
-                                                        0, c.stream, use_pdl);
+                                                        top_wts.data, moe_acc.data, false, next_ptr,
+                                                        next_bytes, c.stream, use_pdl);
             }
         }
 
         if (fork_shared) {
             state_->join_event.wait(main_stream);
-        } else {
+        } else if (!use_spill_moe) {
             run_shared(piggyback_gate);
         }
 

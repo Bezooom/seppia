@@ -40,6 +40,9 @@
 #else
 #include <sys/mman.h>
 #include <unistd.h>
+#if defined(__linux__) && defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #ifdef __APPLE__
 #include <mach/mach.h>
 #include <sys/sysctl.h>
@@ -933,6 +936,12 @@ void trim_working_set(std::size_t min_reclaimable_bytes) noexcept {
                                      static_cast<SIZE_T>(-1));
 #else
     (void)min_reclaimable_bytes;
+#endif
+}
+
+void trim_heap() noexcept {
+#if defined(__linux__) && defined(__GLIBC__)
+    (void)::malloc_trim(0);
 #endif
 }
 

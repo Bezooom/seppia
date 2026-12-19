@@ -160,15 +160,6 @@ int compute_crossover_tokens(const CrossoverInput& in) noexcept;
 CpuMoeIsa select_cpu_moe_isa(const os::CpuFeatures& features, int rows) noexcept;
 std::pair<int, int> partition_rows_quarter_tail(int total_rows, int parts, int part_idx) noexcept;
 
-struct alignas(32) Q8Block {
-    int8_t qs[32]{};
-    float scale = 0.0f;
-    int32_t sum_q = 0;
-};
-static_assert(sizeof(Q8Block) == 64 && alignof(Q8Block) == 32);
-static_assert(std::is_trivially_copyable_v<Q8Block>);
-
-void quantize_row_q8_0(const float* src, int cols, Q8Block* dst) noexcept;
 void convert_row_bf16(const float* src, int cols, uint16_t* dst) noexcept;
 float eval_up_act_host(kernels::UpActMode mode, float gate, float up, float swiglu_limit,
                        float act_clamp) noexcept;
@@ -203,26 +194,25 @@ constexpr std::array<float, 256> make_e8m0_half_lut() noexcept {
 inline constexpr std::array<float, 256> k_e8m0_lut = make_e8m0_lut();
 inline constexpr std::array<float, 256> k_e8m0_half_lut = make_e8m0_half_lut();
 
-alignas(32) inline constexpr uint8_t k_mxfp4_u8_lut[32] = {
-    12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0,
-    12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0,
+alignas(16) inline constexpr int8_t k_mxfp4_s8_lut[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12,
+    0, -1, -2, -3, -4, -6, -8, -12,
 };
 
 void mxfp4_matvec_scalar_bf16(const uint8_t* w_base, int row_begin, int row_end, int cols,
                               const uint16_t* x_bf16, int nt, float* y_out,
                               int y_stride) noexcept;
-void mxfp4_matvec_scalar_q8(const uint8_t* w_base, int row_begin, int row_end, int cols,
-                            const Q8Block* x_q8, int x_blk_stride, int nt, float* y_out,
-                            int y_stride) noexcept;
+void mxfp4_matvec_scalar_f32(const uint8_t* w_base, int row_begin, int row_end, int cols,
+                             const float* x_f32, int nt, float* y_out, int y_stride) noexcept;
 void mxfp4_matvec_avx2(const uint8_t* w_base, int row_begin, int row_end, int cols,
-                       const Q8Block* x_q8, int x_blk_stride, int nt, float* y_out,
-                       int y_stride) noexcept;
-void mxfp4_matvec_avx512_vnni(const uint8_t* w_base, int row_begin, int row_end, int cols,
-                              const Q8Block* x_q8, int x_blk_stride, int nt, float* y_out,
-                              int y_stride) noexcept;
+                       const float* x_f32, int nt, float* y_out, int y_stride) noexcept;
+void mxfp4_matvec_avx512_f32(const uint8_t* w_base, int row_begin, int row_end, int cols,
+                             const float* x_f32, int nt, float* y_out, int y_stride) noexcept;
 void mxfp4_matvec_avx512_bf16(const uint8_t* w_base, int row_begin, int row_end, int cols,
                               const uint16_t* x_bf16, int nt, float* y_out,
                               int y_stride) noexcept;
+void eval_up_act_row_avx2(kernels::UpActMode mode, const float* gate, const float* up, int count,
+                          float swiglu_limit, float act_clamp, float* dst) noexcept;
 
 bool warm_down_until_ready(const uint8_t* ptr, std::size_t bytes,
                            const std::atomic<uint8_t>& ready,

@@ -325,6 +325,7 @@ std::size_t host_pin_limit_bytes() noexcept;
 bool has_host_pin_limit_override() noexcept;
 std::size_t host_pin_headroom_bytes() noexcept;
 void trim_working_set(std::size_t min_reclaimable_bytes = 0) noexcept;
+void trim_heap() noexcept;
 
 namespace detail {
 
@@ -399,6 +400,7 @@ struct CpuFeatures {
 struct CpuL3Group {
     int numa_node = 0;
     std::vector<int> physical_cpu_ids;
+    std::size_t l3_size_bytes = 0;
 };
 
 struct CpuTopology {

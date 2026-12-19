@@ -255,6 +255,57 @@ int read_cgroup_cpu_quota_linux() noexcept {
     }
 }
 
+std::size_t parse_cache_size_bytes(std::string_view sv) noexcept {
+    sv = parse::trim_ascii(sv);
+    if (sv.empty()) return 0;
+    uint64_t val = 0;
+    const char* end = sv.data() + sv.size();
+    const auto [ptr, ec] = std::from_chars(sv.data(), end, val);
+    if (ec != std::errc{} || ptr == sv.data() || val == 0) return 0;
+    std::size_t shift = 0;
+    if (ptr < end) {
+        const char unit = static_cast<char>(std::toupper(static_cast<unsigned char>(*ptr)));
+        if (unit == 'K') shift = 10;
+        else if (unit == 'M') shift = 20;
+        else if (unit == 'G') shift = 30;
+        else if (unit != 'B') return 0;
+    }
+    if (shift >= sizeof(std::size_t) * 8 ||
+        val > (std::numeric_limits<std::size_t>::max() >> shift)) {
+        return 0;
+    }
+    return static_cast<std::size_t>(val) << shift;
+}
+
+void read_cpu_l3_info_linux(const fs::path& cpu_dir, int numa_node, std::string& l3_key_out,
+                            std::size_t& l3_size_out) noexcept {
+    l3_key_out = std::to_string(numa_node) + ":all";
+    l3_size_out = 0;
+
+    auto try_cache_dir = [&](const fs::path& idx_dir) noexcept -> bool {
+        if (const auto lvl = read_sysfs_int(idx_dir / "level"); lvl.has_value() && *lvl != 3) {
+            return false;
+        }
+        const auto shared = read_first_line(idx_dir / "shared_cpu_list");
+        if (!shared.has_value()) return false;
+        l3_key_out = std::to_string(numa_node) + ":" + std::string(parse::trim_ascii(*shared));
+        if (const auto sz = read_first_line(idx_dir / "size"); sz.has_value()) {
+            l3_size_out = parse_cache_size_bytes(*sz);
+        }
+        return true;
+    };
+
+    if (try_cache_dir(cpu_dir / "cache/index3")) return;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(cpu_dir / "cache", ec)) {
+        if (ec) break;
+        const std::string name = path_utf8(entry.path().filename());
+        if (name.starts_with("index") && name != "index3") {
+            if (try_cache_dir(entry.path())) return;
+        }
+    }
+}
+
 int read_cpu_numa_node_linux(const fs::path& cpu_dir) noexcept {
     std::error_code ec;
     for (const auto& entry : fs::directory_iterator(cpu_dir, ec)) {
@@ -294,6 +345,7 @@ CpuTopology probe_cpu_topology_linux() noexcept {
             int allowed_cpu = -1;
             int numa_node = 0;
             std::string l3_key;
+            std::size_t l3_size_bytes = 0;
             bool is_perf = false;
             bool is_eff = false;
         };
@@ -328,13 +380,8 @@ CpuTopology probe_cpu_topology_linux() noexcept {
             numa_nodes.insert(numa_node);
 
             std::string l3_key;
-            if (const auto shared =
-                    read_first_line(entry.path() / "cache/index3/shared_cpu_list");
-                shared.has_value()) {
-                l3_key = std::to_string(numa_node) + ":" + std::string(parse::trim_ascii(*shared));
-            } else {
-                l3_key = std::to_string(numa_node) + ":all";
-            }
+            std::size_t l3_size_bytes = 0;
+            read_cpu_l3_info_linux(entry.path(), numa_node, l3_key, l3_size_bytes);
 
             const bool is_allowed = !has_affinity || (CPU_ISSET(cpu_id, &allowed) != 0);
             CoreInfo& ci = cores[{pkg_id, core_id}];
@@ -342,6 +389,9 @@ CpuTopology probe_cpu_topology_linux() noexcept {
                 ci.representative_cpu = cpu_id;
                 ci.numa_node = numa_node;
                 ci.l3_key = l3_key;
+                ci.l3_size_bytes = l3_size_bytes;
+            } else if (ci.l3_size_bytes == 0 && l3_size_bytes > 0) {
+                ci.l3_size_bytes = l3_size_bytes;
             }
             if (is_allowed && (ci.allowed_cpu < 0 || cpu_id < ci.allowed_cpu)) {
                 ci.allowed_cpu = cpu_id;
@@ -376,6 +426,7 @@ CpuTopology probe_cpu_topology_linux() noexcept {
                 if (ci.is_eff) ++eff_cores;
                 CpuL3Group& grp = l3_map[ci.l3_key];
                 grp.numa_node = ci.numa_node;
+                grp.l3_size_bytes = std::max(grp.l3_size_bytes, ci.l3_size_bytes);
                 grp.physical_cpu_ids.push_back(chosen_cpu);
             }
         }
@@ -450,7 +501,11 @@ CpuTopology probe_cpu_topology_windows() noexcept {
         std::vector<CoreRec> core_recs;
         std::map<int, int> cpu_to_numa;
         std::set<int> numa_nodes;
-        std::vector<std::pair<int, std::set<int>>> l3_masks;
+        struct WinL3Mask {
+            std::size_t size_bytes = 0;
+            std::set<int> members;
+        };
+        std::vector<WinL3Mask> l3_masks;
 
         std::size_t off = 0;
         while (off < len) {
@@ -474,7 +529,10 @@ CpuTopology probe_cpu_topology_windows() noexcept {
                 for (int bit = 0; bit < 64; ++bit) {
                     if ((mask & (KAFFINITY{1} << bit)) != 0) members.insert(grp * 64 + bit);
                 }
-                if (!members.empty()) l3_masks.emplace_back(grp, std::move(members));
+                if (!members.empty()) {
+                    l3_masks.push_back(WinL3Mask{static_cast<std::size_t>(rec->Cache.CacheSize),
+                                                 std::move(members)});
+                }
             } else if (rec->Relationship == RelationProcessorCore &&
                        rec->Processor.GroupCount > 0) {
                 const GROUP_AFFINITY& ga = rec->Processor.GroupMask[0];
@@ -525,12 +583,12 @@ CpuTopology probe_cpu_topology_windows() noexcept {
         }
 
         if (!l3_masks.empty()) {
-            for (const auto& [grp, members] : l3_masks) {
-                (void)grp;
+            for (const WinL3Mask& entry : l3_masks) {
                 CpuL3Group out{};
+                out.l3_size_bytes = entry.size_bytes;
                 bool has_node = false;
                 for (const CoreRec& cr : core_recs) {
-                    if (members.contains(cr.encoded_cpu)) {
+                    if (entry.members.contains(cr.encoded_cpu)) {
                         if (!has_node) {
                             out.numa_node = cr.numa_node;
                             has_node = true;
