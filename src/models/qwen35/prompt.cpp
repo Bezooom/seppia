@@ -62,6 +62,8 @@ inline constexpr std::string_view k_default_template = R"jinja({%- macro render_
                 {%- for k, v in fn.arguments | items -%}
                     {{- '<parameter=' ~ k ~ '>\n' ~ (v if v is string else v | tojson) ~ '\n</parameter>\n' -}}
                 {%- endfor -%}
+            {%- elif fn.get('arguments') is string and (fn.get('arguments') | trim) != '' -%}
+                {{- fn.get('arguments') ~ '\n' -}}
             {%- endif -%}
             {{- '</function>\n</tool_call>' -}}
         {%- endfor -%}

@@ -60,25 +60,23 @@ Json normalize_tool_call(const Json& tc) {
     if (name == nullptr || !name->is_string()) {
         throw ChatError("tool call function name must be a string");
     }
-    const std::string& fname = name->get_ref<const std::string&>();
     const Json* arguments = detail::get_field(*function, "arguments");
     Json args;
     if (detail::is_none(arguments) ||
         (arguments->is_string() && arguments->get_ref<const std::string&>().empty())) {
         args = Json::object();
     } else if (arguments->is_string()) {
+        const std::string& raw = arguments->get_ref<const std::string&>();
         try {
-            args = py::json_loads(arguments->get_ref<const std::string&>());
-        } catch (const py::JsonDecodeError& e) {
-            throw ChatError("tool call arguments for " + py::str_repr(fname) +
-                            " are not valid JSON: " + e.what());
+            Json parsed = py::json_loads(raw);
+            args = parsed.is_object() ? std::move(parsed) : Json(raw);
+        } catch (const py::JsonDecodeError&) {
+            args = raw;
         }
-    } else {
+    } else if (arguments->is_object()) {
         args = *arguments;
-    }
-    if (!args.is_object()) {
-        throw ChatError("tool call arguments for " + py::str_repr(fname) +
-                        " must be a JSON object");
+    } else {
+        args = py::json_dumps(*arguments);
     }
 
     Json fn = Json::object();

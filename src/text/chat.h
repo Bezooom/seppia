@@ -199,17 +199,39 @@ class StreamParser {
     enum class State { outside, header, body };
     enum class Kind { none, thinking, text, tool_json, tool_xml, tool_token_json };
 
+    struct JsonStringTracker {
+        bool in_string = false;
+        bool escape = false;
+
+        void feed(char ch) noexcept {
+            if (in_string) {
+                if (escape) {
+                    escape = false;
+                } else if (ch == '\\') {
+                    escape = true;
+                } else if (ch == '"') {
+                    in_string = false;
+                }
+            } else if (ch == '"') {
+                in_string = true;
+            }
+        }
+
+        void feed(std::string_view text) noexcept {
+            for (const char ch : text) feed(ch);
+        }
+    };
+
     struct TokenJsonState {
         enum class Phase : uint8_t { name, call_id, args, between_calls };
         Phase phase = Phase::name;
-        int index = 0;
         std::string id;
         std::string name;
-        bool announced = false;
+        std::string args_buf;
         int brace_depth = 0;
-        bool in_string = false;
-        bool escape = false;
+        JsonStringTracker json_str{};
         bool args_started = false;
+        bool saw_open_brace = false;
     };
 
     struct ToolState {
@@ -219,6 +241,7 @@ class StreamParser {
         std::string prefix_buf;
         std::string pending_args;
         std::optional<std::string> name;
+        JsonStringTracker json_str{};
         bool prefix_matched = false;
     };
 
@@ -228,6 +251,8 @@ class StreamParser {
         std::string buf;
         std::string key;
         std::size_t scanned = 0;
+        JsonStringTracker raw_json_str{};
+        bool raw_is_json = false;
         bool any_function = false;
         bool any_param = false;
         std::optional<bool> param_is_string;
@@ -270,8 +295,9 @@ class StreamParser {
     void emit_param(std::string_view value, std::vector<Delta>& out);
     void close_function(std::vector<Delta>& out);
     void close_raw(std::string_view body, std::vector<Delta>& out);
-    void announce_token_json_tool(std::vector<Delta>& out);
-    void emit_token_json_args(std::string_view args, std::vector<Delta>& out);
+    bool in_json_string() const noexcept;
+    bool commit_token_json(std::vector<Delta>& out);
+    void fallback_token_json(std::vector<Delta>& out);
     void push_token_json(std::string_view text, std::vector<Delta>& out);
     void close_token_json(std::vector<Delta>& out);
 

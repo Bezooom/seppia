@@ -229,6 +229,17 @@ std::string StreamParser::decode_ids(std::span<const int32_t> ids) const {
     return fmt_->tokenizer.decode_lossy(ids);
 }
 
+bool StreamParser::in_json_string() const noexcept {
+    if (state_ != State::body) return false;
+    if (kind_ == Kind::tool_token_json) {
+        return token_json_.phase == TokenJsonState::Phase::args && token_json_.json_str.in_string;
+    }
+    if (kind_ == Kind::tool_xml) {
+        return xml_.phase == XmlState::Phase::raw && xml_.raw_is_json && xml_.raw_json_str.in_string;
+    }
+    return false;
+}
+
 void StreamParser::feed(int32_t tok, std::vector<Delta>& out) {
     if (finished()) return;
     ++num_tokens_;
@@ -237,6 +248,11 @@ void StreamParser::feed(int32_t tok, std::vector<Delta>& out) {
     if (fmt.stop_ids.contains(tok)) {
         end_body(out);
         saw_stop_token_ = true;
+        return;
+    }
+    if (in_json_string()) {
+        const std::string text = detok_push(tok);
+        if (!text.empty()) route(text, out);
         return;
     }
     if (fmt.effective_tool_framing() == ToolFraming::control_token_json) {
@@ -264,13 +280,17 @@ void StreamParser::feed(int32_t tok, std::vector<Delta>& out) {
             }
             token_json_.name = std::string(uni::py_strip(token_json_.name));
             token_json_.id = std::string(uni::py_strip(token_json_.id));
-            if (token_json_.id.empty()) token_json_.id = new_id_();
             token_json_.phase = TokenJsonState::Phase::args;
-            if (!token_json_.name.empty()) announce_token_json_tool(out);
             return;
         }
     }
     if (const auto kind = fmt.content_kind.find(tok); kind != fmt.content_kind.end()) {
+        if (!fmt.is_inline_tags() && state_ == State::body && kind_ == Kind::tool_json && tool_ &&
+            tool_->json_str.in_string) {
+            const std::string text = detok_push(tok);
+            if (!text.empty()) route(text, out);
+            return;
+        }
         if (fmt.is_inline_tags() && state_ == State::body) {
             const bool stay_literal =
                 (kind_ == Kind::thinking && tok != fmt.think_close_id) ||
@@ -444,7 +464,6 @@ void StreamParser::begin_body(Kind kind) {
     } else if (kind == Kind::tool_token_json) {
         tool_.reset();
         token_json_ = TokenJsonState{};
-        token_json_.index = tool_call_count_;
     }
 }
 
@@ -669,6 +688,7 @@ void StreamParser::flush_pending_args(ToolState& t, std::vector<Delta>& out) {
 
 void StreamParser::push_tool_text(std::string_view text, std::vector<Delta>& out) {
     ToolState& t = *tool_;
+    t.json_str.feed(text);
     if (!t.prefix_matched) {
         t.prefix_buf.append(text);
         const auto m = match_tool_prefix(t.prefix_buf);
@@ -711,17 +731,26 @@ void StreamParser::close_tool(std::vector<Delta>& out) {
     } catch (const py::JsonDecodeError&) {
         obj.reset();
     }
-    if (obj && obj->is_object()) {
-        const Json* n = detail::get_field(*obj, "name");
-        if (n != nullptr && n->is_string() && !n->get_ref<const std::string&>().empty()) {
-            name = n->get<std::string>();
-        }
-        const Json* args = detail::get_field(*obj, "args");
-        if (detail::is_none(args)) args = detail::get_field(*obj, "arguments");
-        arguments = py::json_dumps(!detail::is_none(args) && args->is_object() ? *args
-                                                                               : Json::object());
+    if (!obj || !obj->is_object()) {
+        if (!arguments.empty()) emit_content(arguments, out);
+        return;
     }
-    if (name.empty()) return;
+    const Json* n = detail::get_field(*obj, "name");
+    if (n != nullptr && n->is_string() && !n->get_ref<const std::string&>().empty()) {
+        name = n->get<std::string>();
+    }
+    const Json* args = detail::get_field(*obj, "args");
+    if (detail::is_none(args)) args = detail::get_field(*obj, "arguments");
+    if (!detail::is_none(args) && !args->is_object()) {
+        if (!arguments.empty()) emit_content(arguments, out);
+        return;
+    }
+    arguments = py::json_dumps(!detail::is_none(args) ? *args : Json::object());
+    if (name.empty()) {
+        const std::string_view raw = uni::py_strip(t.prefix_buf);
+        if (!raw.empty()) emit_content(raw, out);
+        return;
+    }
     t.name = name;
     announce_tool(t, out);
     emit_tool_args(t, arguments, out);
@@ -765,6 +794,32 @@ bool StreamParser::step_xml(std::vector<Delta>& out) {
     const TagToolSpec& ts = fmt_->dialect.tag_tools;
     XmlState& x = xml_;
     using Phase = XmlState::Phase;
+    if (x.phase == Phase::raw && x.raw_is_json && !tool_close.empty()) {
+        std::size_t pos = x.scanned;
+        while (pos < x.buf.size()) {
+            if (x.raw_json_str.in_string) {
+                x.raw_json_str.feed(x.buf[pos]);
+                ++pos;
+                continue;
+            }
+            if (x.buf[pos] == tool_close[0]) {
+                const std::size_t avail = x.buf.size() - pos;
+                if (avail >= tool_close.size()) {
+                    if (std::string_view(x.buf).compare(pos, tool_close.size(), tool_close) == 0) {
+                        leave_xml(pos, out);
+                        return false;
+                    }
+                } else if (tool_close.starts_with(std::string_view(x.buf).substr(pos))) {
+                    x.scanned = pos;
+                    return false;
+                }
+            }
+            x.raw_json_str.feed(x.buf[pos]);
+            ++pos;
+        }
+        x.scanned = pos;
+        return false;
+    }
     if (x.phase == Phase::raw || x.phase == Phase::value) {
         const bool raw = x.phase == Phase::raw;
         std::size_t end = std::string::npos;
@@ -824,6 +879,8 @@ bool StreamParser::step_xml(std::vector<Delta>& out) {
         if (!x.any_function) {
             x.phase = Phase::raw;
             x.scanned = 0;
+            x.raw_json_str = JsonStringTracker{};
+            x.raw_is_json = !x.buf.empty() && x.buf[0] == '{';
             return true;
         }
         erase_to_tag(x.buf);
@@ -888,6 +945,9 @@ void StreamParser::close_xml(std::vector<Delta>& out) {
         close_function(out);
     } else if (x.phase == Phase::raw) {
         close_raw(x.buf, out);
+    } else if (x.phase == Phase::open) {
+        const std::string_view leftover = uni::py_strip(x.buf);
+        if (!leftover.empty()) emit_content(leftover, out);
     }
     tool_.reset();
     xml_ = XmlState{};
@@ -947,13 +1007,24 @@ void StreamParser::close_raw(std::string_view body, std::vector<Delta>& out) {
     for (const char* key : {"arguments", "parameters", "args"}) {
         const Json* a = detail::get_field(*obj, key);
         if (detail::is_none(a)) continue;
-        args = *a;
-        if (args.is_string()) {
-            try {
-                args = py::json_loads(args.get_ref<const std::string&>());
-            } catch (const py::JsonDecodeError&) {
+        if (a->is_string()) {
+            const std::string& raw = a->get_ref<const std::string&>();
+            if (raw.empty()) {
                 args = Json::object();
+                break;
             }
+            try {
+                args = py::json_loads(raw);
+            } catch (const py::JsonDecodeError&) {
+                emit_content(body, out);
+                return;
+            }
+        } else {
+            args = *a;
+        }
+        if (!args.is_object()) {
+            emit_content(body, out);
+            return;
         }
         break;
     }
@@ -962,29 +1033,43 @@ void StreamParser::close_raw(std::string_view body, std::vector<Delta>& out) {
     t.id = new_id_();
     t.name = name->get<std::string>();
     announce_tool(t, out);
-    emit_tool_args(t, py::json_dumps(args.is_object() ? args : Json::object()), out);
+    emit_tool_args(t, py::json_dumps(args), out);
     if (!parallel_tool_calls_ && tool_call_count_ >= 1) stopped_by_tool_limit_ = true;
 }
 
-void StreamParser::announce_token_json_tool(std::vector<Delta>& out) {
-    if (token_json_.announced) return;
-    token_json_.announced = true;
-    token_json_.index = tool_call_count_;
+bool StreamParser::commit_token_json(std::vector<Delta>& out) {
+    const std::string_view trimmed = uni::py_strip(token_json_.args_buf);
+    if (token_json_.name.empty() || trimmed.empty()) return false;
+    std::optional<Json> parsed;
+    try {
+        parsed = py::json_loads(trimmed);
+    } catch (const py::JsonDecodeError&) {
+        return false;
+    }
+    if (!parsed || !parsed->is_object()) return false;
+    if (token_json_.id.empty()) token_json_.id = new_id_();
+    const int index = tool_call_count_;
     ++tool_call_count_;
     if (accumulate_) {
-        tool_calls_.push_back(ToolCall{token_json_.id, token_json_.name, ""});
+        tool_calls_.push_back(ToolCall{token_json_.id, token_json_.name, std::string(trimmed)});
     }
-    out.push_back(Delta{.tool_call = ToolCallDelta{token_json_.index, token_json_.id,
-                                                   token_json_.name, ""}});
+    out.push_back(Delta{.tool_call = ToolCallDelta{index, token_json_.id, token_json_.name, ""}});
+    out.push_back(
+        Delta{.tool_call = ToolCallDelta{index, std::nullopt, std::nullopt, std::string(trimmed)}});
+    token_json_ = TokenJsonState{};
+    token_json_.phase = TokenJsonState::Phase::between_calls;
+    if (!parallel_tool_calls_ && tool_call_count_ >= 1) stopped_by_tool_limit_ = true;
+    return true;
 }
 
-void StreamParser::emit_token_json_args(std::string_view args, std::vector<Delta>& out) {
-    if (args.empty() || !token_json_.announced) return;
-    if (accumulate_) {
-        tool_calls_[static_cast<std::size_t>(token_json_.index)].arguments += args;
-    }
-    out.push_back(Delta{.tool_call = ToolCallDelta{token_json_.index, std::nullopt, std::nullopt,
-                                                   std::string(args)}});
+void StreamParser::fallback_token_json(std::vector<Delta>& out) {
+    std::string fallback;
+    fallback.reserve(token_json_.name.size() + token_json_.args_buf.size());
+    fallback.append(token_json_.name);
+    fallback.append(token_json_.args_buf);
+    token_json_ = TokenJsonState{};
+    token_json_.phase = TokenJsonState::Phase::between_calls;
+    if (!fallback.empty()) emit_content(fallback, out);
 }
 
 void StreamParser::push_token_json(std::string_view text, std::vector<Delta>& out) {
@@ -998,58 +1083,57 @@ void StreamParser::push_token_json(std::string_view text, std::vector<Delta>& ou
         return;
     }
     if (token_json_.phase == TokenJsonState::Phase::between_calls) {
+        const std::string_view rem = py_lstrip(text);
+        if (rem.empty()) return;
+        token_json_ = TokenJsonState{};
+        kind_ = Kind::text;
+        route(rem, out);
         return;
     }
-    std::size_t emit_start = 0;
-    if (!token_json_.args_started) {
-        while (emit_start < text.size() &&
-               (text[emit_start] == ' ' || text[emit_start] == '\t' || text[emit_start] == '\r' ||
-                text[emit_start] == '\n')) {
-            ++emit_start;
-        }
-        if (emit_start == text.size()) return;
-    }
-    std::size_t i = emit_start;
-    for (; i < text.size(); ++i) {
+    for (std::size_t i = 0; i < text.size(); ++i) {
         const char ch = text[i];
-        if (token_json_.in_string) {
-            if (token_json_.escape) {
-                token_json_.escape = false;
-            } else if (ch == '\\') {
-                token_json_.escape = true;
+        token_json_.args_buf.push_back(ch);
+        if (token_json_.json_str.in_string) {
+            token_json_.json_str.feed(ch);
+            continue;
+        }
+        if (!token_json_.args_started) {
+            if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
+            token_json_.args_started = true;
+            if (ch == '{') {
+                token_json_.saw_open_brace = true;
+                token_json_.brace_depth = 1;
             } else if (ch == '"') {
-                token_json_.in_string = false;
+                token_json_.json_str.feed(ch);
             }
             continue;
         }
         if (ch == '"') {
-            token_json_.in_string = true;
-            token_json_.args_started = true;
-        } else if (ch == '{') {
+            token_json_.json_str.feed(ch);
+        } else if (token_json_.saw_open_brace && ch == '{') {
             ++token_json_.brace_depth;
-            token_json_.args_started = true;
-        } else if (ch == '}') {
+        } else if (token_json_.saw_open_brace && ch == '}') {
             --token_json_.brace_depth;
-            if (token_json_.args_started && token_json_.brace_depth <= 0) {
-                emit_token_json_args(text.substr(emit_start, i - emit_start + 1), out);
-                token_json_.phase = TokenJsonState::Phase::between_calls;
-                if (!parallel_tool_calls_ && tool_call_count_ >= 1) stopped_by_tool_limit_ = true;
+            if (token_json_.brace_depth == 0) {
+                const std::string_view rest = text.substr(i + 1);
+                if (commit_token_json(out)) {
+                    if (stopped_by_tool_limit_ || rest.empty()) return;
+                    push_token_json(rest, out);
+                    return;
+                }
+                fallback_token_json(out);
+                kind_ = Kind::text;
+                if (!rest.empty()) route(rest, out);
                 return;
             }
-        } else if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') {
-            token_json_.args_started = true;
         }
     }
-    emit_token_json_args(text.substr(emit_start), out);
 }
 
 void StreamParser::close_token_json(std::vector<Delta>& out) {
-    if (token_json_.phase == TokenJsonState::Phase::args && !token_json_.announced &&
-        !token_json_.name.empty()) {
-        if (token_json_.id.empty()) token_json_.id = new_id_();
-        announce_token_json_tool(out);
+    if (token_json_.phase != TokenJsonState::Phase::between_calls) {
+        if (!commit_token_json(out)) fallback_token_json(out);
     }
-    if (!parallel_tool_calls_ && tool_call_count_ >= 1) stopped_by_tool_limit_ = true;
     token_json_ = TokenJsonState{};
 }
 

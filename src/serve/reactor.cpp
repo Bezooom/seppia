@@ -549,6 +549,7 @@ class ParsePool {
 
 struct AsyncServer::Impl {
     static constexpr uint64_t k_listen_tag = 0;
+    static constexpr int k_max_reactor_shards = 4;
 
     struct Shard {
         std::shared_ptr<AsyncResponseHandle::Inbox> inbox =
@@ -573,6 +574,7 @@ struct AsyncServer::Impl {
     std::atomic<int> max_connections_limit{1024};
     mutable std::mutex life_mu;
     std::condition_variable stop_cv;
+    bool stopping = false;
     std::vector<std::unique_ptr<Shard>> shards;
     std::unique_ptr<ParsePool> parse_pool;
 
@@ -588,7 +590,7 @@ struct AsyncServer::Impl {
             const unsigned int cores = std::max(1U, std::thread::hardware_concurrency());
             opts.parse_threads = static_cast<int>(std::min<unsigned int>(8U, cores));
         }
-        opts.reactor_shards = std::clamp(opts.reactor_shards, 1, 4);
+        opts.reactor_shards = std::clamp(opts.reactor_shards, 1, k_max_reactor_shards);
     }
 
     ~Impl() noexcept { stop(); }
@@ -1114,21 +1116,34 @@ struct AsyncServer::Impl {
     void stop() noexcept {
         std::unique_ptr<ParsePool> pool;
         std::vector<std::unique_ptr<Shard>> local_shards;
+        std::array<std::thread, k_max_reactor_shards> join_threads{};
+        std::size_t join_count = 0;
         os::SocketHandle lfd = os::k_invalid_socket;
         {
-            std::lock_guard lk(life_mu);
+            std::unique_lock lk(life_mu);
+            if (stopping) {
+                stop_cv.wait(lk, [&] { return !stopping; });
+                return;
+            }
+            stopping = true;
             stop_requested.store(true, std::memory_order_release);
             running.store(false, std::memory_order_release);
             stop_cv.notify_all();
             for (auto& s : shards) {
                 if (s && s->inbox) s->inbox->reactor.wake();
+                if (s && s->thread.joinable() && join_count < join_threads.size()) {
+                    join_threads[join_count++] = std::move(s->thread);
+                }
             }
+        }
+        for (std::size_t i = 0; i < join_count; ++i) join_threads[i].join();
+        {
+            std::lock_guard lk(life_mu);
             local_shards = std::move(shards);
             pool = std::move(parse_pool);
             lfd = std::exchange(listen_fd, os::k_invalid_socket);
-        }
-        for (auto& s : local_shards) {
-            if (s && s->thread.joinable()) s->thread.join();
+            stopping = false;
+            stop_cv.notify_all();
         }
         if (pool) pool->stop();
         if (lfd != os::k_invalid_socket) os::close_socket(lfd);

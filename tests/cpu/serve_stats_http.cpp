@@ -309,12 +309,31 @@ void test_adversarial_http_and_sse_boundaries() {
         SEPPIA_TEST_EQ(j.at("choices")[0].at("message").at("content").get<std::string>(), "ok");
     }
     const std::string deep = std::string(905, '[') + std::string(905, ']');
+    {
+        const Json deep_history = {
+            {"model", "inkling-2-mini-adv"},
+            {"messages", Json::array({
+                {{"role", "assistant"}, {"content", ""},
+                 {"tool_calls", Json::array({{{"id", "c1"}, {"type", "function"},
+                                               {"function", {{"name", "fn"}, {"arguments", deep}}}}})}},
+                {{"role", "user"}, {"content", "hi"}},
+            })},
+        };
+        const Json ok = post_json(ts.cli, "/v1/chat/completions", deep_history, 200);
+        SEPPIA_TEST_EQ(ok.at("choices")[0].at("message").at("content").get<std::string>(), "ok");
+    }
     for (const Json& bad : {
              Json{{"model", "inkling-2-mini-adv"},
                   {"messages", Json::array({
                       {{"role", "assistant"}, {"content", ""},
+                       {"tool_calls", Json::array({{{"id", "c1"}, {"type", "function"}}})}},
+                      {{"role", "user"}, {"content", "hi"}},
+                  })}},
+             Json{{"model", "inkling-2-mini-adv"},
+                  {"messages", Json::array({
+                      {{"role", "assistant"}, {"content", ""},
                        {"tool_calls", Json::array({{{"id", "c1"}, {"type", "function"},
-                                                     {"function", {{"name", "fn"}, {"arguments", deep}}}}})}},
+                                                     {"function", {{"name", 42}, {"arguments", "{}"}}}}})}},
                       {{"role", "user"}, {"content", "hi"}},
                   })}},
              chat_req("inkling-2-mini-adv", std::string(200, 'a')),
@@ -333,8 +352,11 @@ void test_adversarial_http_and_sse_boundaries() {
     emit_deep_tool = true;
     const auto deep_sse = post_raw(ts.cli, "/v1/chat/completions",
                                    chat_req("inkling-2-mini-adv", "hi", {{"stream", true}}).dump(), 200);
-    SEPPIA_TEST_CHECK(deep_sse.body.find("data: [DONE]") != std::string::npos &&
-                      deep_sse.body.find("x_completion_tokens") == std::string::npos);
+    const SseResult deep_res = collect_sse(deep_sse.body);
+    SEPPIA_TEST_CHECK(deep_res.done && deep_sse.body.find("x_completion_tokens") == std::string::npos);
+    SEPPIA_TEST_CHECK(deep_res.tool_calls.empty());
+    SEPPIA_TEST_CHECK(!deep_res.content.empty() && deep_res.content.front() == '[');
+    SEPPIA_TEST_EQ(deep_res.finish, "length");
     emit_deep_tool = false;
 
     (void)get_raw(ts.cli, "/health");

@@ -77,8 +77,10 @@ inline constexpr std::string_view k_qwen4_default_template = R"jinja({%- macro r
                 {{- arg_value if arg_value is string else arg_value | tojson -}}
                 {{- '\n</parameter>\n' -}}
             {%- endfor -%}
-        {%- elif arguments is not none and (arguments is not string or (arguments | trim) != '')  -%}
-            {{- raise_exception('Unexpected argument types. Expected dict.') -}}
+        {%- elif arguments is string and (arguments | trim) != '' -%}
+            {{- arguments ~ '\n' -}}
+        {%- elif arguments is not none and arguments is not string -%}
+            {{- (arguments | tojson) ~ '\n' -}}
         {%- endif -%}
         {{- '</function>\n</tool_call>' -}}
     {%- endfor -%}

@@ -35,6 +35,8 @@ inline constexpr std::string_view k_deepseek_default_template = R"jinja({%- macr
                 {{- '<｜DSML｜parameter name="' ~ k ~ '" string="false">' ~ (v | tojson) ~ '</｜DSML｜parameter>\n' -}}
             {%- endif -%}
         {%- endfor -%}
+    {%- elif args is string and (args | trim) != '' -%}
+        {{- args ~ '\n' -}}
     {%- endif -%}
     {{- '</｜DSML｜invoke>\n' -}}
 {%- endfor -%}
