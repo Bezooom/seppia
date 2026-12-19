@@ -151,23 +151,6 @@ void parallel_for_chunks(int total, int max_threads, Fn&& fn) {
     if (first_err) std::rethrow_exception(first_err);
 }
 
-struct alignas(4096) RepackedMxfp4Header {
-    char magic[8]{'S', 'P', 'M', 'X', 'F', 'P', '4', '\0'};
-    uint32_t version = 1;
-    uint32_t num_layers = 0;
-    uint32_t experts = 0;
-    uint32_t reserved = 0;
-    uint64_t fingerprint = 0;
-    uint64_t blocks_hash = 0;
-    uint64_t w1_stride_bytes = 0;
-    uint64_t w2_stride_bytes = 0;
-    uint64_t w2_plane_offset_bytes = 0;
-    uint64_t layer_stride_bytes = 0;
-    uint64_t total_file_bytes = 0;
-    uint8_t pad[4096 - 80]{};
-};
-static_assert(sizeof(RepackedMxfp4Header) == 4096);
-
 struct RepackedMxfp4Owner {
     os::MappedFile file;
     std::filesystem::path unlink_on_close;
@@ -195,50 +178,6 @@ struct MmapAdviseEntry {
     int vram_slots = 0;
     int experts = 0;
 };
-
-bool has_disk_space_bytes(const std::filesystem::path& dir, std::size_t need_bytes) noexcept {
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    if (ec) return false;
-    const auto sp = std::filesystem::space(dir, ec);
-    return !ec && sp.available >= need_bytes;
-}
-
-std::filesystem::path choose_repack_cache_dir(const std::filesystem::path& model_path,
-                                              std::size_t total_file_bytes) {
-    constexpr std::size_t k_disk_headroom = std::size_t{2} << 30;
-    const std::size_t need = total_file_bytes + k_disk_headroom;
-    const qcache::Config qc = qcache::config();
-    if (!qc.dir.empty() && has_disk_space_bytes(qc.dir, need)) {
-        return qc.dir;
-    }
-    std::error_code ec;
-    const std::filesystem::path model_dir =
-        std::filesystem::is_directory(model_path, ec) ? model_path : model_path.parent_path();
-    if (!model_dir.empty() && has_disk_space_bytes(model_dir, need)) {
-        return model_dir;
-    }
-    throw std::runtime_error("nemochonk::load: insufficient disk space for repacked MXFP4 mmap "
-                             "cache (need " +
-                             std::to_string((need + (std::size_t{1} << 30) - 1) >> 30) +
-                             " GiB free; set --qcache-dir to a drive with more space)");
-}
-
-bool validate_repacked_header(const os::MappedFile& mf, const RepackedMxfp4Header& want) noexcept {
-    if (mf.size() != want.total_file_bytes || mf.data() == nullptr || mf.size() < sizeof(want)) {
-        return false;
-    }
-    RepackedMxfp4Header got{};
-    std::memcpy(&got, mf.data(), sizeof(got));
-    return std::memcmp(got.magic, want.magic, sizeof(want.magic)) == 0 &&
-           got.version == want.version && got.num_layers == want.num_layers &&
-           got.experts == want.experts && got.fingerprint == want.fingerprint &&
-           got.blocks_hash == want.blocks_hash && got.w1_stride_bytes == want.w1_stride_bytes &&
-           got.w2_stride_bytes == want.w2_stride_bytes &&
-           got.w2_plane_offset_bytes == want.w2_plane_offset_bytes &&
-           got.layer_stride_bytes == want.layer_stride_bytes &&
-           got.total_file_bytes == want.total_file_bytes;
-}
 
 void stream_tensor_to_dev(const checkpoint::Bundle& bundle, const checkpoint::TensorInfo& ti,
                           void* dst_dev, cuda::Uploader& uploader, Stream stream) {
@@ -668,31 +607,24 @@ std::shared_ptr<RepackedMxfp4Owner> open_or_build_repacked_mxfp4_mmap(
     hdr.total_file_bytes = total_file_bytes;
 
     const qcache::Config qc = qcache::config();
-    const std::filesystem::path cache_dir =
-        choose_repack_cache_dir(cfg.model_path, total_file_bytes);
-    const std::filesystem::path final_path =
-        cache_dir / ("moe_mxfp4_" + os::hex_u64(hdr.fingerprint) + ".bin");
-
     if (qc.enabled) {
-        std::error_code ec;
-        if (std::filesystem::is_regular_file(final_path, ec) && !ec) {
-            try {
-                os::MappedFile existing(final_path);
-                if (validate_repacked_header(existing, hdr)) {
-                    auto owner = std::make_shared<RepackedMxfp4Owner>();
-                    owner->file = std::move(existing);
-                    char msg[192];
-                    std::snprintf(msg, sizeof(msg),
-                                  "nemochonk: repacked MXFP4 mmap cache hit (%.2f GiB)",
-                                  static_cast<double>(total_file_bytes) /
-                                      static_cast<double>(std::size_t{1} << 30));
-                    log::info(msg);
-                    return owner;
-                }
-            } catch (const std::exception&) {
-            }
+        if (auto existing = find_repacked_mxfp4_cache(cfg.model_path, qc.dir, hdr)) {
+            auto owner = std::make_shared<RepackedMxfp4Owner>();
+            owner->file = std::move(*existing);
+            char msg[192];
+            std::snprintf(msg, sizeof(msg),
+                          "nemochonk: repacked MXFP4 mmap cache hit (%.2f GiB)",
+                          static_cast<double>(total_file_bytes) /
+                              static_cast<double>(std::size_t{1} << 30));
+            log::info(msg);
+            return owner;
         }
     }
+
+    const std::filesystem::path cache_dir =
+        choose_repack_cache_dir(cfg.model_path, qc.dir, total_file_bytes);
+    const std::filesystem::path final_path =
+        cache_dir / ("moe_mxfp4_" + os::hex_u64(hdr.fingerprint) + ".bin");
 
     const std::filesystem::path tmp_path = os::unique_temp_path(final_path);
     const std::size_t plane_buf_bytes = std::max(w1_aligned, w2_aligned);
@@ -809,7 +741,7 @@ std::shared_ptr<RepackedMxfp4Owner> open_or_build_repacked_mxfp4_mmap(
         tmp_guard.path.clear();
         owner->file = os::MappedFile(tmp_path);
     }
-    SEPPIA_CHECK(validate_repacked_header(owner->file, hdr),
+    SEPPIA_CHECK(validate_repacked_mxfp4_header(owner->file, hdr),
                  "nemochonk::load: repacked MXFP4 mmap validation failed");
     return owner;
 }
@@ -2006,7 +1938,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 if (mf == nullptr || base == nullptr) return;
                 const std::size_t vram_bytes = static_cast<std::size_t>(vram_slots) * stride;
                 if (!warm) {
-                    mf->advise_dontneed_range(base, vram_bytes);
+                    if (vram_bytes > 0) mf->advise_dontneed_range(base, vram_bytes);
                     return;
                 }
                 if (vram_slots < experts && mf->data() != nullptr) {
@@ -2018,20 +1950,28 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 }
             };
             if (is_gguf) {
-                for (const auto& gf : bundle.gguf_files()) {
-                    if (gf != nullptr && gf->mapped_file() != nullptr) {
-                        gf->mapped_file()->advise_dontneed();
-                    }
-                }
-            } else {
+                std::unordered_set<const std::byte*> spilled_bases;
+                spilled_bases.reserve(mmap_advise_entries.size() * 2u);
                 for (const MmapAdviseEntry& e : mmap_advise_entries) {
-                    advise_plane(e.w13_mapped, e.w13_base, e.w13_stride, e.vram_slots, e.experts,
-                                 false);
-                    advise_plane(e.w2_mapped, e.w2_base, e.w2_stride, e.vram_slots, e.experts,
-                                 false);
+                    spilled_bases.insert(e.w13_base);
+                    spilled_bases.insert(e.w2_base);
+                }
+                for (const std::string_view name : bundle.names()) {
+                    const checkpoint::TensorInfo* ti = bundle.find(name);
+                    if (ti == nullptr || ti->mapped == nullptr || ti->data == nullptr ||
+                        ti->bytes == 0) {
+                        continue;
+                    }
+                    if (spilled_bases.contains(ti->data)) continue;
+                    ti->mapped->advise_dontneed_range(ti->data, ti->bytes);
                 }
             }
-            if (os::has_ram_headroom(disjoint_off_gpu_bytes, std::size_t{4} << 30)) {
+            for (const MmapAdviseEntry& e : mmap_advise_entries) {
+                advise_plane(e.w13_mapped, e.w13_base, e.w13_stride, e.vram_slots, e.experts,
+                             false);
+                advise_plane(e.w2_mapped, e.w2_base, e.w2_stride, e.vram_slots, e.experts, false);
+            }
+            if (os::has_ram_headroom(disjoint_off_gpu_bytes, k_host_ram_floor)) {
                 for (const MmapAdviseEntry& e : mmap_advise_entries) {
                     advise_plane(e.w13_mapped, e.w13_base, e.w13_stride, e.vram_slots, e.experts,
                                  true);

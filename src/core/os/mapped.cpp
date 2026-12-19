@@ -255,7 +255,8 @@ void MappedFile::advise_dontneed(std::size_t offset, std::size_t bytes) const no
     if (data_ == nullptr || size_ == 0 || offset >= size_) return;
     const std::size_t pg = page_size_bytes();
     const std::size_t begin = math::align_up(offset, pg);
-    const std::size_t end = (bytes == 0 || bytes > size_ - offset) ? size_ : offset + bytes;
+    const std::size_t raw_end = (bytes == 0 || bytes > size_ - offset) ? size_ : offset + bytes;
+    const std::size_t end = (raw_end < size_) ? ((raw_end / pg) * pg) : raw_end;
     if (begin < end) {
         ::madvise(const_cast<std::byte*>(data_) + begin, end - begin, MADV_DONTNEED);
 #ifdef __linux__

@@ -1,11 +1,14 @@
 #pragma once
 
-#include "seppia/memory_plan.h"
+#include "core/os.h"
 #include "models/nemochonk/arch.h"
+#include "seppia/memory_plan.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <optional>
 #include <vector>
 
 namespace seppia::models::nemochonk {
@@ -22,6 +25,37 @@ struct MoeSpillSlotPlan {
     std::vector<int> layer_vram_slots;
     std::vector<int> layer_fetch_scratch_slots;
 };
+
+struct alignas(4096) RepackedMxfp4Header {
+    char magic[8]{'S', 'P', 'M', 'X', 'F', 'P', '4', '\0'};
+    uint32_t version = 1;
+    uint32_t num_layers = 0;
+    uint32_t experts = 0;
+    uint32_t reserved = 0;
+    uint64_t fingerprint = 0;
+    uint64_t blocks_hash = 0;
+    uint64_t w1_stride_bytes = 0;
+    uint64_t w2_stride_bytes = 0;
+    uint64_t w2_plane_offset_bytes = 0;
+    uint64_t layer_stride_bytes = 0;
+    uint64_t total_file_bytes = 0;
+    uint8_t pad[4096 - 80]{};
+};
+static_assert(sizeof(RepackedMxfp4Header) == 4096);
+
+bool validate_repacked_mxfp4_header(const os::MappedFile& mf,
+                                    const RepackedMxfp4Header& want) noexcept;
+
+std::vector<std::filesystem::path> repacked_mxfp4_cache_dirs(
+    const std::filesystem::path& model_path, const std::filesystem::path& qcache_dir);
+
+std::optional<os::MappedFile> find_repacked_mxfp4_cache(
+    const std::filesystem::path& model_path, const std::filesystem::path& qcache_dir,
+    const RepackedMxfp4Header& want) noexcept;
+
+std::filesystem::path choose_repack_cache_dir(const std::filesystem::path& model_path,
+                                              const std::filesystem::path& qcache_dir,
+                                              std::size_t total_file_bytes);
 
 MoeSpillSlotPlan resolve_moe_spill_slots(const gpu::MemoryPlan& plan, const Schedule& schedule,
                                          int num_experts, int top_k);

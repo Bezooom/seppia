@@ -1,6 +1,7 @@
 #include "core/convert.h"
 #include "gguf_writer.h"
 #include "image/image.h"
+#include "models/common/footprint_helpers.h"
 #include "models/common/probe_helpers.h"
 #include "models/common/registry.h"
 #include "models/nemochonk/arch.h"
@@ -737,6 +738,103 @@ void test_moe_spill_slots_match_memory_plan() {
     }
 }
 
+void test_external_drafter_probe_excludes_embed_and_head() {
+    test::TempDir tmp("nc_ext_drafter_probe");
+    const std::filesystem::path mtp_path = tmp.child("mtp_with_dups.gguf");
+    const std::filesystem::path dup_only_path = tmp.child("mtp_dup_only.gguf");
+
+    uint64_t seed = 0x123456789ABCDEF0ULL;
+    {
+        test::GgufWriter gw;
+        gw.header(0, 1);
+        gw.kv_str("general.architecture", "nemochonk");
+        gw.add_det_bf16_tensor("token_embd.weight", {64, 256}, seed, 0.1f);
+        gw.add_det_bf16_tensor("output.weight", {64, 256}, seed, 0.1f);
+        gw.add_det_bf16_tensor("blk.40.nextn.eh_proj.weight", {64, 32}, seed, 0.1f);
+        gw.emit_tensors();
+        gw.write_to(mtp_path);
+    }
+    {
+        test::GgufWriter gw;
+        gw.header(0, 1);
+        gw.kv_str("general.architecture", "nemochonk");
+        gw.add_det_bf16_tensor("token_embd.weight", {64, 256}, seed, 0.1f);
+        gw.add_det_bf16_tensor("output.weight", {64, 256}, seed, 0.1f);
+        gw.emit_tensors();
+        gw.write_to(dup_only_path);
+    }
+
+    gpu::Profile bf16_prof{};
+    bf16_prof.precision.dense = weights::DenseFormat::bf16;
+    const std::size_t expected_bf16 = math::align_up(std::size_t{64} * 32u * 2u, std::size_t{256});
+    SEPPIA_TEST_EQ(models::probe_external_drafter_bytes(mtp_path, bf16_prof), expected_bf16);
+    SEPPIA_TEST_EQ(models::probe_external_drafter_bytes(dup_only_path, bf16_prof), std::size_t{0});
+
+    gpu::Profile int8_prof{};
+    int8_prof.precision.dense = weights::DenseFormat::int8;
+    const std::size_t expected_int8 = math::align_up(std::size_t{64} * 32u, std::size_t{256});
+    SEPPIA_TEST_EQ(models::probe_external_drafter_bytes(mtp_path, int8_prof), expected_int8);
+    SEPPIA_TEST_EQ(models::probe_external_drafter_bytes(dup_only_path, int8_prof), std::size_t{0});
+}
+
+void test_repacked_mxfp4_cache_probe_before_space_check() {
+    test::TempDir tmp("nc_repack_cache");
+    const std::filesystem::path qcache_dir = tmp.child("qcache");
+    const std::filesystem::path model_dir = tmp.child("model");
+    std::filesystem::create_directories(qcache_dir);
+    std::filesystem::create_directories(model_dir);
+    const std::filesystem::path model_file = model_dir / "model.safetensors";
+    test::write_text_file(model_file, "stub");
+
+    nc::RepackedMxfp4Header hdr{};
+    hdr.num_layers = 2;
+    hdr.experts = 4;
+    hdr.fingerprint = 0xCAFEBABE12345678ULL;
+    hdr.blocks_hash = 0x0102030405060708ULL;
+    hdr.w1_stride_bytes = 4096;
+    hdr.w2_stride_bytes = 4096;
+    hdr.w2_plane_offset_bytes = 4096;
+    hdr.layer_stride_bytes = 8192;
+    hdr.total_file_bytes = sizeof(nc::RepackedMxfp4Header) + 4096;
+
+    const auto dirs = nc::repacked_mxfp4_cache_dirs(model_file, qcache_dir);
+    SEPPIA_TEST_EQ(dirs.size(), std::size_t{2});
+    SEPPIA_TEST_EQ(dirs[0], qcache_dir);
+    SEPPIA_TEST_EQ(dirs[1], model_dir);
+
+    const std::string fname = "moe_mxfp4_" + os::hex_u64(hdr.fingerprint) + ".bin";
+    auto write_cache = [](const std::filesystem::path& p, const nc::RepackedMxfp4Header& h,
+                          std::size_t total_bytes) {
+        std::vector<std::byte> bytes(total_bytes, std::byte{0});
+        std::memcpy(bytes.data(), &h, sizeof(h));
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+    };
+
+    SEPPIA_TEST_CHECK(!nc::find_repacked_mxfp4_cache(model_file, qcache_dir, hdr).has_value());
+
+    const std::filesystem::path qc_file = qcache_dir / fname;
+    write_cache(qc_file, hdr, hdr.total_file_bytes);
+    const auto hit_qc = nc::find_repacked_mxfp4_cache(model_file, qcache_dir, hdr);
+    SEPPIA_TEST_CHECK(hit_qc.has_value());
+    SEPPIA_TEST_EQ(hit_qc->path(), qc_file);
+
+    nc::RepackedMxfp4Header bad_hdr = hdr;
+    bad_hdr.blocks_hash ^= 1u;
+    write_cache(qc_file, bad_hdr, hdr.total_file_bytes);
+    const std::filesystem::path model_cache_file = model_dir / fname;
+    write_cache(model_cache_file, hdr, hdr.total_file_bytes);
+    const auto hit_model = nc::find_repacked_mxfp4_cache(model_file, qcache_dir, hdr);
+    SEPPIA_TEST_CHECK(hit_model.has_value());
+    SEPPIA_TEST_EQ(hit_model->path(), model_cache_file);
+
+    SEPPIA_TEST_EQ(nc::choose_repack_cache_dir(model_file, qcache_dir, 4096), qcache_dir);
+    SEPPIA_TEST_THROWS(
+        (void)nc::choose_repack_cache_dir(model_file, qcache_dir, std::size_t{1} << 60),
+        std::runtime_error);
+}
+
 }  // namespace
 
 int main() {
@@ -748,5 +846,7 @@ int main() {
     test_tekken_chat_template_and_tool_fallback();
     test_jinja_unary_minus_after_keywords();
     test_moe_spill_slots_match_memory_plan();
+    test_external_drafter_probe_excludes_embed_and_head();
+    test_repacked_mxfp4_cache_probe_before_space_check();
     return 0;
 }

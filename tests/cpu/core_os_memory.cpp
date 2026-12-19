@@ -473,6 +473,14 @@ void test_async_prefaulter_lifecycle() {
 #if defined(__linux__) || defined(__APPLE__)
     SEPPIA_TEST_EQ(mf.resident_bytes(), k_bytes);
 #endif
+#ifdef __linux__
+    const std::size_t pg = os::page_size_bytes();
+    const std::size_t half_plus_partial = (k_bytes / 2) + 128;
+    mf.advise_dontneed_range(mf.data(), half_plus_partial);
+    const std::size_t boundary_pg_off = (half_plus_partial / pg) * pg;
+    SEPPIA_TEST_EQ(mf.resident_bytes(boundary_pg_off, k_bytes - boundary_pg_off),
+                   k_bytes - boundary_pg_off);
+#endif
 
     os::AsyncPrefaulter target;
     target.start({os::PrefaultRange{mf.data(), mf.size()}});
@@ -676,6 +684,83 @@ void test_cgroup_mem_parsers_and_clamp() {
             });
         SEPPIA_TEST_EQ(cap.limit_bytes, 8 * k_gib);
         SEPPIA_TEST_EQ(cap.available_bytes, 6 * k_gib);
+    }
+    {
+        const auto cap =
+            run_v1("v1_active_file", "4:cpu,memory:/kubepods/pod_act\n", 64 * k_gib,
+                   [&](const fs::path& cg) {
+                       const fs::path pod = cg / "memory" / "kubepods" / "pod_act";
+                       test::write_text_file(pod / "memory.limit_in_bytes",
+                                             std::to_string(16 * k_gib) + "\n");
+                       test::write_text_file(pod / "memory.usage_in_bytes",
+                                             std::to_string(12 * k_gib) + "\n");
+                       test::write_text_file(
+                           pod / "memory.stat",
+                           "inactive_file " + std::to_string(512ULL << 20) + "\nactive_file " +
+                               std::to_string(1 * k_gib) + "\ndirty " + std::to_string(k_gib / 4) +
+                               "\nwriteback " + std::to_string(k_gib / 4) +
+                               "\ntotal_inactive_file " + std::to_string(2 * k_gib) +
+                               "\ntotal_active_file " + std::to_string(8 * k_gib) +
+                               "\ntotal_dirty " + std::to_string(1 * k_gib) +
+                               "\ntotal_writeback " + std::to_string(512ULL << 20) + "\n");
+                   });
+        SEPPIA_TEST_EQ(cap.limit_bytes, 16 * k_gib);
+        SEPPIA_TEST_EQ(cap.available_bytes, 12 * k_gib + (512ULL << 20));
+    }
+    {
+        const auto cap =
+            run_v1("v1_local_fallback", "4:memory:/pod_loc\n", 64 * k_gib,
+                   [&](const fs::path& cg) {
+                       const fs::path pod = cg / "memory" / "pod_loc";
+                       test::write_text_file(pod / "memory.limit_in_bytes",
+                                             std::to_string(16 * k_gib) + "\n");
+                       test::write_text_file(pod / "memory.usage_in_bytes",
+                                             std::to_string(10 * k_gib) + "\n");
+                       test::write_text_file(
+                           pod / "memory.stat",
+                           "inactive_file " + std::to_string(1 * k_gib) + "\nactive_file " +
+                               std::to_string(6 * k_gib) + "\ndirty " + std::to_string(1 * k_gib) +
+                               "\nwriteback " + std::to_string(1 * k_gib) + "\n");
+                   });
+        SEPPIA_TEST_EQ(cap.limit_bytes, 16 * k_gib);
+        SEPPIA_TEST_EQ(cap.available_bytes, 11 * k_gib);
+    }
+    {
+        const auto cap =
+            run_v1("v1_dirty_saturate", "4:memory:/pod_dirty\n", 64 * k_gib,
+                   [&](const fs::path& cg) {
+                       const fs::path pod = cg / "memory" / "pod_dirty";
+                       test::write_text_file(pod / "memory.limit_in_bytes",
+                                             std::to_string(8 * k_gib) + "\n");
+                       test::write_text_file(pod / "memory.usage_in_bytes",
+                                             std::to_string(5 * k_gib) + "\n");
+                       test::write_text_file(
+                           pod / "memory.stat",
+                           "total_inactive_file " + std::to_string(1 * k_gib) +
+                               "\ntotal_active_file " + std::to_string(1 * k_gib) +
+                               "\ntotal_dirty " + std::to_string(2 * k_gib) +
+                               "\ntotal_writeback " + std::to_string(1 * k_gib) + "\n");
+                   });
+        SEPPIA_TEST_EQ(cap.limit_bytes, 8 * k_gib);
+        SEPPIA_TEST_EQ(cap.available_bytes, 3 * k_gib);
+    }
+    {
+        const auto cap =
+            run_v1("v1_total_zero_override", "4:memory:/pod_zero\n", 64 * k_gib,
+                   [&](const fs::path& cg) {
+                       const fs::path pod = cg / "memory" / "pod_zero";
+                       test::write_text_file(pod / "memory.limit_in_bytes",
+                                             std::to_string(8 * k_gib) + "\n");
+                       test::write_text_file(pod / "memory.usage_in_bytes",
+                                             std::to_string(4 * k_gib) + "\n");
+                       test::write_text_file(
+                           pod / "memory.stat",
+                           "active_file " + std::to_string(3 * k_gib) +
+                               "\ntotal_active_file 0\ntotal_inactive_file " +
+                               std::to_string(1 * k_gib) + "\n");
+                   });
+        SEPPIA_TEST_EQ(cap.limit_bytes, 8 * k_gib);
+        SEPPIA_TEST_EQ(cap.available_bytes, 5 * k_gib);
     }
     {
         const auto cap = run_v1("v1_unlimited", "4:memory:/free\n", 64 * k_gib,

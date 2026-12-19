@@ -8,7 +8,9 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
+#include <string>
 
 namespace seppia::models::nemochonk {
 namespace {
@@ -138,7 +140,86 @@ void quantize_q6_k_block(const float x[k_q6_k_block_elems], uint8_t* dst) {
     }
 }
 
+bool has_disk_space_bytes(const std::filesystem::path& dir, std::size_t need_bytes) noexcept {
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) return false;
+    const auto sp = std::filesystem::space(dir, ec);
+    return !ec && sp.available >= need_bytes;
+}
+
 }  // namespace
+
+bool validate_repacked_mxfp4_header(const os::MappedFile& mf,
+                                    const RepackedMxfp4Header& want) noexcept {
+    if (mf.size() != want.total_file_bytes || mf.data() == nullptr || mf.size() < sizeof(want)) {
+        return false;
+    }
+    RepackedMxfp4Header got{};
+    std::memcpy(&got, mf.data(), sizeof(got));
+    return std::memcmp(got.magic, want.magic, sizeof(want.magic)) == 0 &&
+           got.version == want.version && got.num_layers == want.num_layers &&
+           got.experts == want.experts && got.fingerprint == want.fingerprint &&
+           got.blocks_hash == want.blocks_hash && got.w1_stride_bytes == want.w1_stride_bytes &&
+           got.w2_stride_bytes == want.w2_stride_bytes &&
+           got.w2_plane_offset_bytes == want.w2_plane_offset_bytes &&
+           got.layer_stride_bytes == want.layer_stride_bytes &&
+           got.total_file_bytes == want.total_file_bytes;
+}
+
+std::vector<std::filesystem::path> repacked_mxfp4_cache_dirs(
+    const std::filesystem::path& model_path, const std::filesystem::path& qcache_dir) {
+    std::vector<std::filesystem::path> dirs;
+    if (!qcache_dir.empty()) dirs.push_back(qcache_dir);
+    std::error_code ec;
+    const std::filesystem::path model_dir =
+        std::filesystem::is_directory(model_path, ec) ? model_path : model_path.parent_path();
+    if (!model_dir.empty() && model_dir != qcache_dir) {
+        dirs.push_back(model_dir);
+    }
+    return dirs;
+}
+
+std::optional<os::MappedFile> find_repacked_mxfp4_cache(
+    const std::filesystem::path& model_path, const std::filesystem::path& qcache_dir,
+    const RepackedMxfp4Header& want) noexcept {
+    try {
+        const std::string filename = "moe_mxfp4_" + os::hex_u64(want.fingerprint) + ".bin";
+        for (const std::filesystem::path& dir : repacked_mxfp4_cache_dirs(model_path, qcache_dir)) {
+            const std::filesystem::path candidate = dir / filename;
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(candidate, ec) || ec) continue;
+            try {
+                os::MappedFile existing(candidate);
+                if (validate_repacked_mxfp4_header(existing, want)) {
+                    return existing;
+                }
+            } catch (const std::exception&) {
+            }
+        }
+    } catch (const std::exception&) {
+    }
+    return std::nullopt;
+}
+
+std::filesystem::path choose_repack_cache_dir(const std::filesystem::path& model_path,
+                                              const std::filesystem::path& qcache_dir,
+                                              std::size_t total_file_bytes) {
+    constexpr std::size_t k_disk_headroom_bytes = std::size_t{2} << 30;
+    constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
+    const std::size_t need_bytes =
+        total_file_bytes <= k_max - k_disk_headroom_bytes ? total_file_bytes + k_disk_headroom_bytes
+                                                          : k_max;
+    for (const std::filesystem::path& dir : repacked_mxfp4_cache_dirs(model_path, qcache_dir)) {
+        if (has_disk_space_bytes(dir, need_bytes)) return dir;
+    }
+    const std::size_t need_gib =
+        (need_bytes >> 30) + ((need_bytes & ((std::size_t{1} << 30) - 1u)) != 0u ? 1u : 0u);
+    throw std::runtime_error("nemochonk::load: insufficient disk space for repacked MXFP4 mmap "
+                             "cache (need " +
+                             std::to_string(need_gib) +
+                             " GiB free; set --qcache-dir to a drive with more space)");
+}
 
 void reorder_updates_bf16(const uint16_t* src, uint16_t* dst, int n_heads, int num_updates,
                           int head_dim, int cols) {

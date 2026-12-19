@@ -114,13 +114,17 @@ inline std::size_t storage_tensor_bytes(const checkpoint::TensorInfo& ti,
 inline bool is_embed_tensor_name(std::string_view name) noexcept {
     return name == "token_embd.weight" || name == "tok_embeddings.weight" ||
            name == "model.embed_tokens.weight" || name == "embed_tokens.weight" ||
-           name == "model.language_model.embed_tokens.weight";
+           name == "model.language_model.embed_tokens.weight" ||
+           name == "language_model.tok_embeddings.weight" ||
+           name == "language_model.embed_tokens.weight";
 }
 
 inline bool is_head_tensor_name(std::string_view name) noexcept {
     return name == "output.weight" || name == "lm_head.weight" ||
            name == "model.lm_head.weight" || name == "lm_head.trellis" ||
-           name == "model.language_model.lm_head.weight";
+           name == "model.language_model.lm_head.weight" ||
+           name == "language_model.output.weight" ||
+           name == "language_model.lm_head.weight";
 }
 
 inline bool is_vision_tensor_name(std::string_view name) noexcept {
@@ -212,11 +216,12 @@ inline std::size_t probe_external_drafter_bytes(const std::filesystem::path& dra
         const checkpoint::Bundle bundle(drafter_path);
         std::size_t total = 0;
         for (const std::string_view name : bundle.names()) {
+            if (is_embed_tensor_name(name) || is_head_tensor_name(name)) continue;
             if (const checkpoint::TensorInfo* ti = bundle.find(name); ti != nullptr) {
                 total += storage_tensor_bytes(*ti, draft_fmt);
             }
         }
-        if (total > 0) return total;
+        if (!bundle.names().empty()) return total;
     } catch (...) {
     }
     if (std::filesystem::is_regular_file(drafter_path, ec) && !ec) {
