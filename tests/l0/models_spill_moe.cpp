@@ -830,6 +830,252 @@ void test_abort_recover_and_inflight_teardown(GpuCtx& ctx) {
     }
 }
 
+void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
+    constexpr int k_layers = 4;
+    constexpr int k_hidden = 256;
+    constexpr int k_inter = 128;
+    constexpr int k_experts = 16;
+    constexpr int k_top_k = 4;
+    constexpr int k_vram_slots = 6;
+
+    kernels::MoeShape shape{};
+    shape.hidden = k_hidden;
+    shape.inter = k_inter;
+    shape.experts = k_experts;
+    shape.top_k = k_top_k;
+    shape.softcap_act = false;
+    shape.act = kernels::MoeAct::swiglu;
+
+    const std::size_t w13_stride =
+        static_cast<std::size_t>(2 * k_inter) * static_cast<std::size_t>(k_hidden / 32) * 17u;
+    const std::size_t w2_stride =
+        static_cast<std::size_t>(k_hidden) * static_cast<std::size_t>(k_inter / 32) * 17u;
+    const std::size_t w13_tot = static_cast<std::size_t>(k_experts) * w13_stride;
+    const std::size_t w2_tot = static_cast<std::size_t>(k_experts) * w2_stride;
+
+    std::vector<cuda::PinnedHost> h_w13(k_layers);
+    std::vector<cuda::PinnedHost> h_w2(k_layers);
+    std::vector<cuda::DeviceBuffer> r_w13(k_layers);
+    std::vector<cuda::DeviceBuffer> r_w2(k_layers);
+    std::vector<kernels::Expert> ref_views(k_layers);
+    SpillMoeConfig cfg{};
+    cfg.device_id = 0;
+    cfg.max_decode_rows = 32;
+    cfg.policy.admit_uses = 1;
+    cfg.policy.admit_margin = 0;
+    for (int l = 0; l < k_layers; ++l) {
+        auto v13 = make_random_mxfp4_matrix(k_experts, 2 * k_inter, k_hidden,
+                                            11000u + static_cast<uint32_t>(l) * 37u);
+        auto v2 = make_random_mxfp4_matrix(k_experts, k_hidden, k_inter,
+                                           12000u + static_cast<uint32_t>(l) * 41u);
+        auto p13 = cuda::try_pin(w13_tot);
+        auto p2 = cuda::try_pin(w2_tot);
+        SEPPIA_TEST_CHECK(p13.has_value() && p2.has_value());
+        h_w13[l] = std::move(*p13);
+        h_w2[l] = std::move(*p2);
+        std::memcpy(h_w13[l].data(), v13.data(), w13_tot);
+        std::memcpy(h_w2[l].data(), v2.data(), w2_tot);
+        r_w13[l] = cuda::DeviceBuffer(w13_tot);
+        r_w2[l] = cuda::DeviceBuffer(w2_tot);
+        CUDA_CHECK(cudaMemcpyAsync(r_w13[l].data(), h_w13[l].data(), w13_tot,
+                                   cudaMemcpyHostToDevice, ctx.stream.get()));
+        CUDA_CHECK(cudaMemcpyAsync(r_w2[l].data(), h_w2[l].data(), w2_tot,
+                                   cudaMemcpyHostToDevice, ctx.stream.get()));
+
+        kernels::Expert ex{};
+        ex.w13 = h_w13[l].data();
+        ex.w2 = h_w2[l].data();
+        ex.w13_format = kernels::ExpertFormat::mxfp4;
+        ex.w2_format = kernels::ExpertFormat::mxfp4;
+        ex.gate_up = kernels::GateUpLayout::interleaved;
+        ex.w13_layout = kernels::ExpertLayout::row_major;
+        ex.w2_layout = kernels::ExpertLayout::row_major;
+
+        SpillMoeLayerDesc ld{};
+        ld.layer = l;
+        ld.vram_slots = k_vram_slots;
+        ld.w13_stride_bytes = w13_stride;
+        ld.w2_stride_bytes = w2_stride;
+        ld.host_experts = ex;
+        ld.shape = shape;
+        cfg.layers.push_back(ld);
+
+        ex.w13 = r_w13[l].data();
+        ex.w2 = r_w2[l].data();
+        ref_views[l] = ex;
+    }
+    cuda::sync_setup(ctx.stream.get());
+
+    auto spill = SpillMoe::create(cfg, ctx.facts, ctx.stream.get());
+
+    constexpr int k_chunk = 24;
+    const std::array<std::pair<int, int>, 3> cases{{
+        {k_chunk, k_chunk},
+        {3 * k_chunk, 3 * k_chunk},
+        {2 * k_chunk + 7, 2 * k_chunk + 7},
+    }};
+    const int max_tokens = 3 * k_chunk;
+
+    nn::PrefillMissStage dummy_stage{};
+    const nn::MoE moe_probe{spill->layer_gpu_view(0), nullptr, nullptr, &ctx.facts, &ctx.paths,
+                            shape};
+    nn::Ctx m_ctx = nn::Ctx::measure();
+    moe_probe.prefill(m_ctx, nn::Tensor<const __nv_bfloat16>{nullptr, k_chunk, k_hidden}, nullptr,
+                      nn::Tensor<__nv_bfloat16>{nullptr, k_chunk, k_hidden}, {}, nullptr,
+                      RouterScore::softmax, nullptr, &dummy_stage, nullptr);
+    cuda::Arena scratch(math::align_up(m_ctx.peak_bytes + (std::size_t{2} << 20), 4096u));
+
+    cuda::DeviceBuffer d_x(static_cast<std::size_t>(max_tokens * k_hidden) * sizeof(uint16_t));
+    cuda::DeviceBuffer d_logits(static_cast<std::size_t>(max_tokens * k_experts) * sizeof(float));
+    cuda::DeviceBuffer d_out_ref(static_cast<std::size_t>(max_tokens * k_hidden) *
+                                 sizeof(uint16_t));
+    cuda::DeviceBuffer d_top_idx(static_cast<std::size_t>(k_chunk * k_top_k) * sizeof(int32_t));
+
+    for (std::size_t ci_case = 0; ci_case < cases.size(); ++ci_case) {
+        const int total_tokens = cases[ci_case].first;
+        const int req_span = cases[ci_case].second;
+        auto h_x = make_random_bf16_matrix(total_tokens, k_hidden,
+                                           13000u + static_cast<uint32_t>(ci_case));
+        std::vector<float> h_logits(static_cast<std::size_t>(total_tokens * k_experts));
+        std::mt19937 rng(14000u + static_cast<uint32_t>(ci_case));
+        std::uniform_real_distribution<float> ldist(-1.0f, 1.0f);
+        for (int t = 0; t < total_tokens; ++t) {
+            for (int e = 0; e < k_experts; ++e) {
+                const bool hot_tail = (t >= total_tokens - 16) && (e == 1 || e == 7 || e == 10 || e == 14);
+                h_logits[static_cast<std::size_t>(t * k_experts + e)] =
+                    ldist(rng) + (hot_tail ? 5.0f : 0.0f);
+            }
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_x.data(), h_x.data(), h_x.size() * sizeof(uint16_t),
+                                   cudaMemcpyHostToDevice, ctx.stream.get()));
+        CUDA_CHECK(cudaMemcpyAsync(d_logits.data(), h_logits.data(), h_logits.size() * sizeof(float),
+                                   cudaMemcpyHostToDevice, ctx.stream.get()));
+
+        const int guard_tokens = std::max(total_tokens, spill->crossover_tokens() + 64);
+        const std::size_t per_tok_bytes = static_cast<std::size_t>(3 * k_hidden) * sizeof(float);
+        auto guard =
+            spill->begin_prefill(guard_tokens, 0, ctx.stream.get(), k_chunk, per_tok_bytes);
+        SEPPIA_TEST_CHECK(guard.is_staged());
+        SEPPIA_TEST_CHECK(guard.span_plan().chunks_per_span >= 2);
+        SEPPIA_TEST_EQ(guard.span_plan().state_bytes,
+                       static_cast<std::size_t>(guard.span_plan().span_tokens) * per_tok_bytes);
+
+        std::vector<cuda::DeviceBuffer> d_layer_out(k_layers);
+        for (int l = 0; l < k_layers; ++l) {
+            d_layer_out[l] = cuda::DeviceBuffer(
+                static_cast<std::size_t>(total_tokens * k_hidden) * sizeof(uint16_t));
+        }
+
+        const int pass_span = (ci_case == 1) ? (2 * k_chunk) : req_span;
+        int done = 0;
+        while (done < total_tokens) {
+            if (done > 0) guard.prefetch_pass_start(ctx.stream.get());
+            const int pass_toks = std::min(pass_span, total_tokens - done);
+            const int num_chunks = math::ceil_div(pass_toks, k_chunk);
+            for (int l = 0; l < k_layers; ++l) {
+                const nn::MoE moe_sp{spill->layer_gpu_view(l), nullptr, nullptr, &ctx.facts,
+                                     &ctx.paths, shape};
+                for (int ci = 0; ci < num_chunks; ++ci) {
+                    const int off = done + ci * k_chunk;
+                    const int cur = std::min(k_chunk, pass_toks - ci * k_chunk);
+                    const auto st = guard.stage_layer(l, ctx.stream.get());
+                    nn::Ctx c =
+                        nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
+                    moe_sp.prefill(
+                        c,
+                        nn::Tensor<const __nv_bfloat16>{
+                            reinterpret_cast<const __nv_bfloat16*>(d_x.data()) +
+                                static_cast<std::size_t>(off) * k_hidden,
+                            cur, k_hidden},
+                        static_cast<const float*>(d_logits.data()) +
+                            static_cast<std::size_t>(off) * k_experts,
+                        nn::Tensor<__nv_bfloat16>{
+                            reinterpret_cast<__nv_bfloat16*>(d_layer_out[l].data()) +
+                                static_cast<std::size_t>(off) * k_hidden,
+                            cur, k_hidden},
+                        {}, nullptr, RouterScore::softmax, nullptr, &st,
+                        static_cast<int32_t*>(d_top_idx.data()));
+                    guard.record_pe128(l, cur, static_cast<const int32_t*>(d_top_idx.data()),
+                                       ctx.stream.get());
+                }
+            }
+            done += pass_toks;
+        }
+        guard = SpillMoe::PrefillGuard{};
+
+        std::vector<uint16_t> h_ref_u16(static_cast<std::size_t>(total_tokens * k_hidden));
+        std::vector<uint16_t> h_got_u16(static_cast<std::size_t>(total_tokens * k_hidden));
+        std::vector<float> ref_f(h_ref_u16.size());
+        std::vector<float> got_f(h_got_u16.size());
+        for (int l = 0; l < k_layers; ++l) {
+            const nn::MoE moe_r{ref_views[l], nullptr, nullptr, &ctx.facts, &ctx.paths, shape};
+            for (int off = 0; off < total_tokens; off += k_chunk) {
+                const int cur = std::min(k_chunk, total_tokens - off);
+                nn::Ctx cr =
+                    nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
+                moe_r.prefill(
+                    cr,
+                    nn::Tensor<const __nv_bfloat16>{
+                        reinterpret_cast<const __nv_bfloat16*>(d_x.data()) +
+                            static_cast<std::size_t>(off) * k_hidden,
+                        cur, k_hidden},
+                    static_cast<const float*>(d_logits.data()) +
+                        static_cast<std::size_t>(off) * k_experts,
+                    nn::Tensor<__nv_bfloat16>{
+                        reinterpret_cast<__nv_bfloat16*>(d_out_ref.data()) +
+                            static_cast<std::size_t>(off) * k_hidden,
+                        cur, k_hidden},
+                    {}, nullptr, RouterScore::softmax);
+            }
+            CUDA_CHECK(cudaMemcpyAsync(h_ref_u16.data(), d_out_ref.data(),
+                                       h_ref_u16.size() * sizeof(uint16_t),
+                                       cudaMemcpyDeviceToHost, ctx.stream.get()));
+            CUDA_CHECK(cudaMemcpyAsync(h_got_u16.data(), d_layer_out[l].data(),
+                                       h_got_u16.size() * sizeof(uint16_t),
+                                       cudaMemcpyDeviceToHost, ctx.stream.get()));
+            cuda::sync_download(ctx.stream.get());
+            for (std::size_t i = 0; i < h_ref_u16.size(); ++i) {
+                ref_f[i] = bf16_bits_to_f32(h_ref_u16[i]);
+                got_f[i] = bf16_bits_to_f32(h_got_u16[i]);
+            }
+            SEPPIA_TEST_CHECK(rel_l2_err(got_f, ref_f) < 1e-2);
+        }
+    }
+
+    const auto pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const auto wb = kernels::moe::workspace_bytes(pol, 1, 0, shape);
+    cuda::DeviceBuffer ws_b(std::max<std::size_t>(wb.scratch_bytes, 4096));
+    cuda::DeviceBuffer cnt_b(std::max<std::size_t>(wb.counter_bytes, 256));
+    cuda::DeviceBuffer act_b(static_cast<std::size_t>(k_top_k * k_inter) * sizeof(uint16_t));
+    cuda::DeviceBuffer d_ids_w(static_cast<std::size_t>(k_top_k) * sizeof(int32_t));
+    cuda::DeviceBuffer d_slot_w(static_cast<std::size_t>(k_top_k) * sizeof(int32_t));
+    cuda::DeviceBuffer d_wts_w(static_cast<std::size_t>(k_top_k) * sizeof(float));
+    cuda::DeviceBuffer d_out_w(static_cast<std::size_t>(k_hidden) * sizeof(float));
+    const std::array<int32_t, 4> hot_ids{1, 7, 10, 14};
+    const std::array<float, 4> hot_wts{0.25f, 0.25f, 0.25f, 0.25f};
+    CUDA_CHECK(cudaMemcpyAsync(d_ids_w.data(), hot_ids.data(), sizeof(hot_ids),
+                               cudaMemcpyHostToDevice, ctx.stream.get()));
+    CUDA_CHECK(cudaMemcpyAsync(d_wts_w.data(), hot_wts.data(), sizeof(hot_wts),
+                               cudaMemcpyHostToDevice, ctx.stream.get()));
+    const uint64_t misses_before = spill->stats().cpu_misses;
+    spill->begin_window(ctx.stream.get());
+    spill->record_layer_ring(0, 1, static_cast<const int32_t*>(d_ids_w.data()),
+                             static_cast<int32_t*>(d_slot_w.data()),
+                             static_cast<const uint16_t*>(d_x.data()), ctx.stream.get(), false);
+    run_gpu_resident_decode(ctx, spill->layer_gpu_view(0), shape, 1,
+                            static_cast<const uint16_t*>(d_x.data()),
+                            static_cast<const int32_t*>(d_slot_w.data()),
+                            static_cast<const float*>(d_wts_w.data()),
+                            static_cast<float*>(d_out_w.data()), act_b, ws_b, cnt_b);
+    spill->record_layer_merge(0, 1, static_cast<const int32_t*>(d_ids_w.data()),
+                              static_cast<const float*>(d_wts_w.data()),
+                              static_cast<float*>(d_out_w.data()), false, nullptr, 0,
+                              ctx.stream.get(), false);
+    spill->after_graph_launch(ctx.stream.get());
+    spill->settle_accepted(1);
+    SEPPIA_TEST_EQ(spill->stats().cpu_misses, misses_before);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -847,6 +1093,7 @@ int main(int argc, char** argv) {
         test_hybrid_vs_resident_parity_and_graph_replay(ctx, fast);
         test_pinned_ring_wraparound_and_2hit_promotion(ctx);
         test_prefill_crossover_staged_parity_and_pe128(ctx);
+        test_multichunk_span_prefill_parity_and_coalescing(ctx);
         test_vmm_lend_reclaim_zero_leak_and_two_plane_oom(ctx);
         test_abort_recover_and_inflight_teardown(ctx);
     });

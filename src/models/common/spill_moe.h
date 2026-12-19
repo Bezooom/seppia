@@ -6,9 +6,11 @@
 #include "seppia/gpu_facts.h"
 #include "seppia/types.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <type_traits>
 #include <vector>
 
@@ -17,6 +19,75 @@ class VmmReservoir;
 }
 
 namespace seppia::models {
+
+struct PrefillSpanPlan {
+    int span_tokens = 0;
+    int chunk_tokens = 0;
+    int chunks_per_span = 0;
+    std::size_t state_bytes = 0;
+};
+static_assert(std::is_trivially_copyable_v<PrefillSpanPlan>);
+
+struct ContiguousRun {
+    std::size_t dst_offset = 0;
+    std::size_t src_offset = 0;
+    std::size_t count = 0;
+};
+static_assert(std::is_trivially_copyable_v<ContiguousRun>);
+
+constexpr PrefillSpanPlan plan_prefill_span(int prompt_tokens, int chunk_tokens,
+                                            std::size_t per_token_state_bytes,
+                                            std::size_t available_span_bytes) noexcept {
+    PrefillSpanPlan plan{};
+    if (prompt_tokens <= 0 || chunk_tokens <= 0) return plan;
+    const int base_chunk = std::min(prompt_tokens, chunk_tokens);
+    plan.chunk_tokens = base_chunk;
+    if (prompt_tokens <= base_chunk || per_token_state_bytes == 0 || available_span_bytes == 0) {
+        plan.span_tokens = base_chunk;
+        plan.chunks_per_span = 1;
+        return plan;
+    }
+    const std::size_t fit_raw = available_span_bytes / per_token_state_bytes;
+    const int fit_tokens =
+        fit_raw >= static_cast<std::size_t>(prompt_tokens) ? prompt_tokens
+                                                           : static_cast<int>(fit_raw);
+    if (fit_tokens <= base_chunk) {
+        plan.span_tokens = base_chunk;
+        plan.chunks_per_span = 1;
+        return plan;
+    }
+    const int passes = (prompt_tokens + fit_tokens - 1) / fit_tokens;
+    const int balanced = (prompt_tokens + passes - 1) / passes;
+    const int aligned_up = ((balanced + base_chunk - 1) / base_chunk) * base_chunk;
+    const int chosen =
+        (aligned_up <= fit_tokens) ? std::min(prompt_tokens, aligned_up) : balanced;
+    plan.span_tokens = std::clamp(chosen, base_chunk, prompt_tokens);
+    plan.chunks_per_span = (plan.span_tokens + base_chunk - 1) / base_chunk;
+    plan.state_bytes = (plan.chunks_per_span >= 2)
+                           ? (static_cast<std::size_t>(plan.span_tokens) * per_token_state_bytes)
+                           : std::size_t{0};
+    return plan;
+}
+
+template <class Fn>
+void for_each_contiguous_run(std::span<const int32_t> ids, Fn&& fn) {
+    std::size_t i = 0;
+    while (i < ids.size()) {
+        const int32_t start_id = ids[i];
+        std::size_t run = 1;
+        while (i + run < ids.size() &&
+               static_cast<int64_t>(ids[i + run]) ==
+                   static_cast<int64_t>(start_id) + static_cast<int64_t>(run)) {
+            ++run;
+        }
+        fn(ContiguousRun{
+            .dst_offset = i,
+            .src_offset = static_cast<std::size_t>(start_id),
+            .count = run,
+        });
+        i += run;
+    }
+}
 
 struct SpillMoeLayerDesc {
     int layer = 0;
@@ -50,18 +121,22 @@ class SpillMoe {
         PrefillGuard& operator=(const PrefillGuard&) = delete;
 
         bool is_staged() const noexcept { return is_staged_; }
+        const PrefillSpanPlan& span_plan() const noexcept { return span_plan_; }
         kernels::PrefillMissStage stage_layer(int layer_index, Stream compute_stream);
+        void prefetch_pass_start(Stream compute_stream);
         void record_pe128(int layer_index, int tokens, const int32_t* ids_dev,
                           Stream compute_stream);
 
       private:
         friend class SpillMoe;
-        PrefillGuard(SpillMoe* owner, Stream stream, bool is_staged) noexcept
-            : owner_(owner), stream_(stream), is_staged_(is_staged) {}
+        PrefillGuard(SpillMoe* owner, Stream stream, bool is_staged,
+                     PrefillSpanPlan span_plan = {}) noexcept
+            : owner_(owner), stream_(stream), is_staged_(is_staged), span_plan_(span_plan) {}
 
         SpillMoe* owner_ = nullptr;
         Stream stream_ = nullptr;
         bool is_staged_ = false;
+        PrefillSpanPlan span_plan_{};
     };
 
     SpillMoe() noexcept;
@@ -85,7 +160,8 @@ class SpillMoe {
     void after_graph_launch(Stream compute_stream);
     void settle_accepted(int accepted_rows);
     PrefillGuard begin_prefill(int prompt_tokens, std::size_t need_scratch_bytes,
-                               Stream compute_stream);
+                               Stream compute_stream, int chunk_tokens = 0,
+                               std::size_t per_token_state_bytes = 0);
     void abort() noexcept;
     void recover(Stream compute_stream);
 

@@ -10,7 +10,6 @@
 #include "kernels/dense/dense.h"
 #include "models/common/weight_helpers.h"
 #include "models/nemochonk/kernels.h"
-#include "seppia/vram.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -23,10 +22,33 @@
 namespace seppia::models::nemochonk {
 namespace {
 
-constexpr int k_max_pass_chunks = 4;
-
 bool wants_sparse_dsa(int total_ctx_tokens, const ModelConfig& m) noexcept {
     return total_ctx_tokens > m.indexer_budget;
+}
+
+struct PrefillIoLayout {
+    std::size_t tok_off = 0;
+    std::size_t emb_off = 0;
+    std::size_t y_off = 0;
+    std::size_t brk_off = 0;
+    std::size_t end_off = 0;
+    std::size_t st_off = 0;
+    std::size_t total_bytes = 0;
+};
+
+PrefillIoLayout layout_prefill_io(int target, int hidden) noexcept {
+    const int rows = std::max(target, 64);
+    const std::size_t row_bytes = static_cast<std::size_t>(hidden) * sizeof(uint16_t);
+    Bump pb;
+    PrefillIoLayout l{};
+    l.tok_off = model::bump_offset(pb, static_cast<std::size_t>(rows) * sizeof(int32_t));
+    l.emb_off = model::bump_offset(pb, static_cast<std::size_t>(rows) * row_bytes);
+    l.y_off = model::bump_offset(pb, static_cast<std::size_t>(rows) * row_bytes);
+    l.brk_off = model::bump_offset(pb, row_bytes);
+    l.end_off = model::bump_offset(pb, row_bytes);
+    l.st_off = model::bump_offset(pb, 2u * sizeof(int32_t));
+    l.total_bytes = pb.offset;
+    return l;
 }
 
 }  // namespace
@@ -79,27 +101,18 @@ void NemochonkRuntime::ensure_prefill_scratch(int chunk_tokens) {
         state_->prefill_scratch = cuda::Arena{};
         state_->prefill_scratch = cuda::Arena(need);
     }
-    const std::size_t row_bytes = static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
-    Bump pb;
-    const std::size_t tok_off =
-        model::bump_offset(pb, static_cast<std::size_t>(target) * sizeof(int32_t));
-    const std::size_t emb_off =
-        model::bump_offset(pb, static_cast<std::size_t>(target) * row_bytes);
-    const std::size_t y_off = model::bump_offset(pb, static_cast<std::size_t>(target) * row_bytes);
-    const std::size_t brk_off = model::bump_offset(pb, row_bytes);
-    const std::size_t end_off = model::bump_offset(pb, row_bytes);
-    const std::size_t st_off = model::bump_offset(pb, 2u * sizeof(int32_t));
-    if (state_->prefill_io_arena.capacity_bytes() < pb.offset) {
+    const PrefillIoLayout io = layout_prefill_io(target, model_.hidden);
+    if (state_->prefill_io_arena.capacity_bytes() < io.total_bytes) {
         state_->prefill_io_arena = cuda::Arena{};
-        state_->prefill_io_arena = cuda::Arena(pb.offset);
+        state_->prefill_io_arena = cuda::Arena(io.total_bytes);
     }
     auto* base = static_cast<std::byte*>(state_->prefill_io_arena.data());
-    state_->prefill_tok_dev = reinterpret_cast<int32_t*>(base + tok_off);
-    state_->prefill_emb_dev = reinterpret_cast<__nv_bfloat16*>(base + emb_off);
-    state_->prefill_y_dev = reinterpret_cast<__nv_bfloat16*>(base + y_off);
-    state_->vision_break_emb_dev = reinterpret_cast<__nv_bfloat16*>(base + brk_off);
-    state_->vision_end_emb_dev = reinterpret_cast<__nv_bfloat16*>(base + end_off);
-    state_->vision_special_tok_dev = reinterpret_cast<int32_t*>(base + st_off);
+    state_->prefill_tok_dev = reinterpret_cast<int32_t*>(base + io.tok_off);
+    state_->prefill_emb_dev = reinterpret_cast<__nv_bfloat16*>(base + io.emb_off);
+    state_->prefill_y_dev = reinterpret_cast<__nv_bfloat16*>(base + io.y_off);
+    state_->vision_break_emb_dev = reinterpret_cast<__nv_bfloat16*>(base + io.brk_off);
+    state_->vision_end_emb_dev = reinterpret_cast<__nv_bfloat16*>(base + io.end_off);
+    state_->vision_special_tok_dev = reinterpret_cast<int32_t*>(base + io.st_off);
     state_->prefill_chunk_cap = target;
 }
 
@@ -133,9 +146,17 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
         }
         const int est_chunk = std::min(n_tok, std::max(64, cfg_.profile.prefill_chunk_tokens));
         const std::size_t est_scratch = measure_prefill_scratch_bytes(est_chunk);
+        const std::size_t est_io = layout_prefill_io(est_chunk, model_.hidden).total_bytes;
         const std::size_t cur_scratch = state_->prefill_scratch.capacity_bytes();
-        const std::size_t need_extra = est_scratch > cur_scratch ? (est_scratch - cur_scratch) : 0u;
-        spill_guard = weights_->spill_moe->begin_prefill(n_tok, need_extra, s);
+        const std::size_t cur_io = state_->prefill_io_arena.capacity_bytes();
+        const std::size_t need_extra =
+            (est_scratch > cur_scratch ? (est_scratch - cur_scratch) : 0u) +
+            (est_io > cur_io ? (est_io - cur_io) : 0u);
+        const std::size_t stream_bytes_per_tok =
+            static_cast<std::size_t>(model_.hc_count) * static_cast<std::size_t>(model_.hidden) *
+            sizeof(float);
+        spill_guard = weights_->spill_moe->begin_prefill(n_tok, need_extra, s, est_chunk,
+                                                         stream_bytes_per_tok);
         state_->active_spill_prefill = &spill_guard;
     }
 
@@ -283,51 +304,36 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
         const std::size_t stream_bytes_per_tok =
             static_cast<std::size_t>(model_.hc_count) * static_cast<std::size_t>(dim) *
             sizeof(float);
-        const std::size_t aux_bytes_per_tok =
-            static_cast<std::size_t>(4) * static_cast<std::size_t>(dim) * sizeof(uint16_t);
-        const std::size_t usable_vram =
-            vram::usable_bytes_above_floor(-1, cfg_.vram_floor_bytes + (std::size_t{512} << 20));
-        int max_pass = 1;
-        for (int cand = k_max_pass_chunks; cand >= 2; --cand) {
-            const std::size_t pass_toks =
-                static_cast<std::size_t>(std::min(n_tok, cand * chunk_cap));
-            const std::size_t est_arena = pass_toks * (stream_bytes_per_tok + aux_bytes_per_tok);
-            if (est_arena <= usable_vram / 2u) {
-                max_pass = cand;
-                break;
+
+        std::size_t avail_span_bytes = 0;
+        {
+            std::size_t free_now = 0;
+            std::size_t total_now = 0;
+            if (cudaMemGetInfo(&free_now, &total_now) == cudaSuccess) {
+                constexpr std::size_t k_span_headroom = std::size_t{128} << 20;
+                const std::size_t free_above =
+                    free_now > k_span_headroom ? (free_now - k_span_headroom) : 0u;
+                if (weights_->spill_moe != nullptr && spill_guard.is_staged()) {
+                    avail_span_bytes = std::min(spill_guard.span_plan().state_bytes, free_above);
+                } else {
+                    avail_span_bytes = free_above / 2u;
+                }
+            } else {
+                (void)cudaGetLastError();
             }
         }
+        const PrefillSpanPlan span_plan =
+            plan_prefill_span(n_tok, chunk_cap, stream_bytes_per_tok, avail_span_bytes);
 
-        if (max_pass >= 2) {
-            const int max_pass_toks = std::min(n_tok, max_pass * chunk_cap);
-            ensure_prefill_scratch(max_pass_toks);
-
-            Bump mb;
-            const std::size_t st_off =
-                model::bump_offset(mb, static_cast<std::size_t>(max_pass_toks) *
-                                           stream_bytes_per_tok);
-            const std::size_t xf_off =
-                model::bump_offset(mb, static_cast<std::size_t>(max_pass_toks) *
-                                           static_cast<std::size_t>(dim) * sizeof(uint16_t));
-            const std::size_t xp_off =
-                model::bump_offset(mb, static_cast<std::size_t>(max_pass_toks) *
-                                           static_cast<std::size_t>(dim) * sizeof(uint16_t));
-            const std::size_t fo_off =
-                model::bump_offset(mb, static_cast<std::size_t>(max_pass_toks) *
-                                           static_cast<std::size_t>(dim) * sizeof(uint16_t));
-            const std::size_t ro_off =
-                model::bump_offset(mb, static_cast<std::size_t>(max_pass_toks) *
-                                           static_cast<std::size_t>(dim) * sizeof(uint16_t));
-            if (state_->prefill_pass_arena.capacity_bytes() < mb.offset) {
-                state_->prefill_pass_arena = cuda::Arena{};
-                state_->prefill_pass_arena = cuda::Arena(mb.offset);
-            }
-            auto* pbase = static_cast<std::byte*>(state_->prefill_pass_arena.data());
-            auto* pass_streams = reinterpret_cast<float*>(pbase + st_off);
-            auto* pass_x_ffn = reinterpret_cast<__nv_bfloat16*>(pbase + xf_off);
-            auto* pass_x_moe_pre = reinterpret_cast<__nv_bfloat16*>(pbase + xp_off);
-            auto* pass_ffn_out = reinterpret_cast<__nv_bfloat16*>(pbase + fo_off);
-            auto* pass_routed_out = reinterpret_cast<__nv_bfloat16*>(pbase + ro_off);
+        if (span_plan.chunks_per_span >= 2) {
+            cuda::Arena pass_streams_arena(span_plan.state_bytes);
+            struct DrainBeforeArenaRelease {
+                Stream stream = nullptr;
+                ~DrainBeforeArenaRelease() noexcept {
+                    if (stream != nullptr) cuda::drain_teardown(stream);
+                }
+            } drain_pass{s};
+            auto* pass_streams = static_cast<float*>(pass_streams_arena.data());
 
             const int n_blocks = static_cast<int>(weights_->layers.size());
             const ArchConfig& arch = weights_->arch;
@@ -338,18 +344,22 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
                     out.processed_tokens = done;
                     return out;
                 }
-                const int pass_toks = std::min(n_tok - done, max_pass * chunk_cap);
+                if (done > 0 && weights_->spill_moe != nullptr && spill_guard.is_staged()) {
+                    spill_guard.prefetch_pass_start(s);
+                }
+                const int pass_toks = std::min(n_tok - done, span_plan.span_tokens);
                 const int num_chunks = math::ceil_div(pass_toks, chunk_cap);
 
                 for (int ci = 0; ci < num_chunks; ++ci) {
-                    const int c_off = ci * chunk_cap;
-                    const int cur = std::min(chunk_cap, pass_toks - c_off);
-                    const int pos0 = req.start_pos + done + c_off;
+                    const int chunk_offset = ci * chunk_cap;
+                    const int cur = std::min(chunk_cap, pass_toks - chunk_offset);
+                    const int pos0 = req.start_pos + done + chunk_offset;
                     const auto chunk_host = req.tokens.subspan(
-                        static_cast<std::size_t>(done + c_off), static_cast<std::size_t>(cur));
+                        static_cast<std::size_t>(done + chunk_offset),
+                        static_cast<std::size_t>(cur));
                     nn::Tensor<__nv_bfloat16> emb_t{chunk_emb_dev, cur, dim};
                     embed_chunk(chunk_host, pos0, emb_t);
-                    float* st_ptr = pass_streams + static_cast<std::size_t>(c_off) *
+                    float* st_ptr = pass_streams + static_cast<std::size_t>(chunk_offset) *
                                                        static_cast<std::size_t>(model_.hc_count) *
                                                        static_cast<std::size_t>(dim);
                     kernels_nc::wide_res_init(emb_t.data, st_ptr, cur, dim, s);
@@ -361,107 +371,39 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
                         out.processed_tokens = done;
                         return out;
                     }
-                    const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(b)];
-                    const bool pre_moe_shortcut =
-                        (lw.ffn == FfnKind::moe && arch.shortcut_moe_pos1);
-
                     for (int ci = 0; ci < num_chunks; ++ci) {
-                        const int c_off = ci * chunk_cap;
-                        const int cur = std::min(chunk_cap, pass_toks - c_off);
-                        const int pos0 = req.start_pos + done + c_off;
+                        const int chunk_offset = ci * chunk_cap;
+                        const int cur = std::min(chunk_cap, pass_toks - chunk_offset);
+                        const int pos0 = req.start_pos + done + chunk_offset;
                         const bool sparse = wants_sparse_dsa(pos0 + cur, model_);
                         float* st_ptr =
-                            pass_streams + static_cast<std::size_t>(c_off) *
+                            pass_streams + static_cast<std::size_t>(chunk_offset) *
                                                static_cast<std::size_t>(model_.hc_count) *
                                                static_cast<std::size_t>(dim);
-                        __nv_bfloat16* x_pre_ptr =
-                            pass_x_moe_pre +
-                            static_cast<std::size_t>(c_off) * static_cast<std::size_t>(dim);
 
                         nn::Ctx pc = nn::Ctx::over(state_->prefill_scratch.data(),
                                                    state_->prefill_scratch.capacity_bytes(), s);
+                        nn::Tensor<float> streams_t{st_ptr, cur * model_.hc_count, dim};
                         auto x_mixer = pc.alloc<__nv_bfloat16>(cur, dim);
                         auto mixer_out = pc.alloc<__nv_bfloat16>(cur, dim);
-                        kernels_nc::wide_res_read_norm(st_ptr, lw.hc_attn.read, lw.attn_norm,
-                                                       x_mixer.data, cur, dim, model_.rms_norm_eps,
-                                                       s);
-                        if (pre_moe_shortcut) {
-                            kernels_nc::wide_res_read_norm(st_ptr, lw.hc_moe_read,
-                                                           lw.ffn_pre_exp_norm, x_pre_ptr, cur, dim,
-                                                           model_.rms_norm_eps, s);
-                        }
-                        if (lw.mixer == MixerKind::gdp) {
-                            run_gdp_block(pc, lw, x_mixer, mixer_out, cur, true, false, nullptr, 1,
-                                          slot_id);
-                        } else {
-                            run_dsa_block(pc, lw, x_mixer, mixer_out, cur, pos0, nullptr, true,
-                                          sparse, block_table, max_pages, nullptr, 1, slot_id);
-                        }
-                        kernels_nc::wide_res_write_mix(st_ptr, lw.hc_attn.mix, lw.hc_attn.write,
-                                                       mixer_out.data, nullptr, cur, dim, s);
-                    }
-
-                    if (lw.ffn == FfnKind::dense) {
-                        for (int ci = 0; ci < num_chunks; ++ci) {
-                            const int c_off = ci * chunk_cap;
-                            const int cur = std::min(chunk_cap, pass_toks - c_off);
-                            float* st_ptr =
-                                pass_streams + static_cast<std::size_t>(c_off) *
-                                                   static_cast<std::size_t>(model_.hc_count) *
-                                                   static_cast<std::size_t>(dim);
-                            __nv_bfloat16* xf =
-                                pass_x_ffn +
-                                static_cast<std::size_t>(c_off) * static_cast<std::size_t>(dim);
-                            __nv_bfloat16* fo =
-                                pass_ffn_out +
-                                static_cast<std::size_t>(c_off) * static_cast<std::size_t>(dim);
-                            kernels_nc::wide_res_read_norm(st_ptr, lw.hc_ffn.read, lw.ffn_norm, xf,
-                                                           cur, dim, model_.rms_norm_eps, s);
-                            nn::Ctx pc = nn::Ctx::over(state_->prefill_scratch.data(),
-                                                       state_->prefill_scratch.capacity_bytes(), s);
-                            nn::Mlp dense_mlp{
-                                .fc1 = nn::Linear{lw.dense_ffn.w1, nullptr, &facts(), &paths()},
-                                .up = {},
-                                .fc2 = nn::Linear{lw.dense_ffn.w2, nullptr, &facts(), &paths()},
-                                .act = nn::Activation::squared_relu_tanh,
-                                .chunk_rows = 4096,
-                                .act_clamp = arch.act_clamp,
-                            };
-                            dense_mlp.forward(pc, {xf, cur, dim}, {fo, cur, dim});
-                            const edit::Visit mlp_edit = edit_plan_.mlp_at(b);
-                            const float* steer_f32 =
-                                mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
-                            kernels_nc::wide_res_write_mix(st_ptr, lw.hc_ffn.mix, lw.hc_ffn.write,
-                                                           fo, nullptr, cur, dim, s, steer_f32);
-                        }
-                    } else if (lw.ffn == FfnKind::moe) {
-                        kernels_nc::wide_res_read_norm(pass_streams, lw.hc_ffn.read, lw.ffn_norm,
-                                                       pass_x_ffn, pass_toks, dim,
-                                                       model_.rms_norm_eps, s);
-                        nn::Ctx pc = nn::Ctx::over(state_->prefill_scratch.data(),
-                                                   state_->prefill_scratch.capacity_bytes(), s);
-                        nn::Tensor<const __nv_bfloat16> x_shared{pass_x_ffn, pass_toks, dim};
-                        nn::Tensor<const __nv_bfloat16> x_routed{
-                            pre_moe_shortcut ? pass_x_moe_pre : pass_x_ffn, pass_toks, dim};
-                        run_latent_moe_exec(pc, lw.moe, x_shared, x_routed,
-                                            {pass_ffn_out, pass_toks, dim},
-                                            {pass_routed_out, pass_toks, dim}, pass_toks, true);
-                        const edit::Visit mlp_edit = edit_plan_.mlp_at(b);
-                        const float* steer_f32 =
-                            mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
-                        kernels_nc::wide_res_write_mix(pass_streams, lw.hc_ffn.mix, lw.hc_ffn.write,
-                                                       pass_ffn_out, pass_routed_out, pass_toks,
-                                                       dim, s, steer_f32);
+                        auto x_ffn = pc.alloc<__nv_bfloat16>(cur, dim);
+                        auto x_moe_pre = pc.alloc<__nv_bfloat16>(cur, dim);
+                        auto ffn_out = pc.alloc<__nv_bfloat16>(cur, dim);
+                        auto moe_routed_out = pc.alloc<__nv_bfloat16>(cur, dim);
+                        emit_transformer_block(pc, b, streams_t, x_mixer, mixer_out, x_ffn,
+                                               x_moe_pre, ffn_out, moe_routed_out, cur, pos0,
+                                               nullptr, true, false, sparse, block_table, max_pages,
+                                               nullptr, 1, slot_id);
                     }
                 }
 
                 for (int ci = 0; ci < num_chunks; ++ci) {
-                    const int c_off = ci * chunk_cap;
-                    const int cur = std::min(chunk_cap, pass_toks - c_off);
-                    const int pos0 = req.start_pos + done + c_off;
-                    const bool is_last = (done + c_off + cur == n_tok);
+                    const int chunk_offset = ci * chunk_cap;
+                    const int cur = std::min(chunk_cap, pass_toks - chunk_offset);
+                    const int pos0 = req.start_pos + done + chunk_offset;
+                    const bool is_last = (done + chunk_offset + cur == n_tok);
                     float* st_ptr =
-                        pass_streams + static_cast<std::size_t>(c_off) *
+                        pass_streams + static_cast<std::size_t>(chunk_offset) *
                                            static_cast<std::size_t>(model_.hc_count) *
                                            static_cast<std::size_t>(dim);
                     kernels_nc::wide_res_read_norm(st_ptr, weights_->hc_head_read,
@@ -483,7 +425,8 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
                         }
                     }
                     const auto chunk_host = req.tokens.subspan(
-                        static_cast<std::size_t>(done + c_off), static_cast<std::size_t>(cur));
+                        static_cast<std::size_t>(done + chunk_offset),
+                        static_cast<std::size_t>(cur));
                     finish_chunk_taps(chunk_host, pos0, is_last, chunk_y_dev);
                 }
 

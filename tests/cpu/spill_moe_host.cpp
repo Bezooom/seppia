@@ -1,5 +1,6 @@
 #include "core/convert.h"
 #include "core/os.h"
+#include "models/common/spill_moe.h"
 #include "models/common/spill_moe_host.h"
 #include "test_support.h"
 
@@ -661,6 +662,82 @@ void test_expert_pool_worker_exception_and_tsan_stress() {
     }
 }
 
+void test_prefill_span_plan_and_contiguous_runs() {
+    constexpr std::size_t k_tok_bytes = 36u * 1024u;
+
+    const PrefillSpanPlan zero_p = plan_prefill_span(0, 2048, k_tok_bytes, std::size_t{512} << 20);
+    SEPPIA_TEST_EQ(zero_p.span_tokens, 0);
+    SEPPIA_TEST_EQ(zero_p.chunks_per_span, 0);
+
+    const PrefillSpanPlan single = plan_prefill_span(1500, 2048, k_tok_bytes, std::size_t{512} << 20);
+    SEPPIA_TEST_EQ(single.chunk_tokens, 1500);
+    SEPPIA_TEST_EQ(single.span_tokens, 1500);
+    SEPPIA_TEST_EQ(single.chunks_per_span, 1);
+    SEPPIA_TEST_EQ(single.state_bytes, std::size_t{0});
+
+    const PrefillSpanPlan tight = plan_prefill_span(16384, 2048, k_tok_bytes, std::size_t{64} << 20);
+    SEPPIA_TEST_EQ(tight.span_tokens, 2048);
+    SEPPIA_TEST_EQ(tight.chunks_per_span, 1);
+    SEPPIA_TEST_EQ(tight.state_bytes, std::size_t{0});
+
+    const PrefillSpanPlan one_pass_16k =
+        plan_prefill_span(16384, 2048, k_tok_bytes, std::size_t{600} << 20);
+    SEPPIA_TEST_EQ(one_pass_16k.span_tokens, 16384);
+    SEPPIA_TEST_EQ(one_pass_16k.chunks_per_span, 8);
+    SEPPIA_TEST_EQ(one_pass_16k.state_bytes, std::size_t{16384} * k_tok_bytes);
+
+    const PrefillSpanPlan two_pass_16k =
+        plan_prefill_span(16384, 2048, k_tok_bytes, std::size_t{360} << 20);
+    SEPPIA_TEST_EQ(two_pass_16k.span_tokens, 8192);
+    SEPPIA_TEST_EQ(two_pass_16k.chunks_per_span, 4);
+    SEPPIA_TEST_EQ(two_pass_16k.state_bytes, std::size_t{8192} * k_tok_bytes);
+
+    const PrefillSpanPlan tail_single_pass =
+        plan_prefill_span(2500, 2048, k_tok_bytes, std::size_t{100} << 20);
+    SEPPIA_TEST_EQ(tail_single_pass.span_tokens, 2500);
+    SEPPIA_TEST_EQ(tail_single_pass.chunks_per_span, 2);
+    SEPPIA_TEST_EQ(tail_single_pass.state_bytes, std::size_t{2500} * k_tok_bytes);
+
+    const PrefillSpanPlan three_pass_32k =
+        plan_prefill_span(32768, 2048, k_tok_bytes, std::size_t{400} << 20);
+    SEPPIA_TEST_EQ((32768 + three_pass_32k.span_tokens - 1) / three_pass_32k.span_tokens, 3);
+    SEPPIA_TEST_CHECK(three_pass_32k.state_bytes <= (std::size_t{400} << 20));
+
+    const PrefillSpanPlan balanced_single_chunk =
+        plan_prefill_span(4096, 2048, k_tok_bytes, std::size_t{3000} * k_tok_bytes);
+    SEPPIA_TEST_EQ(balanced_single_chunk.span_tokens, 2048);
+    SEPPIA_TEST_EQ(balanced_single_chunk.chunks_per_span, 1);
+    SEPPIA_TEST_EQ(balanced_single_chunk.state_bytes, std::size_t{0});
+
+    std::vector<ContiguousRun> runs;
+    for_each_contiguous_run({}, [&](const ContiguousRun& r) { runs.push_back(r); });
+    SEPPIA_TEST_CHECK(runs.empty());
+
+    const std::array<int32_t, 1> one_id{7};
+    for_each_contiguous_run(one_id, [&](const ContiguousRun& r) { runs.push_back(r); });
+    SEPPIA_TEST_EQ(runs.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(runs[0].dst_offset, std::size_t{0});
+    SEPPIA_TEST_EQ(runs[0].src_offset, std::size_t{7});
+    SEPPIA_TEST_EQ(runs[0].count, std::size_t{1});
+
+    runs.clear();
+    const std::array<int32_t, 9> mixed{2, 3, 4, 9, 12, 13, 20, 21, 22};
+    for_each_contiguous_run(mixed, [&](const ContiguousRun& r) { runs.push_back(r); });
+    SEPPIA_TEST_EQ(runs.size(), std::size_t{4});
+    SEPPIA_TEST_EQ(runs[0].dst_offset, std::size_t{0});
+    SEPPIA_TEST_EQ(runs[0].src_offset, std::size_t{2});
+    SEPPIA_TEST_EQ(runs[0].count, std::size_t{3});
+    SEPPIA_TEST_EQ(runs[1].dst_offset, std::size_t{3});
+    SEPPIA_TEST_EQ(runs[1].src_offset, std::size_t{9});
+    SEPPIA_TEST_EQ(runs[1].count, std::size_t{1});
+    SEPPIA_TEST_EQ(runs[2].dst_offset, std::size_t{4});
+    SEPPIA_TEST_EQ(runs[2].src_offset, std::size_t{12});
+    SEPPIA_TEST_EQ(runs[2].count, std::size_t{2});
+    SEPPIA_TEST_EQ(runs[3].dst_offset, std::size_t{6});
+    SEPPIA_TEST_EQ(runs[3].src_offset, std::size_t{20});
+    SEPPIA_TEST_EQ(runs[3].count, std::size_t{3});
+}
+
 }  // namespace
 
 int main() {
@@ -671,5 +748,6 @@ int main() {
         test_mxfp4_quant_and_isa_parity();
         test_expert_pool_end_to_end_and_quarter_tail();
         test_expert_pool_worker_exception_and_tsan_stress();
+        test_prefill_span_plan_and_contiguous_runs();
     });
 }

@@ -468,7 +468,6 @@ struct State {
     cuda::Arena decode_scratch;
     cuda::Arena prefill_scratch;
     cuda::Arena prefill_io_arena;
-    cuda::Arena prefill_pass_arena;
     int32_t* prefill_tok_dev = nullptr;
     __nv_bfloat16* prefill_emb_dev = nullptr;
     __nv_bfloat16* prefill_y_dev = nullptr;

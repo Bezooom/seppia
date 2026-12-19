@@ -875,10 +875,14 @@ void Loop::step_prefill(ActiveReq& ar) {
 
     const image::GridSpec vision_grid = runtime_.vision_grid();
     const bool allow_sliced_vision = runtime_.supports_sliced_vision();
+    const int prefill_budget =
+        (decode_slots == 0 && runtime_.spill_stats().is_active)
+            ? std::max(cfg_.prefill_chunk_tokens, ar.target_prefill_tokens - ar.prefill_pos)
+            : cfg_.prefill_chunk_tokens;
     const int max_chunk = plan::chunk_tokens(plan::ChunkInput{
         .start_pos = ar.prefill_pos,
         .prompt_tokens = ar.target_prefill_tokens,
-        .prefill_chunk_tokens = cfg_.prefill_chunk_tokens,
+        .prefill_chunk_tokens = prefill_budget,
         .active_decode_slots = decode_slots,
         .itl_target_ms = cfg_.itl_target_ms,
         .measured_prefill_tok_s = measured_prefill_tok_s_,
