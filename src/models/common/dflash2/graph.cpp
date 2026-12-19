@@ -209,6 +209,15 @@ void mlp_run(const nn::Mlp& mlp, nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
     else mlp.forward(c, x, out);
 }
 
+int dequant_strip_rows(int rows, int cols) noexcept {
+    constexpr std::size_t k_dequant_tile_budget_bytes = std::size_t{16} << 20;
+    const std::size_t bf16_row_bytes =
+        static_cast<std::size_t>(std::max(1, cols)) * sizeof(uint16_t);
+    const int raw_dq_rows =
+        static_cast<int>(std::max<std::size_t>(128, k_dequant_tile_budget_bytes / bf16_row_bytes));
+    return std::min(rows, std::max(128, (raw_dq_rows / 128) * 128));
+}
+
 void run_draft_graph(const DraftView& v, nn::Ctx& c) {
     const Config& cfg = *v.cfg;
     const bool batched = (v.batch_params != nullptr);
@@ -456,13 +465,8 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                     SEPPIA_CHECK(
                         c.is_measuring(),
                         "dflash2: EXL3 lm_head unexpectedly entered BF16 dequant fallback branch");
-                    constexpr std::size_t k_dq_tile_budget = std::size_t{16} << 20;
-                    const std::size_t row_b =
-                        static_cast<std::size_t>(std::max(1, pruned_hw.cols)) * sizeof(uint16_t);
-                    const int tile_rows = std::min(
-                        pruned_hw.rows,
-                        std::max(128, static_cast<int>((k_dq_tile_budget / row_b) / 128u) * 128));
-                    (void)c.alloc<__nv_bfloat16>(tile_rows, pruned_hw.cols);
+                    (void)c.alloc<__nv_bfloat16>(
+                        dequant_strip_rows(pruned_hw.rows, pruned_hw.cols), pruned_hw.cols);
                     (void)c.alloc_ws(k_blas_ws_bytes);
                 }
             }
@@ -554,17 +558,13 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
             } else {
                 const bool need_dequant =
                     pruned_hw.format != weights::DenseFormat::bf16 || pruned_hw.row_map != nullptr;
-                constexpr std::size_t k_dequant_tile_budget_bytes = std::size_t{16} << 20;
-                const std::size_t bf16_row_bytes =
-                    static_cast<std::size_t>(std::max(1, pruned_hw.cols)) * sizeof(uint16_t);
-                const int raw_dq_rows = static_cast<int>(
-                    std::max<std::size_t>(128, k_dequant_tile_budget_bytes / bf16_row_bytes));
-                const int dq_strip_rows =
-                    std::min(pruned_hw.rows, std::max(128, (raw_dq_rows / 128) * 128));
+                const int dq_strip_rows = dequant_strip_rows(pruned_hw.rows, pruned_hw.cols);
+                weights::Dense slice_probe = pruned_hw;
+                if (c.is_measuring()) slice_probe.data = nullptr;
                 const bool can_strip_dequant =
                     need_dequant && pruned_hw.rows > dq_strip_rows &&
                     (pruned_hw.row_map != nullptr ||
-                     weights::slice_rows(pruned_hw, 0, dq_strip_rows, true).has_value());
+                     weights::slice_rows(slice_probe, 0, dq_strip_rows, true).has_value());
                 const int alloc_dq_rows = can_strip_dequant ? dq_strip_rows : pruned_hw.rows;
                 auto w_dq = need_dequant ? c.alloc<__nv_bfloat16>(alloc_dq_rows, pruned_hw.cols)
                                          : nn::Tensor<__nv_bfloat16>{};

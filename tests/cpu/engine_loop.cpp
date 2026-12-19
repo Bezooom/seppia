@@ -4615,6 +4615,31 @@ void test_plan_pool_kv_grow_batch_slots_and_solo_checkpoints() {
         SEPPIA_TEST_EQ(two_ckpt.pool.max_slots, 1);
         SEPPIA_TEST_EQ(two_ckpt.pool.checkpoint_slots, 2);
     }
+
+    {
+        plan::PoolPlanInput in{};
+        in.spec = q4_spec;
+        in.draft_caps = draft::SlotCaps{8, 0, 10u * k_mib};
+        in.target_ctx_tokens = 262144;
+        in.free_vram_bytes = 3584u * k_mib;
+        in.vram_reserve_bytes = (550u + 384u) * k_mib;
+        in.host_ram_available_bytes = std::size_t{32} << 30;
+        in.kv_grow = true;
+        in.use_multi_slot_spec = true;
+
+        for (int req_slots : {3, 4, 8}) {
+            in.requested_max_batch_slots = req_slots;
+            const plan::PoolPlanResult res = plan::pool(in);
+            SEPPIA_TEST_EQ(res.pool.max_slots, req_slots);
+            SEPPIA_TEST_CHECK(res.pool.checkpoint_slots >= 1);
+        }
+
+        in.free_vram_bytes = 1536u * k_mib;
+        in.requested_max_batch_slots = 8;
+        const plan::PoolPlanResult tight = plan::pool(in);
+        SEPPIA_TEST_EQ(tight.pool.max_slots, 8);
+        SEPPIA_TEST_CHECK(tight.pool.checkpoint_slots >= 1);
+    }
 }
 
 }  // namespace

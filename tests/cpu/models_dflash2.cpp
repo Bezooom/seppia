@@ -507,6 +507,14 @@ void test_nn_ctx_measure_sizing() {
         const std::size_t mapped_ws = measure_draft_scratch_bytes(
             q4_cfg, weights::DenseFormat::int8, mapped_w, 32768, false, 0, 4, 16, false);
         SEPPIA_TEST_CHECK(mapped_ws < k_max_draft_ws);
+
+        if (w.scales != nullptr) {
+            weights::Dense no_scale_w = w;
+            no_scale_w.scales = nullptr;
+            const std::size_t no_scale_ws = measure_draft_scratch_bytes(
+                q4_cfg, weights::DenseFormat::int8, no_scale_w, 248320, false, 0, 4, 8, false);
+            SEPPIA_TEST_CHECK(no_scale_ws < k_max_draft_ws);
+        }
     }
 
     weights::Dense exl3_unaligned{};

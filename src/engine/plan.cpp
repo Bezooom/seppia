@@ -40,6 +40,16 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
     if (sp.max_kv_pages > 0) reserved_pages = std::min(reserved_pages, sp.max_kv_pages);
 
     constexpr int k_default_kv_floor_tokens = 2048;
+    const bool has_ckpt_caps = sp.checkpoint_slots > 0 && sp.checkpoint_bytes > 0;
+    const int want_base_ckpts =
+        has_ckpt_caps
+            ? std::min(sp.checkpoint_slots, std::max(1, in.requested_checkpoint_slots))
+            : 0;
+    const int kv_check_slots = in.requested_max_batch_slots > 0 ? req_slots : 1;
+    const std::size_t min_non_kv_reserve = vram::sat_add(
+        kv_check_slots > 1 ? static_cast<std::size_t>(kv_check_slots - 1) * sp.slot_state_bytes
+                           : std::size_t{0},
+        static_cast<std::size_t>(want_base_ckpts) * sp.checkpoint_bytes);
     const std::size_t target_kv_bytes =
         sp.kv_page_bytes > 0
             ? vram::mul_div_floor(static_cast<std::size_t>(reserved_pages), sp.kv_page_bytes, 1)
@@ -57,7 +67,7 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
         int floor_pages = reserved_pages;
         if (in.kv_initial_mapped_pages > 0) {
             floor_pages = std::min(reserved_pages, std::max(1, in.kv_initial_mapped_pages));
-        } else if (target_kv_bytes >= avail_vram) {
+        } else if (vram::sat_add(target_kv_bytes, min_non_kv_reserve) > avail_vram) {
             const int floor_tok = std::min(std::max(page_tokens, in.target_ctx_tokens),
                                            k_default_kv_floor_tokens);
             floor_pages = std::min(reserved_pages,
@@ -90,11 +100,6 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
         in.use_multi_slot_spec && sp.supports_spec_verify() &&
         (std::min(sp.max_neural_spec_slots, in.draft_caps.max_neural_slots) > 0 ||
          std::min(sp.max_suffix_spec_slots, in.draft_caps.max_suffix_slots) > 0);
-    const bool has_ckpt_caps = sp.checkpoint_slots > 0 && sp.checkpoint_bytes > 0;
-    const int want_base_ckpts =
-        has_ckpt_caps
-            ? std::min(sp.checkpoint_slots, std::max(1, in.requested_checkpoint_slots))
-            : 0;
     int base_ckpt_slots = 0;
     if (want_base_ckpts > 0 && rem_vram >= sp.checkpoint_bytes) {
         base_ckpt_slots =
@@ -166,13 +171,22 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
 
     int fitted_slots = 1;
     if (req_slots > 1) {
-        if (has_spec_caps) fitted_slots = pick_spec_slots();
-        if (fitted_slots <= 1) {
-            fitted_slots = fit_slots_for(false, VerifyBudgetTier::minimal);
+        const int min_wanted_slots = in.requested_max_batch_slots > 0 ? req_slots : 2;
+        if (has_spec_caps) {
+            fitted_slots = pick_spec_slots();
+            if (fitted_slots < min_wanted_slots) {
+                fitted_slots =
+                    std::max(fitted_slots, fit_slots_for(true, VerifyBudgetTier::minimal));
+            }
         }
-        if (fitted_slots <= 1 && sp.slot_state_bytes > 0 && rem_vram >= sp.slot_state_bytes) {
+        if (fitted_slots < min_wanted_slots) {
+            fitted_slots = std::max(fitted_slots, fit_slots_for(false, VerifyBudgetTier::minimal));
+        }
+        if (fitted_slots < min_wanted_slots && sp.slot_state_bytes > 0 &&
+            rem_vram >= sp.slot_state_bytes) {
             const std::size_t max_by_slot = 1 + (rem_vram / sp.slot_state_bytes);
-            fitted_slots = std::min(req_slots, static_cast<int>(max_by_slot));
+            fitted_slots =
+                std::max(fitted_slots, std::min(req_slots, static_cast<int>(max_by_slot)));
         }
     }
 
