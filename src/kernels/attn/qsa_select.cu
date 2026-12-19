@@ -559,9 +559,8 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
             : std::min<int>(max_blocks,
                             static_cast<int>((args.pos0 + args.m) / args.compress_ratio));
 
-    const int key_stride_u16 = (max_blocks + 7) & ~7;
-    const std::size_t u16_bytes = static_cast<std::size_t>(args.m) *
-                                  static_cast<std::size_t>(key_stride_u16) * sizeof(uint16_t);
+    const std::size_t u16_bytes =
+        static_cast<std::size_t>(args.m) * qsa_prefill_u16_row_bytes(max_blocks);
     const bool use_prefill_u16 =
         (!args.sort_output && !args.tree_mode && args.m >= qsa_u16::k_u16_min_m &&
          args.q_heads <= qsa_u16::k_u16_max_q_heads &&

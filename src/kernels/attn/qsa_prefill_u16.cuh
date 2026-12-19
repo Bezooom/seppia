@@ -16,11 +16,12 @@ namespace seppia::kernels::attn::detail::SEPPIA_QSA_U16_NS {
 inline constexpr int k_u16_bm = 64;
 inline constexpr int k_u16_bn = 64;
 inline constexpr int k_u16_nt = 256;
-inline constexpr int k_u16_min_m = 64;
-inline constexpr int k_u16_max_q_heads = 4;
-inline constexpr int k_u16_max_top_blocks = k_fused_topk_nt;
+inline constexpr int k_u16_min_m = k_qsa_u16_min_m;
+inline constexpr int k_u16_max_q_heads = k_qsa_u16_max_q_heads;
+inline constexpr int k_u16_max_top_blocks = k_qsa_u16_max_top_blocks;
 inline constexpr int k_u16_hist_bins = 2048;
 inline constexpr int k_u16_eq_cap = 2048;
+static_assert(k_u16_max_top_blocks == k_fused_topk_nt);
 static_assert(k_u16_hist_bins == 4 * k_fused_topk_nt);
 
 __device__ __forceinline__ int swz_u8_128(int row, int chunk) {

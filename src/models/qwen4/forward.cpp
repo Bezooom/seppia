@@ -783,43 +783,55 @@ void qsa_run_prefill_slices(nn::Ctx& c, const State& st, const LayerWeights& lw,
                         : std::min(st.max_qsa_blocks, (sl.start_pos + sl.tokens) / d.idx_ratio);
             if (blocks_for_alloc > 0) {
                 auto sel_ws = c.alloc_ws(qsa_select_ws_bytes(sl.tokens, blocks_for_alloc, l2_bytes));
-                const int key_stride_u16 = (blocks_for_alloc + 7) & ~7;
                 const std::size_t u16_row_bytes =
-                    static_cast<std::size_t>(key_stride_u16) * sizeof(uint16_t);
+                    kernels::attn::qsa_prefill_u16_row_bytes(blocks_for_alloc);
                 const std::size_t f32_row_bytes =
                     static_cast<std::size_t>(blocks_for_alloc) * sizeof(float);
-                int sel_slice = sl.tokens;
-                if (pos_dev == nullptr && u16_row_bytes > 0) {
-                    const int u16_fit =
-                        std::clamp(static_cast<int>(sel_ws.bytes / u16_row_bytes), 1, sl.tokens);
-                    if (u16_fit >= 64) {
-                        sel_slice = u16_fit;
-                    } else if (f32_row_bytes > 0) {
+                int f32_slice = sl.tokens;
+                int u16_slice = 0;
+                if (pos_dev == nullptr) {
+                    if (f32_row_bytes > 0) {
                         const int score_fit =
                             std::clamp(static_cast<int>(sel_ws.bytes / f32_row_bytes), 1,
                                        sl.tokens);
                         if (score_fit > k_min_qsa_sel_slice) {
-                            sel_slice = score_fit;
+                            f32_slice = score_fit;
                         } else {
                             const std::size_t bytes_per_tok =
                                 kernels::attn::qsa_index_select_scratch_bytes(1, blocks_for_alloc);
-                            sel_slice =
+                            f32_slice =
                                 bytes_per_tok > 0
                                     ? std::clamp(static_cast<int>(sel_ws.bytes / bytes_per_tok), 1,
                                                  sl.tokens)
                                     : sl.tokens;
                         }
+                        if (f32_slice >= k_min_qsa_sel_slice && f32_slice < sl.tokens) {
+                            f32_slice &= ~(k_min_qsa_sel_slice - 1);
+                        }
                     }
-                    if (sel_slice >= k_min_qsa_sel_slice && sel_slice < sl.tokens) {
-                        sel_slice &= ~(k_min_qsa_sel_slice - 1);
+                    if (d.idx_q_heads <= kernels::attn::k_qsa_u16_max_q_heads &&
+                        d.top_blocks <= kernels::attn::k_qsa_u16_max_top_blocks &&
+                        u16_row_bytes > 0) {
+                        const int u16_fit =
+                            std::clamp(static_cast<int>(sel_ws.bytes / u16_row_bytes), 1,
+                                       sl.tokens);
+                        if (u16_fit >= kernels::attn::k_qsa_u16_min_m) {
+                            u16_slice = u16_fit;
+                            if (u16_slice < sl.tokens) u16_slice &= ~(k_min_qsa_sel_slice - 1);
+                        }
                     }
                 }
-                for (int sub = 0; sub < sl.tokens; sub += sel_slice) {
-                    qsa_select_blocks(st, d, full_idx, row_ptr(q_idx_s, sub, idx_q_dim),
-                                      std::min(sel_slice, sl.tokens - sub), sl.start_pos + sub,
-                                      pos_dev, blocks_for_alloc, sel_ws,
+                for (int sub = 0; sub < sl.tokens;) {
+                    const int rem = sl.tokens - sub;
+                    const int step = (u16_slice >= kernels::attn::k_qsa_u16_min_m &&
+                                      rem >= kernels::attn::k_qsa_u16_min_m)
+                                         ? std::min(u16_slice, rem)
+                                         : std::min(f32_slice, rem);
+                    qsa_select_blocks(st, d, full_idx, row_ptr(q_idx_s, sub, idx_q_dim), step,
+                                      sl.start_pos + sub, pos_dev, blocks_for_alloc, sel_ws,
                                       row_ptr(sel_blocks.data, sub, d.top_blocks), nullptr, false,
                                       false, sl.block_table, c.stream);
+                    sub += step;
                 }
             }
         }
