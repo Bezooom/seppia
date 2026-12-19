@@ -535,6 +535,20 @@ void test_mxfp4_quant_and_isa_parity() {
         SEPPIA_TEST_CHECK(std::isnan(nan_out[2]));
         SEPPIA_TEST_EQ(nan_out[0], 0.0f);
         SEPPIA_TEST_EQ(nan_out[7], 0.0f);
+
+        const float inf = std::numeric_limits<float>::infinity();
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        std::array<float, 8> ext_g{-1e30f, -inf, inf, qnan, -200.0f, 200.0f, -10.0f, 10.0f};
+        std::array<float, 8> ext_u{1e20f, 1.0f, 2.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+        std::array<float, 8> ext_out{};
+        detail::eval_up_act_row_avx2(kernels::UpActMode::gated_split, ext_g.data(), ext_u.data(), 8,
+                                     0.0f, 0.0f, ext_out.data());
+        SEPPIA_TEST_EQ(ext_out[0], 0.0f);
+        SEPPIA_TEST_CHECK(std::isnan(ext_out[1]));
+        SEPPIA_TEST_CHECK(std::isinf(ext_out[2]) && ext_out[2] > 0.0f);
+        SEPPIA_TEST_CHECK(std::isnan(ext_out[3]));
+        SEPPIA_TEST_EQ(ext_out[4], 0.0f);
+        SEPPIA_TEST_EQ(ext_out[5], 200.0f);
     }
 }
 

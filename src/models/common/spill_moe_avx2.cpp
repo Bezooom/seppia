@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace seppia::models::detail {
 namespace {
@@ -251,7 +252,10 @@ inline __m256 exp_avx2(__m256 x) noexcept {
     p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
     const __m256i exp_bits =
         _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127)), 23);
-    const __m256 res = _mm256_mul_ps(p, _mm256_castsi256_ps(exp_bits));
+    __m256 res = _mm256_mul_ps(p, _mm256_castsi256_ps(exp_bits));
+    const __m256 ovf = _mm256_set1_ps(88.722839f);
+    const __m256 inf = _mm256_set1_ps(std::numeric_limits<float>::infinity());
+    res = _mm256_blendv_ps(res, inf, _mm256_cmp_ps(x, ovf, _CMP_GT_OQ));
     return _mm256_blendv_ps(res, x, _mm256_cmp_ps(x, x, _CMP_UNORD_Q));
 }
 

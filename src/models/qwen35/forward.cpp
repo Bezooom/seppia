@@ -79,18 +79,17 @@ bool layer_wants_input_q8(const LayerWeights& lw, int tokens) noexcept {
 
 std::size_t dense_l2_warm_bytes(const weights::Dense& d) noexcept {
     if (d.data == nullptr || d.rows <= 0 || d.cols <= 0) return 0;
+    if (d.layout == weights::DenseLayout::s8tc_16x32) {
+        return kernels::dense::s8tc_matrix_bytes(d.format, d.rows, d.cols);
+    }
+    if (d.layout != weights::DenseLayout::row_major) return 0;
     const weights::FormatSpec spec = weights::dense_spec(d.format);
-    if (spec.qk <= 0 || (d.cols % spec.qk) != 0) return 0;
-    if (d.layout == weights::DenseLayout::row_major && spec.block_bytes > 0) {
-        return static_cast<std::size_t>(d.rows) * static_cast<std::size_t>(d.cols / spec.qk) *
-               spec.block_bytes;
+    if ((d.format == weights::DenseFormat::q8_0 && d.scales != nullptr) || spec.allows_tail_cols) {
+        return static_cast<std::size_t>(d.rows) * static_cast<std::size_t>(d.cols);
     }
-    if (d.layout == weights::DenseLayout::s8tc_16x32 && spec.s8tc_tile_bytes > 0 &&
-        (d.rows % 16) == 0) {
-        return static_cast<std::size_t>(d.rows / 16) *
-               static_cast<std::size_t>(d.cols / spec.qk) * spec.s8tc_tile_bytes;
-    }
-    return 0;
+    if (spec.qk <= 0 || spec.block_bytes == 0 || (d.cols % spec.qk) != 0) return 0;
+    return static_cast<std::size_t>(d.rows) * static_cast<std::size_t>(d.cols / spec.qk) *
+           spec.block_bytes;
 }
 
 std::pair<const void*, std::size_t> next_layer_dense_prefetch(const Weights& weights,
@@ -964,6 +963,7 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
         const kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
                                           state_->moe_counters, state_->moe_counter_bytes};
         const float* moe_slots_f32 = nullptr;
+        bool shared_ran = false;
 
         if (can_s8tc) {
             moe_slots_f32 = kernels::moe::up_down_s8tc_slots(
@@ -995,6 +995,7 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
             if (use_spill_moe) {
                 if (!fork_shared) {
                     run_shared(piggyback_gate);
+                    shared_ran = true;
                 }
                 const auto [next_ptr, next_bytes] = next_layer_dense_prefetch(*weights_, mw);
                 weights_->spill_moe->record_layer_merge(mw.spill_index, tokens, top_idx.data,
@@ -1005,7 +1006,7 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
 
         if (fork_shared) {
             state_->join_event.wait(main_stream);
-        } else if (!use_spill_moe) {
+        } else if (!shared_ran) {
             run_shared(piggyback_gate);
         }
 
