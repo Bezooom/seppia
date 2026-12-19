@@ -142,23 +142,29 @@ __device__ __forceinline__ MxPack<k_fmt, Values> load_mx_pack(const uint8_t* ptr
     return out;
 }
 
-constexpr int k_max_sm_x_cols = 8192;
-
 template <DenseFormat k_fmt, int Values, int Slots>
 __device__ __forceinline__ void accum_mx_m1(const MxPack<k_fmt, Values> (&codes)[Slots],
-                                            const float (&scales)[Slots], uint4 act_lo,
-                                            uint4 act_hi, float (&acc0)[Slots],
+                                            const float (&scales)[Slots],
+                                            const __nv_bfloat16* act_ptr, float (&acc0)[Slots],
                                             float (&acc1)[Slots]) {
     uint32_t act_words[Values / 2];
-    act_words[0] = act_lo.x;
-    act_words[1] = act_lo.y;
-    act_words[2] = act_lo.z;
-    act_words[3] = act_lo.w;
-    if constexpr (Values == 16) {
-        act_words[4] = act_hi.x;
-        act_words[5] = act_hi.y;
-        act_words[6] = act_hi.z;
-        act_words[7] = act_hi.w;
+    if constexpr (Values == 8) {
+        const uint4 p = *reinterpret_cast<const uint4*>(act_ptr);
+        act_words[0] = p.x;
+        act_words[1] = p.y;
+        act_words[2] = p.z;
+        act_words[3] = p.w;
+    } else {
+        const uint4 p0 = *reinterpret_cast<const uint4*>(act_ptr);
+        const uint4 p1 = *reinterpret_cast<const uint4*>(act_ptr + 8);
+        act_words[0] = p0.x;
+        act_words[1] = p0.y;
+        act_words[2] = p0.z;
+        act_words[3] = p0.w;
+        act_words[4] = p1.x;
+        act_words[5] = p1.y;
+        act_words[6] = p1.z;
+        act_words[7] = p1.w;
     }
     float d0[Slots] = {};
     float d1[Slots] = {};
@@ -212,7 +218,6 @@ mx_gemv_m1_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict
         k_is_nvfp4 ? ((ValuesPerLane == 16) ? 0 : 1) : ((ValuesPerLane == 16) ? 1 : 2);
     constexpr int k_rows_per_cta = RowWarps * RowsPerWarp;
 
-    extern __shared__ uint4 sm_x_dyn[];
     __shared__ float sm_red[KSplit > 1 ? KSplit : 1][RowWarps][k_slots];
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -275,17 +280,7 @@ mx_gemv_m1_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict
     pdl_wait_fenced(zero_opaque);
     pdl_launch_dependents();
 
-    if constexpr (RowWarps > 1) {
-        if (cols <= k_max_sm_x_cols) {
-            const auto* x_u4 = reinterpret_cast<const uint4*>(x);
-            const int n_u4 = cols >> 3;
-            for (int i = tid; i < n_u4; i += RowWarps * KSplit * 32) {
-                sm_x_dyn[i] = pdl_load_gpu_relaxed_u4(x_u4 + i);
-            }
-            __syncthreads();
-        }
-    }
-
+    const __nv_bfloat16* const act = pdl_coherent(x);
 #pragma unroll 1
     for (int phase = p_beg; phase < p_end; ++phase) {
         Pack next_pack[k_slots];
@@ -293,22 +288,7 @@ mx_gemv_m1_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict
         if (phase + 1 < p_end) load_phase(phase + 1, next_pack, next_sc);
         const std::size_t col = static_cast<std::size_t>(phase) * k_phase_elems +
                                 static_cast<std::size_t>(lane) * ValuesPerLane;
-        uint4 act_lo{};
-        uint4 act_hi{};
-        if constexpr (RowWarps > 1) {
-            if (cols <= k_max_sm_x_cols) {
-                const std::size_t u4_off = col >> 3;
-                act_lo = sm_x_dyn[u4_off];
-                if constexpr (ValuesPerLane == 16) act_hi = sm_x_dyn[u4_off + 1];
-            } else {
-                act_lo = pdl_load_gpu_relaxed_u4(x + col);
-                if constexpr (ValuesPerLane == 16) act_hi = pdl_load_gpu_relaxed_u4(x + col + 8);
-            }
-        } else {
-            act_lo = pdl_load_gpu_relaxed_u4(x + col);
-            if constexpr (ValuesPerLane == 16) act_hi = pdl_load_gpu_relaxed_u4(x + col + 8);
-        }
-        accum_mx_m1<k_fmt, ValuesPerLane, k_slots>(cur_pack, cur_sc, act_lo, act_hi, acc0, acc1);
+        accum_mx_m1<k_fmt, ValuesPerLane, k_slots>(cur_pack, cur_sc, act + col, acc0, acc1);
         if (phase + 1 < p_end) {
 #pragma unroll
             for (int s = 0; s < k_slots; ++s) {
@@ -1075,14 +1055,10 @@ void launch_mx_m1_cfg(const __nv_bfloat16* x, const uint8_t* w0, const void* s0,
                       __nv_bfloat16* out_bf16, bool use_pdl, cudaStream_t stream) {
     constexpr int k_rows_per_cta = RowWarps * RowsPerWarp;
     const dim3 grid(static_cast<unsigned>((rows + k_rows_per_cta - 1) / k_rows_per_cta));
-    const std::size_t smem_bytes =
-        (RowWarps > 1 && cols <= k_max_sm_x_cols)
-            ? static_cast<std::size_t>(cols) * sizeof(__nv_bfloat16)
-            : 0u;
     CUDA_CHECK(pdl_launch(mx_gemv_m1_kernel<k_fmt, RowWarps, RowsPerWarp, ValuesPerLane, KSplit, E,
                                             k_pair>,
-                          grid, dim3(RowWarps * KSplit * 32), smem_bytes, stream, use_pdl, x, w0,
-                          s0, gs0, w1, s1, gs1, rows, cols, out_bf16, 0u));
+                          grid, dim3(RowWarps * KSplit * 32), 0, stream, use_pdl, x, w0, s0, gs0,
+                          w1, s1, gs1, rows, cols, out_bf16, 0u));
 }
 
 template <DenseFormat k_fmt, int ValuesPerLane, l2::Evict E, bool k_pair>
