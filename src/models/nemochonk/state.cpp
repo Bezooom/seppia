@@ -480,7 +480,7 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
         st.moe_counter_bytes = std::max<std::size_t>(moe_ws.counter_bytes, 256);
         const auto rws = kernels::dense::workspace_bytes(
             cfg_.facts, cfg_.profile.precision.paths,
-            std::max({k_max_decode_m, k_spill_max_decode_rows, k_max_step_rows}), model_.experts);
+            std::max(k_max_decode_m, k_spill_max_decode_rows), model_.experts);
         st.router_scratch_bytes = std::max<std::size_t>(rws.scratch_bytes, 4096);
         st.router_counter_bytes = std::max<std::size_t>(rws.counter_bytes, 256);
 
