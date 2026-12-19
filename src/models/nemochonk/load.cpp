@@ -624,7 +624,7 @@ std::shared_ptr<RepackedMxfp4Owner> open_or_build_repacked_mxfp4_mmap(
     const std::filesystem::path cache_dir =
         choose_repack_cache_dir(cfg.model_path, qc.dir, total_file_bytes);
     const std::filesystem::path final_path =
-        cache_dir / ("moe_mxfp4_" + os::hex_u64(hdr.fingerprint) + ".bin");
+        cache_dir / repacked_mxfp4_cache_filename(hdr.fingerprint);
 
     const std::filesystem::path tmp_path = os::unique_temp_path(final_path);
     const std::size_t plane_buf_bytes = std::max(w1_aligned, w2_aligned);

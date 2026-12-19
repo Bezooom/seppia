@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace seppia::models::nemochonk {
@@ -42,6 +43,8 @@ struct alignas(4096) RepackedMxfp4Header {
     uint8_t pad[4096 - 80]{};
 };
 static_assert(sizeof(RepackedMxfp4Header) == 4096);
+
+std::string repacked_mxfp4_cache_filename(uint64_t fingerprint);
 
 bool validate_repacked_mxfp4_header(const os::MappedFile& mf,
                                     const RepackedMxfp4Header& want) noexcept;

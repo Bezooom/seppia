@@ -150,6 +150,10 @@ bool has_disk_space_bytes(const std::filesystem::path& dir, std::size_t need_byt
 
 }  // namespace
 
+std::string repacked_mxfp4_cache_filename(uint64_t fingerprint) {
+    return "moe_mxfp4_" + os::hex_u64(fingerprint) + ".bin";
+}
+
 bool validate_repacked_mxfp4_header(const os::MappedFile& mf,
                                     const RepackedMxfp4Header& want) noexcept {
     if (mf.size() != want.total_file_bytes || mf.data() == nullptr || mf.size() < sizeof(want)) {
@@ -171,11 +175,14 @@ std::vector<std::filesystem::path> repacked_mxfp4_cache_dirs(
     const std::filesystem::path& model_path, const std::filesystem::path& qcache_dir) {
     std::vector<std::filesystem::path> dirs;
     if (!qcache_dir.empty()) dirs.push_back(qcache_dir);
-    std::error_code ec;
-    const std::filesystem::path model_dir =
-        std::filesystem::is_directory(model_path, ec) ? model_path : model_path.parent_path();
-    if (!model_dir.empty() && model_dir != qcache_dir) {
-        dirs.push_back(model_dir);
+    if (!model_path.empty()) {
+        std::error_code ec;
+        std::filesystem::path model_dir =
+            std::filesystem::is_directory(model_path, ec) ? model_path : model_path.parent_path();
+        if (model_dir.empty()) model_dir = std::filesystem::path(".");
+        if (model_dir != qcache_dir) {
+            dirs.push_back(std::move(model_dir));
+        }
     }
     return dirs;
 }
@@ -184,7 +191,7 @@ std::optional<os::MappedFile> find_repacked_mxfp4_cache(
     const std::filesystem::path& model_path, const std::filesystem::path& qcache_dir,
     const RepackedMxfp4Header& want) noexcept {
     try {
-        const std::string filename = "moe_mxfp4_" + os::hex_u64(want.fingerprint) + ".bin";
+        const std::string filename = repacked_mxfp4_cache_filename(want.fingerprint);
         for (const std::filesystem::path& dir : repacked_mxfp4_cache_dirs(model_path, qcache_dir)) {
             const std::filesystem::path candidate = dir / filename;
             std::error_code ec;

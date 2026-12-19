@@ -801,8 +801,15 @@ void test_repacked_mxfp4_cache_probe_before_space_check() {
     SEPPIA_TEST_EQ(dirs.size(), std::size_t{2});
     SEPPIA_TEST_EQ(dirs[0], qcache_dir);
     SEPPIA_TEST_EQ(dirs[1], model_dir);
+    const auto dedup_dirs = nc::repacked_mxfp4_cache_dirs(model_file, model_dir);
+    SEPPIA_TEST_EQ(dedup_dirs.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(dedup_dirs[0], model_dir);
+    const auto bare_dirs =
+        nc::repacked_mxfp4_cache_dirs(std::filesystem::path("model.safetensors"), {});
+    SEPPIA_TEST_EQ(bare_dirs.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(bare_dirs[0], std::filesystem::path("."));
 
-    const std::string fname = "moe_mxfp4_" + os::hex_u64(hdr.fingerprint) + ".bin";
+    const std::string fname = nc::repacked_mxfp4_cache_filename(hdr.fingerprint);
     auto write_cache = [](const std::filesystem::path& p, const nc::RepackedMxfp4Header& h,
                           std::size_t total_bytes) {
         std::vector<std::byte> bytes(total_bytes, std::byte{0});
@@ -810,24 +817,30 @@ void test_repacked_mxfp4_cache_probe_before_space_check() {
         std::ofstream out(p, std::ios::binary | std::ios::trunc);
         out.write(reinterpret_cast<const char*>(bytes.data()),
                   static_cast<std::streamsize>(bytes.size()));
+        out.flush();
+        SEPPIA_TEST_CHECK(static_cast<bool>(out));
     };
 
     SEPPIA_TEST_CHECK(!nc::find_repacked_mxfp4_cache(model_file, qcache_dir, hdr).has_value());
 
     const std::filesystem::path qc_file = qcache_dir / fname;
     write_cache(qc_file, hdr, hdr.total_file_bytes);
-    const auto hit_qc = nc::find_repacked_mxfp4_cache(model_file, qcache_dir, hdr);
-    SEPPIA_TEST_CHECK(hit_qc.has_value());
-    SEPPIA_TEST_EQ(hit_qc->path(), qc_file);
+    {
+        const auto hit_qc = nc::find_repacked_mxfp4_cache(model_file, qcache_dir, hdr);
+        SEPPIA_TEST_CHECK(hit_qc.has_value());
+        SEPPIA_TEST_EQ(hit_qc->path(), qc_file);
+    }
 
     nc::RepackedMxfp4Header bad_hdr = hdr;
     bad_hdr.blocks_hash ^= 1u;
     write_cache(qc_file, bad_hdr, hdr.total_file_bytes);
     const std::filesystem::path model_cache_file = model_dir / fname;
     write_cache(model_cache_file, hdr, hdr.total_file_bytes);
-    const auto hit_model = nc::find_repacked_mxfp4_cache(model_file, qcache_dir, hdr);
-    SEPPIA_TEST_CHECK(hit_model.has_value());
-    SEPPIA_TEST_EQ(hit_model->path(), model_cache_file);
+    {
+        const auto hit_model = nc::find_repacked_mxfp4_cache(model_file, qcache_dir, hdr);
+        SEPPIA_TEST_CHECK(hit_model.has_value());
+        SEPPIA_TEST_EQ(hit_model->path(), model_cache_file);
+    }
 
     SEPPIA_TEST_EQ(nc::choose_repack_cache_dir(model_file, qcache_dir, 4096), qcache_dir);
     SEPPIA_TEST_THROWS(
