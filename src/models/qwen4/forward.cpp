@@ -862,6 +862,31 @@ void qsa_run_prefill_slices(nn::Ctx& c, const State& st, const LayerWeights& lw,
     }
 }
 
+enum class HcUpPrefillMode : uint8_t { none, direct, dequant_fp8, dequant_int8 };
+
+HcUpPrefillMode hc_up_prefill_mode(const weights::Dense& w_up, int tokens, int hidden, int hc_count,
+                                   int hc_lowrank, const gpu::Facts& facts,
+                                   const gpu::Paths& paths) noexcept {
+    if (kernels_q4::supports_hc_up_pre_mix_prefill(w_up, hidden, hc_count, hc_lowrank, facts)) {
+        return HcUpPrefillMode::direct;
+    }
+    if (tokens <= k_max_step_rows || facts.cc_major < 8 || hidden != k_hidden ||
+        hc_count != k_hc_count || hc_lowrank != k_hc_lowrank || w_up.data == nullptr ||
+        w_up.rows != hc_count * hidden || w_up.cols != hc_lowrank || w_up.row_map != nullptr ||
+        w_up.format == weights::DenseFormat::exl3) {
+        return HcUpPrefillMode::none;
+    }
+    if (facts.has_fp8 &&
+        nn::supports_fused_quant_act(w_up, tokens, nn::QuantActKind::fp8, facts, paths)) {
+        return HcUpPrefillMode::dequant_fp8;
+    }
+    if (!facts.has_fp8 &&
+        nn::supports_fused_quant_act(w_up, tokens, nn::QuantActKind::int8, facts, paths)) {
+        return HcUpPrefillMode::dequant_int8;
+    }
+    return HcUpPrefillMode::none;
+}
+
 }  // namespace
 
 HcPrefillPlan plan_hc_prefill(const HcWeights& hc, bool need_inject, int tokens, int hidden,
@@ -870,7 +895,8 @@ HcPrefillPlan plan_hc_prefill(const HcWeights& hc, bool need_inject, int tokens,
     HcPrefillPlan plan{};
     if (tokens < k_hc_prefill_min_tokens || hc.norm == nullptr ||
         !kernels_q4::supports_hc_read_prefill(hidden, hc_count) ||
-        !kernels_q4::supports_hc_up_pre_mix_prefill(hc.up, hidden, hc_count, hc_lowrank, facts)) {
+        hc_up_prefill_mode(hc.up, tokens, hidden, hc_count, hc_lowrank, facts, paths) ==
+            HcUpPrefillMode::none) {
         return plan;
     }
     if (hc.has_merged_down_inject()) {
@@ -1326,14 +1352,46 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
                 const nn::Tensor<const __nv_bfloat16> xn_view{hc_cache->xn_bf16, tokens, hc_dim};
                 raw_inj = make_linear(hc.inject)(c, xn_view);
             }
-            if (hc.up.format == weights::DenseFormat::fp8 ||
-                hc.up.format == weights::DenseFormat::int8) {
-                const bool up_is_fp8 = (hc.up.format == weights::DenseFormat::fp8);
+            const HcUpPrefillMode up_mode =
+                hc_up_prefill_mode(hc.up, tokens, hidden, hc_count, hc_lowrank, cfg_.facts,
+                                   cfg_.profile.precision.paths);
+            const bool up_is_fp8 =
+                (up_mode == HcUpPrefillMode::dequant_fp8) ||
+                (up_mode == HcUpPrefillMode::direct && hc.up.format == weights::DenseFormat::fp8);
+            const bool up_is_int8 =
+                (up_mode == HcUpPrefillMode::dequant_int8) ||
+                (up_mode == HcUpPrefillMode::direct && hc.up.format == weights::DenseFormat::int8);
+            const bool up_needs_dequant = (up_mode == HcUpPrefillMode::dequant_fp8 ||
+                                           up_mode == HcUpPrefillMode::dequant_int8);
+            if (up_is_fp8 || up_is_int8) {
                 auto lq = c.alloc<uint8_t>(tokens, hc_lowrank);
                 auto ls = c.alloc<float>(tokens, 1);
                 auto lo_tmp = plan.sep_inject_linear ? c.alloc<__nv_bfloat16>(tokens, hc_lowrank)
                                                      : nn::Tensor<__nv_bfloat16>{};
+                auto w_up_q = up_needs_dequant ? c.alloc<uint8_t>(hc.up.rows, hc.up.cols)
+                                               : nn::Tensor<uint8_t>{};
+                auto w_up_s =
+                    up_needs_dequant ? c.alloc<float>(hc.up.rows, 1) : nn::Tensor<float>{};
                 if (!c.is_measuring()) {
+                    weights::Dense w_up_view = hc.up;
+                    if (up_mode == HcUpPrefillMode::dequant_fp8) {
+                        kernels::dense::dequant_fp8_rows(hc.up, w_up_q.data, w_up_s.data, c.stream);
+                        w_up_view = weights::Dense{.data = w_up_q.data,
+                                                   .scales = w_up_s.data,
+                                                   .rows = hc.up.rows,
+                                                   .cols = hc.up.cols,
+                                                   .format = weights::DenseFormat::fp8,
+                                                   .layout = weights::DenseLayout::row_major};
+                    } else if (up_mode == HcUpPrefillMode::dequant_int8) {
+                        kernels::dense::dequant_int8_rows(
+                            hc.up, reinterpret_cast<int8_t*>(w_up_q.data), w_up_s.data, c.stream);
+                        w_up_view = weights::Dense{.data = w_up_q.data,
+                                                   .scales = w_up_s.data,
+                                                   .rows = hc.up.rows,
+                                                   .cols = hc.up.cols,
+                                                   .format = weights::DenseFormat::int8,
+                                                   .layout = weights::DenseLayout::row_major};
+                    }
                     if (plan.sep_inject_linear) {
                         kernels_q4::hc_silu_div_and_inject(raw_lo.data, raw_inj.data, lo_tmp.data,
                                                            inject_out, tokens, hc_lowrank, hc_count,
@@ -1348,8 +1406,9 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
                             merged_tail, up_is_fp8, c.stream);
                     }
                     kernels_q4::hc_up_pre_mix_prefill(
-                        lq.data, ls.data, hc.up, hc_state.data, hc_cache->rs, hc.norm, mixed.data,
-                        tokens, hidden, hc_count, hc_lowrank, c.stream, taps, num_taps, tap_slot);
+                        lq.data, ls.data, w_up_view, hc_state.data, hc_cache->rs, hc.norm,
+                        mixed.data, tokens, hidden, hc_count, hc_lowrank, c.stream, taps, num_taps,
+                        tap_slot);
                 }
             } else {
                 auto lo_bf = c.alloc<__nv_bfloat16>(tokens, hc_lowrank);

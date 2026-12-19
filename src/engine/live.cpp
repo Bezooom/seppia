@@ -133,9 +133,9 @@ gpu::MemoryPlan plan_engine_memory(const Options& options, bool enable_spec,
         .usable_physical_cores = cpu_topo.usable_physical_cores,
     };
 
-    ResolvedOptions resolved = resolve_options(options, devices[0].facts);
     register_builtin_models();
     const models::DetectedModel detected = models::detect_model(options.model_path);
+    ResolvedOptions resolved = resolve_options(options, devices[0].facts, detected.config);
     const bool wants_drafter = enable_spec && resolved.profile.drafter != draft::Kind::none;
     models::FootprintProbeInput probe_in =
         build_footprint_probe_input(resolved, detected, wants_drafter);

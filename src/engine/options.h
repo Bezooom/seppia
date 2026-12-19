@@ -39,7 +39,8 @@ std::pair<int, int> parse_control_layer_range(std::string_view key, std::string_
 
 Options options_from_env(Options base = {});
 void validate_options(const Options& options);
-ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts);
+ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts,
+                                const ModelConfig& model = {});
 models::FootprintProbeInput build_footprint_probe_input(const ResolvedOptions& resolved,
                                                         const models::DetectedModel& detected,
                                                         bool has_drafter);

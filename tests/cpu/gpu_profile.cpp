@@ -363,5 +363,23 @@ int main() {
         SEPPIA_TEST_CHECK(l2_hints_off_reason(f) == "driver < 12.4");
     }
 
+    {
+        ModelConfig hc4_model{};
+        hc4_model.hc_count = 4;
+        SEPPIA_TEST_CHECK(pick(f3090, Preset::auto_pick, {}, hc4_model).prefill_chunk_tokens ==
+                          4096);
+        SEPPIA_TEST_CHECK(pick(f4090, Preset::auto_pick, {}, hc4_model).prefill_chunk_tokens ==
+                          4096);
+        Facts generic_24g = f4090;
+        generic_24g.sms = 96;
+        SEPPIA_TEST_CHECK(
+            pick(generic_24g, Preset::auto_pick, {}, hc4_model).prefill_chunk_tokens == 4096);
+        SEPPIA_TEST_CHECK(pick(generic_24g, Preset::auto_pick).prefill_chunk_tokens == 2048);
+        Overrides ov{};
+        ov.prefill_chunk_tokens = 1024;
+        SEPPIA_TEST_CHECK(pick(f4090, Preset::auto_pick, ov, hc4_model).prefill_chunk_tokens ==
+                          1024);
+    }
+
     });
 }

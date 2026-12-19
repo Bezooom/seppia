@@ -13,6 +13,13 @@ constexpr std::size_t k_gib = std::size_t{1} << 30;
 constexpr std::size_t k_min_l2_persist_cache_bytes = std::size_t{32} << 20;
 constexpr std::size_t k_min_l2_persist_max_bytes = std::size_t{16} << 20;
 constexpr int k_min_ctx_tokens = 16;
+constexpr int k_default_prefill_chunk_tokens = 2048;
+constexpr int k_wide_moe_24g_prefill_chunk_tokens = 4096;
+
+constexpr int default_24g_prefill_chunk(const ModelConfig& model) noexcept {
+    return model.hc_count > 1 ? k_wide_moe_24g_prefill_chunk_tokens
+                              : k_default_prefill_chunk_tokens;
+}
 
 constexpr bool supports_l2_persist(const Facts& facts) noexcept {
     return facts.l2_bytes >= k_min_l2_persist_cache_bytes &&
@@ -113,7 +120,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
             p.precision.paths.prefill_gemm = PrefillGemmPath::heuristic;
             p.precision.paths.sliding_prefill = SlidingPrefillPath::whole_chunk;
             p.ctx = CtxLimit{CtxMode::auto_fit, 512000};
-            p.prefill_chunk_tokens = 2048;
+            p.prefill_chunk_tokens = default_24g_prefill_chunk(model);
             p.drafter = draft::Kind::dspark;
             p.is_embed_host = true;
             p.vision_mode = VisionMode::off;
@@ -127,7 +134,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
             p.precision.paths.prefill_gemm = PrefillGemmPath::pinned_algo;
             p.precision.paths.sliding_prefill = SlidingPrefillPath::split_1024_l2;
             p.ctx = CtxLimit{CtxMode::auto_fit, 512000};
-            p.prefill_chunk_tokens = 2048;
+            p.prefill_chunk_tokens = default_24g_prefill_chunk(model);
             p.drafter = draft::Kind::dspark;
             p.is_embed_host = true;
             p.vision_mode = VisionMode::off;
@@ -168,7 +175,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
                                         : weights::DenseFormat::int8;
                 p.precision.kv = kv::Format::k8v4;
                 p.ctx = CtxLimit{CtxMode::auto_fit, 512000};
-                p.prefill_chunk_tokens = 2048;
+                p.prefill_chunk_tokens = default_24g_prefill_chunk(model);
                 p.drafter = draft::Kind::dspark;
                 p.is_embed_host = true;
                 p.vision_mode = VisionMode::off;

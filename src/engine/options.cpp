@@ -788,9 +788,10 @@ void validate_options(const Options& options) {
     }
 }
 
-ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts) {
+ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts,
+                                const ModelConfig& model) {
     validate_options(options);
-    const gpu::Profile profile = gpu::pick(facts, options.preset, options.overrides);
+    const gpu::Profile profile = gpu::pick(facts, options.preset, options.overrides, model);
     if (options.drafter.suffix_corpus_path.has_value() && profile.drafter == draft::Kind::none) {
         throw std::invalid_argument(
             "--suffix-corpus needs a drafter: use --drafter auto|suffix|hybrid|dflash2, "

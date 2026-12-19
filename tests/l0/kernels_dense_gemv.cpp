@@ -1784,6 +1784,52 @@ bool test_dequant_int8_rows(const GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
+bool test_s8tc_q8_0_dequant_1pass(const GpuContext& ctx, Rng& rng) {
+    using F = weights::DenseFormat;
+    bool ok = true;
+    for (const auto& [rows, cols] :
+         std::initializer_list<std::pair<int, int>>{{70, 2048}, {260, 8192}, {4096, 256}}) {
+        const DenseMat m = make_dense(rng, rows, cols, F::q8_0, 0.35);
+        DeviceArray<uint8_t> d_packed;
+        const weights::Dense w = repack_s8tc(ctx, m, d_packed);
+
+        DeviceArray<uint8_t> d_fp8(sz(rows, cols));
+        DeviceArray<float> d_fp8_s(sz(rows));
+        dense::dequant_fp8_rows(w, d_fp8.get(), d_fp8_s.get(), ctx.stream.get());
+        DeviceArray<int8_t> d_i8(sz(rows, cols));
+        DeviceArray<float> d_i8_s(sz(rows));
+        dense::dequant_int8_rows(w, d_i8.get(), d_i8_s.get(), ctx.stream.get());
+        ctx.sync();
+
+        const auto h_fp8 = d_fp8.download();
+        const auto h_fp8_s = d_fp8_s.download();
+        const auto h_i8 = d_i8.download();
+        const auto h_i8_s = d_i8_s.download();
+
+        std::vector<float> got_fp8(sz(rows, cols));
+        bool i8_ok = true;
+        double i8_max_err = 0.0;
+        for (int r = 0; r < rows; ++r) {
+            const double bar = 0.51 * static_cast<double>(h_i8_s[sz(r)]) + 1e-4;
+            for (int c = 0; c < cols; ++c) {
+                const std::size_t idx = sz(r, cols) + sz(c);
+                got_fp8[idx] = fp8_e4m3_to_f32(h_fp8[idx]) * h_fp8_s[sz(r)];
+                const double err =
+                    std::fabs(static_cast<double>(h_i8[idx]) * h_i8_s[sz(r)] - m.ref_vals[idx]);
+                i8_max_err = std::max(i8_max_err, err);
+                if (err > bar + 0.01 * std::fabs(m.ref_vals[idx])) i8_ok = false;
+            }
+        }
+        char what[96];
+        std::snprintf(what, sizeof(what), "s8tc_q8_0_1pass fp8 [%d,%d]", rows, cols);
+        ok &= OracleCheck{what, 0.1, 0.06, 0.05}(got_fp8, m.ref_vals);
+        std::printf("%s s8tc_q8_0_1pass int8 [%d,%d]: max_err=%.6f\n", i8_ok ? "PASS" : "FAIL",
+                    rows, cols, i8_max_err);
+        ok &= i8_ok;
+    }
+    return ok;
+}
+
 bool test_mx_decode_and_block_formats(const GpuContext& ctx, Rng& rng) {
     using F = weights::DenseFormat;
     bool ok = true;
@@ -2692,6 +2738,7 @@ int main() {
         ok &= test_pack_bf16_to_q8_0(ctx, rng);
         ok &= test_w8a8_gemm(ctx, rng);
         ok &= test_dequant_int8_rows(ctx, rng);
+        ok &= test_s8tc_q8_0_dequant_1pass(ctx, rng);
 
         Rng q23_rng(20261230);
         for (F fmt : {F::q2_k, F::q3_k}) {
