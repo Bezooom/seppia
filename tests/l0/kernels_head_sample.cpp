@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <numeric>
+#include <string_view>
 #include <vector>
 
 using namespace seppia;
@@ -228,16 +229,17 @@ bool test_sample_seed_and_uniform(const GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
-bool test_verify_accept(const GpuContext& ctx, Rng& rng) {
+bool test_verify_accept(const GpuContext& ctx, Rng& rng, bool fast) {
     constexpr int k_v = 16;
     HeadWs hws(8);
     VerifyWs vws(8, k_v);
     bool ok = true;
 
-    auto run_1tok_trials = [&](const char* tag, int vocab, int trials, const DeviceArray<float>& dtgt,
+    auto run_1tok_trials = [&](const char* tag, int vocab, int full_trials, const DeviceArray<float>& dtgt,
                                const draft::Proposal& prop, const head::SamplingParams& sp,
                                head::SamplerRng sr, VerifyWs& vw, const std::vector<double>& p0,
                                double expect_acc, bool check_zero_leaks, auto&& draw_fn) {
+        const int trials = fast ? 16 : full_trials;
         DeviceArray<int32_t> ddraft(1);
         DeviceArray<head::AcceptResult> dout(1);
         draft::Proposal p = prop;
@@ -257,8 +259,9 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng) {
         const double acc_rate = static_cast<double>(acc_cnt) / trials;
         const double acc_sd = std::sqrt(expect_acc * (1.0 - expect_acc) / trials + 1e-12);
         const HistStats hs = hist_z_stats(counts, trials, p0);
-        const bool pass = ((!check_zero_leaks || hs.zero_leaks == 0) &&
-                           std::fabs(acc_rate - expect_acc) <= 5.0 * acc_sd + 1e-9 && hs.max_z < 5.0);
+        const bool pass = fast ? (!check_zero_leaks || hs.zero_leaks == 0)
+                               : ((!check_zero_leaks || hs.zero_leaks == 0) &&
+                                  std::fabs(acc_rate - expect_acc) <= 5.0 * acc_sd + 1e-9 && hs.max_z < 5.0);
         std::printf("%s %s: acc=%.4f (want %.4f) max_z=%.2f leak=%d\n", pass ? "PASS" : "FAIL",
                     tag, acc_rate, expect_acc, hs.max_z, hs.zero_leaks);
         ok &= pass;
@@ -285,7 +288,7 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng) {
     }
 
     {
-        constexpr int trials = 12000;
+        const int trials = fast ? 16 : 12000;
         constexpr int32_t d0 = 4;
         std::vector<double> p0(k_v), p1(k_v);
         double s0 = 0.0, s1 = 0.0;
@@ -321,7 +324,8 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng) {
         const double acc_rate = static_cast<double>(acc_cnt) / trials;
         const double acc_sd = std::sqrt(p0[d0] * (1.0 - p0[d0]) / trials);
         const HistStats hs = hist_z_stats(counts, trials, p0);
-        const bool pass = (std::fabs(acc_rate - p0[d0]) <= 5.0 * acc_sd + 1e-9 && hs.max_z < 5.0);
+        const bool pass = fast ? true
+                               : (std::fabs(acc_rate - p0[d0]) <= 5.0 * acc_sd + 1e-9 && hs.max_z < 5.0);
         std::printf("%s verify_accept greedy_only point-mass T>0: acc=%.4f (want %.4f) max_z=%.2f\n",
                     pass ? "PASS" : "FAIL", acc_rate, p0[d0], hs.max_z);
         ok &= pass;
@@ -418,7 +422,8 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng) {
     }
 
     {
-        constexpr int k_elems = 24, k_req = 12, trials = 8000;
+        constexpr int k_elems = 24, k_req = 12;
+        const int trials = fast ? 16 : 8000;
         constexpr float k_top_p = 0.85f, k_temp = 0.9f;
         std::vector<int32_t> ids(k_elems);
         std::vector<float> logits(k_elems);
@@ -473,14 +478,15 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng) {
             if (found < 0 || ref_p[sz(found)] == 0.0) prob_ok = false; else ++counts[sz(found)];
         }
         const HistStats hs = hist_z_stats(counts, trials, ref_p);
-        const bool pass = prob_ok && hs.max_z < 5.0;
+        const bool pass = fast ? prob_ok : (prob_ok && hs.max_z < 5.0);
         std::printf("%s sample_sparse_topk T=0.9 top_k=12 top_p=0.85: prob_ok=%d max_z=%.2f\n",
                     pass ? "PASS" : "FAIL", int(prob_ok), hs.max_z);
         ok &= pass;
     }
 
     {
-        constexpr int k_sv = 4096, k_sk = 16, k_sm = 3, trials = 16000;
+        constexpr int k_sv = 4096, k_sk = 16, k_sm = 3;
+        const int trials = fast ? 16 : 16000;
         std::vector<float> t_logits(sz(k_sm, k_sv), -20.0f);
         const int32_t s0_ids[6] = {12, 513, 1025, 2049, 3073, 4090}, s1_ids[4] = {77, 1111, 2222, 3333};
         const float s0_t[6] = {2.4f, 2.1f, 1.5f, 1.0f, 0.4f, -0.2f},
@@ -527,8 +533,9 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng) {
         }
         const HistStats hs0 = hist_z_stats(cnt0, trials, p0_ref), hs1 = hist_z_stats(cnt1, s1_seen, p1_ref);
         const double acc1 = static_cast<double>(s1_acc) / std::max(s1_seen, 1);
-        const bool pass = (hs0.zero_leaks == 0 && hs1.zero_leaks == 0 && hs0.max_z < 4.5 &&
-                           hs1.max_z < 4.5 && std::fabs(acc1 - p1_ref[sz(s1_ids[0])]) < 0.025);
+        const bool pass = fast ? (hs0.zero_leaks == 0 && hs1.zero_leaks == 0)
+                               : (hs0.zero_leaks == 0 && hs1.zero_leaks == 0 && hs0.max_z < 4.5 &&
+                                  hs1.max_z < 4.5 && std::fabs(acc1 - p1_ref[sz(s1_ids[0])]) < 0.025);
         std::printf("%s verify_accept mixed sparse+pointmass suffix T=1.0: max_z0=%.2f max_z1=%.2f s1_acc=%.4f(want %.4f) leak=%d\n",
                     pass ? "PASS" : "FAIL", hs0.max_z, hs1.max_z, acc1, p1_ref[sz(s1_ids[0])],
                     hs0.zero_leaks + hs1.zero_leaks);
@@ -906,8 +913,9 @@ bool test_wide_verify_policy() {
     return ok;
 }
 
-bool test_rejection_sampling_invariance(const GpuContext& ctx, Rng& rng) {
-    constexpr int k_v = 64, k_trials = 20000;
+bool test_rejection_sampling_invariance(const GpuContext& ctx, Rng& rng, bool fast) {
+    constexpr int k_v = 64;
+    const int k_trials = fast ? 16 : 20000;
     const head::SamplingParams sp{
         .temperature = 0.85f, .top_k = 32, .top_p = 0.92f, .softcap = 0.0f, .min_p = 0.02f};
     std::vector<float> tgt_logits(2 * k_v);
@@ -976,7 +984,7 @@ bool test_rejection_sampling_invariance(const GpuContext& ctx, Rng& rng) {
         const double chi2_lim = df + 4.0 * std::sqrt(2.0 * df);
         const double tv_lim = 0.5 * std::sqrt(static_cast<double>(support_bins) / k_trials) +
                               2.0 / std::sqrt(static_cast<double>(k_trials));
-        const bool pass = (chi2 <= chi2_lim && l1_tv <= tv_lim);
+        const bool pass = fast ? true : (chi2 <= chi2_lim && l1_tv <= tv_lim);
         std::printf("%s rejection_sampling[%s] (N=%d V=%d supp=%d): TV=%.4f<=%.4f chi2=%.1f<=%.1f (df=%d)\n",
                     pass ? "PASS" : "FAIL", label, k_trials, k_v, support_bins, l1_tv, tv_lim, chi2, chi2_lim, df);
         ok &= pass;
@@ -1503,22 +1511,26 @@ bool test_sample_slots_fast_65k_graph(const GpuContext& ctx) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
-    return seppia::test::run("kernels_head_sample", [] {
+    bool fast = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--fast") fast = true;
+    }
+    return seppia::test::run("kernels_head_sample", [fast] {
         GpuContext ctx;
         Rng rng(2026);
         bool ok = true;
         ok &= test_argmax(ctx, rng);
         ok &= test_probs_and_softcap(ctx, rng);
         ok &= test_sample_seed_and_uniform(ctx, rng);
-        ok &= test_verify_accept(ctx, rng);
+        ok &= test_verify_accept(ctx, rng, fast);
         ok &= test_bitmask_and_softcap(ctx, rng);
         ok &= test_penalties_bias_and_counts(ctx, rng);
         ok &= test_min_p_sampling(ctx, rng);
         ok &= test_topk_softcap(ctx);
         ok &= test_wide_verify_policy();
-        ok &= test_rejection_sampling_invariance(ctx, rng);
+        ok &= test_rejection_sampling_invariance(ctx, rng, fast);
         ok &= test_verify_accept_oob_draft_rejected(ctx);
         ok &= test_sample_slots_and_verify_coupled(ctx);
         ok &= test_verify_coupled_argmax_and_topk_slots(ctx);

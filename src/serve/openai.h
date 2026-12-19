@@ -78,6 +78,7 @@ struct ParseOptions {
     bool structured_outputs = true;
     bool check_room = true;
     const CacheBreakpointPlan* cache_plan = nullptr;
+    std::string_view default_effort{};
 };
 
 const Json* find_non_null(const Json& body, const char* key);

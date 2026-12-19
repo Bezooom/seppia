@@ -19,7 +19,16 @@ One of the fastest LLM inference engines in the world — bare-metal C++20 &amp;
   <img alt="Anthropic account ban email" src="docs/assets/anthropic-ban.jpeg" width="300">
 </p>
 
-`seppia` is a single-binary C++20/CUDA engine for [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (ModelOpt NVFP4, Official FP8, GGUF, Safetensors, EXL3) and [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) — no Python, no PyTorch, no external runtime stack. Prebuilt Linux and Windows releases ship for RTX 3090 (`sm_86`), RTX 4090 (`sm_89`), and Blackwell (`sm_120`/`sm_120a`), verified at `0` register spills and `0.00 MiB` VRAM leak. Sibling project: [sfumato-ai/tela](https://github.com/sfumato-ai/tela).
+`seppia` is a single-binary C++20/CUDA LLM inference engine — no Python, no PyTorch, no external runtime stack, verified at `0` register spills and `0.00 MiB` VRAM leak. Sibling project: [sfumato-ai/tela](https://github.com/sfumato-ai/tela).
+
+- **Supported Model Families:**
+  - **Qwen4** ([`Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) — NVFP4, FP8, GGUF, Safetensors, EXL3; MTP, DFlash2, Vision)
+  - **Qwen3.5 / Qwen3.6** (`Qwen3.6-35B-A3B` — NVFP4, FP8, GGUF, Safetensors; DFlash2, Vision)
+  - **Mistral 5 / NemoChonk** (`NemoChonk-Nano-95B-A7B` — MXFP4, GGUF; MTP, Vision, Hybrid Spilled MoE)
+  - **Inkling-2** ([`Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) — NVFP4, MXFP8, EXL3, GGUF; DSpark, DFlash2)
+- **Supported GPUs:** NVIDIA RTX 30 / 40 / 50 series (`sm_86` Ampere, `sm_89` Ada Lovelace, `sm_120` / `sm_120a` Blackwell, RTX PRO 6000, and `sm_121` DGX Spark). Release installers ship `sm_86`/`sm_89`/`sm_120` fatbins — build from source with `--preset sm121` for DGX Spark (or `-DCMAKE_CUDA_ARCHITECTURES=80` for A100). `sm_75` (Turing / RTX 20 / T4) is not supported.
+
+> We are shipping like crazy, we will introduce bugs, regression and fix them on the clock - we are in beta, till we hit v1.0.0 do not consider it stable but workable - love you guys 💝
 
 > [!IMPORTANT]
 > **Commercial & Enterprise Licensing (`BUSL-1.1`):** Free for personal, academic, evaluation, and commercial use under **$1M** revenue/funding. Running at **>= $1M** or offering a **hosted API**? **[Book a 15-min call](https://calendly.com/lorenzo-padoan-scrapegraphai/sfumato-ai-license)** · **[enterprise@scrapegraphai.com](mailto:enterprise@scrapegraphai.com)** · [ENTERPRISE.md](ENTERPRISE.md)

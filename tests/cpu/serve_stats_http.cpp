@@ -1204,6 +1204,55 @@ void test_responses_reasoning_round_trip_and_prompt_render() {
                       std::string::npos);
 }
 
+void test_server_default_effort_and_thinking_cap_http() {
+    const text::ChatFormat fmt = make_qwen4_chat_format();
+    FakeEngine eng_a(make_reply_cfg("model-a", fmt, "brief</think>hello<|im_end|>", 16384));
+    FakeEngine eng_b(make_reply_cfg("model-b", fmt, "brief</think>world<|im_end|>", 16384));
+
+    serve::ModelSpec spec_a;
+    spec_a.id = "model-a";
+    spec_a.max_model_len = 16384;
+    spec_a.sampling_defaults.temperature = 0.25f;
+    serve::ModelSpec spec_b;
+    spec_b.id = "model-b";
+    spec_b.max_model_len = 16384;
+    spec_b.sampling_defaults.temperature = 0.85f;
+
+    serve::RouterOptions ropts;
+    ropts.max_loaded_models = 2;
+    serve::ModelRouter router(std::vector<serve::ModelSpec>{spec_a, spec_b}, ropts);
+    router.adopt_loaded("model-a", std::make_unique<BorrowedEngine>(eng_a), fmt);
+    router.adopt_loaded("model-b", std::make_unique<BorrowedEngine>(eng_b), fmt);
+
+    serve::ServerOptions opts;
+    opts.default_effort = "low";
+    opts.thinking_max_tokens = 200;
+    opts.thinking_answer_reserve_tokens = 512;
+    serve::Server server(router, opts);
+    SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+    server.start();
+    httplib::Client cli("127.0.0.1", server.port());
+    cli.set_read_timeout(5, 0);
+
+    const Json r_a = post_json(cli, "/v1/chat/completions",
+                               chat_req("model-a", "hi", {{"max_tokens", 2048}}));
+    SEPPIA_TEST_EQ(r_a.at("choices")[0].at("message").at("content").get<std::string>(), "hello");
+    SEPPIA_TEST_CHECK(eng_a.calls().back().sampling.constraint != nullptr);
+    SEPPIA_TEST_EQ(eng_a.calls().back().sampling.constraint->remaining_before_forced_close(), 200);
+
+    const Json r_small = post_json(cli, "/v1/chat/completions",
+                                   chat_req("model-b", "hi", {{"max_tokens", 256}}));
+    SEPPIA_TEST_EQ(r_small.at("choices")[0].at("message").at("content").get<std::string>(), "world");
+    SEPPIA_TEST_CHECK(eng_b.calls().back().sampling.constraint != nullptr);
+    SEPPIA_TEST_EQ(eng_b.calls().back().sampling.constraint->remaining_before_forced_close(), 171);
+
+    (void)post_json(cli, "/v1/chat/completions",
+                    chat_req("model-b", "hi", {{"max_tokens", 2048}, {"enable_thinking", false}}));
+    SEPPIA_TEST_CHECK(eng_b.calls().back().sampling.constraint == nullptr);
+
+    server.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -1222,5 +1271,6 @@ int main() {
         test_api_key_auth();
         test_admin_sse_sample_and_ui_copy();
         test_responses_reasoning_round_trip_and_prompt_render();
+        test_server_default_effort_and_thinking_cap_http();
     });
 }

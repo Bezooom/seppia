@@ -1008,6 +1008,52 @@ void test_thinking_answer_reserve_and_loop_guard() {
         }
     }
 
+    {
+        struct CapCase {
+            int max_tok;
+            std::optional<int> req;
+            int reserve;
+            bool has_tools;
+            int max_think;
+            int expect;
+        };
+        for (const CapCase& tc : {
+                 CapCase{4096, std::nullopt, 512, false, 1536, 1536},
+                 {32768, std::nullopt, 512, false, 1536, 1536},
+                 {32768, std::nullopt, 0, false, 1536, 1536},
+                 {256, std::nullopt, 512, false, 1536, 171},
+                 {256, std::nullopt, 512, false, 100, 100},
+                 {256, std::nullopt, 0, false, 256, 0},
+                 {256, std::nullopt, 0, false, 500, 0},
+                 {256, std::nullopt, 0, false, 100, 100},
+                 {4, std::nullopt, 512, false, 2, 2},
+                 {4096, 3000, 512, false, 1536, 3000},
+                 {4096, 5000, 512, false, 1536, 0},
+                 {3072, std::nullopt, 512, true, 2500, 2048},
+                 {3072, std::nullopt, 512, true, 1024, 1024},
+                 {256, std::nullopt, 512, true, 1536, 171},
+                 {8, std::nullopt, 512, false, 100, 4},
+                 {8, std::nullopt, 512, false, 2, 2},
+                 {0, std::nullopt, 512, false, 100, 0},
+                 {-5, std::nullopt, 512, false, 100, 0},
+             }) {
+            SEPPIA_TEST_EQ(serve::effective_thinking_budget(
+                               tc.max_tok, tc.req, tc.reserve, tc.has_tools, tc.max_think),
+                           tc.expect);
+        }
+
+        SEPPIA_TEST_EQ(serve::normalize_default_effort(""), std::string());
+        SEPPIA_TEST_EQ(serve::normalize_default_effort("OFF"), std::string("none"));
+        SEPPIA_TEST_EQ(serve::normalize_default_effort(" none "), std::string("none"));
+        SEPPIA_TEST_EQ(serve::normalize_default_effort("Low"), std::string("low"));
+        SEPPIA_TEST_EQ(serve::normalize_default_effort("medium"), std::string("medium"));
+        SEPPIA_TEST_EQ(serve::normalize_default_effort("HIGH"), std::string("high"));
+        SEPPIA_TEST_EQ(serve::normalize_default_effort("xhigh"), std::string("xhigh"));
+        SEPPIA_TEST_EQ(serve::normalize_default_effort("max"), std::string("max"));
+        SEPPIA_TEST_THROWS((void)serve::normalize_default_effort("turbo"), std::invalid_argument);
+        SEPPIA_TEST_THROWS((void)serve::normalize_default_effort("0.5"), std::invalid_argument);
+    }
+
     const text::ChatFormat fmt = make_qwen4_chat_format();
     {
         FakeEngine eng(FakeConfig{});
@@ -1015,6 +1061,16 @@ void test_thinking_answer_reserve_and_loop_guard() {
         for (int bad_res : {-1, -100}) {
             serve::ServerOptions bad;
             bad.thinking_answer_reserve_tokens = bad_res;
+            SEPPIA_TEST_THROWS((void)serve::Server(*router, bad), std::invalid_argument);
+        }
+        for (int bad_max : {-1, -50}) {
+            serve::ServerOptions bad;
+            bad.thinking_max_tokens = bad_max;
+            SEPPIA_TEST_THROWS((void)serve::Server(*router, bad), std::invalid_argument);
+        }
+        {
+            serve::ServerOptions bad;
+            bad.default_effort = "bogus";
             SEPPIA_TEST_THROWS((void)serve::Server(*router, bad), std::invalid_argument);
         }
         for (int bad_ngram : {-1, 7, 129}) {
@@ -1185,6 +1241,120 @@ void test_thinking_answer_reserve_and_loop_guard() {
             SEPPIA_TEST_EQ(eng.last_warnings().find("thinking_loop_cut") != std::string::npos, commit_loop);
         }
     }
+    {
+        serve::ServerOptions opts;
+        opts.max_model_len = 32768;
+        opts.default_effort = "low";
+        opts.thinking_max_tokens = 120;
+        opts.thinking_answer_reserve_tokens = 512;
+        TestServer ts(make_reply_cfg("qwen4-def", fmt, "ok</think>answer<|im_end|>", 32768), fmt, opts);
+
+        auto render_prompt = [&](const Json& extra) {
+            return fmt.render(Json::array({{{"role", "user"}, {"content", "hi"}}}), Json(),
+                              text::ChatOptions{.reasoning_effort = extra.value("reasoning_effort", Json()),
+                                                .enable_thinking = extra.value("enable_thinking", true)})
+                .ids;
+        };
+        const auto low_ids = render_prompt({{"reasoning_effort", "low"}});
+        const auto high_ids = render_prompt({{"reasoning_effort", "high"}});
+        const auto off_ids = render_prompt({{"enable_thinking", false}});
+
+        (void)post_json(ts.cli, "/v1/chat/completions", chat_req("qwen4-def", "hi", {{"max_tokens", 4096}}));
+        SEPPIA_TEST_EQ(ts.engine.calls().back().prompt_ids, low_ids);
+        SEPPIA_TEST_CHECK(ts.engine.calls().back().sampling.constraint != nullptr);
+        SEPPIA_TEST_EQ(ts.engine.calls().back().sampling.constraint->remaining_before_forced_close(), 120);
+
+        (void)post_json(ts.cli, "/v1/chat/completions", chat_req("qwen4-def", "hi"));
+        SEPPIA_TEST_EQ(ts.engine.calls().back().prompt_ids, low_ids);
+        SEPPIA_TEST_CHECK(ts.engine.calls().back().sampling.constraint != nullptr);
+        SEPPIA_TEST_EQ(ts.engine.calls().back().sampling.constraint->remaining_before_forced_close(), 120);
+
+        (void)post_json(ts.cli, "/v1/chat/completions", chat_req("qwen4-def", "hi", {{"max_tokens", 128}}));
+        SEPPIA_TEST_CHECK(ts.engine.calls().back().sampling.constraint != nullptr);
+        SEPPIA_TEST_EQ(ts.engine.calls().back().sampling.constraint->remaining_before_forced_close(), 64);
+
+        (void)post_json(ts.cli, "/v1/chat/completions",
+                        chat_req("qwen4-def", "hi", {{"max_tokens", 4096}, {"thinking_budget_tokens", 600}}));
+        SEPPIA_TEST_CHECK(ts.engine.calls().back().sampling.constraint != nullptr);
+        SEPPIA_TEST_EQ(ts.engine.calls().back().sampling.constraint->remaining_before_forced_close(), 600);
+
+        (void)post_json(ts.cli, "/v1/chat/completions",
+                        chat_req("qwen4-def", "hi", {{"max_tokens", 4096}, {"reasoning_effort", "high"}}));
+        SEPPIA_TEST_EQ(ts.engine.calls().back().prompt_ids, high_ids);
+
+        (void)post_json(ts.cli, "/v1/chat/completions",
+                        chat_req("qwen4-def", "hi",
+                                 {{"max_tokens", 4096}, {"chat_template_kwargs", {{"reasoning_effort", "high"}}}}));
+        SEPPIA_TEST_EQ(ts.engine.calls().back().prompt_ids, high_ids);
+
+        (void)post_json(ts.cli, "/v1/chat/completions",
+                        chat_req("qwen4-def", "hi", {{"max_tokens", 4096}, {"enable_thinking", false}}));
+        SEPPIA_TEST_EQ(ts.engine.calls().back().prompt_ids, off_ids);
+        SEPPIA_TEST_CHECK(ts.engine.calls().back().sampling.constraint == nullptr);
+
+        (void)post_json(ts.cli, "/v1/chat/completions",
+                        chat_req("qwen4-def", "hi",
+                                 {{"max_tokens", 4096}, {"chat_template_kwargs", {{"enable_thinking", false}}}}));
+        SEPPIA_TEST_EQ(ts.engine.calls().back().prompt_ids, off_ids);
+        SEPPIA_TEST_CHECK(ts.engine.calls().back().sampling.constraint == nullptr);
+
+        (void)post_json(ts.cli, "/v1/chat/completions",
+                        chat_req("qwen4-def", "hi", {{"max_tokens", 4096}, {"enable_thinking", true}}));
+        SEPPIA_TEST_EQ(ts.engine.calls().back().prompt_ids, low_ids);
+        SEPPIA_TEST_CHECK(ts.engine.calls().back().sampling.constraint != nullptr);
+        SEPPIA_TEST_EQ(ts.engine.calls().back().sampling.constraint->remaining_before_forced_close(), 120);
+
+        (void)post_json(ts.cli, "/v1/messages", chat_req("qwen4-def", "hi", {{"max_tokens", 4096}}));
+        SEPPIA_TEST_EQ(ts.engine.calls().back().prompt_ids, low_ids);
+        SEPPIA_TEST_CHECK(ts.engine.calls().back().sampling.constraint != nullptr);
+        SEPPIA_TEST_EQ(ts.engine.calls().back().sampling.constraint->remaining_before_forced_close(), 120);
+
+        (void)post_json(ts.cli, "/v1/messages",
+                        chat_req("qwen4-def", "hi", {{"max_tokens", 4096}, {"thinking", {{"type", "disabled"}}}}));
+        SEPPIA_TEST_EQ(ts.engine.calls().back().prompt_ids, off_ids);
+        SEPPIA_TEST_CHECK(ts.engine.calls().back().sampling.constraint == nullptr);
+
+        (void)post_json(ts.cli, "/v1/responses",
+                        {{"model", "qwen4-def"}, {"input", "hi"}, {"max_output_tokens", 4096}});
+        SEPPIA_TEST_EQ(ts.engine.calls().back().prompt_ids, low_ids);
+        SEPPIA_TEST_CHECK(ts.engine.calls().back().sampling.constraint != nullptr);
+        SEPPIA_TEST_EQ(ts.engine.calls().back().sampling.constraint->remaining_before_forced_close(), 120);
+
+        (void)post_json(ts.cli, "/v1/responses",
+                        {{"model", "qwen4-def"}, {"input", "hi"}, {"max_output_tokens", 4096},
+                         {"reasoning", {{"effort", "high"}}}});
+        SEPPIA_TEST_EQ(ts.engine.calls().back().prompt_ids, high_ids);
+
+        const Json cnt = post_json(ts.cli, "/v1/messages/count_tokens", chat_req("qwen4-def", "hi"));
+        SEPPIA_TEST_EQ(cnt.at("input_tokens").get<int>(), static_cast<int>(low_ids.size()));
+    }
+
+    {
+        serve::ServerOptions opts;
+        opts.max_model_len = 32768;
+        opts.default_effort = "off";
+        opts.thinking_answer_reserve_tokens = 512;
+        TestServer ts(make_reply_cfg("qwen4-off", fmt, "answer<|im_end|>", 32768), fmt, opts);
+
+        (void)post_json(ts.cli, "/v1/chat/completions", chat_req("qwen4-off", "hi", {{"max_tokens", 1024}}));
+        SEPPIA_TEST_CHECK(ts.engine.calls().back().sampling.constraint == nullptr);
+
+        (void)post_json(ts.cli, "/v1/chat/completions",
+                        chat_req("qwen4-off", "hi", {{"max_tokens", 1024}, {"enable_thinking", true}}));
+        SEPPIA_TEST_CHECK(ts.engine.calls().back().sampling.constraint != nullptr);
+        SEPPIA_TEST_EQ(ts.engine.calls().back().sampling.constraint->remaining_before_forced_close(), 683);
+
+        (void)post_json(ts.cli, "/v1/chat/completions",
+                        chat_req("qwen4-off", "hi", {{"max_tokens", 1024}, {"reasoning_effort", "low"}}));
+        SEPPIA_TEST_CHECK(ts.engine.calls().back().sampling.constraint != nullptr);
+        SEPPIA_TEST_EQ(ts.engine.calls().back().sampling.constraint->remaining_before_forced_close(), 683);
+
+        (void)post_json(ts.cli, "/v1/messages",
+                        chat_req("qwen4-off", "hi", {{"max_tokens", 1024}, {"thinking", {{"type", "enabled"}}}}));
+        SEPPIA_TEST_CHECK(ts.engine.calls().back().sampling.constraint != nullptr);
+        SEPPIA_TEST_EQ(ts.engine.calls().back().sampling.constraint->remaining_before_forced_close(), 683);
+    }
+
     perf::state().reset();
 }
 

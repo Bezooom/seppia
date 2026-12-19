@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <optional>
@@ -1065,10 +1066,32 @@ void test_cli_flag_fixes_and_subcommands() {
         SEPPIA_TEST_EQ(f.thinking_close_note, tc.expect_note);
         SEPPIA_TEST_EQ(f.thinking_loop_note, tc.expect_loop_note);
     }
+    for (const auto& tc : {
+             std::pair<std::vector<const char*>, std::pair<std::string, int>>{
+                 {"seppia", "model"}, {"", 0}},
+             {{"seppia", "model", "--default-effort", "low", "--thinking-max-tokens", "1536"},
+              {"low", 1536}},
+             {{"seppia", "model", "--default-effort", "none", "--thinking-max-tokens", "0"},
+              {"none", 0}},
+             {{"seppia", "model", "--default-effort", "off"}, {"off", 0}},
+             {{"seppia", "model", "--default-effort", "medium"}, {"medium", 0}},
+             {{"seppia", "model", "--default-effort", "high"}, {"high", 0}},
+             {{"seppia", "model", "--default-effort", "xhigh"}, {"xhigh", 0}},
+             {{"seppia", "model", "--default-effort", "max"}, {"max", 0}},
+         }) {
+        const cli::ServeFlags f = parse_serve(tc.first);
+        SEPPIA_TEST_EQ(f.default_effort, tc.second.first);
+        SEPPIA_TEST_EQ(f.thinking_max_tokens, tc.second.second);
+    }
     for (const auto& bad : std::vector<std::vector<const char*>>{
              {"seppia", "model", "--cors-origin", "*\r\nX-Injected: 1"},
              {"seppia", "model", "--cors-origin", "https://a\nb"},
              {"seppia", "model", "--max-model-len", "-1"},
+             {"seppia", "model", "--default-effort", ""},
+             {"seppia", "model", "--default-effort", "bogus"},
+             {"seppia", "model", "--default-effort", "0.5"},
+             {"seppia", "model", "--thinking-max-tokens", "-1"},
+             {"seppia", "model", "--thinking-max-tokens", "bogus"},
              {"seppia", "model", "--thinking-answer-reserve", "-1"},
              {"seppia", "model", "--thinking-answer-reserve", "bogus"},
              {"seppia", "model", "--thinking-loop-guard", "-1"},
@@ -1655,8 +1678,19 @@ void test_models_preset() {
     SEPPIA_TEST_THROWS(bad("[a]\nmodel=/m\ncards=1\ndevice=0\n"), std::invalid_argument);
     SEPPIA_TEST_THROWS(bad("[*]\nload-on-startup=nope\n[a]\nmodel=/m\n"), std::invalid_argument);
     SEPPIA_TEST_THROWS(bad("[*]\ncache-isolation=bogus\n[a]\nmodel=/m\n"), std::invalid_argument);
+    SEPPIA_TEST_THROWS(bad("[a]\nmodel=/m\nid=x\nalias=y\n"), std::invalid_argument);
+    SEPPIA_TEST_THROWS(bad("[a]\nmodel=/m/1\n[b]\nmodel=/m/2\nid=a\n"), std::invalid_argument);
+    SEPPIA_TEST_THROWS(bad("[a]\nmodel=/m/1\nid=dup\n[b]\nmodel=/m/2\nalias=dup\n"), std::invalid_argument);
+    SEPPIA_TEST_THROWS(bad("[a]\nmodel=/m\ncards=0,1\n"), std::invalid_argument);
+    SEPPIA_TEST_THROWS(bad("[a]\nmodel=/m\ncards=-1\n"), std::invalid_argument);
+    SEPPIA_TEST_THROWS(bad("[a]\nmodel=/m\ndefault-effort=low\n"), std::invalid_argument);
+    SEPPIA_TEST_THROWS(bad("[a]\nmodel=/m\nthinking-max-tokens=512\n"), std::invalid_argument);
     SEPPIA_TEST_THROWS((void)cli::parse_preset_ini(""), std::invalid_argument);
     SEPPIA_TEST_THROWS((void)cli::parse_preset_ini("[a]\n[a]\n"), std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)cli::parse_preset_ini("[a[b]]\nmodel=/m\n"), std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)cli::parse_preset_ini("[a]b]\nmodel=/m\n"), std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)cli::parse_preset_ini("[a\x01" "b]\nmodel=/m\n"), std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)cli::parse_preset_ini("[a\tb]\nmodel=/m\n"), std::invalid_argument);
     SEPPIA_TEST_THROWS((void)cli::parse_preset_ini("[a]\njunk\n"), std::invalid_argument);
     SEPPIA_TEST_THROWS((void)cli::parse_preset_ini("x=1\n[a]\n"), std::invalid_argument);
 
@@ -1666,6 +1700,56 @@ void test_models_preset() {
     const cli::PresetFile bom = cli::parse_preset_ini("\xEF\xBB\xBFversion = 1\r\n[a]\r\nmodel = /m\r\n");
     SEPPIA_TEST_EQ(bom.models.size(), std::size_t{1});
     SEPPIA_TEST_EQ(bom.models[0].entries[0].value, std::string("/m"));
+
+    {
+        cli::ServeFlags sf;
+        cli::ArgParser ap("seppia serve", "t");
+        cli::add_flags(ap, sf);
+        const cli::PresetFile pf = cli::parse_preset_ini(
+            "[*]\n"
+            "cache-isolation = TENANT\n"
+            "spec = true\n"
+            "spec = false\n"
+            "[a]\n"
+            "model = /m/caf\xC3\xA9.gguf\n"
+            "spec = true\n"
+            "spec = false\n"
+            "[b]\n"
+            "model = /m/b.gguf\n"
+            "spec = false\n"
+            "spec = true\n");
+        const cli::PresetPlan plan = cli::resolve_preset(pf, ap);
+        SEPPIA_TEST_CHECK(plan.cache_isolation == tier::CacheIsolation::tenant);
+        SEPPIA_TEST_CHECK(has(plan.models[0], "--cache-isolation=tenant"));
+        SEPPIA_TEST_CHECK(!has(plan.models[0], "--cache-isolation=TENANT"));
+        SEPPIA_TEST_CHECK(!has(plan.models[0], "--spec"));
+        SEPPIA_TEST_CHECK(has(plan.models[1], "--spec"));
+        const auto specs = cli::build_preset_specs(plan, ap, {}, false);
+        SEPPIA_TEST_EQ(specs.size(), std::size_t{2});
+        SEPPIA_TEST_CHECK(specs[0].engine_options.cache_isolation == tier::CacheIsolation::tenant);
+        SEPPIA_TEST_EQ(specs[0].engine_options.model_path, os::path_from_utf8("/m/caf\xC3\xA9.gguf"));
+        SEPPIA_TEST_CHECK(!specs[0].engine_options.overrides.drafter.has_value());
+        SEPPIA_TEST_CHECK(specs[1].engine_options.overrides.drafter.has_value());
+    }
+
+    {
+        test::TempDir tmp("seppia_preset_cap");
+        const auto small_p = tmp.child("ok.ini");
+        {
+            std::ofstream ofs(small_p, std::ios::binary);
+            ofs << "[a]\nmodel = /m/a\n";
+        }
+        const cli::PresetFile ok_pf = cli::load_preset_file(small_p);
+        SEPPIA_TEST_EQ(ok_pf.models.size(), std::size_t{1});
+
+        const auto big_p = tmp.child("huge.gguf");
+        {
+            std::ofstream ofs(big_p, std::ios::binary);
+            ofs.seekp(static_cast<std::streamoff>(4u * 1024u * 1024u));
+            ofs.put('\n');
+        }
+        SEPPIA_TEST_THROWS((void)cli::load_preset_file(big_p), std::invalid_argument);
+    }
 
     {
         const cli::PresetFile pf = cli::parse_preset_ini(

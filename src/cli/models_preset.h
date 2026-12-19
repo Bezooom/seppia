@@ -5,6 +5,7 @@
 #include "seppia/tier.h"
 #include "serve/router.h"
 
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -47,12 +48,11 @@ struct ResolvedSampling {
 };
 
 PresetFile parse_preset_ini(std::string_view text);
+PresetFile load_preset_file(const std::filesystem::path& path);
 PresetPlan resolve_preset(const PresetFile& file, const ArgParser& cli);
 std::vector<std::string> strip_catalog_args(int argc, char** argv);
 ResolvedSampling resolve_sampling(const ArgParser& ap, const ServeFlags& f, const Options& opts);
 void apply_zdr(Options& opts);
-serve::ModelSpec build_preset_spec(const PresetModel& pm, const std::vector<std::string>& cli_tokens,
-                                   const ArgParser& cli, bool zdr);
 std::vector<serve::ModelSpec> build_preset_specs(const PresetPlan& plan, const ArgParser& cli,
                                                  const std::vector<std::string>& cli_tokens, bool zdr);
 

@@ -406,12 +406,27 @@ std::string resolve_request_id(std::string_view incoming, bool& invalid_crlf) {
     return std::string(incoming);
 }
 
+std::string normalize_default_effort(std::string_view raw) {
+    const std::string_view trimmed = parse::trim_ascii(raw);
+    if (trimmed.empty()) return {};
+    const std::string lower = parse::ascii_lower(trimmed);
+    if (lower == "off") return "none";
+    for (const std::string_view level : text::k_effort_levels) {
+        if (lower == level) return lower;
+    }
+    throw std::invalid_argument(
+        "invalid --default-effort '" + std::string(raw) +
+        "': expected none, off, minimal, low, medium, high, xhigh, or max");
+}
+
 int effective_thinking_budget(int max_new_tokens, std::optional<int> explicit_budget,
-                              int reserve_tokens, bool has_tools) noexcept {
+                              int reserve_tokens, bool has_tools,
+                              int thinking_max_tokens) noexcept {
     if (max_new_tokens <= 0) return 0;
     if (explicit_budget.has_value()) {
         return (*explicit_budget > 0 && *explicit_budget < max_new_tokens) ? *explicit_budget : 0;
     }
+    int budget = 0;
     if (reserve_tokens > 0 && max_new_tokens >= 8) {
         constexpr int k_tool_min_reserve_tokens = 1024;
         const int target_reserve =
@@ -421,9 +436,12 @@ int effective_thinking_budget(int max_new_tokens, std::optional<int> explicit_bu
         const int min_res = std::min(64, max_new_tokens / 2);
         const int eff_reserve = std::min(
             {target_reserve, max_new_tokens - 1, std::max(min_res, max_new_tokens / 3)});
-        return max_new_tokens - eff_reserve;
+        budget = max_new_tokens - eff_reserve;
     }
-    return 0;
+    if (thinking_max_tokens > 0 && thinking_max_tokens < max_new_tokens) {
+        budget = budget > 0 ? std::min(budget, thinking_max_tokens) : thinking_max_tokens;
+    }
+    return budget;
 }
 
 HttpResponse make_json_response(int status, const Json& body,

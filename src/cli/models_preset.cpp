@@ -1,14 +1,18 @@
 #include "cli/models_preset.h"
 
+#include "core/os.h"
 #include "core/parse.h"
 #include "image/image.h"
 #include "models/common/registry.h"
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_set>
 
 namespace seppia::cli {
 namespace {
@@ -25,6 +29,7 @@ constexpr auto k_per_model_only_keys = std::to_array<std::string_view>({"model",
 constexpr std::string_view k_load_on_startup = "load-on-startup";
 
 constexpr auto k_global_only_keys = std::to_array<std::string_view>({k_load_on_startup, "cache-isolation"});
+constexpr std::uintmax_t k_max_preset_file_bytes = 4u * 1024u * 1024u;
 
 template <class Range>
 bool contains(const Range& r, std::string_view v) {
@@ -37,14 +42,6 @@ std::string normalize_key(std::string_view raw) {
     std::string out = parse::ascii_lower(k);
     std::replace(out.begin(), out.end(), '_', '-');
     return out;
-}
-
-bool parse_bool(std::string_view key, std::string_view value) {
-    const std::string v = parse::ascii_lower(parse::trim_ascii(value));
-    if (v == "true" || v == "on" || v == "1" || v == "yes") return true;
-    if (v == "false" || v == "off" || v == "0" || v == "no") return false;
-    throw std::invalid_argument("preset key '" + std::string(key) + "' expects true/false, got '" +
-                                std::string(value) + "'");
 }
 
 std::string unquote(std::string_view v) {
@@ -92,6 +89,11 @@ PresetFile parse_preset_ini(std::string_view text) {
             if (line.back() != ']') throw std::invalid_argument(where + "unterminated section header");
             const std::string name(parse::trim_ascii(line.substr(1, line.size() - 2)));
             if (name.empty()) throw std::invalid_argument(where + "empty section name");
+            for (const unsigned char ch : name) {
+                if (ch < 0x20 || ch == 0x7F || ch == '[' || ch == ']') {
+                    throw std::invalid_argument(where + "invalid character in section header");
+                }
+            }
             top_level = false;
             if (name == "*") {
                 if (saw_global) throw std::invalid_argument(where + "duplicate section [*]");
@@ -125,6 +127,16 @@ PresetFile parse_preset_ini(std::string_view text) {
     return file;
 }
 
+PresetFile load_preset_file(const std::filesystem::path& path) {
+    std::error_code ec;
+    const std::uintmax_t file_bytes = std::filesystem::file_size(path, ec);
+    if (!ec && file_bytes > k_max_preset_file_bytes) {
+        throw std::invalid_argument("--models-preset file exceeds 4 MiB limit (" +
+                                    std::to_string(file_bytes) + " bytes)");
+    }
+    return parse_preset_ini(os::read_text(path));
+}
+
 PresetPlan resolve_preset(const PresetFile& file, const ArgParser& cli) {
     EngineFlags probe_flags;
     ArgParser probe("probe", "");
@@ -154,12 +166,13 @@ PresetPlan resolve_preset(const PresetFile& file, const ArgParser& cli) {
     PresetPlan plan;
     if (const PresetEntry* e = last_entry(file.global, k_load_on_startup)) plan.load_on_startup = e->value;
     if (const PresetEntry* e = last_entry(file.global, "cache-isolation")) {
-        plan.cache_isolation = tier::parse_cache_isolation(parse::ascii_lower(e->value));
+        plan.cache_isolation = tier::parse_cache_isolation(parse::ascii_lower(parse::trim_ascii(e->value)));
         if (!plan.cache_isolation.has_value()) {
             throw std::invalid_argument("--models-preset [*]: cache-isolation must be global, tenant, or off");
         }
     }
     std::vector<PresetModel>& out = plan.models;
+    std::unordered_set<std::string> seen_ids;
     for (const PresetSection& sec : file.models) {
         const std::string where = "--models-preset [" + sec.name + "]: ";
         for (const PresetEntry& e : sec.entries) {
@@ -167,11 +180,17 @@ PresetPlan resolve_preset(const PresetFile& file, const ArgParser& cli) {
                 throw std::invalid_argument(where + "key '" + e.key + "' is only valid in [*]");
             }
         }
+        const auto id_val = section_value(sec, "id");
+        const auto alias_val = section_value(sec, "alias");
+        if (id_val.has_value() && alias_val.has_value()) {
+            throw std::invalid_argument(where + "'id' and 'alias' cannot both be set");
+        }
         PresetModel pm;
-        pm.id = sec.name;
-        if (const auto id = section_value(sec, "id")) pm.id = *id;
-        if (const auto alias = section_value(sec, "alias")) pm.id = *alias;
+        pm.id = id_val.has_value() ? *id_val : (alias_val.has_value() ? *alias_val : sec.name);
         if (pm.id.empty()) throw std::invalid_argument(where + "empty id");
+        if (!seen_ids.insert(pm.id).second) {
+            throw std::invalid_argument(where + "duplicate model id '" + pm.id + "'");
+        }
         const auto model = section_value(sec, "model");
         if (!model.has_value() || model->empty()) throw std::invalid_argument(where + "missing 'model = PATH'");
         if (model->front() == '-') throw std::invalid_argument(where + "model path must not start with '-'");
@@ -185,6 +204,9 @@ PresetPlan resolve_preset(const PresetFile& file, const ArgParser& cli) {
             for (const std::string_view item : parse::split(*cards, ',')) {
                 pm.cards.push_back(parse::number<int>("cards", *cards, parse::trim_ascii(item)));
             }
+            if (pm.cards.size() != 1 || pm.cards[0] < 0) {
+                throw std::invalid_argument(where + "'cards' must specify a single non-negative device index");
+            }
         }
 
         std::vector<Layered> merged;
@@ -193,15 +215,17 @@ PresetPlan resolve_preset(const PresetFile& file, const ArgParser& cli) {
                 const std::string key = normalize_key(e.key);
                 if (contains(k_per_model_only_keys, key) || key == k_load_on_startup) continue;
                 const std::string flag = canonical_flag(key, from_global ? "--models-preset [*]: " : where);
-                if (!from_global) {
-                    const std::vector<std::string> rivals = probe.conflicts_with(flag);
-                    const bool repeatable = probe.is_repeatable_option(flag);
-                    std::erase_if(merged, [&](const Layered& m) {
-                        return m.from_global &&
-                               ((!repeatable && m.name == flag) || std::find(rivals.begin(), rivals.end(), m.name) != rivals.end());
-                    });
-                }
-                merged.push_back(Layered{flag, e.value, from_global});
+                const bool repeatable = probe.is_repeatable_option(flag);
+                const std::vector<std::string> rivals =
+                    from_global ? std::vector<std::string>{} : probe.conflicts_with(flag);
+                std::erase_if(merged, [&](const Layered& m) {
+                    return (!repeatable && m.name == flag) ||
+                           (m.from_global &&
+                            std::find(rivals.begin(), rivals.end(), m.name) != rivals.end());
+                });
+                std::string value =
+                    flag == "--cache-isolation" ? parse::ascii_lower(parse::trim_ascii(e.value)) : e.value;
+                merged.push_back(Layered{flag, std::move(value), from_global});
             }
         };
         add_layer(file.global, true);
@@ -212,7 +236,7 @@ PresetPlan resolve_preset(const PresetFile& file, const ArgParser& cli) {
             for (const std::string& rival : probe.conflicts_with(m.name)) cli_wins = cli_wins || cli.given(rival);
             if (cli_wins) continue;
             if (probe.is_flag_option(m.name)) {
-                if (parse_bool(m.name, m.value)) pm.tokens.push_back(m.name);
+                if (parse_toggle_bool(m.name, m.value)) pm.tokens.push_back(m.name);
             } else {
                 pm.tokens.push_back(m.name + "=" + m.value);
             }
@@ -278,6 +302,8 @@ void apply_zdr(Options& opts) {
     opts.cache_isolation = tier::CacheIsolation::off;
 }
 
+namespace {
+
 serve::ModelSpec build_preset_spec(const PresetModel& pm, const std::vector<std::string>& cli_tokens,
                                    const ArgParser& cli, bool zdr) {
     ServeFlags sf;
@@ -295,6 +321,7 @@ serve::ModelSpec build_preset_spec(const PresetModel& pm, const std::vector<std:
         serve::ModelSpec spec;
         spec.id = pm.id;
         spec.engine_options = build_engine_options(sap, sf.engine);
+        spec.engine_options.model_path = os::path_from_utf8(pm.model);
         if (zdr) apply_zdr(spec.engine_options);
         spec.sampling_defaults = resolve_sampling(sap, sf, spec.engine_options).values;
         spec.max_model_len = sf.max_model_len;
@@ -307,6 +334,8 @@ serve::ModelSpec build_preset_spec(const PresetModel& pm, const std::vector<std:
         throw std::invalid_argument("--models-preset [" + pm.id + "]: " + e.what());
     }
 }
+
+}  // namespace
 
 std::vector<serve::ModelSpec> build_preset_specs(const PresetPlan& plan, const ArgParser& cli,
                                                  const std::vector<std::string>& cli_tokens, bool zdr) {

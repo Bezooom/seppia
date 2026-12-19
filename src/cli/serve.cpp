@@ -25,7 +25,6 @@
 #include <exception>
 #include <filesystem>
 #include <iostream>
-#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -246,7 +245,7 @@ int serve(int argc, char** argv) {
         }
         std::optional<PresetPlan> preset_plan;
         if (use_preset) {
-            preset_plan = resolve_preset(parse_preset_ini(os::read_text(os::path_from_utf8(f.models_preset))), ap);
+            preset_plan = resolve_preset(load_preset_file(os::path_from_utf8(f.models_preset)), ap);
             if (preset_plan->cache_isolation.has_value() && !ap.given("--cache-isolation") && !f.zdr) {
                 base_options.cache_isolation = *preset_plan->cache_isolation;
             }
@@ -341,6 +340,8 @@ int serve(int argc, char** argv) {
         serve::ServerOptions srv_opts;
         srv_opts.max_queue = f.max_queue;
         srv_opts.structured_outputs = structured_outputs_enabled;
+        srv_opts.default_effort = serve::normalize_default_effort(f.default_effort);
+        srv_opts.thinking_max_tokens = f.thinking_max_tokens;
         srv_opts.thinking_answer_reserve_tokens = f.thinking_answer_reserve_tokens;
         srv_opts.thinking_loop_ngram_tokens = thinking_loop_ngram_tokens;
         srv_opts.thinking_close_note = f.thinking_close_note;

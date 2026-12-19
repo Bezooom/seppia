@@ -1166,7 +1166,9 @@ if(SEPPIA_BUILD_TESTS)
       qwen4_mtp_batch
       kernels_moe_experts
       kernels_dense_gemv
-      kernels_gqa_qsa
+      kernels_attn_seal
+      kernels_head_sample
+      kernels_pruned_unembed
       kernels_bitlock
       PROPERTIES LABELS "l0;sanitizer_fast"
     )

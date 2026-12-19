@@ -199,6 +199,7 @@ struct ServeFlags {
     std::string log_level = "INFO";
     std::string structured_outputs_opt = "on";
     std::string thinking_loop_guard_opt = "on";
+    std::string default_effort;
     std::string thinking_close_note{text::k_default_thinking_close_note};
     std::string thinking_loop_note{text::k_default_thinking_loop_note};
     std::string api_key;
@@ -221,6 +222,7 @@ struct ServeFlags {
     double drain_timeout_s = 30.0;
     int max_model_len = 0;
     int thinking_answer_reserve_tokens = 512;
+    int thinking_max_tokens = 0;
     int image_max_tokens = 4096;
     int max_images = 16;
     int max_image_tokens = 32768;

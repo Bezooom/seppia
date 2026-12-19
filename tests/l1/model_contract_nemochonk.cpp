@@ -139,12 +139,7 @@ class MockRejectDrafter final : public draft::Drafter {
     cuda::DeviceBuffer draft_dev_;
 };
 
-std::filesystem::path build_synthetic_nemochonk_dir(bool with_mtp) {
-    const auto dir = std::filesystem::path(
-        with_mtp ? "/mnt/stash4t/tmp/seppia_test_nemochonk_contract_mtp"
-                 : "/mnt/stash4t/tmp/seppia_test_nemochonk_contract");
-    std::filesystem::remove_all(dir);
-    std::filesystem::create_directories(dir);
+void build_synthetic_nemochonk_dir(const std::filesystem::path& dir, bool with_mtp) {
 
     constexpr int k_h = 256;
     constexpr int k_vocab = 256;
@@ -330,7 +325,6 @@ std::filesystem::path build_synthetic_nemochonk_dir(bool with_mtp) {
     }
 
     write_safetensors(dir / "model.safetensors", ts);
-    return dir;
 }
 
 int32_t argmax_of(const std::vector<float>& v) {
@@ -347,7 +341,9 @@ int main() {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     models::nemochonk::register_family();
 
-    const auto dir = build_synthetic_nemochonk_dir(false);
+    TempDir tmp_base("seppia_test_nemochonk_contract");
+    const auto& dir = tmp_base.path();
+    build_synthetic_nemochonk_dir(dir, false);
     const auto detected = models::detect_model(dir);
     SEPPIA_TEST_CHECK(detected.family == models::ArchFamily::nemochonk);
     SEPPIA_TEST_EQ(detected.config.num_layers, 3);
@@ -524,7 +520,9 @@ int main() {
     vram.check_clean("model_contract_nemochonk");
 
     {
-        const auto mtp_dir = build_synthetic_nemochonk_dir(true);
+        TempDir tmp_mtp("seppia_test_nemochonk_contract_mtp");
+        const auto& mtp_dir = tmp_mtp.path();
+        build_synthetic_nemochonk_dir(mtp_dir, true);
         const auto mtp_det = models::detect_model(mtp_dir);
         SEPPIA_TEST_CHECK(mtp_det.config.has_mtp);
         models::RuntimeConfig mcfg = rcfg;
@@ -570,13 +568,8 @@ int main() {
             CancelToken{});
         SEPPIA_TEST_EQ(sstats.generated_tokens, 6);
         SEPPIA_TEST_EQ(spec_toks, ref_toks);
-
-        std::error_code ec_mtp;
-        std::filesystem::remove_all(mtp_dir, ec_mtp);
     }
 
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
     std::printf("[PASS] model_contract_nemochonk\n");
     return 0;
 }

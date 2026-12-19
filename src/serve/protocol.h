@@ -73,6 +73,8 @@ Json responses_object_json(std::string_view id, int64_t created, std::string_vie
                            int output_tokens, std::string_view status = "completed",
                            int cached_tokens = 0);
 
+std::string normalize_default_effort(std::string_view raw);
+
 Json protocol_error_body(ApiProtocol protocol, int status, std::string_view message,
                          const std::optional<std::string>& param = std::nullopt);
 Json protocol_completion_json(ApiProtocol protocol, std::string_view id, int64_t created,

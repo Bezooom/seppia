@@ -568,7 +568,7 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
 
     Json effort = kwargs.contains("reasoning_effort") ? kwargs["reasoning_effort"] : Json();
     kwargs.erase("reasoning_effort");
-    if (const auto it = body.find("reasoning_effort"); it != body.end()) effort = *it;
+    if (const Json* re = find_non_null(body, "reasoning_effort")) effort = *re;
 
     const Json* et = find_non_null(kwargs, "enable_thinking");
     if (!et) et = find_non_null(body, "enable_thinking");
@@ -578,7 +578,16 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
             throw BadRequest("'enable_thinking' must be a boolean", "enable_thinking");
         }
         enable_thinking = et->get<bool>();
-    } else if (effort.is_string()) {
+    }
+    if (effort.is_null() && !options.default_effort.empty()) {
+        const std::string_view def = parse::trim_ascii(options.default_effort);
+        const bool disables =
+            parse::iequals_ascii(def, "none") || parse::iequals_ascii(def, "off");
+        if (!def.empty() && (et == nullptr || (enable_thinking && !disables))) {
+            effort = std::string(def);
+        }
+    }
+    if (!et && effort.is_string()) {
         const std::string lowered =
             parse::ascii_lower(parse::trim_ascii(effort.get_ref<const std::string&>()));
         if (lowered == "none" || lowered == "off") enable_thinking = false;

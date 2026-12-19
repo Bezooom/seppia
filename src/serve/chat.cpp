@@ -310,11 +310,16 @@ ChatService::ChatService(ModelRouter& router, Metrics& metrics, ServerOptions op
           max_model_len_override_(options.max_model_len),
           sampling_defaults_(std::move(options.sampling)), image_options_(options.images),
           structured_outputs_(options.structured_outputs),
+          default_effort_(normalize_default_effort(options.default_effort)),
+          thinking_max_tokens_(options.thinking_max_tokens),
           thinking_answer_reserve_tokens_(options.thinking_answer_reserve_tokens),
           thinking_loop_ngram_tokens_(options.thinking_loop_ngram_tokens),
           thinking_close_note_(std::move(options.thinking_close_note)),
           thinking_loop_note_(std::move(options.thinking_loop_note)), zdr_(options.zdr),
           cache_isolation_(options.cache_isolation), swap_pool_(std::make_unique<SwapPool>(4)) {
+    if (thinking_max_tokens_ < 0) {
+        throw std::invalid_argument("thinking_max_tokens must be >= 0");
+    }
     if (thinking_answer_reserve_tokens_ < 0) {
         throw std::invalid_argument("thinking_answer_reserve_tokens must be >= 0");
     }
@@ -531,7 +536,11 @@ void ChatService::handle_count_tokens(
         try {
             const Json chat_body = anthropic_to_chat_body(body, false);
             const ImageOptions img_opts = effective_image_options(image_options_, *acq.lease->engine);
-            const ParseOptions opts{.structured_outputs = structured_outputs_, .check_room = false};
+            const ParseOptions opts{
+                .structured_outputs = structured_outputs_,
+                .check_room = false,
+                .default_effort = default_effort_,
+            };
             const ChatRequest parsed = parse_request(
                 chat_body, acq.lease->fmt, acq.lease->max_model_len, acq.lease->sampling_defaults, img_opts,
                 opts);
@@ -635,6 +644,7 @@ bool ChatService::parse_protocol_request(
             .structured_outputs = structured_outputs_,
             .check_room = true,
             .cache_plan = cache_plan.count > 0 ? &cache_plan : nullptr,
+            .default_effort = default_effort_,
         };
         parsed = parse_request(chat_body, lease->fmt, lease->max_model_len, lease->sampling_defaults,
                                img_opts, opts);
@@ -650,7 +660,7 @@ bool ChatService::parse_protocol_request(
         const bool has_tools = parsed.tools.is_array() && !parsed.tools.empty();
         const int budget = effective_thinking_budget(
             parsed.max_new_tokens, parsed.thinking_budget_tokens,
-            thinking_answer_reserve_tokens_, has_tools);
+            thinking_answer_reserve_tokens_, has_tools, thinking_max_tokens_);
         if (parsed.enable_thinking && (budget > 0 || thinking_loop_ngram_tokens_ > 0)) {
             const text::ThinkingGuardOptions guard{
                 .budget_tokens = budget,

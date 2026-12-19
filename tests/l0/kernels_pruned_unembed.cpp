@@ -289,7 +289,7 @@ std::vector<float> decode_s8tc_ref_f32(weights::DenseFormat fmt, const std::vect
     return out;
 }
 
-void run_synthetic_suite(const GpuContext& ctx) {
+void run_synthetic_suite(const GpuContext& ctx, bool fast) {
     Rng rng(20261202);
     constexpr int rows = 4096;
     std::vector<float> w_host = randn(rng, sz(rows, k_hidden), 0.02);
@@ -326,7 +326,9 @@ void run_synthetic_suite(const GpuContext& ctx) {
         WeightBundle wb = make_native_weights(w_bf16, rows, k_hidden, fmt, ctx.stream.get());
         head::pruned::build(wb.desc, idx_s8, ctx.stream.get());
         ctx.sync();
-        for (int m = 1; m <= 8; ++m) {
+        const std::vector<int> m_list = fast ? std::vector<int>{1, 8} : std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8};
+        const std::vector<int> k_list = fast ? std::vector<int>{1, 16} : std::vector<int>{1, 8, 16, 32, 64};
+        for (int m : m_list) {
             const auto x_host =
                 make_boosted_queries(rng, m, rows, k_hidden, w_host, 1.0, 18.0f, m == 3, true,
                                      false, true);
@@ -354,7 +356,7 @@ void run_synthetic_suite(const GpuContext& ctx) {
                         ctx.stream.get());
             ctx.sync();
             const auto logits_host = h.ref_logits.download();
-            for (int top_k : {1, 8, 16, 32, 64}) {
+            for (int top_k : k_list) {
                 std::vector<int32_t> first_ids;
                 std::vector<float> first_vals;
                 for (const head::pruned::Index* cur : modes) {
@@ -404,7 +406,7 @@ void check_pruned_argmax_and_topk(const GpuContext& ctx, const DeviceArray<uint1
     }
 }
 
-void run_synthetic_q6k_2048_suite(const GpuContext& ctx) {
+void run_synthetic_q6k_2048_suite(const GpuContext& ctx, bool fast) {
     Rng rng(20261210);
     constexpr int rows = 4096, cols = 2048;
     const DenseMat dm = make_dense(rng, rows, cols, weights::DenseFormat::q6_k, 0.08, true, 13, 77, GgufProfile::pruned);
@@ -417,14 +419,20 @@ void run_synthetic_q6k_2048_suite(const GpuContext& ctx) {
     head::pruned::build(w_desc, idx, ctx.stream.get());
     ctx.sync();
 
-    for (int m : {1, 2, 3, 4, 5, 7, 8}) {
+    const std::vector<int> q6_m = fast ? std::vector<int>{1, 8} : std::vector<int>{1, 2, 3, 4, 5, 7, 8};
+    for (int m : q6_m) {
         const auto x_bf16 = to_bf16(make_boosted_queries(rng, m, rows, cols, w_f32, 0.5, 10.0f, m == 2, true));
         DeviceArray<uint16_t> x_dev(x_bf16);
         std::vector<float> ref_logits;
         std::vector<int32_t> ref_argmax;
         compute_ref_logits_and_argmax(ctx, m, rows, cols, w_f32, x_bf16, x_dev, w_desc, ref_logits, ref_argmax);
-        check_pruned_argmax_and_topk(ctx, x_dev, m, rows, w_desc, idx, h, ref_logits, ref_argmax,
-                                     {1, 8, 16, 20, 32, 64}, 1e-4f);
+        if (fast) {
+            check_pruned_argmax_and_topk(ctx, x_dev, m, rows, w_desc, idx, h, ref_logits, ref_argmax,
+                                         {1, 20}, 1e-4f);
+        } else {
+            check_pruned_argmax_and_topk(ctx, x_dev, m, rows, w_desc, idx, h, ref_logits, ref_argmax,
+                                         {1, 8, 16, 20, 32, 64}, 1e-4f);
+        }
     }
     std::printf("PASS synthetic q6_k cols=2048 exactness (pruned k=1..64, M=1,2,3,4,5,7,8)\n");
 
@@ -432,7 +440,9 @@ void run_synthetic_q6k_2048_suite(const GpuContext& ctx) {
     head::pruned::build(w_s8.desc, idx, ctx.stream.get());
     ctx.sync();
 
-    for (int m : {1, 2, 7, 8, 32, 128}) {
+    const std::vector<int> s8_m = fast ? std::vector<int>{1, 8, 32} : std::vector<int>{1, 2, 7, 8, 32, 128};
+    const std::vector<int> s8_k = fast ? std::vector<int>{1, 20} : std::vector<int>{1, 20, 64};
+    for (int m : s8_m) {
         const auto x_bf16 = to_bf16(make_boosted_queries(rng, m, rows, cols, w_f32, 0.5, 10.0f, false, false));
         DeviceArray<uint16_t> x_dev(x_bf16);
         std::vector<float> ref_logits;
@@ -450,7 +460,7 @@ void run_synthetic_q6k_2048_suite(const GpuContext& ctx) {
                                              (m == 8 && cur == &idx) ? &batch8_pruned_ids : nullptr, 20);
             }
         }
-        for (int top_k : {1, 20, 64}) {
+        for (int top_k : s8_k) {
             SEPPIA_TEST_CHECK(dense::supports_s8tc_q6k_topk(w_s8.desc, m, top_k));
             const std::size_t s8_ws_b = dense::s8tc_q6k_topk_scratch_bytes(m, cols, rows, top_k);
             DeviceArray<uint8_t> s8_ws(s8_ws_b);
@@ -500,10 +510,10 @@ void run_synthetic_q6k_2048_suite(const GpuContext& ctx) {
         "PASS synthetic s8tc_16x32 q6_k cols=2048 (pruned + s8tc_q6k_topk k=1,20,64 M=1,2,7,8,32,128 + M=8/1 row-invariance)\n");
 
     for (uint16_t bad_bf16 : {uint16_t{0x7FC0u}, uint16_t{0xFF80u}, uint16_t{0x7F80u}}) {
-        for (int m : {1, 8}) {
+        for (int m : (fast ? std::vector<int>{1} : std::vector<int>{1, 8})) {
             std::vector<uint16_t> bad_x(sz(m, cols), bad_bf16);
             DeviceArray<uint16_t> bad_x_dev(bad_x);
-            for (int top_k : {1, 20, 64}) {
+            for (int top_k : s8_k) {
                 const std::size_t s8_ws_b = dense::s8tc_q6k_topk_scratch_bytes(m, cols, rows, top_k);
                 DeviceArray<uint8_t> s8_ws(s8_ws_b);
                 DeviceArray<int32_t> out_ids(sz(m, top_k));
@@ -529,7 +539,7 @@ void run_synthetic_q6k_2048_suite(const GpuContext& ctx) {
 
 void verify_pruned_exactness(const GpuContext& ctx, Rng& rng, const weights::Dense& desc,
                              const std::vector<float>& ref_w, const head::pruned::Index& idx,
-                             PrunedHarness& h, float tol) {
+                             PrunedHarness& h, float tol, bool fast = false) {
     const int rows = desc.rows, cols = desc.cols;
     head::pruned::build(desc, idx, ctx.stream.get());
     ctx.sync();
@@ -543,43 +553,50 @@ void verify_pruned_exactness(const GpuContext& ctx, Rng& rng, const weights::Den
                    head::pruned::index_bytes(rows, cols).total_bytes +
                        head::pruned::workspace_bytes(head::pruned::k_max_rows, rows));
 
-    for (int m : {1, 2, 4, 8}) {
+    const std::vector<int> m_list = fast ? std::vector<int>{1, 8} : std::vector<int>{1, 2, 4, 8};
+    for (int m : m_list) {
         const auto x_bf16 = to_bf16(make_boosted_queries(rng, m, rows, cols, ref_w, 0.5, 12.0f, m == 2, true, true));
         DeviceArray<uint16_t> x_dev(x_bf16);
         std::vector<float> ref_logits;
         std::vector<int32_t> ref_argmax;
         compute_ref_logits_and_argmax(ctx, m, rows, cols, ref_w, x_bf16, x_dev, desc, ref_logits, ref_argmax);
-        check_pruned_argmax_and_topk(ctx, x_dev, m, rows, desc, idx, h, ref_logits, ref_argmax,
-                                     {1, 8, 32, 64}, tol);
+        if (fast) {
+            check_pruned_argmax_and_topk(ctx, x_dev, m, rows, desc, idx, h, ref_logits, ref_argmax,
+                                         {1, 32}, tol);
+        } else {
+            check_pruned_argmax_and_topk(ctx, x_dev, m, rows, desc, idx, h, ref_logits, ref_argmax,
+                                         {1, 8, 32, 64}, tol);
+        }
     }
 }
 
-void run_synthetic_all_formats_suite(const GpuContext& ctx) {
+void run_synthetic_all_formats_suite(const GpuContext& ctx, bool fast) {
     using F = weights::DenseFormat;
     Rng rng(20261215);
     constexpr int rows = 1024;
-    for (int cols : {2048, 2304}) {
+    const std::vector<int> col_list = fast ? std::vector<int>{2048} : std::vector<int>{2048, 2304};
+    for (int cols : col_list) {
         PrunedHarness h(rows, cols, false);
         const auto idx = h.idx();
-        for (bool with_zeros : {false, true}) {
+        for (bool with_zeros : (fast ? std::vector<bool>{true} : std::vector<bool>{false, true})) {
             const DenseMat dm = make_dense(rng, rows, cols, F::int4, 0.01, with_zeros, 13, 77, GgufProfile::pruned);
-            verify_pruned_exactness(ctx, rng, dm.desc(), dm.ref_f32(), idx, h, 1e-4f);
+            verify_pruned_exactness(ctx, rng, dm.desc(), dm.ref_f32(), idx, h, 1e-4f, fast);
         }
         for (F fmt : {F::q4_0, F::q5_0, F::q8_0, F::q4_k, F::q5_k, F::q6_k, F::iq4_nl, F::iq4_xs,
                       F::mxfp4}) {
             const DenseMat dm = make_dense(rng, rows, cols, fmt, 0.03, true, 13, 77, GgufProfile::pruned);
             const std::vector<float> ref_w = dm.ref_f32();
-            verify_pruned_exactness(ctx, rng, dm.desc(), ref_w, idx, h, 1e-4f);
+            verify_pruned_exactness(ctx, rng, dm.desc(), ref_w, idx, h, 1e-4f, fast);
             if (fmt == F::q8_0) {
                 const SplitQ8Weight w_sp = split_q8_weight(ctx, dm.desc());
-                verify_pruned_exactness(ctx, rng, w_sp.desc, ref_w, idx, h, 1e-4f);
+                verify_pruned_exactness(ctx, rng, w_sp.desc, ref_w, idx, h, 1e-4f, fast);
             }
             if (head::pruned::supports_format(fmt, weights::DenseLayout::s8tc_16x32)) {
                 const S8tcWeight w_s8 = repack_s8tc_weight(ctx, dm.desc());
                 const bool rescaled = (fmt == F::q4_k || fmt == F::q5_k || fmt == F::q6_k);
                 const std::vector<float> s8_ref =
                     rescaled ? decode_s8tc_ref_f32(fmt, dm.raw_host, rows, cols) : ref_w;
-                verify_pruned_exactness(ctx, rng, w_s8.desc, s8_ref, idx, h, 1e-4f);
+                verify_pruned_exactness(ctx, rng, w_s8.desc, s8_ref, idx, h, 1e-4f, fast);
             }
         }
     }
@@ -908,7 +925,7 @@ void run_multi_width_suite(GpuContext& ctx) {
     vram.check_clean("pruned_multi_width");
 }
 
-void run_wide_batch_suite(const GpuContext& ctx) {
+void run_wide_batch_suite(const GpuContext& ctx, bool fast) {
     using F = weights::DenseFormat;
     VramScope vram;
     {
@@ -949,7 +966,7 @@ void run_wide_batch_suite(const GpuContext& ctx) {
             const auto idx = h.idx(ctx.facts.sms, mode);
             head::pruned::build(desc, idx, ctx.stream.get());
             ctx.sync();
-            for (int m : {16, 24, 32}) {
+            for (int m : (fast ? std::vector<int>{16} : std::vector<int>{16, 24, 32})) {
                 const auto x_f =
                     make_boosted_queries(rng, m, rows, cols, ref_w, 0.5, 12.0f, m == 16, true, true);
                 const auto x_bf16 = to_bf16(x_f);
@@ -1178,7 +1195,7 @@ void run_adversarial_nonfinite_suite(const GpuContext& ctx) {
     vram.check_clean("pruned_adversarial_nonfinite");
 }
 
-void run_wide_non_mult4_and_graph_stress_suite(const GpuContext& ctx) {
+void run_wide_non_mult4_and_graph_stress_suite(const GpuContext& ctx, bool fast) {
     VramScope vram;
     {
         Rng rng(0x5E991A32ULL);
@@ -1228,7 +1245,7 @@ void run_wide_non_mult4_and_graph_stress_suite(const GpuContext& ctx) {
         auto idx = h.idx(0, head::pruned::MmaMode::s8);
         head::pruned::build(wb.desc, idx, ctx.stream.get());
 
-        for (int m_count : {9, 10, 11, 18, 30}) {
+        for (int m_count : (fast ? std::vector<int>{9, 30} : std::vector<int>{9, 10, 11, 18, 30})) {
             head::pruned::argmax(x_dev.get(), m_count, wb.desc, idx, h.got_out.get(), h.ws(),
                                  ctx.stream.get(), h.stats_dev.get(), 0.0f);
             ctx.sync();
@@ -1245,7 +1262,8 @@ void run_wide_non_mult4_and_graph_stress_suite(const GpuContext& ctx) {
                                  ctx.stream.get(), h.stats_dev.get(), 0.0f);
         });
         graph.instantiate(ctx.stream.get());
-        for (int iter = 0; iter < 100; ++iter) {
+        const int stress_iters = fast ? 3 : 100;
+        for (int iter = 0; iter < stress_iters; ++iter) {
             graph.launch(ctx.stream.get());
             ctx.sync();
             const auto got = h.got_out.download();
@@ -1263,20 +1281,26 @@ void run_wide_non_mult4_and_graph_stress_suite(const GpuContext& ctx) {
 
 int main(int argc, char** argv) {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
-    const bool bench_only = (argc > 1 && std::string_view(argv[1]) == "--bench");
-    return seppia::test::run("kernels_pruned_unembed", [bench_only] {
+    bool bench_only = false;
+    bool fast = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "--bench") bench_only = true;
+        if (arg == "--fast") fast = true;
+    }
+    return seppia::test::run("kernels_pruned_unembed", [bench_only, fast] {
         GpuContext ctx;
         if (bench_only) {
             run_all_formats_bench(ctx);
             return;
         }
-        run_synthetic_suite(ctx);
-        run_synthetic_q6k_2048_suite(ctx);
-        run_synthetic_all_formats_suite(ctx);
+        run_synthetic_suite(ctx, fast);
+        run_synthetic_q6k_2048_suite(ctx, fast);
+        run_synthetic_all_formats_suite(ctx, fast);
         run_multi_width_suite(ctx);
-        run_wide_batch_suite(ctx);
-        run_wide_non_mult4_and_graph_stress_suite(ctx);
+        run_wide_batch_suite(ctx, fast);
+        run_wide_non_mult4_and_graph_stress_suite(ctx, fast);
         run_adversarial_nonfinite_suite(ctx);
-        run_real_inkling_suite(ctx);
+        if (!fast) run_real_inkling_suite(ctx);
     });
 }

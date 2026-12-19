@@ -36,13 +36,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Linux C++20 toolchain (g++-13, Ninja, libsqlite3)
+      - name: Install Linux C++20 toolchain (g++-13, Ninja, ccache, libsqlite3)
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get -o Acquire::Retries=10 update
-          sudo apt-get -o Acquire::Retries=10 install -y software-properties-common ninja-build libsqlite3-0
+          sudo apt-get -o Acquire::Retries=10 install -y software-properties-common ninja-build ccache libsqlite3-0
           sudo add-apt-repository -y -n ppa:ubuntu-toolchain-r/test
           for attempt in 1 2 3 4 5; do
             sudo apt-get -o Acquire::Retries=10 update && \
@@ -58,6 +58,23 @@ jobs:
           echo "CC=gcc-13" >> "$GITHUB_ENV"
           echo "CXX=g++-13" >> "$GITHUB_ENV"
           echo "CMAKE_GENERATOR=Ninja" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}" >> "$GITHUB_ENV"
+          echo "CCACHE_NOHASHDIR=true" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPILERCHECK=content" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPRESS=true" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
+          echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_ctime,include_file_mtime,locale" >> "$GITHUB_ENV"
+
+      - name: Restore Linux CPU ccache
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-v1-cpu-linux-ubuntu22-gcc13-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-v1-cpu-linux-ubuntu22-gcc13-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**') }}-
+            ccache-v1-cpu-linux-ubuntu22-gcc13-
 
       - name: Setup MSVC 2022 environment
         if: runner.os == 'Windows'
@@ -77,8 +94,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cmake --preset cpu-tests -DSEPPIA_WARNINGS_AS_ERRORS=ON
-          cmake --build --preset cpu-tests --parallel
+          if [[ "${RUNNER_OS}" == "Linux" ]]; then
+            cmake --preset cpu-tests \
+              -DSEPPIA_WARNINGS_AS_ERRORS=ON \
+              -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+              -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+            ccache -z
+            cmake --build --preset cpu-tests --parallel
+            ccache -s
+          else
+            cmake --preset cpu-tests -DSEPPIA_WARNINGS_AS_ERRORS=ON
+            cmake --build --preset cpu-tests --parallel
+          fi
 
       - name: Run CPU tests (zero skips allowed)
         shell: bash
@@ -95,14 +122,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Linux C++20 toolchain (clang-18, Ninja, libsqlite3)
+      - name: Install Linux C++20 toolchain (clang-18, Ninja, ccache, libsqlite3)
         shell: bash
         run: |
           set -euo pipefail
           for attempt in 1 2 3 4 5; do
             sudo apt-get -o Acquire::Retries=10 update && \
               sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
-                clang-18 libstdc++-14-dev ninja-build libsqlite3-0 && break
+                clang-18 libstdc++-14-dev ninja-build ccache libsqlite3-0 && break
             if [[ "${attempt}" -eq 5 ]]; then
               echo "apt failed after 5 attempts" >&2
               exit 1
@@ -113,13 +140,34 @@ jobs:
           clang++-18 --version
           echo "CC=clang-18" >> "$GITHUB_ENV"
           echo "CXX=clang++-18" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}" >> "$GITHUB_ENV"
+          echo "CCACHE_NOHASHDIR=true" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPILERCHECK=content" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPRESS=true" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
+          echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_ctime,include_file_mtime,locale" >> "$GITHUB_ENV"
+
+      - name: Restore Linux ASan ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-v1-asan-linux-ubuntu24-clang18-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-v1-asan-linux-ubuntu24-clang18-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**') }}-
+            ccache-v1-asan-linux-ubuntu24-clang18-
 
       - name: Configure and build CPU ASan + UBSan + LSan (-DSEPPIA_WARNINGS_AS_ERRORS=ON)
         shell: bash
         run: |
           set -euo pipefail
-          cmake --preset cpu-asan -DSEPPIA_WARNINGS_AS_ERRORS=ON
+          cmake --preset cpu-asan \
+            -DSEPPIA_WARNINGS_AS_ERRORS=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          ccache -z
           cmake --build --preset cpu-asan --parallel
+          ccache -s
 
       - name: Run ALL CPU tests under ASan + LSan + UBSan (zero skips allowed)
         shell: bash
@@ -139,12 +187,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Linux C++20 toolchain (g++-13, Ninja, libsqlite3)
+      - name: Install Linux C++20 toolchain (g++-13, Ninja, ccache, libsqlite3)
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get -o Acquire::Retries=10 update
-          sudo apt-get -o Acquire::Retries=10 install -y software-properties-common ninja-build libsqlite3-0
+          sudo apt-get -o Acquire::Retries=10 install -y software-properties-common ninja-build ccache libsqlite3-0
           sudo add-apt-repository -y -n ppa:ubuntu-toolchain-r/test
           for attempt in 1 2 3 4 5; do
             sudo apt-get -o Acquire::Retries=10 update && \
@@ -159,13 +207,34 @@ jobs:
           command -v g++-13 >/dev/null
           echo "CC=gcc-13" >> "$GITHUB_ENV"
           echo "CXX=g++-13" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}" >> "$GITHUB_ENV"
+          echo "CCACHE_NOHASHDIR=true" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPILERCHECK=content" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPRESS=true" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
+          echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_ctime,include_file_mtime,locale" >> "$GITHUB_ENV"
+
+      - name: Restore Linux TSan ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-v1-tsan-linux-ubuntu22-gcc13-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-v1-tsan-linux-ubuntu22-gcc13-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**') }}-
+            ccache-v1-tsan-linux-ubuntu22-gcc13-
 
       - name: Configure and build CPU TSan (-DSEPPIA_WARNINGS_AS_ERRORS=ON)
         shell: bash
         run: |
           set -euo pipefail
-          cmake --preset cpu-tsan -DSEPPIA_WARNINGS_AS_ERRORS=ON
+          cmake --preset cpu-tsan \
+            -DSEPPIA_WARNINGS_AS_ERRORS=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          ccache -z
           cmake --build --preset cpu-tsan --parallel
+          ccache -s
 
       - name: Run CPU tests under TSan (zero skips + 5x all-MT stress)
         shell: bash

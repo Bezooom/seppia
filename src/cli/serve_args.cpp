@@ -4,6 +4,7 @@
 #include "core/parse.h"
 #include "serve/auth.h"
 #include "serve/i18n.h"
+#include "serve/protocol.h"
 #include "text/grammar.h"
 
 #include <cctype>
@@ -158,6 +159,14 @@ void add_flags(ArgParser& ap, ServeFlags& f) {
               "enforce response_format JSON schemas via XGrammar (default: on)",
               &f.structured_outputs_opt, "on", is_toggle_token);
     ap.alias("--no-structured-outputs", "--structured-outputs", "off");
+    ap.option("--default-effort", "LEVEL",
+              "default reasoning_effort when omitted by request: none/off, minimal, low, medium, "
+              "high, xhigh, max",
+              &f.default_effort);
+    ap.option("--thinking-max-tokens", "N",
+              "hard cap on thinking tokens when request omits thinking_budget_tokens "
+              "(default: 0 = off)",
+              &f.thinking_max_tokens);
     ap.option("--thinking-answer-reserve", "N",
               "tokens reserved for final answer when thinking is enabled (default: 512, 0 = off)",
               &f.thinking_answer_reserve_tokens);
@@ -230,6 +239,13 @@ void check_flags(const ArgParser& ap, const ServeFlags& f, int max_single_image_
     if (!f.model_cache.empty()) (void)parse_model_cache_bytes(f.model_cache);
     (void)parse_toggle_bool("--structured-outputs", f.structured_outputs_opt);
     (void)parse_toggle_bool("--banner", f.banner);
+    if (ap.given("--default-effort") && parse::trim_ascii(f.default_effort).empty()) {
+        throw std::invalid_argument("--default-effort must not be empty");
+    }
+    (void)serve::normalize_default_effort(f.default_effort);
+    if (f.thinking_max_tokens < 0) {
+        throw std::invalid_argument("--thinking-max-tokens must be >= 0");
+    }
     if (f.thinking_answer_reserve_tokens < 0) {
         throw std::invalid_argument("--thinking-answer-reserve must be >= 0");
     }

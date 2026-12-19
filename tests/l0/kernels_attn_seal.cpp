@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <string_view>
 #include <vector>
 
 namespace seppia::test {
@@ -917,9 +918,13 @@ bool test_seal_lut_exact(GpuContext& ctx) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
-    return seppia::test::run("kernels_attn_seal", [] {
+    bool fast = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--fast") fast = true;
+    }
+    return seppia::test::run("kernels_attn_seal", [fast] {
         GpuContext ctx;
         Rng rng(261202036ULL);
         bool ok = true;
@@ -930,16 +935,18 @@ int main() {
 
         for (kv::Format fmt : {kv::Format::seal4, kv::Format::seal42, kv::Format::seal3, kv::Format::seal2}) {
             ok &= run_decode_case(ctx, rng, fmt, 50, 1, false);
-            ok &= run_decode_case(ctx, rng, fmt, 300, 1, false);
-            ok &= run_decode_case(ctx, rng, fmt, 500, 1, false);
-            ok &= run_decode_case(ctx, rng, fmt, 1500, 1, false);
-            ok &= run_decode_case(ctx, rng, fmt, 500, 2, false);
             ok &= run_decode_case(ctx, rng, fmt, 500, 4, true);
-            ok &= run_decode_case(ctx, rng, fmt, 1500, 8, true);
             ok &= run_prefill_case(ctx, rng, fmt, 0, 500, true);
-            ok &= run_prefill_case(ctx, rng, fmt, 517, 153, true);
             ok &= run_prefill_case(ctx, rng, fmt, 517, 153, false);
-            ok &= run_prefill_case(ctx, rng, fmt, 1200, 160, true);
+            if (!fast) {
+                ok &= run_decode_case(ctx, rng, fmt, 300, 1, false);
+                ok &= run_decode_case(ctx, rng, fmt, 500, 1, false);
+                ok &= run_decode_case(ctx, rng, fmt, 1500, 1, false);
+                ok &= run_decode_case(ctx, rng, fmt, 500, 2, false);
+                ok &= run_decode_case(ctx, rng, fmt, 1500, 8, true);
+                ok &= run_prefill_case(ctx, rng, fmt, 517, 153, true);
+                ok &= run_prefill_case(ctx, rng, fmt, 1200, 160, true);
+            }
         }
         SEPPIA_TEST_CHECK(ok);
     });

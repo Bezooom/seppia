@@ -39,6 +39,8 @@ struct ServerOptions {
     Sampling sampling{};
     ImageOptions images{};
     bool structured_outputs = true;
+    std::string default_effort;
+    int thinking_max_tokens = 0;
     int thinking_answer_reserve_tokens = 0;
     int thinking_loop_ngram_tokens = 0;
     std::string thinking_close_note{text::k_default_thinking_close_note};
@@ -63,7 +65,8 @@ struct ServerOptions {
 };
 
 int effective_thinking_budget(int max_new_tokens, std::optional<int> explicit_budget,
-                              int reserve_tokens, bool has_tools = false) noexcept;
+                              int reserve_tokens, bool has_tools = false,
+                              int thinking_max_tokens = 0) noexcept;
 
 uint64_t siphash24(uint64_t k0, uint64_t k1, std::span<const uint8_t> data) noexcept;
 uint64_t derive_tenant_ns(std::string_view cache_ns_header, std::string_view presented_api_key,
@@ -149,6 +152,8 @@ class ChatService {
     const Sampling sampling_defaults_;
     const ImageOptions image_options_;
     const bool structured_outputs_;
+    const std::string default_effort_;
+    const int thinking_max_tokens_;
     const int thinking_answer_reserve_tokens_;
     const int thinking_loop_ngram_tokens_;
     const std::string thinking_close_note_;

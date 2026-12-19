@@ -125,12 +125,7 @@ class MockRejectDrafter final : public draft::Drafter {
     cuda::DeviceBuffer draft_dev_;
 };
 
-std::filesystem::path build_synthetic_deepseek_dir(bool with_engram = false) {
-    const auto dir = std::filesystem::path(
-        with_engram ? "/mnt/stash4t/tmp/seppia_test_deepseek_contract_engram"
-                    : "/mnt/stash4t/tmp/seppia_test_deepseek_contract");
-    std::filesystem::remove_all(dir);
-    std::filesystem::create_directories(dir);
+void build_synthetic_deepseek_dir(const std::filesystem::path& dir, bool with_engram = false) {
 
     constexpr int k_layers = 4;
     constexpr int k_h = 256;
@@ -245,7 +240,6 @@ std::filesystem::path build_synthetic_deepseek_dir(bool with_engram = false) {
     }
 
     write_safetensors(dir / "model.safetensors", ts);
-    return dir;
 }
 
 }  // namespace
@@ -254,7 +248,9 @@ int main() {
     if (skip_without_gpu()) return 0;
     models::deepseek::register_family();
 
-    const auto dir = build_synthetic_deepseek_dir();
+    TempDir tmp_base("seppia_test_deepseek_contract");
+    const auto& dir = tmp_base.path();
+    build_synthetic_deepseek_dir(dir);
     const auto detected = models::detect_model(dir);
     SEPPIA_TEST_CHECK(detected.family == models::ArchFamily::deepseek);
     SEPPIA_TEST_EQ(detected.config.num_layers, 4);
@@ -387,7 +383,9 @@ int main() {
     vram.check_clean("model_contract_deepseek");
 
     {
-        const auto eng_dir = build_synthetic_deepseek_dir(true);
+        TempDir tmp_eng("seppia_test_deepseek_contract_engram");
+        const auto& eng_dir = tmp_eng.path();
+        build_synthetic_deepseek_dir(eng_dir, true);
         const auto eng_det = models::detect_model(eng_dir);
         models::RuntimeConfig ercfg = rcfg;
         ercfg.model_path = eng_dir;
@@ -427,12 +425,8 @@ int main() {
             SEPPIA_TEST_CHECK(std::isfinite(l_graph[i]));
             SEPPIA_TEST_CHECK(std::abs(l_eager[i] - l_graph[i]) < 1e-4f);
         }
-        std::error_code ec_eng;
-        std::filesystem::remove_all(eng_dir, ec_eng);
     }
 
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
     std::printf("[PASS] model_contract_deepseek\n");
     return 0;
 }
