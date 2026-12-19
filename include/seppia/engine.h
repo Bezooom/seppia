@@ -171,6 +171,10 @@ struct Sampling {
     float phase_temperature = -1.0f;
     int32_t phase_trigger_token = -1;
     bool phase_active = false;
+    // Server default split temperatures (CLI / model config): <0 means not configured.
+    // The runtime phase switch above is initialized from these when a request omits temperature.
+    float thinking_temperature = -1.0f;
+    float answer_temperature = -1.0f;
     float top_p = 1.0f;
     std::optional<int> top_k;
     float min_p = 0.0f;

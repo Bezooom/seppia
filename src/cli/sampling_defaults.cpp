@@ -123,7 +123,15 @@ std::string describe(const Sampling& s) {
                   static_cast<double>(s.min_p), static_cast<double>(s.presence_penalty),
                   static_cast<double>(s.frequency_penalty), static_cast<double>(s.repeat_penalty),
                   s.repeat_last_n);
-    return buf;
+    std::string out(buf);
+    if (s.thinking_temperature >= 0.0f && s.answer_temperature >= 0.0f) {
+        char extra[96];
+        std::snprintf(extra, sizeof(extra), " thinking_temperature=%.2f answer_temperature=%.2f",
+                      static_cast<double>(s.thinking_temperature),
+                      static_cast<double>(s.answer_temperature));
+        out += extra;
+    }
+    return out;
 }
 
 }

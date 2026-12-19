@@ -204,6 +204,8 @@ Default sampling parameters for HTTP requests that omit them. Resolution order: 
 | Flag | Env Var | Default | Description |
 |---|---|---|---|
 | `--temperature F` | — | Model / `1.0` | Default sampling temperature in `[0, 2]` (`0` = greedy) |
+| `--thinking-temperature F` | — | Model / off | Default reasoning temperature in `[0, 2]`; requires `--answer-temperature`; cannot be combined with `--temperature` |
+| `--answer-temperature F` | — | Model / off | Default answer temperature after the thinking close token in `[0, 2]`; requires `--thinking-temperature` |
 | `--top-p F` | — | Model / `1.0` | Default nucleus sampling `top_p` in `(0, 1]` |
 | `--top-k N` | — | Model / `0` (off) | Default `top_k` (`>= 0`; `0` disables) |
 | `--min-p F` | — | Model / `0.0` | Default `min_p` threshold in `[0, 1]` (`0` disables) |

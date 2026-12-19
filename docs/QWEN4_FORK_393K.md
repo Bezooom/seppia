@@ -32,6 +32,17 @@ curl -s http://127.0.0.1:8003/v1/chat/completions \
 
 Without the pair, normal `temperature` behavior is unchanged.
 
+#### Defaults from CLI / launch config
+
+`seppia serve` also accepts the pair as default sampling flags:
+
+- `--thinking-temperature F`
+- `--answer-temperature F`
+
+Both are in `[0, 2]` and must be given together; they cannot be combined with `--temperature`. Requests that omit `temperature` use these defaults: reasoning starts at `thinking_temperature`, switches to `answer_temperature` at the thinking close token, and `enable_thinking: false` starts at `answer_temperature`. A request that explicitly sets `temperature` overrides the split defaults; an explicit `thinking_temperature`/`answer_temperature` pair overrides them as well. Defaults are reported in `GET /v1/models` under `sampling_defaults`.
+
+Launchers ``~/start_qwen4.sh`` and the flash ``seppia-qwen4/start_qwen4.sh`` pass `--thinking-temperature "${THINKING_TEMPERATURE-0.9}" --answer-temperature "${ANSWER_TEMPERATURE-0.6}"` by default; set both variables empty to disable the split.
+
 ### 2. Expert LoRA for Qwen4
 
 Upstream Seppia already has LoRA folding for dense tensors and `ExpertLora` infrastructure used by other model families. This fork adds the Qwen4 `ffn_down_exps` path:

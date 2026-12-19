@@ -142,6 +142,12 @@ void add_flags(ArgParser& ap, ServeFlags& f) {
     ap.option("--cors-origin", "ORIGIN", "CORS Access-Control-Allow-Origin (default: *, 'off' to disable)",
               &f.cors_origin);
     ap.option("--temperature", "F", "default sampling temperature [0, 2]", &f.temperature);
+    ap.option("--thinking-temperature", "F",
+              "default reasoning temperature [0, 2] (requires --answer-temperature)",
+              &f.thinking_temperature);
+    ap.option("--answer-temperature", "F",
+              "default answer temperature after </think> [0, 2] (requires --thinking-temperature)",
+              &f.answer_temperature);
     ap.option("--top-p", "F", "default nucleus sampling top_p (0, 1]", &f.top_p);
     ap.option("--top-k", "N", "default top_k (0 = off)", &f.top_k);
     ap.option("--min-p", "F", "default min_p [0, 1] (0 = off)", &f.min_p);
@@ -188,6 +194,16 @@ void check_flags(const ArgParser& ap, const ServeFlags& f, int max_single_image_
         throw std::invalid_argument("--cors-origin must not contain CR, LF, or NUL");
     }
     if (ap.given("--temperature")) check_range(f.temperature, 0.0, 2.0, "--temperature must be in [0, 2]");
+    if (ap.given("--thinking-temperature") != ap.given("--answer-temperature")) {
+        throw std::invalid_argument("--thinking-temperature and --answer-temperature must be given together");
+    }
+    if (ap.given("--thinking-temperature")) {
+        check_range(f.thinking_temperature, 0.0, 2.0, "--thinking-temperature must be in [0, 2]");
+        check_range(f.answer_temperature, 0.0, 2.0, "--answer-temperature must be in [0, 2]");
+        if (ap.given("--temperature")) {
+            throw std::invalid_argument("--temperature cannot be combined with --thinking-temperature/--answer-temperature");
+        }
+    }
     if (ap.given("--top-p") && !(f.top_p > 0.0 && f.top_p <= 1.0)) {
         throw std::invalid_argument("--top-p must be in (0, 1]");
     }

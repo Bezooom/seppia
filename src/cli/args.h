@@ -218,6 +218,8 @@ struct ServeFlags {
     int max_images = 16;
     int max_image_tokens = 32768;
     double temperature = -1.0;
+    double thinking_temperature = -1.0;
+    double answer_temperature = -1.0;
     double top_p = -1.0;
     int top_k = -1;
     double min_p = 0.0;

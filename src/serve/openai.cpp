@@ -656,15 +656,24 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
         throw BadRequest("'thinking_temperature' and 'answer_temperature' must be given together",
                          "thinking_temperature");
     }
-    if (thinking_temperature.has_value() && answer_temperature.has_value()) {
+    const bool request_has_temperature = find_non_null(body, "temperature") != nullptr;
+    const bool phase_from_request = thinking_temperature.has_value() && answer_temperature.has_value();
+    const bool phase_from_defaults = !request_has_temperature &&
+                                     defaults.thinking_temperature >= 0.0f &&
+                                     defaults.answer_temperature >= 0.0f;
+    if (phase_from_request || phase_from_defaults) {
+        const float think_temp = phase_from_request ? static_cast<float>(*thinking_temperature)
+                                                    : defaults.thinking_temperature;
+        const float answer_temp = phase_from_request ? static_cast<float>(*answer_temperature)
+                                                     : defaults.answer_temperature;
         const std::optional<int32_t> close_tok = fmt.grammar_spec().think_close_token;
         if (enable_thinking && close_tok.has_value()) {
-            req.sampling.temperature = static_cast<float>(*thinking_temperature);
-            req.sampling.phase_temperature = static_cast<float>(*answer_temperature);
+            req.sampling.temperature = think_temp;
+            req.sampling.phase_temperature = answer_temp;
             req.sampling.phase_trigger_token = *close_tok;
             req.sampling.phase_active = true;
         } else {
-            req.sampling.temperature = static_cast<float>(*answer_temperature);
+            req.sampling.temperature = answer_temp;
             req.sampling.phase_active = false;
         }
     }

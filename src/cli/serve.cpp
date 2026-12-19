@@ -261,6 +261,10 @@ int serve(int argc, char** argv) {
         }
         Sampling default_sampling = model_sampling.values;
         if (ap.given("--temperature")) default_sampling.temperature = static_cast<float>(f.temperature);
+        if (ap.given("--thinking-temperature")) {
+            default_sampling.thinking_temperature = static_cast<float>(f.thinking_temperature);
+            default_sampling.answer_temperature = static_cast<float>(f.answer_temperature);
+        }
         if (ap.given("--top-p")) default_sampling.top_p = static_cast<float>(f.top_p);
         if (ap.given("--top-k")) {
             default_sampling.top_k = f.top_k > 0 ? std::optional<int>(f.top_k) : std::nullopt;
@@ -276,10 +280,11 @@ int serve(int argc, char** argv) {
             default_sampling.repeat_penalty = static_cast<float>(f.repeat_penalty);
         }
         if (ap.given("--repeat-last-n")) default_sampling.repeat_last_n = f.repeat_last_n;
-        const bool cli_sampling = ap.given("--temperature") || ap.given("--top-p") || ap.given("--top-k") ||
-                                  ap.given("--min-p") || ap.given("--presence-penalty") ||
-                                  ap.given("--frequency-penalty") || ap.given("--repeat-penalty") ||
-                                  ap.given("--repeat-last-n");
+        const bool cli_sampling = ap.given("--temperature") || ap.given("--thinking-temperature") ||
+                                  ap.given("--answer-temperature") || ap.given("--top-p") ||
+                                  ap.given("--top-k") || ap.given("--min-p") ||
+                                  ap.given("--presence-penalty") || ap.given("--frequency-penalty") ||
+                                  ap.given("--repeat-penalty") || ap.given("--repeat-last-n");
 
         std::vector<serve::ModelSpec> specs;
         if (!f.models_config.empty()) {

@@ -416,6 +416,10 @@ Json sampling_defaults_json(const Sampling& s) {
     } else {
         sd["top_k"] = nullptr;
     }
+    if (s.thinking_temperature >= 0.0f && s.answer_temperature >= 0.0f) {
+        sd["thinking_temperature"] = s.thinking_temperature;
+        sd["answer_temperature"] = s.answer_temperature;
+    }
     return sd;
 }
 
