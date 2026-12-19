@@ -1486,8 +1486,13 @@ void test_wave2c_hybrid_spill_mode_and_weighted_slots() {
                 const auto p = gpu::plan_memory(card, host, big_fp, r);
                 assert_plan_conservation(p, card, big_fp);
                 SEPPIA_TEST_CHECK(p.has_spilled_experts);
-                SEPPIA_TEST_CHECK(p.cards[0].vram_floor_bytes >= 1536 * k_mib);
-                SEPPIA_TEST_CHECK(p.cards[0].estimated_free_vram_bytes >= 1536 * k_mib);
+                const std::size_t min_floor =
+                    (sm == SpillMode::hybrid) ? (1536 * k_mib) : (956 * k_mib);
+                SEPPIA_TEST_CHECK(p.cards[0].vram_floor_bytes >= min_floor);
+                SEPPIA_TEST_CHECK(p.cards[0].estimated_free_vram_bytes >= min_floor);
+                if (sm == SpillMode::gpu) {
+                    SEPPIA_TEST_EQ(p.cards[0].vram_floor_bytes, 956 * k_mib);
+                }
 
                 std::size_t worst_case_vmm_expert_bytes = 0;
                 for (std::size_t i = 0; i < big_fp.moe_layers.size(); ++i) {
@@ -1505,7 +1510,7 @@ void test_wave2c_hybrid_spill_mode_and_weighted_slots() {
                                                    worst_case_vmm_expert_bytes +
                                                    p.cards[0].kv_initial_mapped_bytes +
                                                    p.cards[0].scratch_and_graph_bytes;
-                SEPPIA_TEST_CHECK(phys_committed + 1536 * k_mib <= card[0].cuda_free_bytes);
+                SEPPIA_TEST_CHECK(phys_committed + min_floor <= card[0].cuda_free_bytes);
             }
         }
     }

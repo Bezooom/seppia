@@ -57,6 +57,7 @@ Shared by `serve`, `bench`, `ppl`, `validate`, `warmup`, and `plan`. Flags marke
 | `--vram-reserve-mib N\|SIZE` *(advanced)* | `SEPPIA_VRAM_RESERVE_MIB` | Auto | Legacy MiB alias for `--vram-reserve` (bare integer = MiB, or explicit unit) |
 | `--moe-host-budget SIZE\|auto\|off` *(advanced)* | `SEPPIA_MOE_HOST_BUDGET` | `auto` | MoE expert bytes kept in pinned host RAM (`unit required`, `auto` fits `--vram-budget`, `off`/`none`/`0` disables; mutually exclusive with legacy MiB alias `--moe-host-mb`) |
 | `--moe-host-mb MiB\|SIZE\|auto\|off` *(advanced)* | `SEPPIA_MOE_HOST_MB` | `auto` | Legacy MiB alias for `--moe-host-budget` (bare integer = MiB, or explicit unit) |
+| `--spill-mode {auto,hybrid,gpu}` *(advanced)* | `SEPPIA_SPILL_MODE` | `auto` | Spilled-MoE execution mode: `auto` (picks `hybrid` when model/CPU support CPU-in-place miss compute, otherwise `gpu`), `hybrid` (CPU miss compute + GPU LRU), or `gpu` (GPU-only LRU cache) |
 | `--peer-gpus LIST\|off` *(advanced)* | — | `off` | Comma-separated peer GPU indices for Tier-1 expert offload (e.g. `1,2`) |
 | `--plan-reclaim CARD:SIZE` *(advanced)* | — | — | Expected reclaimable VRAM per GPU for dry-run planning (`unit required`, repeatable; mutually exclusive with legacy MiB alias `--plan-reclaim-mib`) |
 | `--plan-reclaim-mib CARD:MIB` *(advanced)* | — | — | Legacy MiB alias for `--plan-reclaim` (repeatable) |
@@ -400,6 +401,7 @@ All CLI flags take precedence over environment variables. Engine environment var
 | `SEPPIA_VRAM_RESERVE_MIB` | `--vram-reserve-mib` | Auto | Legacy MiB alias for `SEPPIA_VRAM_RESERVE` (bare integer = MiB, or explicit unit) |
 | `SEPPIA_MOE_HOST_BUDGET` | `--moe-host-budget` | `auto` | MoE expert bytes in pinned host RAM (`auto`, `off`/`none`/`0`, or size with explicit unit) |
 | `SEPPIA_MOE_HOST_MB` | `--moe-host-mb` | `auto` | Legacy MiB alias for `SEPPIA_MOE_HOST_BUDGET` (bare MiB integer, or size with unit) |
+| `SEPPIA_SPILL_MODE` | `--spill-mode` | `auto` | Spilled-MoE execution mode (`auto`, `hybrid`, or `gpu`) |
 | `SEPPIA_LAYER_POLICY` | `--layer-policy` | — | Per-layer dense weight policy override (`target:format[,...]`) |
 | `SEPPIA_QUANT_OVERRIDE_DIR` | `--quant-override-dir` | — | Directory containing GPTQ INT4 Safetensors overrides |
 | `SEPPIA_ABLATE` | `--ablate` | — | Ablation Safetensors file path |

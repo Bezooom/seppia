@@ -313,13 +313,8 @@ bool Qwen4Runtime::has_native_mtp() const noexcept {
 }
 
 SpillStats Qwen4Runtime::spill_stats() const noexcept {
-    if (weights_ == nullptr) return {};
-    if (weights_->spill_moe != nullptr) return weights_->spill_moe->stats(false);
-    if (!weights_->moe_cache_planes.empty()) {
-        SpillStats s{};
-        s.is_active = true;
-        s.mode = SpillMode::gpu;
-        return s;
+    if (weights_ != nullptr && weights_->spill_moe != nullptr) {
+        return weights_->spill_moe->stats(false);
     }
     return {};
 }
