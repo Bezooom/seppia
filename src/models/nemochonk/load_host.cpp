@@ -368,15 +368,9 @@ MoeSpillSlotPlan resolve_moe_spill_slots(const gpu::MemoryPlan& plan, const Sche
     if (spilled_count == 0) return out;
     out.is_spilled = true;
 
-    static constexpr std::array<float, 28> k_miss_weights = {
-        1.412f, 1.412f, 1.412f, 1.353f, 1.324f, 1.265f, 1.059f, 1.059f, 1.059f, 1.059f,
-        1.059f, 1.059f, 0.941f, 0.941f, 0.941f, 0.941f, 0.941f, 0.941f, 0.941f, 0.941f,
-        0.824f, 0.824f, 0.824f, 0.824f, 0.735f, 0.735f, 0.735f, 0.735f,
-    };
-
-    if (num_moe == static_cast<int>(k_miss_weights.size()) && spilled_count == num_moe) {
+    if (num_moe == static_cast<int>(k_moe_miss_weights.size()) && spilled_count == num_moe) {
         double wsum = 0.0;
-        for (float wt : k_miss_weights) wsum += wt;
+        for (float wt : k_moe_miss_weights) wsum += wt;
         const int desired_floor = std::max(0, top_k * 2);
         const bool can_keep_floor =
             desired_floor > 0 &&
@@ -388,7 +382,7 @@ MoeSpillSlotPlan resolve_moe_spill_slots(const gpu::MemoryPlan& plan, const Sche
                 0, num_experts - 1 - out.layer_fetch_scratch_slots[static_cast<std::size_t>(mi)]);
             const int min_lru = can_keep_floor ? std::min(max_lru, desired_floor) : 0;
             const double raw = static_cast<double>(total_planned_lru) *
-                               k_miss_weights[static_cast<std::size_t>(mi)] / wsum;
+                               k_moe_miss_weights[static_cast<std::size_t>(mi)] / wsum;
             const int s = std::clamp(static_cast<int>(std::floor(raw)), min_lru, max_lru);
             out.layer_vram_slots[static_cast<std::size_t>(mi)] = s;
             assigned += static_cast<std::size_t>(s);
@@ -424,7 +418,11 @@ MoeSpillSlotPlan resolve_moe_spill_slots(const gpu::MemoryPlan& plan, const Sche
                 std::min(final_min_lru, out.layer_vram_slots[static_cast<std::size_t>(mi)]);
         }
     }
-    out.floor_slots = any_fetch_scratch ? 0 : std::min(final_min_lru, 1);
+    if (plan.resolved_spill_mode == SpillMode::hybrid) {
+        out.floor_slots = std::min(final_min_lru, std::max(1, top_k));
+    } else {
+        out.floor_slots = any_fetch_scratch ? 0 : std::min(final_min_lru, 1);
+    }
     return out;
 }
 

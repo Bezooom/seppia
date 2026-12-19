@@ -230,6 +230,17 @@ BatchResult NemochonkRuntime::step_batch(const BatchRequest& req) {
         (head_kind == StepHeadKind::dense_logits) ? state_->dev_batch_logits : nullptr;
     BatchResult res = state_->batch_sampler.download_and_commit(
         effective_req, stream, logits_for_logprobs, model_.vocab_size);
+    if (weights_->spill_moe != nullptr && state_->pending_spill_settle_rows > 0) {
+        int total_acc = 0;
+        for (int i = 0; i < req.active_slots; ++i) {
+            if (i < static_cast<int>(res.slot_accepted_tokens.size())) {
+                total_acc += std::max<int>(0, res.slot_accepted_tokens[static_cast<std::size_t>(i)]);
+            }
+        }
+        weights_->spill_moe->settle_accepted(
+            total_acc > 0 ? total_acc : state_->pending_spill_settle_rows);
+        state_->pending_spill_settle_rows = 0;
+    }
     res.was_graph_capture = was_capture;
     if (req.record_taps && state_->dev_y_final != nullptr) {
         res.verified_taps_bf16_dev = reinterpret_cast<const uint16_t*>(state_->dev_y_final);

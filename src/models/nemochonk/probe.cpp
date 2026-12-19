@@ -4,6 +4,7 @@
 #include "models/common/exl3_helpers.h"
 #include "models/common/footprint_helpers.h"
 #include "models/common/probe_helpers.h"
+#include "models/nemochonk/load_host.h"
 #include "models/nemochonk/names.h"
 #include "models/nemochonk/prompt.h"
 
@@ -215,6 +216,7 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
 
     if (!in.model_path.empty() && cfg.experts > 0 && fp.moe_layers.empty()) {
         std::size_t est_slab = 0;
+        bool is_exl3 = false;
         const std::size_t w1_slab =
             static_cast<std::size_t>(arch.moe_inter_size) *
             static_cast<std::size_t>(arch.moe_latent_dim) / 32u * 17u;
@@ -244,6 +246,7 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
                 }
                 for (std::string_view nm : b.names()) {
                     if (nm.find(".experts.0.w1.trellis") != std::string_view::npos) {
+                        is_exl3 = true;
                         if (const auto* ti = b.find(nm); ti != nullptr) {
                             const int bits = model::parse_exl3_trellis_bits(
                                 *ti, arch.moe_inter_size, arch.moe_latent_dim, "probe");
@@ -268,6 +271,13 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
                 .expert_slab_bytes = est_slab,
                 .size_class_id = 0,
             });
+        }
+        fp.supports_cpu_miss_compute = !is_exl3 && !fp.moe_layers.empty();
+    }
+
+    if (fp.moe_layers.size() == k_moe_miss_weights.size()) {
+        for (std::size_t mi = 0; mi < fp.moe_layers.size(); ++mi) {
+            fp.moe_layers[mi].slot_weight = k_moe_miss_weights[mi];
         }
     }
 

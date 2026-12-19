@@ -561,7 +561,7 @@ mxfp4_down_decode_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
             if (mask160_test(done, s0)) continue;
             const int e = pdl_load_dep_i32(idx + s0);
             if (e < 0) {
-                mask128_set(done0, done1, done2, done3, s0);
+                mask160_set(done, s0);
                 continue;
             }
             int dup_slots[4] = {0, 0, 0, 0};

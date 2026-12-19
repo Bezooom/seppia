@@ -948,6 +948,39 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     const bool spill_experts = spill_plan.is_spilled;
     bool have_cache_layer = false;
 
+    bool use_hybrid_spill =
+        spill_experts && cfg.memory_plan.resolved_spill_mode == SpillMode::hybrid;
+    if (use_hybrid_spill) {
+        for (int b = 0; b < n_blocks; ++b) {
+            const BlockSpec& bs = arch.schedule.blocks[static_cast<std::size_t>(b)];
+            if (bs.ffn != FfnKind::moe) continue;
+            const std::size_t mi = static_cast<std::size_t>(bs.moe_index);
+            if (spill_plan.layer_vram_slots[mi] >= m.experts) continue;
+            if (spill_plan.layer_vram_slots[mi] <= 0) {
+                use_hybrid_spill = false;
+                break;
+            }
+            const std::string pfx = "blk." + std::to_string(b) + ".";
+            if (is_gguf) {
+                const auto* up_ti = bundle.find(pfx + "ffn_up_exps.weight");
+                const auto* dn_ti = bundle.find(pfx + "ffn_down_exps.weight");
+                if (up_ti == nullptr || dn_ti == nullptr ||
+                    up_ti->storage != weights::Storage::mxfp4 ||
+                    dn_ti->storage != weights::Storage::mxfp4) {
+                    use_hybrid_spill = false;
+                    break;
+                }
+            } else if (!ctx.resolve_exl3_stem(pfx + "experts.0.w1.weight").empty()) {
+                use_hybrid_spill = false;
+                break;
+            }
+        }
+    }
+
+    std::vector<SpillMoeLayerDesc> spill_descs;
+    std::vector<int> spill_layer_blocks;
+    bool noted_unpinned_host = false;
+
     auto init_spilled_expert_cache =
         [&](LayerWeights& lw, weights::Expert& exp, std::size_t w1_stride, std::size_t w2_stride,
             int layer_slots, int fetch_scratch_slots,
@@ -959,14 +992,53 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             SEPPIA_CHECK(os::has_ram_headroom(host_bytes, k_host_ram_floor),
                          "nemochonk::load: insufficient host RAM headroom for spilled experts");
             auto pin = cuda::try_pin(host_bytes, k_host_ram_floor);
-            SEPPIA_CHECK(pin.has_value(),
-                         "nemochonk::load: failed to pin host RAM for spilled experts");
-            auto* h_w1 = static_cast<std::byte*>(pin->data());
+            cuda::PinnedHost host_buf;
+            if (pin.has_value()) {
+                host_buf = std::move(*pin);
+            } else if (use_hybrid_spill) {
+                host_buf = cuda::PinnedHost::unpinned(host_bytes);
+                if (!noted_unpinned_host) {
+                    noted_unpinned_host = true;
+                    perf::state().note(
+                        "spill_host_unpinned",
+                        "nemochonk: host pin budget reached; using unpinned host RAM for hybrid experts");
+                }
+            } else {
+                SEPPIA_CHECK(false,
+                             "nemochonk::load: failed to pin host RAM for spilled experts");
+            }
+            auto* h_w1 = static_cast<std::byte*>(host_buf.data());
             auto* h_w2 = h_w1 + w1_total;
             fill_host(h_w1, h_w2);
-            w->moe_pinned.push_back(std::move(*pin));
+            w->moe_pinned.push_back(std::move(host_buf));
             w->moe_host_layers++;
             w->moe_host_bytes += host_bytes;
+
+            if (use_hybrid_spill) {
+                exp.w13 = h_w1;
+                exp.w2 = h_w2;
+                SpillMoeLayerDesc desc{};
+                desc.layer = lw.block_idx;
+                desc.vram_slots = std::clamp(layer_slots, 1, m.experts - 1);
+                const std::size_t mi = static_cast<std::size_t>(lw.moe_index);
+                desc.slot_weight = (mi < k_moe_miss_weights.size()) ? k_moe_miss_weights[mi] : 1.0f;
+                desc.w13_stride_bytes = w1_stride;
+                desc.w2_stride_bytes = w2_stride;
+                desc.host_experts = exp;
+                desc.shape = kernels::MoeShape{
+                    .hidden = arch.moe_latent_dim,
+                    .inter = arch.moe_inter_size,
+                    .experts = m.experts,
+                    .top_k = m.top_k,
+                    .softcap_act = false,
+                    .swiglu_limit = 0.0f,
+                    .act = kernels::MoeAct::squared_relu_tanh,
+                    .act_clamp = arch.act_clamp,
+                };
+                spill_descs.push_back(desc);
+                spill_layer_blocks.push_back(lw.block_idx);
+                return;
+            }
 
             const int max_lru = std::max(0, m.experts - 1 - fetch_scratch_slots);
             const int clamped_slots = std::clamp(layer_slots, 0, max_lru);
@@ -1345,6 +1417,33 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         }
     }
 
+    if (use_hybrid_spill && !spill_descs.empty()) {
+        SpillMoeConfig scfg{};
+        scfg.device_id = cfg.memory_plan.cards.empty() ? 0 : cfg.memory_plan.cards[0].device_id;
+        scfg.max_decode_rows = k_max_step_rows;
+        scfg.is_wddm = os::k_is_windows;
+        scfg.use_l2_prefetch = true;
+        scfg.use_side_stream = false;
+        scfg.use_vmm = cfg.kv_grow && cuda::vmm_supported();
+        scfg.layers = std::move(spill_descs);
+        w->spill_moe = SpillMoe::create(scfg, cfg.facts, stream);
+        int total_vram_slots = 0;
+        for (std::size_t si = 0; si < spill_layer_blocks.size(); ++si) {
+            LayerWeights& lw = w->layers[static_cast<std::size_t>(spill_layer_blocks[si])];
+            lw.moe.experts = w->spill_moe->layer_gpu_view(static_cast<int>(si));
+            lw.moe.spill_index = static_cast<int>(si);
+            total_vram_slots += w->spill_moe->live_slots(static_cast<int>(si));
+        }
+        char msg[224];
+        std::snprintf(msg, sizeof(msg),
+                      "nemochonk: spill-moe hybrid active (%zu layers, %d GPU slots, m_cross=%d, %.2f GiB host)",
+                      spill_layer_blocks.size(), total_vram_slots,
+                      w->spill_moe->crossover_tokens(),
+                      static_cast<double>(w->moe_host_bytes) /
+                          static_cast<double>(std::size_t{1} << 30));
+        log::info(msg);
+    }
+
     if (ctx.lora_stack.has_value()) {
         lora::verify_all_applied(*ctx.lora_stack, lora::Apply::fold, ctx.lora_applied,
                                  "nemochonk::load_weights");
@@ -1358,7 +1457,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     w->resolved_policy.is_embed_host = w->embed_on_host;
     w->hash = h;
 
-    if (spill_experts) {
+    if (spill_experts && w->spill_moe == nullptr) {
         perf::state().note("moe_cache",
                            "nemochonk: MoE experts spilling through GPU LRU cache");
     }

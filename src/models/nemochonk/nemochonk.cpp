@@ -124,9 +124,15 @@ NemochonkRuntime::NemochonkRuntime(const RuntimeConfig& cfg, edit::Plan edit_pla
         (cfg_.kv_grow && cuda::vmm_supported()) ? std::min(max_ctx, k_kv_grow_init_tokens) : max_ctx;
     const int init_pages = std::clamp(math::ceil_div(init_tokens, pt), 1, res_pages);
     allocate_state_core(max_ctx, 1, res_pages, init_pages, 0);
+    if (weights_->spill_moe != nullptr) {
+        weights_->spill_moe->set_reservoir(&state_->kv_reservoir);
+    }
 }
 
 NemochonkRuntime::~NemochonkRuntime() noexcept {
+    if (weights_ != nullptr && weights_->spill_moe != nullptr) {
+        weights_->spill_moe->abort();
+    }
     if (state_ != nullptr) {
         if (state_->prefetch_stream_.get() != nullptr) {
             cuda::drain_teardown(state_->prefetch_stream_.get());
@@ -186,6 +192,13 @@ std::size_t NemochonkRuntime::finalize_reserve_bytes() const noexcept {
     } catch (...) {
     }
     return total;
+}
+
+SpillStats NemochonkRuntime::spill_stats() const noexcept {
+    if (weights_ != nullptr && weights_->spill_moe != nullptr) {
+        return weights_->spill_moe->stats(false);
+    }
+    return {};
 }
 
 }  // namespace seppia::models::nemochonk

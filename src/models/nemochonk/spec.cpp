@@ -297,6 +297,10 @@ SpecStats NemochonkRuntime::run_spec_decode(
 
         validate_sampled_token(bonus_tok, vocab);
         const int committed = accepted_drafts + 1;
+        if (weights_->spill_moe != nullptr && state_->pending_spill_settle_rows > 0) {
+            weights_->spill_moe->settle_accepted(committed);
+            state_->pending_spill_settle_rows = 0;
+        }
 
         if (defer_gdp) {
             kernels::TreeCommit tc{};

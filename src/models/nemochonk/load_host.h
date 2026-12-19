@@ -3,11 +3,18 @@
 #include "seppia/memory_plan.h"
 #include "models/nemochonk/arch.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
 namespace seppia::models::nemochonk {
+
+inline constexpr std::array<float, 28> k_moe_miss_weights = {
+    1.412f, 1.412f, 1.412f, 1.353f, 1.324f, 1.265f, 1.059f, 1.059f, 1.059f, 1.059f,
+    1.059f, 1.059f, 0.941f, 0.941f, 0.941f, 0.941f, 0.941f, 0.941f, 0.941f, 0.941f,
+    0.824f, 0.824f, 0.824f, 0.824f, 0.735f, 0.735f, 0.735f, 0.735f,
+};
 
 struct MoeSpillSlotPlan {
     bool is_spilled = false;

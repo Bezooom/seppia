@@ -18,6 +18,7 @@
 #include "models/common/graph.h"
 #include "models/common/model.h"
 #include "models/common/pruned_head.h"
+#include "models/common/spill_moe.h"
 #include "models/common/registry.h"
 #include "models/common/sampler.h"
 #include "models/common/spec_helpers.h"
@@ -259,6 +260,7 @@ struct LatentMoeWeights {
     const float* routed_norm = nullptr;
     weights::Expert experts{};
     kernels::moe::cache::Table cache{};
+    int spill_index = -1;
     weights::Dense shared_w1{};
     weights::Dense shared_w2{};
 };
@@ -301,6 +303,7 @@ struct Weights {
     EmbedResidency embed_residency = EmbedResidency::vram;
     std::vector<cuda::PinnedHost> moe_pinned;
     std::vector<MoeCachePlane> moe_cache_planes;
+    std::unique_ptr<SpillMoe> spill_moe;
     int moe_cache_max_slots = 0;
     int moe_cache_live_slots = 0;
     int moe_cache_floor_slots = 0;
@@ -483,6 +486,9 @@ struct State {
 
     model::PrunedHead pruned_unembed;
 
+    SpillMoe::PrefillGuard* active_spill_prefill = nullptr;
+    int pending_spill_settle_rows = 0;
+
     int cur_pos = 0;
     std::array<int32_t, k_max_step_rows> last_set_tokens{};
 };
@@ -581,6 +587,7 @@ class NemochonkRuntime final : public ModelRuntime {
     bool wake_from_ram() override;
     void clear_caches() override;
     KvMemoryStats kv_memory_stats() const noexcept override;
+    SpillStats spill_stats() const noexcept override;
 
     void set_layer_dump_callback(LayerDumpCallback cb) { layer_dump_cb_ = std::move(cb); }
 
@@ -613,7 +620,11 @@ class NemochonkRuntime final : public ModelRuntime {
                              const int32_t* pre_idx_remapped = nullptr,
                              const float* pre_wts = nullptr,
                              PrefetchJoinGuard* prefetch_guard = nullptr,
-                             const kernels::dense::Q8Scratch* x_shared_q8 = nullptr);
+                             const kernels::dense::Q8Scratch* x_shared_q8 = nullptr,
+                             const int32_t* pre_idx_raw = nullptr,
+                             const __nv_bfloat16* pre_x_lat = nullptr,
+                             const void* next_dense_weight = nullptr,
+                             std::size_t next_dense_bytes = 0);
 
   private:
     void allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_kv_pages,

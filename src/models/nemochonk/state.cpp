@@ -584,7 +584,8 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
                                      cfg_.vram_floor_bytes);
     }
 
-    if (weights_->moe_host_layers > 0 && st.prefetch_stream_.get() == nullptr) {
+    if (weights_->moe_host_layers > 0 && weights_->spill_moe == nullptr &&
+        st.prefetch_stream_.get() == nullptr) {
         st.prefetch_stream_ = cuda::OwnedStream::create(true);
         st.ev_pre_moe_ready_ = cuda::Event::create();
         st.ev_prefetch_done_ = cuda::Event::create();
@@ -662,6 +663,24 @@ int NemochonkRuntime::grow_kv_pages(int target_pages) {
     const std::size_t target_v = static_cast<std::size_t>(target_pages) * page_b.v;
     const std::size_t target_aux = static_cast<std::size_t>(target_pages) * page_b.aux;
     const std::size_t target_idx = static_cast<std::size_t>(target_pages) * page_b.pool;
+    if (weights_->spill_moe != nullptr) {
+        std::size_t need_bytes = 0;
+        auto rem = [](const cuda::Heap& h, std::size_t t) noexcept -> std::size_t {
+            return (!h.is_fallback() && t > h.mapped_bytes()) ? (t - h.mapped_bytes()) : 0u;
+        };
+        for (int f = 0; f < st.num_dsa; ++f) {
+            const auto fi = static_cast<std::size_t>(f);
+            need_bytes += rem(st.kv_k_heaps[fi], target_k) + rem(st.kv_v_heaps[fi], target_v) +
+                          rem(st.kv_aux_heaps[fi], target_aux) +
+                          rem(st.idx_pool_heaps[fi], target_idx);
+        }
+        const std::size_t avail = st.kv_reservoir.cached_bytes();
+        if (need_bytes > avail) {
+            const std::size_t deficit = need_bytes - avail;
+            (void)weights_->spill_moe->set_kv_lend_bytes(
+                weights_->spill_moe->lent_bytes() + deficit, stream_.get());
+        }
+    }
     for (int f = 0; f < st.num_dsa; ++f) {
         const auto fi = static_cast<std::size_t>(f);
         const std::size_t chunk = std::max<std::size_t>(
@@ -710,8 +729,10 @@ int NemochonkRuntime::shrink_kv_pages(int target_pages) {
     st.mapped_kv_pages = target_pages;
     st.mapped_ctx = target_pages * kernels::attn::k_kv_page_tokens;
 
-    if (weights_->moe_cache_live_slots < weights_->moe_cache_max_slots &&
-        st.kv_reservoir.cached_bytes() > 0 && weights_->moe_cache_slot_bytes > 0) {
+    if (weights_->spill_moe != nullptr && weights_->spill_moe->lent_bytes() > 0) {
+        (void)weights_->spill_moe->set_kv_lend_bytes(0, stream_.get());
+    } else if (weights_->moe_cache_live_slots < weights_->moe_cache_max_slots &&
+               st.kv_reservoir.cached_bytes() > 0 && weights_->moe_cache_slot_bytes > 0) {
         if (st.prefetch_stream_.get() != nullptr) {
             cuda::sync_setup(st.prefetch_stream_.get());
         }
@@ -729,6 +750,13 @@ int NemochonkRuntime::shrink_kv_pages(int target_pages) {
 }
 
 void NemochonkRuntime::reset_state() {
+    if (weights_ != nullptr && weights_->spill_moe != nullptr) {
+        if (state_->pending_spill_settle_rows > 0) {
+            weights_->spill_moe->settle_accepted(state_->pending_spill_settle_rows);
+            state_->pending_spill_settle_rows = 0;
+        }
+        weights_->spill_moe->recover(stream_.get());
+    }
     reset_slot(0);
     state_->cur_pos = 0;
 }

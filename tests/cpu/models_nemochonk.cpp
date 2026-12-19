@@ -547,6 +547,42 @@ void test_moe_spill_slots_match_memory_plan() {
         SEPPIA_TEST_EQ(zero_lru.layer_vram_slots[static_cast<std::size_t>(i)], 0);
         SEPPIA_TEST_EQ(zero_lru.layer_fetch_scratch_slots[static_cast<std::size_t>(i)], 80);
     }
+
+    gpu::ModelFootprint hybrid_fp = make_fp();
+    hybrid_fp.supports_cpu_miss_compute = true;
+    for (std::size_t mi = 0; mi < hybrid_fp.moe_layers.size(); ++mi) {
+        hybrid_fp.moe_layers[mi].slot_weight = nc::k_moe_miss_weights[mi];
+    }
+    gpu::HostSnapshot hybrid_host = host64;
+    hybrid_host.supports_avx2 = true;
+    hybrid_host.usable_physical_cores = 16;
+    for (bool has_drafter : {false, true}) {
+        gpu::PlanRequest req{};
+        req.kv_format = kv::Format::int8;
+        req.ctx = gpu::CtxLimit{gpu::CtxMode::auto_fit, 65536};
+        req.kv_grow = true;
+        req.has_drafter = has_drafter;
+        req.max_decode_m = has_drafter ? 8 : 1;
+        req.spill_mode = SpillMode::auto_pick;
+
+        const gpu::MemoryPlan plan = gpu::plan_memory(devs, hybrid_host, hybrid_fp, req);
+        SEPPIA_TEST_CHECK(plan.is_feasible);
+        SEPPIA_TEST_EQ(plan.resolved_spill_mode, SpillMode::hybrid);
+        const nc::MoeSpillSlotPlan resolved =
+            nc::resolve_moe_spill_slots(plan, sched, k_experts, k_top_k);
+        SEPPIA_TEST_CHECK(resolved.is_spilled);
+        SEPPIA_TEST_EQ(resolved.floor_slots, k_top_k);
+        SEPPIA_TEST_CHECK(resolved.layer_vram_slots.front() > resolved.layer_vram_slots.back());
+        std::size_t planned_total = 0;
+        std::size_t resolved_total = 0;
+        for (std::size_t i = 0; i < plan.expert_layers.size(); ++i) {
+            SEPPIA_TEST_EQ(plan.expert_layers[i].fetch_scratch_slots, 0);
+            SEPPIA_TEST_EQ(resolved.layer_fetch_scratch_slots[i], 0);
+            planned_total += static_cast<std::size_t>(plan.expert_layers[i].primary_vram_slots);
+            resolved_total += static_cast<std::size_t>(resolved.layer_vram_slots[i]);
+        }
+        SEPPIA_TEST_EQ(resolved_total, planned_total);
+    }
 }
 
 }  // namespace

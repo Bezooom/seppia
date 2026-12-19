@@ -110,6 +110,22 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
     flush_pending_gdp_if_needed(s);
     ensure_mapped_ctx(req.start_pos + n_tok, s);
 
+    SpillMoe::PrefillGuard spill_guard;
+    struct ClearSpillPrefill {
+        State* st = nullptr;
+        ~ClearSpillPrefill() noexcept {
+            if (st != nullptr) st->active_spill_prefill = nullptr;
+        }
+    } clear_spill_prefill{state_.get()};
+    if (weights_->spill_moe != nullptr) {
+        if (state_->pending_spill_settle_rows > 0) {
+            weights_->spill_moe->settle_accepted(state_->pending_spill_settle_rows);
+            state_->pending_spill_settle_rows = 0;
+        }
+        spill_guard = weights_->spill_moe->begin_prefill(n_tok, 0, s);
+        state_->active_spill_prefill = &spill_guard;
+    }
+
     if (!req.page_ids.empty()) {
         set_slot_pages(slot_id, req.page_ids);
     }
@@ -122,6 +138,9 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
     const int max_pages = block_table != nullptr ? state_->max_pages_per_slot : 0;
 
     int chunk_cap = std::max(64, cfg_.profile.prefill_chunk_tokens);
+    if (weights_->spill_moe != nullptr && !spill_guard.is_staged()) {
+        chunk_cap = std::min(chunk_cap, k_max_step_rows);
+    }
     {
         std::size_t free_now = 0;
         std::size_t total_now = 0;
@@ -244,7 +263,8 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
     };
 
     const bool can_multi_chunk_spilled =
-        weights_->moe_host_layers > 0 && n_tok > chunk_cap && !layer_dump_cb_;
+        weights_->moe_host_layers > 0 && n_tok > chunk_cap && !layer_dump_cb_ &&
+        (weights_->spill_moe == nullptr || spill_guard.is_staged());
     if (can_multi_chunk_spilled) {
         const int dim = model_.hidden;
         const std::size_t stream_bytes_per_tok =
@@ -506,10 +526,17 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
 
         nn::Ctx pc = nn::Ctx::over(state_->prefill_scratch.data(),
                                    state_->prefill_scratch.capacity_bytes(), s);
+        const bool spill_decode_chunk =
+            weights_->spill_moe != nullptr && !spill_guard.is_staged();
+        if (spill_decode_chunk) weights_->spill_moe->begin_window(s);
         emit_step_body(pc, key, cur, pos0, nullptr, chunk_tok_dev, emb_override, nullptr, 1, true,
                        false, block_table, max_pages,
                        (is_last && req.wants_logits) ? slot_logits_dst : nullptr,
                        capture_mtp_h ? chunk_y_dev : nullptr, slot_id);
+        if (spill_decode_chunk) {
+            weights_->spill_moe->after_graph_launch(s);
+            weights_->spill_moe->settle_accepted(cur);
+        }
 
         finish_chunk_taps(chunk_host, pos0, is_last, chunk_y_dev);
 

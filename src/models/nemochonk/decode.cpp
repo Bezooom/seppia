@@ -72,6 +72,17 @@ bool can_use_cached_decode(const LatentMoeWeights& moe_w, int rows, int top_k) n
            rows * top_k <= moe_w.cache.live_slots + moe_w.cache.fetch_scratch_slots;
 }
 
+std::size_t dense_l2_warm_bytes(const weights::Dense& d) noexcept {
+    if (d.data == nullptr || d.rows <= 0 || d.cols <= 0) return 0;
+    if (d.format == weights::DenseFormat::bf16) {
+        return static_cast<std::size_t>(d.rows) * static_cast<std::size_t>(d.cols) * 2u;
+    }
+    if (d.format == weights::DenseFormat::fp8 || d.format == weights::DenseFormat::mxfp8) {
+        return static_cast<std::size_t>(d.rows) * static_cast<std::size_t>(d.cols);
+    }
+    return 0;
+}
+
 const StackedProjGroup& mixer_in_proj_of(const LayerWeights& lw) noexcept {
     return (lw.mixer == MixerKind::gdp) ? lw.gdp.in_proj : lw.dsa.in_proj;
 }
@@ -739,23 +750,78 @@ void NemochonkRuntime::run_dsa_block(nn::Ctx& c, const LayerWeights& lw,
     wo.forward(c, attn_out, out);
 }
 
-void NemochonkRuntime::run_latent_moe_exec(nn::Ctx& c, const LatentMoeWeights& moe_w,
-                                           nn::Tensor<const __nv_bfloat16> x_shared,
-                                           nn::Tensor<const __nv_bfloat16> x_routed,
-                                           nn::Tensor<__nv_bfloat16> shared_out,
-                                           nn::Tensor<__nv_bfloat16> routed_out, int rows,
-                                           bool is_prefill, const int32_t* pre_idx_remapped,
-                                           const float* pre_wts,
-                                           PrefetchJoinGuard* prefetch_guard,
-                                           const kernels::dense::Q8Scratch* x_shared_q8) {
+void NemochonkRuntime::run_latent_moe_exec(
+    nn::Ctx& c, const LatentMoeWeights& moe_w, nn::Tensor<const __nv_bfloat16> x_shared,
+    nn::Tensor<const __nv_bfloat16> x_routed, nn::Tensor<__nv_bfloat16> shared_out,
+    nn::Tensor<__nv_bfloat16> routed_out, int rows, bool is_prefill,
+    const int32_t* pre_idx_remapped, const float* pre_wts, PrefetchJoinGuard* prefetch_guard,
+    const kernels::dense::Q8Scratch* x_shared_q8, const int32_t* pre_idx_raw,
+    const __nv_bfloat16* pre_x_lat, const void* next_dense_weight, std::size_t next_dense_bytes) {
     auto sc = c.scope();
     const ArchConfig& arch = weights_->arch;
+    const bool enable_pdl = !is_prefill && (paths().pdl == gpu::PdlMode::on);
+    const bool use_spill_moe = (weights_->spill_moe != nullptr && moe_w.spill_index >= 0);
+    const bool spill_staged_prefill =
+        use_spill_moe && state_->active_spill_prefill != nullptr &&
+        state_->active_spill_prefill->is_staged();
+    const bool spill_decode_path =
+        use_spill_moe && !spill_staged_prefill && rows <= k_max_step_rows &&
+        (!is_prefill || !c.is_measuring());
+
+    nn::Tensor<const __nv_bfloat16> x_lat_view{};
+    nn::Tensor<__nv_bfloat16> x_lat_buf{};
+    auto ensure_x_lat = [&]() {
+        if (x_lat_view.data != nullptr) return;
+        if (pre_x_lat != nullptr) {
+            x_lat_view = nn::Tensor<const __nv_bfloat16>{pre_x_lat, rows, arch.moe_latent_dim};
+        } else {
+            x_lat_buf = c.alloc<__nv_bfloat16>(rows, arch.moe_latent_dim);
+            nn::Linear{moe_w.latent_down, nullptr, &facts(), &paths()}.forward(c, x_routed,
+                                                                               x_lat_buf);
+            x_lat_view = x_lat_buf;
+        }
+    };
+
+    nn::Tensor<int32_t> inline_spill_raw{};
+    nn::Tensor<int32_t> inline_spill_remap{};
+    nn::Tensor<float> inline_spill_wts{};
+    const bool inline_spill_ring =
+        spill_decode_path && (pre_idx_remapped == nullptr || pre_wts == nullptr ||
+                              pre_idx_raw == nullptr || pre_x_lat == nullptr);
+    if (inline_spill_ring) {
+        ensure_x_lat();
+        inline_spill_raw = c.alloc<int32_t>(rows, model_.top_k);
+        inline_spill_remap = c.alloc<int32_t>(rows, model_.top_k);
+        inline_spill_wts = c.alloc<float>(rows, model_.top_k);
+        if (!c.is_measuring()) {
+            const kernels::dense::Workspace rws{
+                state_->router_scratch, state_->router_scratch_bytes,
+                state_->router_counters, state_->router_counter_bytes};
+            kernels::dense::Router rargs{
+                .x_bf16 = x_routed.data,
+                .m = rows,
+                .w_bf16 = moe_w.router_w,
+                .bias = moe_w.router_bias,
+                .idx = inline_spill_raw.data,
+                .wts = inline_spill_wts.data,
+                .hidden = model_.hidden,
+                .experts = model_.experts,
+                .top_k = model_.top_k,
+                .workspace = rws,
+                .score = model_.router_score,
+                .routed_scaling_factor = model_.routed_scaling_factor,
+            };
+            kernels::dense::router(rargs, facts(), paths(), c.stream);
+            weights_->spill_moe->record_layer_ring(
+                moe_w.spill_index, rows, inline_spill_raw.data, inline_spill_remap.data,
+                reinterpret_cast<const uint16_t*>(x_lat_view.data), c.stream, enable_pdl);
+        }
+    }
 
     run_sqrelu_mlp(c, moe_w.shared_w1, moe_w.shared_w2, arch.act_clamp, x_shared, x_shared_q8,
                    shared_out, facts(), paths());
 
-    auto x_lat = c.alloc<__nv_bfloat16>(rows, arch.moe_latent_dim);
-    nn::Linear{moe_w.latent_down, nullptr, &facts(), &paths()}.forward(c, x_routed, x_lat);
+    ensure_x_lat();
 
     kernels::moe::Shape mshape{
         .hidden = arch.moe_latent_dim,
@@ -792,15 +858,19 @@ void NemochonkRuntime::run_latent_moe_exec(nn::Ctx& c, const LatentMoeWeights& m
          moe_w.experts.w2_format == weights::ExpertFormat::mxfp4) ||
         moe_w.experts.w13_format == weights::ExpertFormat::exl3;
     const int max_resident_rows = wide_resident_fmt ? 16 : k_max_decode_m;
-    const bool cached_dec = !is_prefill && can_use_cached_decode(moe_w, rows, model_.top_k);
-    const bool resident_dec = !is_prefill && !moe_w.cache.active() && rows <= max_resident_rows;
+    const bool cached_dec =
+        !is_prefill && !use_spill_moe && can_use_cached_decode(moe_w, rows, model_.top_k);
+    const bool resident_dec =
+        !is_prefill && !use_spill_moe && !moe_w.cache.active() && rows <= max_resident_rows;
     const bool use_decode_path =
-        (pre_idx_remapped != nullptr && pre_wts != nullptr) || resident_dec || cached_dec;
+        spill_decode_path || (pre_idx_remapped != nullptr && pre_wts != nullptr) ||
+        resident_dec || cached_dec;
 
     if (use_decode_path) {
         auto lat_out_f32 = c.alloc<float>(rows, arch.moe_latent_dim);
-        const int32_t* idx_for_decode = pre_idx_remapped;
-        const float* wts_for_decode = pre_wts;
+        const int32_t* idx_for_decode = inline_spill_ring ? inline_spill_remap.data : pre_idx_remapped;
+        const int32_t* raw_idx_for_merge = inline_spill_ring ? inline_spill_raw.data : pre_idx_raw;
+        const float* wts_for_decode = inline_spill_ring ? inline_spill_wts.data : pre_wts;
         if (idx_for_decode == nullptr || wts_for_decode == nullptr) {
             auto idx = c.alloc<int32_t>(rows, model_.top_k);
             auto wts = c.alloc<float>(rows, model_.top_k);
@@ -835,13 +905,41 @@ void NemochonkRuntime::run_latent_moe_exec(nn::Ctx& c, const LatentMoeWeights& m
                 }
             }
             idx_for_decode = cached_dec ? idx_remap.data : idx.data;
+            raw_idx_for_merge = idx.data;
             wts_for_decode = wts.data;
         }
         if (prefetch_guard != nullptr && !c.is_measuring()) {
             prefetch_guard->join();
         }
-        moe.decode(c, x_lat, idx_for_decode, wts_for_decode, nullptr, nullptr, lat_out_f32.data,
-                   nullptr, nullptr, mws);
+        const int max_mxfp4_chunk =
+            std::min(kernels::moe::k_max_decode_m, 160 / std::max(1, mshape.top_k));
+        if (use_spill_moe && rows > max_mxfp4_chunk) {
+            for (int r0 = 0; r0 < rows; r0 += max_mxfp4_chunk) {
+                const int chunk = std::min(max_mxfp4_chunk, rows - r0);
+                const nn::Tensor<const __nv_bfloat16> x_slice{
+                    x_lat_view.data +
+                        static_cast<std::size_t>(r0) * static_cast<std::size_t>(arch.moe_latent_dim),
+                    chunk, arch.moe_latent_dim};
+                moe.decode(c, x_slice,
+                           idx_for_decode + static_cast<std::size_t>(r0) *
+                                                static_cast<std::size_t>(mshape.top_k),
+                           wts_for_decode + static_cast<std::size_t>(r0) *
+                                                static_cast<std::size_t>(mshape.top_k),
+                           nullptr, nullptr,
+                           lat_out_f32.data +
+                               static_cast<std::size_t>(r0) *
+                                   static_cast<std::size_t>(arch.moe_latent_dim),
+                           nullptr, nullptr, mws);
+            }
+        } else {
+            moe.decode(c, x_lat_view, idx_for_decode, wts_for_decode, nullptr, nullptr,
+                       lat_out_f32.data, nullptr, nullptr, mws);
+        }
+        if (use_spill_moe && !c.is_measuring()) {
+            weights_->spill_moe->record_layer_merge(
+                moe_w.spill_index, rows, raw_idx_for_merge, wts_for_decode, lat_out_f32.data,
+                false, next_dense_weight, next_dense_bytes, c.stream, enable_pdl);
+        }
         if (!c.is_measuring()) {
             kernels::norm::rms_norm(lat_out_f32.data, moe_w.routed_norm, rows, arch.moe_latent_dim,
                                     model_.rms_norm_eps, lat_norm.data,
@@ -862,9 +960,25 @@ void NemochonkRuntime::run_latent_moe_exec(nn::Ctx& c, const LatentMoeWeights& m
             }
         }
         const kernels::moe::cache::Table* cache_ptr =
-            moe_w.cache.active() ? &moe_w.cache : nullptr;
-        moe.prefill(c, x_lat, router_logits.data, lat_out_bf16, mws, cache_ptr,
-                    model_.router_score);
+            (!use_spill_moe && moe_w.cache.active()) ? &moe_w.cache : nullptr;
+        nn::Tensor<int32_t> spill_top_idx{};
+        kernels::PrefillMissStage spill_stage{};
+        const kernels::PrefillMissStage* spill_stage_ptr = nullptr;
+        if (use_spill_moe) {
+            spill_top_idx = c.alloc<int32_t>(rows, mshape.top_k);
+            if (!c.is_measuring() && state_->active_spill_prefill != nullptr) {
+                spill_stage =
+                    state_->active_spill_prefill->stage_layer(moe_w.spill_index, false, c.stream);
+                spill_stage_ptr = &spill_stage;
+            }
+        }
+        moe.prefill(c, x_lat_view, router_logits.data, lat_out_bf16, mws, cache_ptr,
+                    model_.router_score, nullptr, spill_stage_ptr,
+                    use_spill_moe ? spill_top_idx.data : nullptr);
+        if (use_spill_moe && !c.is_measuring() && state_->active_spill_prefill != nullptr) {
+            state_->active_spill_prefill->record_pe128(moe_w.spill_index, rows, spill_top_idx.data,
+                                                       c.stream);
+        }
         nn::RmsNorm<__nv_bfloat16, float>{moe_w.routed_norm, model_.rms_norm_eps}.forward(
             c, lat_out_bf16, lat_norm);
     }
@@ -916,14 +1030,48 @@ void NemochonkRuntime::emit_transformer_block(
         }
     }
 
+    const bool use_spill_moe = (weights_->spill_moe != nullptr && lw.moe.spill_index >= 0);
+    const bool overlap_spill =
+        !is_prefill && pre_moe_shortcut && use_spill_moe && rows <= k_max_step_rows;
     const bool overlap_prefetch =
-        !is_prefill && pre_moe_shortcut && state_->prefetch_stream_.get() != nullptr &&
+        !is_prefill && !overlap_spill && pre_moe_shortcut &&
+        state_->prefetch_stream_.get() != nullptr &&
         can_use_cached_decode(lw.moe, rows, model_.top_k);
     nn::Tensor<int32_t> pre_idx_raw{};
     nn::Tensor<int32_t> pre_idx_remapped{};
     nn::Tensor<float> pre_wts{};
+    nn::Tensor<__nv_bfloat16> pre_x_lat{};
     std::optional<PrefetchJoinGuard> prefetch_guard;
-    if (overlap_prefetch) {
+    if (overlap_spill) {
+        pre_idx_raw = c.alloc<int32_t>(rows, model_.top_k);
+        pre_idx_remapped = c.alloc<int32_t>(rows, model_.top_k);
+        pre_wts = c.alloc<float>(rows, model_.top_k);
+        pre_x_lat = c.alloc<__nv_bfloat16>(rows, arch.moe_latent_dim);
+        nn::Linear{lw.moe.latent_down, nullptr, &facts(), &paths()}.forward(c, x_moe_pre, pre_x_lat);
+        if (!c.is_measuring()) {
+            const kernels::dense::Workspace rws{
+                state_->router_scratch, state_->router_scratch_bytes,
+                state_->router_counters, state_->router_counter_bytes};
+            kernels::dense::Router rargs{
+                .x_bf16 = x_moe_pre.data,
+                .m = rows,
+                .w_bf16 = lw.moe.router_w,
+                .bias = lw.moe.router_bias,
+                .idx = pre_idx_raw.data,
+                .wts = pre_wts.data,
+                .hidden = dim,
+                .experts = model_.experts,
+                .top_k = model_.top_k,
+                .workspace = rws,
+                .score = model_.router_score,
+                .routed_scaling_factor = model_.routed_scaling_factor,
+            };
+            kernels::dense::router(rargs, facts(), paths(), c.stream);
+            weights_->spill_moe->record_layer_ring(
+                lw.moe.spill_index, rows, pre_idx_raw.data, pre_idx_remapped.data,
+                reinterpret_cast<const uint16_t*>(pre_x_lat.data), c.stream, enable_pdl);
+        }
+    } else if (overlap_prefetch) {
         pre_idx_raw = c.alloc<int32_t>(rows, model_.top_k);
         pre_idx_remapped = c.alloc<int32_t>(rows, model_.top_k);
         pre_wts = c.alloc<float>(rows, model_.top_k);
@@ -1058,10 +1206,15 @@ void NemochonkRuntime::emit_transformer_block(
         }
     } else if (lw.ffn == FfnKind::moe) {
         nn::Tensor<const __nv_bfloat16> x_routed = pre_moe_shortcut ? x_moe_pre : x_ffn;
-        run_latent_moe_exec(c, lw.moe, x_ffn, x_routed, ffn_out, moe_routed_out, rows, is_prefill,
-                            overlap_prefetch ? pre_idx_remapped.data : nullptr,
-                            overlap_prefetch ? pre_wts.data : nullptr,
-                            prefetch_guard.has_value() ? &*prefetch_guard : nullptr, ffn_q8);
+        const std::size_t l2_warm_b = dense_l2_warm_bytes(lw.moe.latent_up);
+        const void* l2_warm_ptr = (l2_warm_b > 0) ? lw.moe.latent_up.data : nullptr;
+        run_latent_moe_exec(
+            c, lw.moe, x_ffn, x_routed, ffn_out, moe_routed_out, rows, is_prefill,
+            (overlap_spill || overlap_prefetch) ? pre_idx_remapped.data : nullptr,
+            (overlap_spill || overlap_prefetch) ? pre_wts.data : nullptr,
+            prefetch_guard.has_value() ? &*prefetch_guard : nullptr, ffn_q8,
+            overlap_spill ? pre_idx_raw.data : nullptr,
+            overlap_spill ? pre_x_lat.data : nullptr, l2_warm_ptr, l2_warm_b);
         const edit::Visit mlp_edit = edit_plan_.mlp_at(block_idx);
         const float* steer_f32 = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
         if (!c.is_measuring()) {
@@ -1259,11 +1412,25 @@ void NemochonkRuntime::run_or_replay_step(const StepGraphKey& key,
     const bool is_spec_metric =
         (key.step_kind == StepKind::wide_verify || key.step_kind == StepKind::mtp_propose);
     auto& metric = is_spec_metric ? perf::state().spec_graph : perf::state().decode_graph;
+    if (weights_->spill_moe != nullptr) {
+        if (state_->pending_spill_settle_rows > 0) {
+            weights_->spill_moe->settle_accepted(state_->pending_spill_settle_rows);
+            state_->pending_spill_settle_rows = 0;
+        }
+        weights_->spill_moe->begin_window(s);
+    }
+    auto finish_spill = [&]() {
+        if (weights_->spill_moe != nullptr) {
+            weights_->spill_moe->after_graph_launch(s);
+            state_->pending_spill_settle_rows = std::max(1, static_cast<int>(key.bucket_rows));
+        }
+    };
     if (!graphs_enabled_ || layer_dump_cb_) {
         nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                   state_->decode_scratch.capacity_bytes(), s);
         emit(c);
         metric.record_off(layer_dump_cb_ ? "layer_dump" : "graphs_disabled", false);
+        finish_spill();
         return;
     }
     const auto res = model::capture_or_replay(step_graphs_, key, s, [&] {
@@ -1276,10 +1443,12 @@ void NemochonkRuntime::run_or_replay_step(const StepGraphKey& key,
         nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                   state_->decode_scratch.capacity_bytes(), s);
         emit(c);
+        finish_spill();
         return;
     }
     if (res.status == model::GraphReplay::captured) ++step_graph_captures_;
     model::record_graph_result(metric, res);
+    finish_spill();
 }
 
 void NemochonkRuntime::set_inputs(std::span<const int32_t> tokens, int position) {
