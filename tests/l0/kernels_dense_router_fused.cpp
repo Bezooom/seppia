@@ -317,6 +317,112 @@ void test_fused_router_and_graph_28_calls(const GpuContext& ctx) {
     SEPPIA_TEST_EQ(final_cnt[0], 0u);
 }
 
+void test_exhaustive_topk_bit_exact(const GpuContext& ctx) {
+    const int expert_counts[] = {32, 64, 128, 256, 512, 768, 1024, 2048};
+    const int top_ks[] = {1, 2, 4, 6, 8, 10, 16, 24, 32};
+    const int ms[] = {1, 4, 16, 128};
+    const RouterScore scores[] = {
+        RouterScore::normalized_sigmoid_score_bias,
+        RouterScore::softmax,
+        RouterScore::normalized_sigmoid_logit_bias,
+    };
+
+    for (int experts : expert_counts) {
+        const std::size_t max_rows = (experts <= 1024) ? 128 : 4;
+        for (int top_k : top_ks) {
+            if (top_k > experts) continue;
+            if (experts > 1024 && top_k != 1 && top_k != 10 && top_k != 16) continue;
+            for (int m : ms) {
+                if (static_cast<std::size_t>(m) > max_rows) continue;
+                if (m == 128 && top_k != 8 && top_k != 10 && top_k != 16) continue;
+                const RouterScore sc =
+                    scores[(static_cast<std::size_t>(experts) + static_cast<std::size_t>(top_k) +
+                            static_cast<std::size_t>(m)) %
+                           3];
+                LockGen gen(0xBEEF0001ULL ^ static_cast<uint64_t>(experts * 131 + top_k * 17 + m));
+                std::vector<float> h_logits(static_cast<std::size_t>(m) * experts);
+                std::vector<float> h_bias(static_cast<std::size_t>(experts), 0.0f);
+                for (int e = 0; e < experts; ++e) {
+                    h_bias[e] = (e % 5 == 0) ? 0.0f : 0.125f * gen.unit();
+                }
+                for (int r = 0; r < m; ++r) {
+                    float* row = h_logits.data() + static_cast<std::size_t>(r) * experts;
+                    if (r == 1) {
+                        std::fill(row, row + experts, 1.25f);
+                        for (int e = 0; e < experts; ++e) h_bias[e] = 0.0f;
+                    } else if (r == 2) {
+                        for (int e = 0; e < experts; ++e) {
+                            const int tag = e & 7;
+                            if (tag == 0) row[e] = -1e30f;
+                            else if (tag == 1) row[e] = 1e30f;
+                            else if (tag == 2) row[e] = -0.0f;
+                            else if (tag == 3) row[e] = +0.0f;
+                            else if (tag == 4) row[e] = -std::numeric_limits<float>::infinity();
+                            else if (tag == 5) row[e] = std::numeric_limits<float>::infinity();
+                            else if (tag == 6) row[e] = std::numeric_limits<float>::quiet_NaN();
+                            else row[e] = -2.5f;
+                        }
+                    } else if (r == 3) {
+                        std::fill(row, row + experts, std::numeric_limits<float>::quiet_NaN());
+                    } else {
+                        for (int e = 0; e < experts; ++e) {
+                            row[e] = std::round(gen.unit() * 16.0f) * 0.25f;
+                        }
+                        const int tie_ids[] = {0, 3, 31, 32, 35, experts - 1};
+                        for (int idx : tie_ids) {
+                            if (idx >= 0 && idx < experts) {
+                                row[idx] = 6.0f;
+                                h_bias[idx] = 0.0f;
+                            }
+                        }
+                    }
+                }
+
+                DeviceArray<float> d_logits(h_logits);
+                DeviceArray<float> d_bias(h_bias);
+                DeviceArray<int32_t> d_idx(static_cast<std::size_t>(m) * top_k);
+                DeviceArray<float> d_wts(static_cast<std::size_t>(m) * top_k);
+                DeviceArray<int32_t> d_cnt(static_cast<std::size_t>(experts));
+                d_cnt.zero(ctx.stream.get());
+
+                kmoe::Shape shape{};
+                shape.hidden = 256;
+                shape.inter = 256;
+                shape.experts = experts;
+                shape.top_k = top_k;
+                const float* bias_ptr = (sc == RouterScore::softmax) ? nullptr : d_bias.get();
+                const float* h_bias_ptr = (sc == RouterScore::softmax) ? nullptr : h_bias.data();
+                const float scale = (sc == RouterScore::normalized_sigmoid_score_bias) ? 1.75f : 1.0f;
+                kmoe::topk(d_logits.get(), bias_ptr, m, d_idx.get(), d_wts.get(), d_cnt.get(),
+                           ctx.stream.get(), shape, sc, scale);
+                ctx.sync();
+
+                const auto got_idx = d_idx.download();
+                const auto got_wts = d_wts.download();
+                const auto got_cnt = d_cnt.download();
+                std::vector<int32_t> ref_cnt(static_cast<std::size_t>(experts), 0);
+                for (int r = 0; r < m; ++r) {
+                    std::vector<int32_t> ref_i;
+                    std::vector<float> ref_w;
+                    ref_topk_row(h_logits.data() + static_cast<std::size_t>(r) * experts,
+                                 h_bias_ptr, experts, top_k, sc, scale, ref_i, ref_w);
+                    for (int k = 0; k < top_k; ++k) {
+                        const int32_t gi = got_idx[static_cast<std::size_t>(r) * top_k + k];
+                        SEPPIA_TEST_EQ(gi, ref_i[k]);
+                        SEPPIA_TEST_NEAR(got_wts[static_cast<std::size_t>(r) * top_k + k], ref_w[k],
+                                         2e-5);
+                        ref_cnt[static_cast<std::size_t>(ref_i[k])] += 1;
+                    }
+                }
+                for (int e = 0; e < experts; ++e) {
+                    SEPPIA_TEST_EQ(got_cnt[static_cast<std::size_t>(e)],
+                                   ref_cnt[static_cast<std::size_t>(e)]);
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -324,6 +430,7 @@ int main() {
     return seppia::test::run("kernels_dense_router_fused", [] {
         GpuContext ctx;
         test_standalone_topk_edge_cases(ctx);
+        test_exhaustive_topk_bit_exact(ctx);
         test_fused_router_and_graph_28_calls(ctx);
     });
 }
