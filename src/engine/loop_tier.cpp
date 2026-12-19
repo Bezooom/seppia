@@ -71,8 +71,10 @@ bool Loop::park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> pag
         }
     }
 
-    const bool use_bg_disk = !sync_disk && store_->kind() == tier::Kind::disk &&
-                             ops_.snapshot_pages_to_bytes != nullptr && bg_park_worker_.joinable();
+    const bool use_bg_disk =
+        !sync_disk &&
+        (store_->kind() == tier::Kind::disk || store_->kind() == tier::Kind::host_and_disk) &&
+        ops_.snapshot_pages_to_bytes != nullptr && bg_park_worker_.joinable();
     if (use_bg_disk) {
         std::vector<std::byte> blob;
         if (!ops_.snapshot_pages_to_bytes(page_ids, state_slot, blob)) return false;
@@ -181,6 +183,7 @@ std::size_t Loop::run_force_park_on_worker() {
 void Loop::enqueue_bg_park(tier::Entry entry, std::vector<std::byte> blob) {
     const uint64_t key = park_entry_key_hash(entry);
     std::unique_lock lock(bg_park_mu_);
+    if (bg_park_stopping_) return;
     for (auto it = bg_park_queue_.begin(); it != bg_park_queue_.end(); ++it) {
         if (it->key_hash == key && it->entry.tenant_ns == entry.tenant_ns &&
             it->entry.tokens == entry.tokens && it->entry.image_digests == entry.image_digests) {
@@ -202,18 +205,26 @@ void Loop::enqueue_bg_park(tier::Entry entry, std::vector<std::byte> blob) {
     bg_park_cv_.notify_one();
 }
 
-void Loop::drain_bg_park() noexcept {
-    if (!bg_park_worker_.joinable()) return;
-    std::unique_lock lock(bg_park_mu_);
-    bg_park_idle_cv_.wait(lock, [&] { return bg_park_queue_.empty() && !bg_park_busy_; });
-}
-
-void Loop::stop_bg_park() noexcept {
+void Loop::cancel_bg_park() noexcept {
     {
         std::lock_guard lock(bg_park_mu_);
         bg_park_stopping_ = true;
+        bg_park_queue_.clear();
+        bg_park_queued_bytes_ = 0;
     }
     bg_park_cv_.notify_all();
+    bg_park_idle_cv_.notify_all();
+}
+
+void Loop::drain_bg_park() noexcept {
+    if (!bg_park_worker_.joinable()) return;
+    std::unique_lock lock(bg_park_mu_);
+    bg_park_idle_cv_.wait(
+        lock, [&] { return (bg_park_stopping_ || bg_park_queue_.empty()) && !bg_park_busy_; });
+}
+
+void Loop::stop_bg_park() noexcept {
+    cancel_bg_park();
     if (bg_park_worker_.joinable()) bg_park_worker_.join();
 }
 
@@ -223,9 +234,14 @@ void Loop::bg_park_main() noexcept {
         {
             std::unique_lock lock(bg_park_mu_);
             bg_park_cv_.wait(lock, [&] { return bg_park_stopping_ || !bg_park_queue_.empty(); });
+            if (bg_park_stopping_) {
+                bg_park_queue_.clear();
+                bg_park_queued_bytes_ = 0;
+                bg_park_idle_cv_.notify_all();
+                return;
+            }
             if (bg_park_queue_.empty()) {
                 bg_park_idle_cv_.notify_all();
-                if (bg_park_stopping_) return;
                 continue;
             }
             job = std::move(bg_park_queue_.front());
@@ -241,11 +257,21 @@ void Loop::bg_park_main() noexcept {
                                                      job.entry.tenant_ns, *id);
                 }
             }
+        } catch (const std::exception& e) {
+            perf::state().note("tier_bg_park_failed", e.what());
         } catch (...) {
+            perf::state().note("tier_bg_park_failed",
+                               "background KV tier park threw an unknown exception");
         }
         {
             std::lock_guard lock(bg_park_mu_);
             bg_park_busy_ = false;
+            if (bg_park_stopping_) {
+                bg_park_queue_.clear();
+                bg_park_queued_bytes_ = 0;
+                bg_park_idle_cv_.notify_all();
+                return;
+            }
             if (bg_park_queue_.empty()) bg_park_idle_cv_.notify_all();
         }
     }

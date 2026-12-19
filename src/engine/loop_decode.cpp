@@ -151,11 +151,13 @@ bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
     const int page_tokens = kv_pool_.config().page_tokens;
     const bool drafter_synced = idle_slot0_.drafter_synced;
     idle_slot0_ = {};
+    AdmitSlotGuard slot_guard{*this, 0, false};
     if (grammar_worker_ != nullptr) grammar_worker_->cancel_slot(0);
 
     kv_pool_.rebind_slot_request(0, req->id);
     sync_slot_pages(0);
     spec_gate_.bind_slot(0, req->id);
+    slot_guard.spec_bound = true;
     if (drafter_ != nullptr) {
         if (drafter_synced) drafter_->retain_slot_prefix(0, start_pos_tokens, runtime_.stream());
         else drafter_->reset_slot(0, runtime_.stream());
@@ -178,11 +180,6 @@ bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
     active_req->suffix_synced_pos = start_pos_tokens;
     active_req->is_prefilling = true;
 
-    if (!req->billing_frozen) {
-        req->stats.reused_tokens = start_pos_tokens;
-        req->stats.reuse = ReuseMode::extend;
-        req->billing_frozen = true;
-    }
     if (drafter_ != nullptr && !drafter_synced && start_pos_tokens > 0) {
         drafter_->observe_slot(
             0, 0,
@@ -190,7 +187,14 @@ bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
                                      static_cast<std::size_t>(start_pos_tokens)),
             nullptr, runtime_.stream());
     }
+    active_.reserve(active_.size() + 1);
+    if (!req->billing_frozen) {
+        req->stats.reused_tokens = start_pos_tokens;
+        req->stats.reuse = ReuseMode::extend;
+        req->billing_frozen = true;
+    }
     active_.push_back(std::move(active_req));
+    slot_guard.release();
     active_request_count_.store(static_cast<int>(active_.size()), std::memory_order_relaxed);
     return true;
 }

@@ -668,12 +668,46 @@ void test_anthropic_branch_checkpoint_split() {
     SEPPIA_TEST_EQ(calls.size(), std::size_t{2});
     const auto& ca = calls[0];
     const auto& cs = calls[1];
-    SEPPIA_TEST_CHECK(ca.checkpoint_split_count == 1 && ca.checkpoint_splits[0] > 0 &&
-                      static_cast<std::size_t>(ca.checkpoint_splits[0]) < ca.prompt_ids.size() &&
-                      static_cast<std::size_t>(ca.checkpoint_splits[0]) < cs.prompt_ids.size());
+    SEPPIA_TEST_EQ(ca.checkpoint_split_count, 2);
+    SEPPIA_TEST_CHECK(ca.checkpoint_splits[0] > 0 &&
+                      ca.checkpoint_splits[0] < ca.checkpoint_splits[1] &&
+                      static_cast<std::size_t>(ca.checkpoint_splits[1]) < ca.prompt_ids.size() &&
+                      static_cast<std::size_t>(ca.checkpoint_splits[1]) < cs.prompt_ids.size());
+    SEPPIA_TEST_CHECK(std::equal(ca.prompt_ids.begin(),
+                                 ca.prompt_ids.begin() + static_cast<std::ptrdiff_t>(ca.checkpoint_splits[1]),
+                                 cs.prompt_ids.begin()));
+}
+
+void test_multi_turn_prior_turn_checkpoint_split() {
+    const text::ChatFormat fmt = make_qwen4_chat_format();
+    TestServer ts(make_reply_cfg("qwen4-multiturn", fmt, "</think>ok<|im_end|>"), fmt);
+
+    const Json shared_history = Json::array({
+        {{"role", "system"}, {"content", "You are a precise assistant for multi-turn caching."}},
+        {{"role", "user"}, {"content", "First turn context with enough tokens to form a stable prefix."}},
+        {{"role", "assistant"}, {"content", "Understood, ready for the follow-up turn."}},
+    });
+    Json req_a = {{"model", "qwen4-multiturn"}, {"max_tokens", 8}, {"messages", shared_history}};
+    req_a["messages"].push_back({{"role", "user"}, {"content", "Please reply OK."}});
+    Json req_b = {{"model", "qwen4-multiturn"}, {"max_tokens", 8}, {"messages", shared_history}};
+    req_b["messages"].push_back({{"role", "user"}, {"content", "Please reply DONE."}});
+
+    (void)post_json(ts.cli, "/v1/chat/completions", req_a);
+    (void)post_json(ts.cli, "/v1/chat/completions", req_b);
+
+    const auto calls = ts.engine.calls();
+    SEPPIA_TEST_EQ(calls.size(), std::size_t{2});
+    const auto& ca = calls[0];
+    const auto& cb = calls[1];
+    SEPPIA_TEST_EQ(ca.checkpoint_split_count, 2);
+    SEPPIA_TEST_EQ(cb.checkpoint_split_count, 2);
+    SEPPIA_TEST_EQ(ca.checkpoint_splits[0], cb.checkpoint_splits[0]);
+    SEPPIA_TEST_CHECK(ca.checkpoint_splits[0] > 0 &&
+                      ca.checkpoint_splits[0] < ca.checkpoint_splits[1] &&
+                      static_cast<std::size_t>(ca.checkpoint_splits[1]) < ca.prompt_ids.size());
     SEPPIA_TEST_CHECK(std::equal(ca.prompt_ids.begin(),
                                  ca.prompt_ids.begin() + static_cast<std::ptrdiff_t>(ca.checkpoint_splits[0]),
-                                 cs.prompt_ids.begin()));
+                                 cb.prompt_ids.begin()));
 }
 
 void test_context_length_exceeded_message() {
@@ -1484,6 +1518,7 @@ int main() {
         test_stop_length_errors_and_response_format();
         test_chat_completions_timings();
         test_anthropic_branch_checkpoint_split();
+        test_multi_turn_prior_turn_checkpoint_split();
         test_context_length_exceeded_message();
         test_logprobs_suite();
         test_thinking_answer_reserve_and_loop_guard();

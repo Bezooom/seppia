@@ -1,3 +1,4 @@
+#include "core/perf.h"
 #include "engine/loop.h"
 #include "engine/plan.h"
 #include "models/common/head_policy.h"
@@ -66,7 +67,9 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     }
 
     int grow_kv_pages(int target_pages) override {
-        spec_.mapped_kv_pages = std::min(spec_.max_kv_pages, std::max(spec_.mapped_kv_pages, target_pages));
+        const int cap = grow_kv_pages_cap > 0 ? std::min(spec_.max_kv_pages, grow_kv_pages_cap)
+                                              : spec_.max_kv_pages;
+        spec_.mapped_kv_pages = std::min(cap, std::max(spec_.mapped_kv_pages, target_pages));
         return spec_.mapped_kv_pages;
     }
     int shrink_kv_pages(int target_pages) override {
@@ -88,10 +91,15 @@ class FakeBatchRuntime final : public models::ModelRuntime {
         }
     }
     void copy_slot(models::SlotRef dst, models::SlotRef src) override {
+        if (on_copy_slot) on_copy_slot(dst, src);
         const int di = dst.kind == models::SlotKind::active ? dst.id : spec_.max_slots + dst.id;
         const int si = src.kind == models::SlotKind::active ? src.id : spec_.max_slots + src.id;
         slot_state_[static_cast<std::size_t>(di)] = slot_state_[static_cast<std::size_t>(si)];
         ++copy_slot_calls;
+    }
+    void set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
+                            std::span<const int32_t> history) override {
+        if (on_set_slot_modifiers) on_set_slot_modifiers(slot_id, sampling, history);
     }
     void copy_kv_pages(std::span<const int32_t> dst_pages,
                        std::span<const int32_t> src_pages) override {
@@ -388,6 +396,9 @@ class FakeBatchRuntime final : public models::ModelRuntime {
         on_prefill_batch;
     std::function<void(int32_t, const models::SlotSampling&)> on_sample_slot_logits;
     std::function<void(const models::BatchRequest&)> on_step_batch;
+    int grow_kv_pages_cap = 0;
+    std::function<void(models::SlotRef, models::SlotRef)> on_copy_slot;
+    std::function<void(int32_t, const Sampling&, std::span<const int32_t>)> on_set_slot_modifiers;
     std::mutex record_mu_;
     std::vector<std::vector<RecordedPrefillItem>> recorded_batches;
     std::vector<int32_t> sampled_slots;
@@ -3971,6 +3982,578 @@ void test_loop_solo_spec_policy_pause_and_paged_run2_renewal() {
     SEPPIA_TEST_EQ(last_run_plain_steps.load(std::memory_order_acquire), 0);
 }
 
+void test_loop_admit_error_isolation_raii_and_tier_restore_fallback() {
+    auto make_prompt = [](int len, int32_t base) {
+        std::vector<int32_t> out(static_cast<std::size_t>(len));
+        for (int i = 0; i < len; ++i) out[static_cast<std::size_t>(i)] = base + i;
+        return out;
+    };
+    const auto sink = [](std::span<const int32_t>) { return true; };
+
+    {
+        const models::BatchSpec spec{.branch_mode = models::BranchMode::checkpointed,
+                                     .page_tokens = 16,
+                                     .min_prefix_align_tokens = 16,
+                                     .max_slots = 2,
+                                     .recommended_max_slots = 2,
+                                     .max_kv_pages = 128,
+                                     .mapped_kv_pages = 128,
+                                     .checkpoint_slots = 1};
+        FakeBatchRuntime runtime(spec, 4096);
+        runtime.init_batch_pool({2, 128, 128, 1, 0});
+        SlabAndDiskStore store(4096, nullptr);
+        const std::vector<int32_t> p_a = make_prompt(64, 1000);
+        const std::vector<std::byte> blob(4u * 64u, std::byte{0x42});
+        tier::Entry entry{};
+        entry.tokens = p_a;
+        entry.tenant_ns = 0;
+        SEPPIA_TEST_CHECK(store.park_bytes(entry, blob).has_value());
+
+        std::atomic<int> restore_attempts{0};
+        engine::LoopHostOps ops{};
+        ops.restore_pages = [&](uint64_t, std::span<const int32_t>,
+                                std::optional<models::SlotRef>) -> bool {
+            restore_attempts.fetch_add(1, std::memory_order_acq_rel);
+            throw std::invalid_argument("tier::HostRam::restore: dst bytes mismatch payload_bytes");
+        };
+        engine::LoopConfig cfg{};
+        cfg.prefill_chunk_tokens = 256;
+        engine::Loop loop(runtime, nullptr, &store, cfg, std::move(ops));
+
+        perf::state().reset();
+        auto query = p_a;
+        query.push_back(77);
+        const GenerateStats st1 = loop.generate(Prompt{.ids = query}, 2, Sampling{}, {}, sink);
+        SEPPIA_TEST_EQ(st1.reuse, ReuseMode::none);
+        SEPPIA_TEST_EQ(st1.reused_tokens, 0);
+        SEPPIA_TEST_EQ(st1.generated_tokens, 2);
+        SEPPIA_TEST_EQ(restore_attempts.load(std::memory_order_acquire), 1);
+
+        {
+            std::lock_guard<std::mutex> lk(perf::state().notes_mu);
+            const auto it = perf::state().notes.find("tier_restore_failed");
+            SEPPIA_TEST_CHECK(it != perf::state().notes.end());
+            SEPPIA_TEST_CHECK(it->second.count >= 1);
+        }
+
+        const auto p_other = make_prompt(64, 3000);
+        (void)loop.generate(Prompt{.ids = p_other}, 2, Sampling{}, {}, sink);
+        auto query2 = p_a;
+        query2.push_back(88);
+        const GenerateStats st2 = loop.generate(Prompt{.ids = query2}, 2, Sampling{}, {}, sink);
+        SEPPIA_TEST_EQ(st2.generated_tokens, 2);
+        SEPPIA_TEST_EQ(restore_attempts.load(std::memory_order_acquire), 1);
+        loop.clear_caches();
+        SEPPIA_TEST_EQ(loop.kv_pool().stats().active_slots, 0);
+        SEPPIA_TEST_EQ(loop.kv_pool().stats().active_pages, 0);
+        loop.kv_pool().verify_invariants();
+    }
+
+    {
+        const models::BatchSpec spec{.branch_mode = models::BranchMode::checkpointed,
+                                     .page_tokens = 16,
+                                     .min_prefix_align_tokens = 16,
+                                     .max_slots = 2,
+                                     .recommended_max_slots = 2,
+                                     .max_kv_pages = 128,
+                                     .mapped_kv_pages = 128,
+                                     .checkpoint_slots = 2};
+        FakeBatchRuntime runtime(spec, 4096);
+        runtime.init_batch_pool({2, 128, 128, 2, 0});
+        std::atomic<bool> fail_restore_copy{false};
+        runtime.on_copy_slot = [&](models::SlotRef dst, models::SlotRef src) {
+            if (fail_restore_copy.load(std::memory_order_acquire) &&
+                dst.kind == models::SlotKind::active && src.kind == models::SlotKind::checkpoint) {
+                throw std::runtime_error("injected copy_slot failure");
+            }
+        };
+        std::atomic<bool> fail_modifiers{false};
+        runtime.on_set_slot_modifiers = [&](int32_t, const Sampling&, std::span<const int32_t>) {
+            if (fail_modifiers.load(std::memory_order_acquire)) {
+                throw std::runtime_error("injected set_slot_modifiers failure");
+            }
+        };
+
+        engine::LoopConfig cfg{};
+        cfg.prefill_chunk_tokens = 256;
+        engine::Loop loop(runtime, nullptr, nullptr, cfg);
+
+        const std::vector<int32_t> p_base = make_prompt(520, 100);
+        (void)loop.generate(Prompt{.ids = p_base}, 2, Sampling{}, {}, sink);
+        const std::vector<int32_t> p_other = make_prompt(520, 4000);
+        (void)loop.generate(Prompt{.ids = p_other}, 2, Sampling{}, {}, sink);
+
+        fail_restore_copy.store(true, std::memory_order_release);
+        bool caught_copy = false;
+        try {
+            (void)loop.generate(Prompt{.ids = p_base}, 2, Sampling{}, {}, sink);
+        } catch (const std::runtime_error& e) {
+            caught_copy = std::string_view(e.what()).find("injected copy_slot failure") !=
+                          std::string_view::npos;
+        }
+        SEPPIA_TEST_CHECK(caught_copy);
+        fail_restore_copy.store(false, std::memory_order_release);
+        SEPPIA_TEST_EQ(loop.kv_pool().stats().active_slots, 0);
+        SEPPIA_TEST_EQ(loop.kv_pool().stats().active_pages, 0);
+        loop.kv_pool().verify_invariants();
+
+        const GenerateStats recovered1 =
+            loop.generate(Prompt{.ids = p_base}, 2, Sampling{}, {}, sink);
+        SEPPIA_TEST_EQ(recovered1.generated_tokens, 2);
+        SEPPIA_TEST_EQ(recovered1.reuse, ReuseMode::checkpoint);
+
+        fail_modifiers.store(true, std::memory_order_release);
+        bool caught_idle_mod = false;
+        auto p_ext = p_base;
+        p_ext.push_back(999);
+        try {
+            (void)loop.generate(Prompt{.ids = p_ext}, 2, Sampling{}, {}, sink);
+        } catch (const std::runtime_error& e) {
+            caught_idle_mod = std::string_view(e.what()).find("injected set_slot_modifiers") !=
+                              std::string_view::npos;
+        }
+        SEPPIA_TEST_CHECK(caught_idle_mod);
+        bool caught_normal_mod = false;
+        try {
+            (void)loop.generate(Prompt{.ids = p_other}, 2, Sampling{}, {}, sink);
+        } catch (const std::runtime_error& e) {
+            caught_normal_mod = std::string_view(e.what()).find("injected set_slot_modifiers") !=
+                                std::string_view::npos;
+        }
+        SEPPIA_TEST_CHECK(caught_normal_mod);
+        fail_modifiers.store(false, std::memory_order_release);
+
+        SEPPIA_TEST_EQ(loop.kv_pool().stats().active_slots, 0);
+        SEPPIA_TEST_EQ(loop.kv_pool().stats().active_pages, 0);
+        loop.kv_pool().verify_invariants();
+
+        const GenerateStats recovered2 =
+            loop.generate(Prompt{.ids = p_other}, 2, Sampling{}, {}, sink);
+        SEPPIA_TEST_EQ(recovered2.generated_tokens, 2);
+        loop.clear_caches();
+        SEPPIA_TEST_EQ(loop.kv_pool().stats().active_slots, 0);
+        SEPPIA_TEST_EQ(loop.kv_pool().stats().active_pages, 0);
+        loop.kv_pool().verify_invariants();
+    }
+
+    {
+        const models::BatchSpec spec{.branch_mode = models::BranchMode::any_page,
+                                     .page_tokens = 16,
+                                     .min_prefix_align_tokens = 16,
+                                     .max_slots = 2,
+                                     .recommended_max_slots = 2,
+                                     .max_kv_pages = 8,
+                                     .mapped_kv_pages = 8,
+                                     .checkpoint_slots = 0};
+        FakeBatchRuntime runtime(spec, 4096);
+        runtime.init_batch_pool({2, 8, 8, 0, 0});
+        engine::LoopConfig cfg{};
+        cfg.prefill_chunk_tokens = 256;
+        engine::Loop loop(runtime, nullptr, nullptr, cfg);
+
+        bool caught_cap = false;
+        try {
+            (void)loop.generate(Prompt{.ids = make_prompt(256, 50)}, 2, Sampling{}, {}, sink);
+        } catch (const std::runtime_error& e) {
+            caught_cap = std::string_view(e.what()).find("exceeds KV pool capacity") !=
+                         std::string_view::npos;
+        }
+        SEPPIA_TEST_CHECK(caught_cap);
+        const GenerateStats ok =
+            loop.generate(Prompt{.ids = make_prompt(32, 70)}, 2, Sampling{}, {}, sink);
+        SEPPIA_TEST_EQ(ok.generated_tokens, 2);
+        loop.kv_pool().verify_invariants();
+    }
+
+    {
+        const models::BatchSpec spec{.branch_mode = models::BranchMode::any_page,
+                                     .page_tokens = 16,
+                                     .min_prefix_align_tokens = 16,
+                                     .max_slots = 2,
+                                     .recommended_max_slots = 2,
+                                     .max_kv_pages = 32,
+                                     .mapped_kv_pages = 8,
+                                     .checkpoint_slots = 0};
+        FakeBatchRuntime runtime(spec, 4096);
+        runtime.init_batch_pool({2, 32, 8, 0, 0});
+        runtime.grow_kv_pages_cap = 8;
+        engine::LoopConfig cfg{};
+        cfg.prefill_chunk_tokens = 256;
+        engine::Loop loop(runtime, nullptr, nullptr, cfg);
+
+        bool caught_grow_cap = false;
+        try {
+            (void)loop.generate(Prompt{.ids = make_prompt(256, 60)}, 2, Sampling{}, {}, sink);
+        } catch (const std::runtime_error& e) {
+            caught_grow_cap = std::string_view(e.what()).find("exceeds KV pool capacity") !=
+                              std::string_view::npos;
+        }
+        SEPPIA_TEST_CHECK(caught_grow_cap);
+        const GenerateStats ok =
+            loop.generate(Prompt{.ids = make_prompt(32, 80)}, 2, Sampling{}, {}, sink);
+        SEPPIA_TEST_EQ(ok.generated_tokens, 2);
+        loop.kv_pool().verify_invariants();
+    }
+
+    {
+        const models::BatchSpec spec{.branch_mode = models::BranchMode::any_page,
+                                     .page_tokens = 16,
+                                     .min_prefix_align_tokens = 16,
+                                     .max_slots = 2,
+                                     .recommended_max_slots = 2,
+                                     .max_kv_pages = 128,
+                                     .mapped_kv_pages = 128,
+                                     .checkpoint_slots = 0};
+        FakeBatchRuntime runtime(spec, 4096);
+        runtime.init_batch_pool({2, 128, 128, 0, 0});
+        std::mutex gate_mu;
+        std::condition_variable gate_cv;
+        bool slot0_active = false;
+        std::atomic<bool> sibling_threw{false};
+        std::atomic<int> post_throw_tokens{0};
+        runtime.on_prefill = [&](const models::PrefillRequest& req) {
+            if (req.slot_id == 0) {
+                {
+                    std::lock_guard<std::mutex> lk(gate_mu);
+                    slot0_active = true;
+                }
+                gate_cv.notify_all();
+            }
+        };
+        runtime.on_step_batch = [&](const models::BatchRequest&) {
+            if (!sibling_threw.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+        };
+        runtime.on_set_slot_modifiers = [&](int32_t slot_id, const Sampling&,
+                                            std::span<const int32_t>) {
+            if (slot_id == 1) {
+                sibling_threw.store(true, std::memory_order_release);
+                throw std::runtime_error("sibling admit failure");
+            }
+        };
+        engine::LoopConfig cfg{};
+        cfg.prefill_chunk_tokens = 64;
+        engine::Loop loop(runtime, nullptr, nullptr, cfg);
+
+        GenerateStats innocent_stats{};
+        std::exception_ptr innocent_err;
+        std::thread innocent([&] {
+            try {
+                innocent_stats = loop.generate(
+                    Prompt{.ids = make_prompt(32, 100)}, 1500, Sampling{}, {},
+                    [&](std::span<const int32_t> toks) {
+                        if (sibling_threw.load(std::memory_order_acquire)) {
+                            return post_throw_tokens.fetch_add(static_cast<int>(toks.size()),
+                                                               std::memory_order_acq_rel) +
+                                       static_cast<int>(toks.size()) <
+                                   2;
+                        }
+                        return true;
+                    });
+            } catch (...) {
+                innocent_err = std::current_exception();
+            }
+        });
+        {
+            std::unique_lock<std::mutex> lk(gate_mu);
+            gate_cv.wait(lk, [&] { return slot0_active; });
+        }
+        bool caught_sibling = false;
+        try {
+            (void)loop.generate(Prompt{.ids = make_prompt(32, 500)}, 2, Sampling{}, {}, sink);
+        } catch (const std::runtime_error& e) {
+            caught_sibling = std::string_view(e.what()).find("sibling admit failure") !=
+                             std::string_view::npos;
+        }
+        innocent.join();
+
+        SEPPIA_TEST_CHECK(caught_sibling);
+        SEPPIA_TEST_CHECK(sibling_threw.load(std::memory_order_acquire));
+        SEPPIA_TEST_CHECK(innocent_err == nullptr);
+        SEPPIA_TEST_CHECK(post_throw_tokens.load(std::memory_order_acquire) >= 2);
+        SEPPIA_TEST_CHECK(innocent_stats.generated_tokens >= 2);
+        loop.clear_caches();
+        SEPPIA_TEST_EQ(loop.kv_pool().stats().active_slots, 0);
+        loop.kv_pool().verify_invariants();
+    }
+}
+
+void test_loop_tier_restore_kv_grow_budget() {
+    const models::BatchSpec spec{.branch_mode = models::BranchMode::checkpointed,
+                                 .page_tokens = 16,
+                                 .min_prefix_align_tokens = 16,
+                                 .max_slots = 2,
+                                 .recommended_max_slots = 2,
+                                 .max_kv_pages = 64,
+                                 .mapped_kv_pages = 20,
+                                 .checkpoint_slots = 1};
+    FakeBatchRuntime runtime(spec, 4096);
+    runtime.init_batch_pool({2, 64, 20, 1, 0});
+    SlabAndDiskStore store(4096, nullptr);
+
+    std::vector<int32_t> prefix(384);
+    for (int i = 0; i < 384; ++i) prefix[static_cast<std::size_t>(i)] = 200 + i;
+    tier::Entry entry{};
+    entry.tokens = prefix;
+    entry.tenant_ns = 0;
+    const std::vector<std::byte> blob(24u * 64u, std::byte{0x33});
+    SEPPIA_TEST_CHECK(store.park_bytes(entry, blob).has_value());
+
+    std::atomic<int> restore_calls{0};
+    engine::LoopHostOps ops{};
+    ops.restore_pages = [&](uint64_t id, std::span<const int32_t> pids,
+                            std::optional<models::SlotRef>) {
+        restore_calls.fetch_add(1, std::memory_order_acq_rel);
+        std::vector<std::byte> out(pids.size() * 64u);
+        return store.restore_bytes(id, out);
+    };
+    engine::LoopConfig cfg{};
+    cfg.prefill_chunk_tokens = 512;
+    engine::Loop loop(runtime, nullptr, &store, cfg, std::move(ops));
+
+    std::vector<int32_t> prompt = prefix;
+    for (int i = 0; i < 16; ++i) prompt.push_back(9000 + i);
+    const GenerateStats st = loop.generate(Prompt{.ids = prompt}, 2, Sampling{}, {},
+                                           [](std::span<const int32_t>) { return true; });
+    SEPPIA_TEST_EQ(st.reuse, ReuseMode::parked);
+    SEPPIA_TEST_EQ(st.reused_tokens, 384);
+    SEPPIA_TEST_EQ(restore_calls.load(std::memory_order_acquire), 1);
+    SEPPIA_TEST_CHECK(loop.kv_pool().stats().mapped_pages >= 25);
+    loop.kv_pool().verify_invariants();
+}
+
+void test_loop_split_classification_dedup_mod16_and_mid_ladder() {
+    const auto sink = [](std::span<const int32_t>) { return true; };
+
+    for (const kv::Format fmt : {kv::Format::fp8, kv::Format::seal4}) {
+        models::BatchSpec spec{};
+        spec.branch_mode = models::BranchMode::checkpointed;
+        spec.page_tokens = 16;
+        spec.min_prefix_align_tokens = 16;
+        spec.max_slots = 4;
+        spec.recommended_max_slots = 4;
+        spec.max_kv_pages = 512;
+        spec.mapped_kv_pages = 512;
+        spec.checkpoint_slots = 2;
+
+        FakeBatchRuntime runtime(spec, 4096);
+        runtime.kv_format_override = fmt;
+        runtime.init_batch_pool({4, 512, 512, 2, 0});
+        engine::LoopConfig cfg{};
+        cfg.prefill_chunk_tokens = 2048;
+        engine::Loop loop(runtime, nullptr, nullptr, cfg);
+
+        std::vector<int32_t> mod16_prompt(1024);
+        for (int i = 0; i < 1024; ++i) mod16_prompt[static_cast<std::size_t>(i)] = 100 + (i % 700);
+        const GenerateStats st1 = loop.generate(Prompt{.ids = mod16_prompt}, 2, Sampling{}, {}, sink);
+        SEPPIA_TEST_EQ(st1.reuse, ReuseMode::none);
+
+        const GenerateStats st2 = loop.generate(Prompt{.ids = mod16_prompt}, 2, Sampling{}, {}, sink);
+        SEPPIA_TEST_EQ(st2.reuse, ReuseMode::checkpoint);
+        SEPPIA_TEST_EQ(st2.reused_tokens, 1008);
+        loop.kv_pool().verify_invariants();
+    }
+
+    {
+        models::BatchSpec spec{};
+        spec.branch_mode = models::BranchMode::checkpointed;
+        spec.page_tokens = 16;
+        spec.min_prefix_align_tokens = 16;
+        spec.max_slots = 4;
+        spec.recommended_max_slots = 4;
+        spec.max_kv_pages = 2048;
+        spec.mapped_kv_pages = 2048;
+        spec.checkpoint_slots = 3;
+
+        FakeBatchRuntime runtime(spec, 32768);
+        runtime.init_batch_pool({4, 2048, 2048, 3, 0});
+        engine::LoopConfig cfg{};
+        cfg.prefill_chunk_tokens = 4096;
+        engine::Loop loop(runtime, nullptr, nullptr, cfg);
+
+        std::vector<int32_t> end_split_prompt(1033);
+        for (int i = 0; i < 1033; ++i) end_split_prompt[static_cast<std::size_t>(i)] = 300 + (i % 600);
+        Prompt p_end{.ids = end_split_prompt};
+        p_end.checkpoint_splits = {1012, 0, 0, 0};
+        p_end.checkpoint_split_count = 1;
+        (void)loop.generate(p_end, 2, Sampling{}, {}, sink);
+        SEPPIA_TEST_EQ(runtime.copy_slot_calls, 1);
+        SEPPIA_TEST_EQ(loop.kv_pool().stats().checkpoint_slots_used, 1);
+
+        std::vector<int32_t> ladder_prompt(9000);
+        for (int i = 0; i < 9000; ++i) {
+            ladder_prompt[static_cast<std::size_t>(i)] = 5000 + (i % 400);
+        }
+        (void)loop.generate(Prompt{.ids = ladder_prompt}, 2, Sampling{}, {}, sink);
+        SEPPIA_TEST_EQ(loop.kv_pool().stats().checkpoint_slots_used, 3);
+
+        std::vector<int32_t> third_prompt(1024);
+        for (int i = 0; i < 1024; ++i) third_prompt[static_cast<std::size_t>(i)] = 8000 + (i % 400);
+        (void)loop.generate(Prompt{.ids = third_prompt}, 2, Sampling{}, {}, sink);
+
+        const GenerateStats hit_end =
+            loop.generate(Prompt{.ids = end_split_prompt}, 2, Sampling{}, {}, sink);
+        SEPPIA_TEST_EQ(hit_end.reuse, ReuseMode::checkpoint);
+        SEPPIA_TEST_EQ(hit_end.reused_tokens, 1008);
+        loop.kv_pool().verify_invariants();
+    }
+
+    {
+        models::BatchSpec spec{};
+        spec.branch_mode = models::BranchMode::checkpointed;
+        spec.page_tokens = 16;
+        spec.min_prefix_align_tokens = 16;
+        spec.max_slots = 4;
+        spec.recommended_max_slots = 4;
+        spec.max_kv_pages = 2048;
+        spec.mapped_kv_pages = 2048;
+        spec.checkpoint_slots = 4;
+
+        FakeBatchRuntime runtime(spec, 32768);
+        runtime.init_batch_pool({4, 2048, 2048, 4, 0});
+        engine::LoopConfig cfg{};
+        cfg.prefill_chunk_tokens = 4096;
+        engine::Loop loop(runtime, nullptr, nullptr, cfg);
+
+        std::vector<int32_t> long_prompt(16384);
+        for (int i = 0; i < 16384; ++i) long_prompt[static_cast<std::size_t>(i)] = 100 + (i % 900);
+        (void)loop.generate(Prompt{.ids = long_prompt}, 2, Sampling{}, {}, sink);
+        SEPPIA_TEST_CHECK(loop.kv_pool().stats().checkpoint_slots_used >= 3);
+
+        std::vector<int32_t> mid_branch = long_prompt;
+        mid_branch[9000] = 999999;
+        const GenerateStats st_mid =
+            loop.generate(Prompt{.ids = mid_branch}, 2, Sampling{}, {}, sink);
+        SEPPIA_TEST_EQ(st_mid.reuse, ReuseMode::checkpoint);
+        SEPPIA_TEST_EQ(st_mid.reused_tokens, 8192);
+        loop.kv_pool().verify_invariants();
+    }
+}
+
+class BlockingHostAndDiskStore final : public tier::Store {
+  public:
+    tier::Kind kind() const noexcept override { return tier::Kind::host_and_disk; }
+
+    std::optional<tier::PrefixMatch> find_prefix(std::span<const int32_t>, int, uint64_t = 0,
+                                                 std::span<const tier::ImageDigest> = {}) const override {
+        return std::nullopt;
+    }
+
+    std::shared_ptr<const tier::Meta> meta(uint64_t) const override { return nullptr; }
+
+    std::optional<uint64_t> park(tier::Entry, std::span<const ConstDeviceSpan>, Stream,
+                                 uint64_t = 0) override {
+        return std::nullopt;
+    }
+
+    bool restore(uint64_t, std::span<const DeviceSpan>, Stream) override { return false; }
+
+    std::optional<uint64_t> park_bytes(tier::Entry, std::span<const std::byte>,
+                                       uint64_t = 0) override {
+        const int call_idx = park_bytes_calls.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (call_idx == 1) {
+            std::unique_lock<std::mutex> lk(gate_mu);
+            first_entered = true;
+            gate_cv.notify_all();
+            gate_cv.wait(lk, [&] { return release_first; });
+        }
+        return static_cast<uint64_t>(call_idx);
+    }
+
+    bool restore_bytes(uint64_t, std::span<std::byte>) override { return false; }
+    void remove(uint64_t) override {}
+    void clear(tier::TierMask = tier::TierMask::all) override {}
+    tier::Stats stats() const override {
+        tier::Stats s{};
+        s.host.emplace();
+        s.disk.emplace();
+        return s;
+    }
+
+    void wait_first_park_entered() {
+        std::unique_lock<std::mutex> lk(gate_mu);
+        gate_cv.wait(lk, [&] { return first_entered; });
+    }
+
+    void unblock_first_park() {
+        {
+            std::lock_guard<std::mutex> lk(gate_mu);
+            release_first = true;
+        }
+        gate_cv.notify_all();
+    }
+
+    std::atomic<int> park_bytes_calls{0};
+    std::mutex gate_mu;
+    std::condition_variable gate_cv;
+    bool first_entered = false;
+    bool release_first = false;
+};
+
+void test_loop_host_and_disk_async_bg_park_and_fast_stop() {
+    const models::BatchSpec spec{.branch_mode = models::BranchMode::checkpointed,
+                                 .page_tokens = 16,
+                                 .min_prefix_align_tokens = 16,
+                                 .max_slots = 4,
+                                 .recommended_max_slots = 4,
+                                 .max_kv_pages = 256,
+                                 .mapped_kv_pages = 256,
+                                 .checkpoint_slots = 1};
+    FakeBatchRuntime runtime(spec, 4096);
+    runtime.init_batch_pool({4, 256, 256, 1, 0});
+    BlockingHostAndDiskStore store;
+
+    std::atomic<int> sync_park_calls{0};
+    std::atomic<int> snapshot_calls{0};
+    engine::LoopHostOps ops{};
+    ops.park_pages = [&](const tier::Entry&, std::span<const int32_t>,
+                         std::optional<models::SlotRef>, uint64_t, uint64_t&) {
+        sync_park_calls.fetch_add(1, std::memory_order_acq_rel);
+        return false;
+    };
+    ops.snapshot_pages_to_bytes = [&](std::span<const int32_t> pids,
+                                      std::optional<models::SlotRef>,
+                                      std::vector<std::byte>& out_blob) {
+        snapshot_calls.fetch_add(1, std::memory_order_acq_rel);
+        out_blob.assign(pids.size() * 64u, std::byte{0x77});
+        return !out_blob.empty();
+    };
+    ops.restore_pages = [](uint64_t, std::span<const int32_t>, std::optional<models::SlotRef>) {
+        return false;
+    };
+    ops.on_worker_stop = [&] { store.unblock_first_park(); };
+
+    const engine::LoopConfig cfg{.prefill_chunk_tokens = 256, .min_park_tokens = 64};
+    auto loop_owner = std::make_unique<engine::Loop>(runtime, nullptr, &store, cfg, std::move(ops));
+    engine::Loop& loop = *loop_owner;
+    const auto sink = [](std::span<const int32_t>) { return true; };
+
+    auto make_prompt = [](int32_t base) {
+        std::vector<int32_t> out(64);
+        for (int i = 0; i < 64; ++i) out[static_cast<std::size_t>(i)] = base + i;
+        return out;
+    };
+
+    (void)loop.generate(Prompt{.ids = make_prompt(1000)}, 2, Sampling{}, {}, sink);
+    (void)loop.generate(Prompt{.ids = make_prompt(2000)}, 2, Sampling{}, {}, sink);
+    store.wait_first_park_entered();
+
+    for (int k = 0; k < 4; ++k) {
+        const GenerateStats st =
+            loop.generate(Prompt{.ids = make_prompt(3000 + k * 200)}, 2, Sampling{}, {}, sink);
+        SEPPIA_TEST_EQ(st.generated_tokens, 2);
+    }
+    SEPPIA_TEST_EQ(sync_park_calls.load(std::memory_order_acquire), 0);
+    SEPPIA_TEST_EQ(snapshot_calls.load(std::memory_order_acquire), 5);
+    SEPPIA_TEST_EQ(store.park_bytes_calls.load(std::memory_order_acquire), 1);
+
+    loop.stop();
+
+    SEPPIA_TEST_EQ(store.park_bytes_calls.load(std::memory_order_acquire), 1);
+    SEPPIA_TEST_EQ(sync_park_calls.load(std::memory_order_acquire), 0);
+}
+
 }  // namespace
 
 int main() {
@@ -4006,5 +4589,9 @@ int main() {
         test_loop_spec_gate_confidence_early_stop_cutoff();
         test_loop_spec_gate_noisy_probe_confirm_with_clock();
         test_loop_solo_spec_policy_pause_and_paged_run2_renewal();
+        test_loop_admit_error_isolation_raii_and_tier_restore_fallback();
+        test_loop_tier_restore_kv_grow_budget();
+        test_loop_split_classification_dedup_mod16_and_mid_ladder();
+        test_loop_host_and_disk_async_bg_park_and_fast_stop();
     });
 }

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -48,6 +49,109 @@ void compact_node_images(NodeT& node) noexcept {
     node.page_image_digests.clear();
 }
 
+struct CheckpointVictimCandidate {
+    int32_t ckpt_slot = -1;
+    uint64_t tenant_ns = 0;
+    uint64_t last_used_tick = 0;
+    int32_t tokens = 0;
+    int32_t redundant_distance_tokens = std::numeric_limits<int32_t>::max();
+    bool is_intermediate = false;
+    bool is_ancestor = false;
+    bool is_redundant = false;
+};
+
+template <class SharedPrefixFn>
+void mark_redundant_candidates(std::span<CheckpointVictimCandidate> candidates,
+                               int32_t near_dup_tokens,
+                               SharedPrefixFn&& shared_prefix_tokens) {
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        if (candidates[i].is_ancestor) continue;
+        for (std::size_t j = 0; j < candidates.size(); ++j) {
+            if (i == j || candidates[i].tenant_ns != candidates[j].tenant_ns) continue;
+            const bool j_dominates =
+                candidates[j].is_ancestor || candidates[j].tokens > candidates[i].tokens ||
+                (candidates[j].tokens == candidates[i].tokens &&
+                 candidates[j].last_used_tick > candidates[i].last_used_tick);
+            if (!j_dominates) continue;
+            if (std::abs(candidates[i].tokens - candidates[j].tokens) > near_dup_tokens) continue;
+            const int32_t shared_tokens = shared_prefix_tokens(i, j);
+            if (shared_tokens <= 0) continue;
+            const int32_t dist_i = candidates[i].tokens - shared_tokens;
+            const int32_t dist_j = candidates[j].tokens - shared_tokens;
+            if (dist_i <= near_dup_tokens && dist_j <= near_dup_tokens) {
+                candidates[i].is_redundant = true;
+                candidates[i].redundant_distance_tokens =
+                    std::min(candidates[i].redundant_distance_tokens, dist_i + dist_j);
+            }
+        }
+    }
+}
+
+int32_t select_checkpoint_victim(std::span<const CheckpointVictimCandidate> candidates,
+                                 int32_t target_tokens) {
+    if (candidates.empty()) return -1;
+
+    std::vector<std::size_t> ancestor_order;
+    ancestor_order.reserve(candidates.size());
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        if (candidates[i].is_ancestor) ancestor_order.push_back(i);
+    }
+    std::sort(ancestor_order.begin(), ancestor_order.end(), [&](std::size_t lhs, std::size_t rhs) {
+        if (candidates[lhs].tokens != candidates[rhs].tokens) {
+            return candidates[lhs].tokens < candidates[rhs].tokens;
+        }
+        return candidates[lhs].last_used_tick < candidates[rhs].last_used_tick;
+    });
+
+    std::vector<int32_t> merged_gap(candidates.size(), std::numeric_limits<int32_t>::max());
+    for (std::size_t k = 0; k < ancestor_order.size(); ++k) {
+        const int32_t prev_pos = (k > 0) ? candidates[ancestor_order[k - 1]].tokens : 0;
+        const int32_t next_pos =
+            (k + 1 < ancestor_order.size()) ? candidates[ancestor_order[k + 1]].tokens : target_tokens;
+        merged_gap[ancestor_order[k]] = std::max(0, next_pos - prev_pos);
+    }
+
+    auto victim_tier = [](const CheckpointVictimCandidate& c) noexcept -> int {
+        if (!c.is_ancestor) {
+            if (c.is_intermediate) return 0;
+            if (c.is_redundant) return 1;
+            return 2;
+        }
+        return c.is_intermediate ? 3 : 4;
+    };
+
+    std::size_t best_idx = 0;
+    int best_tier = victim_tier(candidates[0]);
+    for (std::size_t i = 1; i < candidates.size(); ++i) {
+        const CheckpointVictimCandidate& cur = candidates[i];
+        const CheckpointVictimCandidate& best = candidates[best_idx];
+        const int cur_tier = victim_tier(cur);
+        bool better = false;
+        if (cur_tier != best_tier) {
+            better = cur_tier < best_tier;
+        } else if (cur_tier == 1) {
+            if (cur.redundant_distance_tokens != best.redundant_distance_tokens) {
+                better = cur.redundant_distance_tokens < best.redundant_distance_tokens;
+            } else {
+                better = cur.last_used_tick < best.last_used_tick;
+            }
+        } else if (cur_tier >= 3) {
+            if (merged_gap[i] != merged_gap[best_idx]) {
+                better = merged_gap[i] < merged_gap[best_idx];
+            } else {
+                better = cur.last_used_tick < best.last_used_tick;
+            }
+        } else {
+            better = cur.last_used_tick < best.last_used_tick;
+        }
+        if (better) {
+            best_idx = i;
+            best_tier = cur_tier;
+        }
+    }
+    return candidates[best_idx].ckpt_slot;
+}
+
 }  // namespace
 
 KvPool::KvPool(const KvPoolConfig& config) : cfg_(config) {
@@ -84,13 +188,19 @@ KvPool::KvPool(const KvPoolConfig& config) : cfg_(config) {
 
 bool KvPool::images_match_prefix(int32_t prefix_tokens, std::span<const tier::ImageDigest> expected,
                                  std::span<const tier::ImageDigest> actual) noexcept {
-    std::size_t idx = 0;
+    std::size_t exp_idx = 0;
+    const auto next_expected = [&]() noexcept -> const tier::ImageDigest* {
+        while (exp_idx < expected.size() && expected[exp_idx].start_token >= prefix_tokens) {
+            ++exp_idx;
+        }
+        return exp_idx < expected.size() ? &expected[exp_idx++] : nullptr;
+    };
     for (const tier::ImageDigest& img : actual) {
         if (img.start_token >= prefix_tokens) continue;
-        if (idx >= expected.size() || !(expected[idx] == img)) return false;
-        ++idx;
+        const tier::ImageDigest* exp = next_expected();
+        if (exp == nullptr || !(*exp == img)) return false;
     }
-    return idx == expected.size();
+    return next_expected() == nullptr;
 }
 
 uint64_t KvPool::effective_tenant(uint64_t tenant_ns) const noexcept {
@@ -263,6 +373,69 @@ void KvPool::release_seal_checkpoints_for_node_locked(int32_t node_id) {
     }
 }
 
+int32_t KvPool::node_depth_tokens_locked(int32_t node_id) const noexcept {
+    int32_t pages = 0;
+    for (int32_t cur = node_id; cur > 0; cur = nodes_[static_cast<std::size_t>(cur)].parent) {
+        pages += static_cast<int32_t>(nodes_[static_cast<std::size_t>(cur)].pages.size());
+    }
+    return pages * cfg_.page_tokens;
+}
+
+bool KvPool::is_strict_ancestor_node_locked(int32_t ancestor_id,
+                                            int32_t descendant_id) const noexcept {
+    if (ancestor_id <= 0 || descendant_id <= 0 || ancestor_id == descendant_id) return false;
+    for (int32_t cur = nodes_[static_cast<std::size_t>(descendant_id)].parent; cur > 0;
+         cur = nodes_[static_cast<std::size_t>(cur)].parent) {
+        if (cur == ancestor_id) return true;
+    }
+    return false;
+}
+
+int32_t KvPool::node_lca_depth_tokens_locked(int32_t a, int32_t b) const {
+    if (a <= 0 || b <= 0) return 0;
+    std::vector<int32_t> path_a;
+    for (int32_t cur = a; cur > 0; cur = nodes_[static_cast<std::size_t>(cur)].parent) {
+        path_a.push_back(cur);
+    }
+    for (int32_t cur = b; cur > 0; cur = nodes_[static_cast<std::size_t>(cur)].parent) {
+        if (std::find(path_a.begin(), path_a.end(), cur) != path_a.end()) {
+            return node_depth_tokens_locked(cur);
+        }
+    }
+    return 0;
+}
+
+int KvPool::evict_one_checkpoint_leaf_locked(int need_pages) {
+    if (kv::is_sealed(cfg_.kv_format)) return 0;
+    int32_t victim_node = k_invalid_node;
+    bool victim_intermediate = false;
+    uint64_t victim_tick = std::numeric_limits<uint64_t>::max();
+    for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
+        const int32_t owner_id = checkpoint_owner_node_[static_cast<std::size_t>(c)];
+        if (owner_id <= 0) continue;
+        const RadixNode& owner = nodes_[static_cast<std::size_t>(owner_id)];
+        if (!owner.is_alive || owner.child_count > 0 || owner.self_pin_count > 0) continue;
+        const bool better = (victim_node == k_invalid_node) ||
+                            (owner.is_intermediate_checkpoint && !victim_intermediate) ||
+                            (owner.is_intermediate_checkpoint == victim_intermediate &&
+                             owner.last_used_tick < victim_tick);
+        if (better) {
+            victim_node = owner_id;
+            victim_intermediate = owner.is_intermediate_checkpoint;
+            victim_tick = owner.last_used_tick;
+        }
+    }
+    if (victim_node == k_invalid_node) return 0;
+    const int node_pages = static_cast<int>(nodes_[static_cast<std::size_t>(victim_node)].pages.size());
+    const int free_before = free_page_count_;
+    if (cfg_.branch_mode == models::BranchMode::any_page && need_pages < node_pages) {
+        trim_leaf_tail_locked(victim_node, need_pages);
+    } else {
+        evict_leaf_node_locked(victim_node);
+    }
+    return free_page_count_ - free_before;
+}
+
 int KvPool::evict_one_seal_checkpoint_locked(int32_t protected_ckpt) {
     if (!kv::is_sealed(cfg_.kv_format)) return 0;
     int32_t victim = -1;
@@ -339,7 +512,7 @@ void KvPool::schedule_evict_if_eligible_locked(int32_t node_id) {
     if (node_id <= 0) return;
     RadixNode& node = nodes_[static_cast<std::size_t>(node_id)];
     if (!node.is_alive || node.child_count > 0 || node.self_pin_count > 0 ||
-        node.is_in_evict_queue) {
+        node.checkpoint_slot >= 0 || node.is_in_evict_queue) {
         return;
     }
     node.is_in_evict_queue = true;
@@ -473,39 +646,43 @@ int KvPool::evict_pages_locked(int need_pages, int32_t protected_ckpt) {
             ? seal_checkpoints_[static_cast<std::size_t>(protected_ckpt)].sealed_node_id
             : k_invalid_node;
     std::vector<EvictEntry> deferred;
-    while (reclaimed < need_pages && !evict_heap_.empty()) {
-        const EvictEntry top = evict_heap_.top();
-        evict_heap_.pop();
-        if (top.node_id <= 0 || top.node_id >= static_cast<int32_t>(nodes_.size())) continue;
-        RadixNode& node = nodes_[static_cast<std::size_t>(top.node_id)];
-        if (!node.is_alive || node.child_count > 0 || node.self_pin_count > 0) {
-            node.is_in_evict_queue = false;
-            continue;
-        }
-        if (top.tick != node.last_used_tick) {
-            evict_heap_.push(EvictEntry{node.last_used_tick, top.node_id});
-            continue;
-        }
-        if (protected_node > 0 && top.node_id == protected_node) {
-            deferred.push_back(top);
-            continue;
-        }
-        const int remaining = need_pages - reclaimed;
-        const int node_pages = static_cast<int>(node.pages.size());
-        const int free_before = free_page_count_;
-        if (cfg_.branch_mode == models::BranchMode::any_page && remaining < node_pages) {
-            trim_leaf_tail_locked(top.node_id, remaining);
-        } else {
-            evict_leaf_node_locked(top.node_id);
-        }
-        reclaimed += (free_page_count_ - free_before);
-    }
-    for (const EvictEntry& entry : deferred) evict_heap_.push(entry);
     while (reclaimed < need_pages) {
-        const int freed = evict_one_seal_checkpoint_locked(protected_ckpt);
+        while (reclaimed < need_pages && !evict_heap_.empty()) {
+            const EvictEntry top = evict_heap_.top();
+            evict_heap_.pop();
+            if (top.node_id <= 0 || top.node_id >= static_cast<int32_t>(nodes_.size())) continue;
+            RadixNode& node = nodes_[static_cast<std::size_t>(top.node_id)];
+            if (!node.is_alive || node.child_count > 0 || node.self_pin_count > 0 ||
+                node.checkpoint_slot >= 0) {
+                node.is_in_evict_queue = false;
+                continue;
+            }
+            if (top.tick != node.last_used_tick) {
+                evict_heap_.push(EvictEntry{node.last_used_tick, top.node_id});
+                continue;
+            }
+            if (protected_node > 0 && top.node_id == protected_node) {
+                deferred.push_back(top);
+                continue;
+            }
+            const int remaining = need_pages - reclaimed;
+            const int node_pages = static_cast<int>(node.pages.size());
+            const int free_before = free_page_count_;
+            if (cfg_.branch_mode == models::BranchMode::any_page && remaining < node_pages) {
+                trim_leaf_tail_locked(top.node_id, remaining);
+            } else {
+                evict_leaf_node_locked(top.node_id);
+            }
+            reclaimed += (free_page_count_ - free_before);
+        }
+        if (reclaimed >= need_pages) break;
+        const int freed = kv::is_sealed(cfg_.kv_format)
+                              ? evict_one_seal_checkpoint_locked(protected_ckpt)
+                              : evict_one_checkpoint_leaf_locked(need_pages - reclaimed);
         if (freed <= 0) break;
         reclaimed += freed;
     }
+    for (const EvictEntry& entry : deferred) evict_heap_.push(entry);
     return reclaimed;
 }
 
@@ -995,21 +1172,38 @@ KvCheckpointResult KvPool::attach_seal_checkpoint_locked(
     int32_t victim_ckpt = -1;
     int32_t victim_tail_pages = 0;
     if (free_checkpoint_slots_.empty()) {
-        bool victim_intermediate = false;
-        uint64_t victim_tick = std::numeric_limits<uint64_t>::max();
+        std::vector<CheckpointVictimCandidate> candidates;
+        candidates.reserve(static_cast<std::size_t>(cfg_.checkpoint_slots));
         for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
             const SealCheckpoint& owner = seal_checkpoints_[static_cast<std::size_t>(c)];
             if (!owner.is_alive) continue;
-            const bool better = (victim_ckpt < 0) ||
-                                (owner.is_intermediate && !victim_intermediate) ||
-                                (owner.is_intermediate == victim_intermediate &&
-                                 owner.last_used_tick < victim_tick);
-            if (better) {
-                victim_ckpt = c;
-                victim_intermediate = owner.is_intermediate;
-                victim_tick = owner.last_used_tick;
-            }
+            const int32_t owner_len = static_cast<int32_t>(owner.tokens.size());
+            const bool is_ancestor =
+                owner.tenant_ns == slot.tenant_ns && owner_len < prefix_len &&
+                std::equal(owner.tokens.begin(), owner.tokens.end(), prefix_tokens.begin()) &&
+                images_match_prefix(owner_len, owner.images, images);
+            candidates.push_back(CheckpointVictimCandidate{
+                .ckpt_slot = c,
+                .tenant_ns = owner.tenant_ns,
+                .last_used_tick = owner.last_used_tick,
+                .tokens = owner_len,
+                .is_intermediate = owner.is_intermediate,
+                .is_ancestor = is_ancestor,
+            });
         }
+        mark_redundant_candidates(candidates, 4 * cfg_.page_tokens, [&](std::size_t i, std::size_t j) {
+            const SealCheckpoint& ci =
+                seal_checkpoints_[static_cast<std::size_t>(candidates[i].ckpt_slot)];
+            const SealCheckpoint& cj =
+                seal_checkpoints_[static_cast<std::size_t>(candidates[j].ckpt_slot)];
+            const int32_t min_len = std::min(candidates[i].tokens, candidates[j].tokens);
+            const auto mi = std::mismatch(
+                ci.tokens.begin(), ci.tokens.begin() + static_cast<std::ptrdiff_t>(min_len),
+                cj.tokens.begin()).first;
+            const int32_t lcp = static_cast<int32_t>(mi - ci.tokens.begin());
+            return (lcp > 0 && images_match_prefix(lcp, ci.images, cj.images)) ? lcp : 0;
+        });
+        victim_ckpt = select_checkpoint_victim(candidates, prefix_len);
         if (victim_ckpt < 0) return {};
         victim_tail_pages = static_cast<int32_t>(
             seal_checkpoints_[static_cast<std::size_t>(victim_ckpt)].tail_pages.size());
@@ -1111,23 +1305,29 @@ KvCheckpointResult KvPool::attach_checkpoint(int32_t slot_id,
         ckpt_id = free_checkpoint_slots_.back();
         free_checkpoint_slots_.pop_back();
     } else {
-        int32_t victim_ckpt = -1;
-        bool victim_intermediate = false;
-        uint64_t victim_tick = std::numeric_limits<uint64_t>::max();
+        std::vector<CheckpointVictimCandidate> candidates;
+        std::vector<int32_t> candidate_nodes;
+        candidates.reserve(static_cast<std::size_t>(cfg_.checkpoint_slots));
+        candidate_nodes.reserve(static_cast<std::size_t>(cfg_.checkpoint_slots));
         for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
             const int32_t owner_id = checkpoint_owner_node_[static_cast<std::size_t>(c)];
             if (owner_id <= 0) continue;
             const RadixNode& owner = nodes_[static_cast<std::size_t>(owner_id)];
-            const bool better = (victim_ckpt < 0) ||
-                                (owner.is_intermediate_checkpoint && !victim_intermediate) ||
-                                (owner.is_intermediate_checkpoint == victim_intermediate &&
-                                 owner.last_used_tick < victim_tick);
-            if (better) {
-                victim_ckpt = c;
-                victim_intermediate = owner.is_intermediate_checkpoint;
-                victim_tick = owner.last_used_tick;
-            }
+            candidates.push_back(CheckpointVictimCandidate{
+                .ckpt_slot = c,
+                .tenant_ns = owner.tenant_ns,
+                .last_used_tick = owner.last_used_tick,
+                .tokens = node_depth_tokens_locked(owner_id),
+                .is_intermediate = owner.is_intermediate_checkpoint,
+                .is_ancestor = is_strict_ancestor_node_locked(owner_id, target_id),
+            });
+            candidate_nodes.push_back(owner_id);
         }
+        mark_redundant_candidates(candidates, 4 * cfg_.page_tokens, [&](std::size_t i, std::size_t j) {
+            return node_lca_depth_tokens_locked(candidate_nodes[i], candidate_nodes[j]);
+        });
+        const int32_t victim_ckpt =
+            select_checkpoint_victim(candidates, static_cast<int32_t>(prefix_tokens.size()));
         if (victim_ckpt < 0) return {};
 
         const int32_t owner_id = checkpoint_owner_node_[static_cast<std::size_t>(victim_ckpt)];
@@ -1145,6 +1345,7 @@ KvCheckpointResult KvPool::attach_checkpoint(int32_t slot_id,
         owner.checkpoint_slot = -1;
         owner.is_intermediate_checkpoint = false;
         checkpoint_owner_node_[static_cast<std::size_t>(victim_ckpt)] = k_invalid_node;
+        schedule_evict_if_eligible_locked(owner_id);
         ckpt_id = victim_ckpt;
     }
 

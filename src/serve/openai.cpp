@@ -667,34 +667,60 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     req.max_new_tokens = static_cast<int>(std::min(max_tokens.value_or(room), room));
     if (tools_ref.is_array()) req.tools = tools_ref;
 
+    auto append_prefix_split = [&](int msg_idx, int& prev_split, int max_split_exclusive) {
+        if (req.checkpoint_split_count >= 4 || !render_messages->is_array() || msg_idx < 0 ||
+            static_cast<std::size_t>(msg_idx) >= render_messages->size()) {
+            return;
+        }
+        Json slice = Json::array();
+        for (int k = 0; k <= msg_idx; ++k) {
+            slice.push_back((*render_messages)[static_cast<std::size_t>(k)]);
+        }
+        text::RenderedPrompt prefix_r;
+        try {
+            prefix_r = fmt.render(slice, tools_ref, chat_opts);
+        } catch (const text::ChatError&) {
+            return;
+        }
+        const int split_pos = static_cast<int>(prefix_r.ids.size()) - prefix_r.gen_prompt_tokens;
+        if (split_pos <= prev_split || split_pos >= max_split_exclusive ||
+            static_cast<std::size_t>(split_pos) > rendered.ids.size()) {
+            return;
+        }
+        if (std::equal(prefix_r.ids.begin(),
+                       prefix_r.ids.begin() + static_cast<std::ptrdiff_t>(split_pos),
+                       rendered.ids.begin())) {
+            req.checkpoint_splits[static_cast<std::size_t>(req.checkpoint_split_count++)] =
+                split_pos;
+            prev_split = split_pos;
+        }
+    };
     if (options.cache_plan != nullptr && options.cache_plan->count > 0 && render_messages->is_array()) {
         req.has_explicit_cache_control = true;
         int prev_split = 0;
+        const int max_split_exclusive = static_cast<int>(rendered.ids.size()) + 1;
         for (int i = 0; i < options.cache_plan->count && i < 4; ++i) {
-            const int msg_idx = options.cache_plan->message_indices[static_cast<std::size_t>(i)];
-            if (msg_idx < 0 || static_cast<std::size_t>(msg_idx) >= render_messages->size()) continue;
-            Json slice = Json::array();
-            for (int k = 0; k <= msg_idx; ++k) slice.push_back((*render_messages)[static_cast<std::size_t>(k)]);
-            const text::RenderedPrompt prefix_r = fmt.render(slice, tools_ref, chat_opts);
-            int split_pos = static_cast<int>(prefix_r.ids.size()) - prefix_r.gen_prompt_tokens;
-            if (split_pos <= prev_split ||
-                static_cast<std::size_t>(split_pos) > rendered.ids.size()) {
-                continue;
-            }
-            if (std::equal(prefix_r.ids.begin(),
-                           prefix_r.ids.begin() + static_cast<std::ptrdiff_t>(split_pos),
-                           rendered.ids.begin())) {
-                req.checkpoint_splits[static_cast<std::size_t>(req.checkpoint_split_count++)] =
-                    split_pos;
-                prev_split = split_pos;
-            }
+            append_prefix_split(options.cache_plan->message_indices[static_cast<std::size_t>(i)],
+                                prev_split, max_split_exclusive);
         }
     }
-    if (req.checkpoint_split_count == 0 && rendered.gen_prompt_tokens > 0 &&
-        static_cast<std::size_t>(rendered.gen_prompt_tokens) < rendered.ids.size()) {
-        req.checkpoint_splits[0] =
-            static_cast<int>(rendered.ids.size()) - rendered.gen_prompt_tokens;
-        req.checkpoint_split_count = 1;
+    if (req.checkpoint_split_count == 0) {
+        const int end_split =
+            (rendered.gen_prompt_tokens > 0 &&
+             static_cast<std::size_t>(rendered.gen_prompt_tokens) < rendered.ids.size())
+                ? (static_cast<int>(rendered.ids.size()) - rendered.gen_prompt_tokens)
+                : 0;
+        int prev_split = 0;
+        if (render_messages->is_array() && render_messages->size() >= 2) {
+            const int prior_bound =
+                end_split > 0 ? end_split : static_cast<int>(rendered.ids.size());
+            append_prefix_split(static_cast<int>(render_messages->size()) - 2, prev_split,
+                                prior_bound);
+        }
+        if (end_split > prev_split && req.checkpoint_split_count < 4) {
+            req.checkpoint_splits[static_cast<std::size_t>(req.checkpoint_split_count++)] =
+                end_split;
+        }
     }
     if (const Json* lp = find_non_null(body, "logprobs")) {
         if (!lp->is_boolean()) throw BadRequest("'logprobs' must be a boolean", "logprobs");

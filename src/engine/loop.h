@@ -161,6 +161,7 @@ class Loop {
         int next_pos = 0;
         int split_to_save = 0;
         int next_split_idx = 0;
+        bool split_is_intermediate = false;
         bool is_final = false;
     };
 
@@ -179,6 +180,23 @@ class Loop {
         tier::Entry entry;
         std::vector<std::byte> blob;
         uint64_t key_hash = 0;
+    };
+
+    struct AdmitSlotGuard {
+        Loop& loop;
+        int32_t slot_id = -1;
+        bool spec_bound = false;
+        void release() noexcept { slot_id = -1; }
+        ~AdmitSlotGuard() noexcept {
+            if (slot_id < 0) return;
+            loop.invalidate_pending_batch_draft_slot(slot_id);
+            if (spec_bound) loop.spec_gate_.release_slot(slot_id);
+            try {
+                loop.kv_pool_.release_slot(slot_id);
+            } catch (...) {
+            }
+            loop.reset_slot_and_drafter(slot_id);
+        }
     };
 
     struct IdleSlot0 {
@@ -291,6 +309,7 @@ class Loop {
     bool park_active_to_tier(const ActiveReq& ar, bool warmed_prefix);
     std::size_t run_force_park_on_worker();
     void enqueue_bg_park(tier::Entry entry, std::vector<std::byte> blob);
+    void cancel_bg_park() noexcept;
     void drain_bg_park() noexcept;
     void stop_bg_park() noexcept;
     void bg_park_main() noexcept;
