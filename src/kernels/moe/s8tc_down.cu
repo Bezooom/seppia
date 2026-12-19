@@ -213,7 +213,6 @@ moe_down_s8tc_persistent_kernel(const S8tcWorklist* __restrict__ wl,
                 moe_down_run_sb<k_fmt, 1, E>(w_strip, inter_qs, inter_ds, start + chunk, m_chunk,
                                              n_sb, n_blks, lane, gid, gth, acc);
             }
-
             const int r0 = row_base + gid;
             const int r1 = r0 + 8;
 #pragma unroll
@@ -282,21 +281,23 @@ s8tc_down_reduce_kernel(const float* __restrict__ part_f32, const int32_t* __res
     pdl_trigger();
 }
 
-template <ExpertFormat k_fmt, bool SplitU, l2::Evict E>
-__global__ void __launch_bounds__(256, 2)
+template <ExpertFormat k_fmt, bool SplitU, bool SplitK, l2::Evict E>
+__global__ void __launch_bounds__(SplitK ? 512 : 256, SplitK ? 1 : 2)
 moe_down_s8tc_m1_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __restrict__ idx,
                         const float* __restrict__ wts, const uint8_t* __restrict__ w, int hidden,
                         int inter, int top_k, const float* __restrict__ conv_w,
                         float* __restrict__ conv_state, float* __restrict__ out,
                         float* __restrict__ conv_hist, float* __restrict__ split_partial,
                         uint32_t* __restrict__ split_counters) {
-    constexpr int k_warps = 8;
+    static_assert(!(SplitK && SplitU));
+    constexpr int k_warps = SplitK ? 16 : 8;
     constexpr std::size_t k_tile_bytes = moe_s8tc_tile_bytes(k_fmt);
 
     extern __shared__ __align__(16) uint8_t dyn_smem[];
     __shared__ int uexp[k_s8tc_m1_max_slots];
     __shared__ float swts[k_s8tc_m1_max_slots];
-    __shared__ float wred[k_warps][k_max_m][16];
+    __shared__ float wred[k_warps][SplitK ? 1 : k_max_m][16];
+    __shared__ float wred_sp[1][SplitK ? k_max_m : 1][SplitK ? 16 : 1];
     __shared__ float sbuf[k_max_m][16];
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -324,13 +325,81 @@ moe_down_s8tc_m1_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __
 
     const std::size_t strip_bytes = static_cast<std::size_t>(n_sb) * k_tile_bytes;
     const std::size_t exp_strips = static_cast<std::size_t>(hidden) >> 4;
+    const uint32_t gmask = 0xFu << (lane & ~3);
+
+    if constexpr (SplitK) {
+        const int eu = warp >> 1;
+        const int kw = warp & 1;
+        const int sb_mid = (n_sb + 1) >> 1;
+        const int sb_begin = (kw == 0) ? 0 : sb_mid;
+        const int sb_end = (kw == 0) ? sb_mid : n_sb;
+        const int blk_begin = sb_begin * 8;
+        const int blk_cnt = (sb_end - sb_begin) * 8;
+        const std::size_t warp_blks = static_cast<std::size_t>(sb_mid) * 8u;
+        const std::size_t warp_q_bytes = warp_blks * 40u;
+        uint8_t* w_smem = dyn_smem + static_cast<std::size_t>(warp) * warp_q_bytes;
+        auto* w_qs = reinterpret_cast<uint32_t*>(w_smem);
+        auto* w_ds = reinterpret_cast<float2*>(w_smem + warp_blks * 32u);
+
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (eu < top_k && sb_begin < sb_end) {
+            const int exp_id = uexp[eu];
+            if (exp_id >= 0) {
+                const uint16_t* a_row = act_bf16 + static_cast<std::size_t>(eu) * inter;
+                for (int lb = gid; lb < blk_cnt; lb += 8) {
+                    quantize_block32_q8(a_row + (blk_begin + lb) * 32, gth, gmask,
+                                        w_qs + static_cast<std::size_t>(lb) * 8u, w_ds + lb);
+                }
+                __syncwarp();
+
+                auto load_b = [&](int blk, uint32_t& b0, uint32_t& b1) {
+                    if (gid == 0) {
+                        const std::size_t off = static_cast<std::size_t>(blk - blk_begin) * 8u;
+                        b0 = w_qs[off + gth];
+                        b1 = w_qs[off + 4 + gth];
+                    }
+                };
+                auto load_ds = [&](int blk, float2& xd0, float2&) { xd0 = w_ds[blk - blk_begin]; };
+
+                const uint8_t* w_e =
+                    w + (static_cast<std::size_t>(exp_id) * exp_strips + tile) * strip_bytes;
+#pragma unroll 1
+                for (int sb = sb_begin; sb < sb_end; ++sb) {
+                    s8tc_mma_tile_sb<k_fmt, true, E>(
+                        w_e + static_cast<std::size_t>(sb) * k_tile_bytes, sb, lane, gid, load_b,
+                        load_ds, acc);
+                }
+            }
+        }
+        if (gth == 0) {
+            wred[warp][0][gid] = acc[0];
+            wred[warp][0][gid + 8] = acc[2];
+        }
+        __syncthreads();
+        if (tid < 16) {
+            float s = 0.0f;
+#pragma unroll
+            for (int e_idx = 0; e_idx < 8; ++e_idx) {
+                if (e_idx < top_k && uexp[e_idx] >= 0) {
+                    const float dot =
+                        __fadd_rn(wred[2 * e_idx][0][tid], wred[2 * e_idx + 1][0][tid]);
+                    s = __fadd_rn(s, __fmul_rn(swts[e_idx], round_bf16(dot)));
+                }
+            }
+            wred_sp[0][0][tid] = s;
+        }
+        finish_down_16r_tile<0, 1, false, false>(tile, 0, tid, 1, wred_sp, sbuf, split_partial,
+                                                 split_counters, conv_w, conv_state, out, conv_hist,
+                                                 nullptr, hidden);
+        return;
+    }
+
     const int u_start = warp + sp * k_warps;
     const int u_step = SplitU ? (2 * k_warps) : k_warps;
     const std::size_t warp_q_bytes = static_cast<std::size_t>(n_blks) * 40u;
     uint8_t* w_smem = dyn_smem + static_cast<std::size_t>(warp) * warp_q_bytes;
     auto* w_qs = reinterpret_cast<uint32_t*>(w_smem);
     auto* w_ds = reinterpret_cast<float2*>(w_smem + static_cast<std::size_t>(n_blks) * 32u);
-    const uint32_t gmask = 0xFu << (lane & ~3);
 
     float out_r0 = 0.0f;
     float out_r1 = 0.0f;
@@ -371,9 +440,11 @@ moe_down_s8tc_m1_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __
     }
 
     __syncthreads();
-    finish_down_16r_tile<0, k_warps, false, SplitU>(tile, sp, tid, 1, wred, sbuf, split_partial,
-                                                    split_counters, conv_w, conv_state, out,
-                                                    conv_hist, nullptr, hidden);
+    if constexpr (!SplitK) {
+        finish_down_16r_tile<0, k_warps, false, SplitU>(tile, sp, tid, 1, wred, sbuf, split_partial,
+                                                        split_counters, conv_w, conv_state, out,
+                                                        conv_hist, nullptr, hidden);
+    }
 }
 
 template <ExpertFormat k_fmt, l2::Evict E>
@@ -595,24 +666,40 @@ void launch_down_s8tc_fmt(const uint16_t* act_bf16, int m, const int32_t* idx, c
         const std::size_t cnt_need = static_cast<std::size_t>(n_tiles) * sizeof(uint32_t);
         const bool has_cnt = (ws.counters != nullptr) && (ws.counter_bytes >= cnt_need);
         const int eff_sms = policy.sms > 0 ? policy.sms : 128;
-        const std::size_t dyn_smem = 8u * static_cast<std::size_t>(shape.inter >> 5) * 40u;
-        const bool want_split_u = (shape.top_k > 8) && (n_tiles < eff_sms * 2);
-        const bool split_u = want_split_u && has_cnt && (ws.scratch != nullptr) &&
-                             (ws.scratch_bytes >= split_u_bytes);
+        const int n_sb = shape.inter >> 8;
+        const bool split_k = (shape.top_k >= 2) && (shape.top_k <= 8) && (n_sb >= 2) &&
+                             (n_tiles < eff_sms * 2);
+        const bool split_u = !split_k && (shape.top_k > 8) && (n_tiles < eff_sms * 2) && has_cnt &&
+                             (ws.scratch != nullptr) && (ws.scratch_bytes >= split_u_bytes);
+        const std::size_t dyn_smem =
+            split_k ? (16u * static_cast<std::size_t>((n_sb + 1) >> 1) * 8u * 40u)
+                    : (8u * static_cast<std::size_t>(shape.inter >> 5) * 40u);
         float* split_p = split_u ? static_cast<float*>(ws.scratch) : nullptr;
-        for_bools(
-            [&](auto split_c, auto evict_c) {
-                constexpr bool k_sp = std::decay_t<decltype(split_c)>::value;
-                constexpr l2::Evict k_ev =
-                    std::decay_t<decltype(evict_c)>::value ? l2::Evict::first : l2::Evict::none;
-                constexpr auto k_fn = moe_down_s8tc_m1_kernel<k_fmt, k_sp, k_ev>;
+        dispatch_evict(policy.l2_evict_first, [&](auto evict_c) {
+            constexpr l2::Evict k_ev = std::decay_t<decltype(evict_c)>::value;
+            if (split_k) {
+                constexpr auto k_fn = moe_down_s8tc_m1_kernel<k_fmt, false, true, k_ev>;
                 if (dyn_smem > 0) set_dynamic_smem_once(k_fn, dyn_smem, true);
-                CUDA_CHECK(pdl_launch(
-                    k_fn, dim3(static_cast<unsigned>(n_tiles), k_sp ? 2u : 1u), dim3(256),
-                    dyn_smem, stream, policy.pdl, act_bf16, idx, wts, w, shape.hidden, shape.inter,
-                    shape.top_k, conv_w, conv_state, out_f32, conv_hist_f32, split_p, ws.counters));
-            },
-            split_u, policy.l2_evict_first);
+                CUDA_CHECK(pdl_launch(k_fn, dim3(static_cast<unsigned>(n_tiles), 1u), dim3(512),
+                                      dyn_smem, stream, policy.pdl, act_bf16, idx, wts, w,
+                                      shape.hidden, shape.inter, shape.top_k, conv_w, conv_state,
+                                      out_f32, conv_hist_f32, nullptr, nullptr));
+            } else if (split_u) {
+                constexpr auto k_fn = moe_down_s8tc_m1_kernel<k_fmt, true, false, k_ev>;
+                if (dyn_smem > 0) set_dynamic_smem_once(k_fn, dyn_smem, true);
+                CUDA_CHECK(pdl_launch(k_fn, dim3(static_cast<unsigned>(n_tiles), 2u), dim3(256),
+                                      dyn_smem, stream, policy.pdl, act_bf16, idx, wts, w,
+                                      shape.hidden, shape.inter, shape.top_k, conv_w, conv_state,
+                                      out_f32, conv_hist_f32, split_p, ws.counters));
+            } else {
+                constexpr auto k_fn = moe_down_s8tc_m1_kernel<k_fmt, false, false, k_ev>;
+                if (dyn_smem > 0) set_dynamic_smem_once(k_fn, dyn_smem, true);
+                CUDA_CHECK(pdl_launch(k_fn, dim3(static_cast<unsigned>(n_tiles), 1u), dim3(256),
+                                      dyn_smem, stream, policy.pdl, act_bf16, idx, wts, w,
+                                      shape.hidden, shape.inter, shape.top_k, conv_w, conv_state,
+                                      out_f32, conv_hist_f32, split_p, ws.counters));
+            }
+        });
         return;
     }
 

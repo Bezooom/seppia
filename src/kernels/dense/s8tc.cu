@@ -20,7 +20,7 @@ using namespace detail;
 
 int pick_wave_balanced_split_k(int n_tiles, int n_blks, int max_sk, int eff_sms) noexcept {
     if (max_sk < 2 || n_tiles <= 0 || n_blks < 64) return 1;
-    if (n_tiles == eff_sms && n_blks >= 128 && max_sk >= 4) return 4;
+    if (n_tiles == eff_sms && n_blks >= 128) return 1;
     if ((n_tiles % eff_sms) == 0) return 1;
     const int waves1 = (n_tiles + eff_sms - 1) / eff_sms;
     if (n_tiles * 100 >= waves1 * eff_sms * 88) return 1;
@@ -54,10 +54,13 @@ __device__ __forceinline__ void s8tc_accumulate_strided_k(
     constexpr bool k_no_prefetch =
         (BT >= 2 && k_iq3) || (BT > 4) || (BT == 4 && Fmt == weights::DenseFormat::q3_k);
     constexpr bool k_two_stage =
-        !k_no_prefetch && !k_iq3 && (Step == 4) && (BT == 3) &&
-        (Fmt == weights::DenseFormat::q8_0 || Fmt == weights::DenseFormat::q4_0 ||
-         Fmt == weights::DenseFormat::q4_k || Fmt == weights::DenseFormat::iq4_nl ||
-         Fmt == weights::DenseFormat::iq4_xs);
+        !k_no_prefetch && !k_iq3 &&
+        (((Step == 4) && (BT == 3) &&
+          (Fmt == weights::DenseFormat::q8_0 || Fmt == weights::DenseFormat::q4_0 ||
+           Fmt == weights::DenseFormat::q4_k || Fmt == weights::DenseFormat::iq4_nl ||
+           Fmt == weights::DenseFormat::iq4_xs)) ||
+         ((Step == 4) && (BT == 1) && (Fmt == weights::DenseFormat::q5_k)) ||
+         ((Step == 16) && (BT == 1) && (Fmt == weights::DenseFormat::q8_0)));
     const int blk_end = FullK ? n_blks : blk_end_arg;
     if (first_blk < blk_end) {
         if constexpr (k_no_prefetch) {
@@ -542,9 +545,9 @@ void launch_s8tc_gemv_bt(const weights::Dense& w, int m, const int32_t* q8_qs, c
                 }
             }
             if constexpr (BT <= 4) {
-                if (n_tiles * static_cast<int>(gm) <= eff_sms && n_blks >= 32) {
-                    CUDA_CHECK(pdl_launch(s8tc_gemv_16r_sk_kernel<Fmt, BT, 8, OutF32, k_ev>, grid,
-                                          dim3(256), 0, stream, pdl, w_bytes, q8_qs, q8_ds, out,
+                if (n_tiles * static_cast<int>(gm) <= eff_sms && n_blks >= 16) {
+                    CUDA_CHECK(pdl_launch(s8tc_gemv_16r_sk_kernel<Fmt, BT, 16, OutF32, k_ev>, grid,
+                                          dim3(512), 0, stream, pdl, w_bytes, q8_qs, q8_ds, out,
                                           w.rows, w.cols, m));
                     return;
                 }
