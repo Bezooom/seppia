@@ -44,7 +44,7 @@ enum class ArchFamily : uint8_t {
     nemochonk,
 };
 
-inline constexpr auto k_arch_family_names = std::to_array<std::pair<std::string_view, ArchFamily>>({
+inline constexpr auto k_arch_family_names = seppia_to_array<std::pair<std::string_view, ArchFamily>>({
     {"unknown", ArchFamily::unknown},
     {"inkling2", ArchFamily::inkling2},
     {"qwen3", ArchFamily::qwen3},

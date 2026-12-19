@@ -282,6 +282,13 @@ bool Loop::step_solo_spec(ActiveReq& active_req) {
         }
         active_req.req->committed_gen.insert(active_req.req->committed_gen.end(), chunk.begin(),
                                              chunk.end());
+        for (int32_t tok : chunk) {
+            Sampling& smp = active_req.req->sampling;
+            if (smp.phase_active && tok == smp.phase_trigger_token) {
+                smp.temperature = smp.phase_temperature;
+                smp.phase_active = false;
+            }
+        }
         active_req.all_tokens.insert(active_req.all_tokens.end(), chunk.begin(), chunk.end());
         active_req.seq_tokens = static_cast<int>(active_req.all_tokens.size());
         active_req.req->rng_counter += chunk.size();
@@ -357,6 +364,13 @@ bool Loop::commit_tokens_state_only(ActiveReq& active_req, std::span<const int32
         out_tokens.push_back(token_id);
         if (i < logprobs.size()) out_logprobs.push_back(logprobs[i]);
         active_req.req->committed_gen.push_back(token_id);
+        {
+            Sampling& smp = active_req.req->sampling;
+            if (smp.phase_active && token_id == smp.phase_trigger_token) {
+                smp.temperature = smp.phase_temperature;
+                smp.phase_active = false;
+            }
+        }
         active_req.all_tokens.push_back(token_id);
         ++active_req.seq_tokens;
 

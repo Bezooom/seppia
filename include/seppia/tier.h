@@ -42,7 +42,7 @@ enum class CacheIsolation : uint8_t {
 };
 
 inline constexpr auto k_cache_isolation_names =
-    std::to_array<std::pair<std::string_view, CacheIsolation>>({
+    seppia_to_array<std::pair<std::string_view, CacheIsolation>>({
         {"global", CacheIsolation::global},
         {"tenant", CacheIsolation::tenant},
         {"off", CacheIsolation::off},
@@ -67,7 +67,7 @@ enum class RecurrentStateDtype : uint8_t {
 };
 
 inline constexpr auto k_recurrent_state_dtype_names =
-    std::to_array<std::pair<std::string_view, RecurrentStateDtype>>({
+    seppia_to_array<std::pair<std::string_view, RecurrentStateDtype>>({
         {"fp32", RecurrentStateDtype::fp32},
         {"fp16", RecurrentStateDtype::fp16},
         {"bf16", RecurrentStateDtype::bf16},

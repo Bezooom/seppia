@@ -11,6 +11,15 @@
 
 struct CUstream_st;
 
+// Work around nvcc 12.4 + libstdc++ 13 rejecting constexpr seppia_to_array on braced lists
+// ("attempt to access expired storage"). Equivalent element-wise copy.
+template <class T, std::size_t N>
+constexpr std::array<T, N> seppia_to_array(const T (&src)[N]) noexcept {
+    std::array<T, N> out{};
+    for (std::size_t i = 0; i < N; ++i) out[i] = src[i];
+    return out;
+}
+
 namespace seppia {
 
 using Stream = CUstream_st*;
@@ -99,7 +108,7 @@ enum class PleIoPreference : uint8_t {
 };
 
 inline constexpr auto k_ple_io_names =
-    std::to_array<std::pair<std::string_view, PleIoPreference>>({
+    seppia_to_array<std::pair<std::string_view, PleIoPreference>>({
         {"auto", PleIoPreference::auto_pick},
         {"direct", PleIoPreference::direct},
         {"mmap", PleIoPreference::mmap},
@@ -117,7 +126,7 @@ enum class SpillMode : uint8_t {
 };
 
 inline constexpr auto k_spill_mode_names =
-    std::to_array<std::pair<std::string_view, SpillMode>>({
+    seppia_to_array<std::pair<std::string_view, SpillMode>>({
         {"auto", SpillMode::auto_pick},
         {"hybrid", SpillMode::hybrid},
         {"gpu", SpillMode::gpu},

@@ -30,7 +30,7 @@ enum class Preset : uint8_t {
     none,
 };
 
-inline constexpr auto k_preset_names = std::to_array<std::pair<std::string_view, Preset>>({
+inline constexpr auto k_preset_names = seppia_to_array<std::pair<std::string_view, Preset>>({
     {"auto", Preset::auto_pick},
     {"3090", Preset::rtx_3090},
     {"4090", Preset::rtx_4090},
@@ -39,7 +39,7 @@ inline constexpr auto k_preset_names = std::to_array<std::pair<std::string_view,
 });
 
 inline constexpr auto k_vision_format_names =
-    std::to_array<std::pair<std::string_view, VisionFormat>>({
+    seppia_to_array<std::pair<std::string_view, VisionFormat>>({
         {"auto", VisionFormat::auto_pick},
         {"bf16", VisionFormat::bf16},
         {"fp8", VisionFormat::fp8},
@@ -51,7 +51,7 @@ inline constexpr auto k_vision_format_names =
     });
 
 inline constexpr auto k_vision_mode_names =
-    std::to_array<std::pair<std::string_view, VisionMode>>({
+    seppia_to_array<std::pair<std::string_view, VisionMode>>({
         {"off", VisionMode::off},
         {"resident", VisionMode::resident},
         {"dynamic", VisionMode::dynamic},

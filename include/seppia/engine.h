@@ -111,7 +111,7 @@ enum class CancelReason : uint8_t {
 };
 
 inline constexpr auto k_cancel_reason_names =
-    std::to_array<std::pair<std::string_view, CancelReason>>({
+    seppia_to_array<std::pair<std::string_view, CancelReason>>({
         {"none", CancelReason::none},
         {"stop_sequence", CancelReason::stop_sequence},
         {"client_disconnect", CancelReason::client_disconnect},
@@ -166,6 +166,11 @@ inline constexpr int k_max_logit_bias = 1024;
 
 struct Sampling {
     float temperature = 1.0f;
+    // Split phase sampling: start at `temperature` and switch to `phase_temperature` once
+    // `phase_trigger_token` (the reasoning close token) is generated.
+    float phase_temperature = -1.0f;
+    int32_t phase_trigger_token = -1;
+    bool phase_active = false;
     float top_p = 1.0f;
     std::optional<int> top_k;
     float min_p = 0.0f;
@@ -213,7 +218,7 @@ enum class ReuseMode : uint8_t {
     parked,
 };
 
-inline constexpr auto k_reuse_names = std::to_array<std::pair<std::string_view, ReuseMode>>({
+inline constexpr auto k_reuse_names = seppia_to_array<std::pair<std::string_view, ReuseMode>>({
     {"none", ReuseMode::none},
     {"extend", ReuseMode::extend},
     {"checkpoint", ReuseMode::checkpoint},
@@ -229,7 +234,7 @@ enum class FinishReason : uint8_t {
     cancelled,
 };
 
-inline constexpr auto k_finish_names = std::to_array<std::pair<std::string_view, FinishReason>>({
+inline constexpr auto k_finish_names = seppia_to_array<std::pair<std::string_view, FinishReason>>({
     {"stop", FinishReason::stop},
     {"length", FinishReason::length},
     {"ctx_limit", FinishReason::ctx_limit},
@@ -281,7 +286,7 @@ enum class LoraMode : uint8_t {
     dynamic,
 };
 
-inline constexpr auto k_lora_mode_names = std::to_array<std::pair<std::string_view, LoraMode>>({
+inline constexpr auto k_lora_mode_names = seppia_to_array<std::pair<std::string_view, LoraMode>>({
     {"folded", LoraMode::folded},
     {"dynamic", LoraMode::dynamic},
 });

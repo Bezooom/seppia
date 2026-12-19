@@ -231,6 +231,10 @@ std::optional<lora::Alias> resolve_lora_alias(const void* ctx, std::string_view 
         return lora::Alias{target("ffn_gate_inp_shexp.weight", "mlp.shared_expert_gate.weight"),
                            0, false};
     }
+    if (part == "ffn_down_exps" || part == "mlp.experts.down_proj") {
+        return lora::Alias{target("ffn_down_exps.weight", "mlp.experts.down_proj.weight"), 0,
+                           false};
+    }
     auto map_hc = [&](std::string_view g_pfx, std::string_view h_pfx) -> std::optional<lora::Alias> {
         const std::string fused_name = gp + std::string(g_pfx) + "_down_inject.weight";
         const bool fused_di = m.is_gguf && m.bundle->contains(fused_name);
@@ -376,6 +380,10 @@ std::vector<lora::Linear> collect_dense_linears(const LoraMap& m, const ModelCon
             out.push_back({gp + "ffn_up_shexp.weight", sh_inter, hidden});
             out.push_back({gp + "ffn_down_shexp.weight", hidden, sh_inter});
             out.push_back({gp + "ffn_gate_inp_shexp.weight", 1, hidden});
+            if (model.experts > 0 && model.inter_size > 0) {
+                out.push_back({gp + "ffn_down_exps.weight", hidden, model.inter_size, 0, false,
+                               model.experts});
+            }
         } else {
             const std::string mp = hp + "mlp.";
             out.push_back({mp + "shared_expert.gate_proj.weight", sh_inter, hidden});
@@ -418,9 +426,34 @@ class Loader {
         return lora_ != nullptr && lora::has_entries(*lora_, lora::Apply::fold, name);
     }
     int lora_tensors() const noexcept { return lora_tensors_; }
+    int lora_expert_tensors() const noexcept { return lora_expert_tensors_; }
     std::size_t lora_bytes() const noexcept { return lora_bytes_; }
     const std::unordered_set<std::string>& lora_applied_targets() const noexcept {
         return lora_applied_;
+    }
+    kernels::moe::ExpertLora load_experts_lora(int layer, int expected_out_rows) {
+        kernels::moe::ExpertLora out{};
+        if (lora_ == nullptr) return out;
+        const std::string key = "blk." + std::to_string(layer) + ".ffn_down_exps.weight";
+        if (!has_lora(key)) return out;
+        const std::size_t bytes = lora::moe_factor_bytes(*lora_, lora::Apply::fold, key);
+        if (bytes == 0) return out;
+        void* mem = heap_.alloc(bytes, 256);
+        const std::vector<lora::MoeFactors> items =
+            lora::read_moe_factors(*lora_, lora::Apply::fold, key, mem, stream_, &uploader_);
+        SEPPIA_CHECK(items.size() <=
+                         static_cast<std::size_t>(kernels::moe::ExpertLora::k_max_adapters),
+                     "qwen4 load: too many stacked MoE LoRA adapters on " + key);
+        for (const lora::MoeFactors& mf : items) {
+            SEPPIA_CHECK(mf.row_offset == 0 && mf.out_rows == expected_out_rows,
+                         "qwen4 load: sliced MoE LoRA rows unsupported on " + key);
+            out.w2[out.n_w2++] = kernels::moe::LoraProj{
+                mf.a, mf.b, mf.a_experts, mf.b_experts, mf.rank, mf.scale};
+        }
+        lora_applied_.insert(std::string(lora::strip_prefixes(key)));
+        lora_bytes_ += bytes;
+        lora_expert_tensors_ += static_cast<int>(items.size());
+        return out;
     }
     const std::string& hf_prefix() const noexcept { return hf_prefix_; }
     const checkpoint::Bundle& bundle() const noexcept { return bundle_; }
@@ -2382,6 +2415,7 @@ class Loader {
     cuda::DeviceBuffer exl3_bad_cnt_;
     const lora::Stack* lora_ = nullptr;
     int lora_tensors_ = 0;
+    int lora_expert_tensors_ = 0;
     std::size_t lora_bytes_ = 0;
     std::unordered_set<std::string> lora_applied_;
     cuda::DeviceBuffer lora_wbf_stage_;
@@ -3216,6 +3250,7 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
             lw.moe.shared_gate_inp = ld.dense(mp + "shared_expert_gate.weight", 1, hidden,
                                               weights::DenseFormat::bf16);
         }
+        lw.moe.expert_lora = ld.load_experts_lora(il, hidden);
         w->resolved_policy.w13_expert[static_cast<std::size_t>(il)] = lw.moe.experts.w13_format;
         w->resolved_policy.w2_expert[static_cast<std::size_t>(il)] = lw.moe.experts.w2_format;
         if (ld.exl3_moe_layers() > 0 && ((il + 1) % 8) == 0) {
@@ -3235,8 +3270,10 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
         SEPPIA_CHECK(ld.read_exl3_bad_count() == 0u,
                      "qwen4 load: nonfinite or FP16-overflow weight after LoRA fold");
         char msg[256];
-        std::snprintf(msg, sizeof(msg), "qwen4: folded LoRA into %d dense tensor(s) (%.3f GiB)",
-                      ld.lora_tensors(), static_cast<double>(ld.lora_bytes()) / k_gib_bytes);
+        std::snprintf(msg, sizeof(msg),
+                      "qwen4: folded LoRA into %d dense tensor(s) (%.3f GiB) and %d expert adapter(s)",
+                      ld.lora_tensors(), static_cast<double>(ld.lora_bytes()) / k_gib_bytes,
+                      ld.lora_expert_tensors());
         log::info(msg);
     }
     const bool has_exl3 = ld.exl3_dense_count() > 0 || ld.exl3_transcoded_count() > 0 ||

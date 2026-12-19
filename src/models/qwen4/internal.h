@@ -391,6 +391,7 @@ struct PleWeights {
 struct MoeWeights {
     const __nv_bfloat16* router_w = nullptr;
     weights::Expert experts{};
+    kernels::moe::ExpertLora expert_lora{};
     kernels::moe::cache::Table cache{};
     int spill_index = -1;
     weights::Dense shared_gate{};

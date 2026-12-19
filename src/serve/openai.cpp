@@ -648,6 +648,27 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     parse_sampling_fields(body, defaults, static_cast<int>(fmt.tokenizer().vocab_size()),
                           req.sampling);
 
+    const auto thinking_temperature =
+        parse_float_field(body, "thinking_temperature", Bound{0.0, "0.0"}, Bound{2.0, "2.0"});
+    const auto answer_temperature =
+        parse_float_field(body, "answer_temperature", Bound{0.0, "0.0"}, Bound{2.0, "2.0"});
+    if (thinking_temperature.has_value() != answer_temperature.has_value()) {
+        throw BadRequest("'thinking_temperature' and 'answer_temperature' must be given together",
+                         "thinking_temperature");
+    }
+    if (thinking_temperature.has_value() && answer_temperature.has_value()) {
+        const std::optional<int32_t> close_tok = fmt.grammar_spec().think_close_token;
+        if (enable_thinking && close_tok.has_value()) {
+            req.sampling.temperature = static_cast<float>(*thinking_temperature);
+            req.sampling.phase_temperature = static_cast<float>(*answer_temperature);
+            req.sampling.phase_trigger_token = *close_tok;
+            req.sampling.phase_active = true;
+        } else {
+            req.sampling.temperature = static_cast<float>(*answer_temperature);
+            req.sampling.phase_active = false;
+        }
+    }
+
     if (const Json* ptc = find_non_null(body, "parallel_tool_calls")) {
         if (!ptc->is_boolean()) {
             throw BadRequest("'parallel_tool_calls' must be a boolean", "parallel_tool_calls");

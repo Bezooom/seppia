@@ -30,7 +30,7 @@ struct DtypeEntry {
     std::optional<weights::Storage> storage;
 };
 
-constexpr auto k_dtype_table = std::to_array<DtypeEntry>({
+constexpr auto k_dtype_table = seppia_to_array<DtypeEntry>({
     {"BOOL", 1, std::nullopt},
     {"U8", 1, weights::Storage::u8},
     {"I8", 1, weights::Storage::i8},

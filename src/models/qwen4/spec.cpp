@@ -277,6 +277,12 @@ SpecStats Qwen4Runtime::run_spec_decode(
     };
     sync_tree_mode(supports_tree_verify && !(constraint != nullptr && constraint->is_active()));
 
+    auto sync_phase_temperature = [&]() noexcept {
+        if (sampler.params.temperature == sampling.temperature) return;
+        sampler.params.temperature = sampling.temperature;
+        drafter.set_sampling(sampler.params.top_k, sampler.params.top_p);
+    };
+    sync_phase_temperature();
     drafter.set_sampling(sampler.params.top_k, sampler.params.top_p);
     bool tree_meta_queued = false;
     auto queue_tree_meta = [&](const draft::Proposal& p) {
@@ -343,6 +349,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
     };
 
     while (stats.generated_tokens < max_new_tokens) {
+        sync_phase_temperature();
         if (cancel.is_requested()) {
             stats.finish = FinishReason::cancelled;
             break;

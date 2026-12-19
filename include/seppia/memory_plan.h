@@ -27,7 +27,7 @@ enum class ExpertBacking : uint8_t {
 };
 
 inline constexpr auto k_expert_backing_names =
-    std::to_array<std::pair<std::string_view, ExpertBacking>>({
+    seppia_to_array<std::pair<std::string_view, ExpertBacking>>({
         {"none", ExpertBacking::none},
         {"pinned_ram", ExpertBacking::pinned_ram},
         {"file_mmap", ExpertBacking::file_mmap},

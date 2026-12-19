@@ -34,7 +34,7 @@
 namespace seppia::cli {
 namespace {
 
-constexpr auto k_log_levels = std::to_array<std::pair<std::string_view, log::Level>>({
+constexpr auto k_log_levels = seppia_to_array<std::pair<std::string_view, log::Level>>({
     {"trace", log::Level::trace},
     {"debug", log::Level::debug},
     {"info", log::Level::info},
