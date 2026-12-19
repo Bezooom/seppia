@@ -149,14 +149,14 @@ __device__ __forceinline__ void accum_mx_m1(const MxPack<k_fmt, Values> (&codes)
                                             float (&acc1)[Slots]) {
     uint32_t act_words[Values / 2];
     if constexpr (Values == 8) {
-        const uint4 p = *reinterpret_cast<const uint4*>(act_ptr);
+        const uint4 p = pdl_load_gpu_relaxed_u4(act_ptr);
         act_words[0] = p.x;
         act_words[1] = p.y;
         act_words[2] = p.z;
         act_words[3] = p.w;
     } else {
-        const uint4 p0 = *reinterpret_cast<const uint4*>(act_ptr);
-        const uint4 p1 = *reinterpret_cast<const uint4*>(act_ptr + 8);
+        const uint4 p0 = pdl_load_gpu_relaxed_u4(act_ptr);
+        const uint4 p1 = pdl_load_gpu_relaxed_u4(act_ptr + 8);
         act_words[0] = p0.x;
         act_words[1] = p0.y;
         act_words[2] = p0.z;
@@ -280,7 +280,6 @@ mx_gemv_m1_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict
     pdl_wait_fenced(zero_opaque);
     pdl_launch_dependents();
 
-    const __nv_bfloat16* const act = pdl_coherent(x);
 #pragma unroll 1
     for (int phase = p_beg; phase < p_end; ++phase) {
         Pack next_pack[k_slots];
@@ -288,7 +287,7 @@ mx_gemv_m1_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict
         if (phase + 1 < p_end) load_phase(phase + 1, next_pack, next_sc);
         const std::size_t col = static_cast<std::size_t>(phase) * k_phase_elems +
                                 static_cast<std::size_t>(lane) * ValuesPerLane;
-        accum_mx_m1<k_fmt, ValuesPerLane, k_slots>(cur_pack, cur_sc, act + col, acc0, acc1);
+        accum_mx_m1<k_fmt, ValuesPerLane, k_slots>(cur_pack, cur_sc, x + col, acc0, acc1);
         if (phase + 1 < p_end) {
 #pragma unroll
             for (int s = 0; s < k_slots; ++s) {
@@ -433,7 +432,7 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
         }
     };
 
-    auto stage_acts = [&](int stage, int group_k0, const __nv_bfloat16* act_coh) {
+    auto stage_acts = [&](int stage, int group_k0) {
         auto& act_sm = shared.staging.acts[stage];
         constexpr int k_items = 8 * (k_tile_k / 8);
         for (int item = lane; item < k_items; item += 32) {
@@ -441,9 +440,9 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
             const int k8 = item & 7;
             void* dst = &act_sm[warp][tok * k_tile_k + shared_col_swizzle_64(tok, k8 * 8)];
             const int src_tok = (tok < active_m) ? tok : 0;
-            const void* src = act_coh + static_cast<std::size_t>(src_tok) * cols + group_k0 +
+            const void* src = x + static_cast<std::size_t>(src_tok) * cols + group_k0 +
                               warp * k_tile_k + k8 * 8;
-            cp_async_ca16_zfill(dst, src, (tok < active_m) ? 16 : 0);
+            cp_async16(dst, src, (tok < active_m) ? 16 : 0);
         }
     };
 
@@ -553,10 +552,9 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
     if (g_beg < g_end) stage_codes(0, g_beg * k_group_k);
     pdl_wait_fenced(zero_opaque);
     pdl_launch_dependents();
-    const __nv_bfloat16* const act_coh = pdl_coherent(x);
 
     if (g_beg < g_end) {
-        stage_acts(0, g_beg * k_group_k, act_coh);
+        stage_acts(0, g_beg * k_group_k);
         cp_async_commit();
     }
 
@@ -571,7 +569,7 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
             const int next_stage = cur_stage ^ 1;
             const int next_k0 = (g_beg + gi + 1) * k_group_k;
             stage_codes(next_stage, next_k0);
-            stage_acts(next_stage, next_k0, act_coh);
+            stage_acts(next_stage, next_k0);
             cp_async_commit();
         }
         multiply_group(cur_stage, cur_k0);
@@ -668,7 +666,7 @@ mx_splitk_reduce_kernel(const float* __restrict__ split_partial, int split_k, in
 
     pdl_wait();
     const float* const tile_base =
-        pdl_coherent(split_partial) + static_cast<std::size_t>(bx) * split_k * 128u;
+        split_partial + static_cast<std::size_t>(bx) * split_k * 128u;
     if constexpr (k_pair) {
         const int total_items = 8 * active_m;
         for (int idx = tid; idx < total_items; idx += 128) {
@@ -682,8 +680,8 @@ mx_splitk_reduce_kernel(const float* __restrict__ split_partial, int split_k, in
             float us = 0.0f;
             for (int sk = 0; sk < split_k; ++sk) {
                 const float* p = tile_base + static_cast<std::size_t>(sk) * 128u;
-                gs += p[g_off];
-                us += p[u_off];
+                gs += pdl_load_gpu_relaxed_f32(p + g_off);
+                us += pdl_load_gpu_relaxed_f32(p + u_off);
             }
             out_bf16[static_cast<std::size_t>(tok) * rows + r] = swiglu_bf16_from_f32(gs, us);
         }
@@ -697,7 +695,8 @@ mx_splitk_reduce_kernel(const float* __restrict__ split_partial, int split_k, in
             const std::size_t off = static_cast<std::size_t>(tok) * 16u + r_loc;
             float sum = 0.0f;
             for (int sk = 0; sk < split_k; ++sk) {
-                sum += tile_base[static_cast<std::size_t>(sk) * 128u + off];
+                sum += pdl_load_gpu_relaxed_f32(tile_base + static_cast<std::size_t>(sk) * 128u +
+                                                off);
             }
             out_bf16[static_cast<std::size_t>(tok) * rows + r] = __float2bfloat16_rn(sum);
         }
@@ -839,10 +838,10 @@ __device__ __forceinline__ void load_x_block32(const uint32_t* x_u32, int m, int
         const std::size_t stride_u32 = static_cast<std::size_t>(cols) >> 1;
         const uint32_t* xr = x_u32 + static_cast<std::size_t>(gid) * stride_u32 +
                              static_cast<std::size_t>(blk) * 16u;
-        b_lo[0] = xr[gth];
-        b_lo[1] = xr[4 + gth];
-        b_hi[0] = has_hi ? xr[8 + gth] : 0u;
-        b_hi[1] = has_hi ? xr[12 + gth] : 0u;
+        b_lo[0] = pdl_load_gpu_relaxed_u32(xr + gth);
+        b_lo[1] = pdl_load_gpu_relaxed_u32(xr + 4 + gth);
+        b_hi[0] = has_hi ? pdl_load_gpu_relaxed_u32(xr + 8 + gth) : 0u;
+        b_hi[1] = has_hi ? pdl_load_gpu_relaxed_u32(xr + 12 + gth) : 0u;
     } else {
         b_lo[0] = b_lo[1] = b_hi[0] = b_hi[1] = 0u;
     }
@@ -875,7 +874,6 @@ mx_decode_bf16_kernel(const uint32_t* __restrict__ x_u32, int m, const void* __r
     const int row0 = (static_cast<int>(blockIdx.x) * k_tiles + tile_in_cta) * 16;
 
     pdl_wait();
-    const uint32_t* const act_u32 = pdl_coherent(x_u32);
 
     const int r0 = row0 + gid;
     const int r1 = r0 + 8;
@@ -888,7 +886,7 @@ mx_decode_bf16_kernel(const uint32_t* __restrict__ x_u32, int m, const void* __r
             const bool has_hi = (blk * 32 + 16) < cols;
             uint32_t b_lo[2];
             uint32_t b_hi[2];
-            load_x_block32(act_u32, m, cols, blk, gid, gth, has_hi, b_lo, b_hi);
+            load_x_block32(x_u32, m, cols, blk, gid, gth, has_hi, b_lo, b_hi);
             mma_mx_block32<k_fmt, E>(w_data, w_scales, rows, cols, n_blks, r0, r1, blk, gid, gth,
                                      has_hi, b_lo[0], b_lo[1], b_hi[0], b_hi[1], acc);
         }
@@ -942,7 +940,6 @@ mx_decode_gate_up_bf16_kernel(const uint32_t* __restrict__ x_u32, int m,
     const int row0 = (static_cast<int>(blockIdx.x) * k_tiles + tile_in_cta) * 16;
 
     pdl_wait();
-    const uint32_t* const act_u32 = pdl_coherent(x_u32);
 
     const int r0 = row0 + gid;
     const int r1 = r0 + 8;
@@ -958,7 +955,7 @@ mx_decode_gate_up_bf16_kernel(const uint32_t* __restrict__ x_u32, int m,
                 const bool has_hi = (blk * 32 + 16) < cols;
                 uint32_t b_lo[2];
                 uint32_t b_hi[2];
-                load_x_block32(act_u32, m, cols, blk, gid, gth, has_hi, b_lo, b_hi);
+                load_x_block32(x_u32, m, cols, blk, gid, gth, has_hi, b_lo, b_hi);
                 mma_mx_block32<k_fmt, E>(wg_data, wg_scales, rows, cols, n_blks, r0, r1, blk, gid,
                                          gth, has_hi, b_lo[0], b_lo[1], b_hi[0], b_hi[1], acc_g);
             }
@@ -976,7 +973,7 @@ mx_decode_gate_up_bf16_kernel(const uint32_t* __restrict__ x_u32, int m,
                 const bool has_hi = (blk * 32 + 16) < cols;
                 uint32_t b_lo[2];
                 uint32_t b_hi[2];
-                load_x_block32(act_u32, m, cols, blk, gid, gth, has_hi, b_lo, b_hi);
+                load_x_block32(x_u32, m, cols, blk, gid, gth, has_hi, b_lo, b_hi);
                 mma_mx_block32<k_fmt, E>(wu_data, wu_scales, rows, cols, n_blks, r0, r1, blk, gid,
                                          gth, has_hi, b_lo[0], b_lo[1], b_hi[0], b_hi[1], acc_u);
             }
