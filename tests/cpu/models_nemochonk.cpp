@@ -406,6 +406,149 @@ void test_tekken_chat_template_and_tool_fallback() {
     SEPPIA_TEST_EQ(comp.content, std::string("  Hello"));
 }
 
+void test_jinja_unary_minus_after_keywords() {
+    const std::array<std::string_view, 4> specials = {"<unk>", "<s>", "</s>", "[INST]"};
+    const text::Tokenizer tok =
+        text::Tokenizer::from_json(seppia::test::make_byte_tokenizer_json(specials));
+    const text::ChatDialect dial{};
+
+    const std::string tpl =
+        R"jinja({%- set x = 5 -%}
+{%- set a = 1 if false else -1 -%}
+{%- set b = 1 if false else -x -%}
+{%- set c = 1 if false else - 2 -%}
+{%- set d = 1 if -1 < 0 else 0 -%}
+{%- set e = 2 if false else (3 if -2 < -1 else 0) -%}
+{%- set f = (true and -3) -%}
+{%- set g = (false or -4) -%}
+{%- set h = 1 if not -0 else 0 -%}
+{%- set k = (x - 1) -%}
+{%- set obj = namespace(in=10) -%}
+{%- set m = (obj.in - 1) -%}
+{%- set p = +7 -%}
+{%- set run = namespace(strip_idx=2, think=false) -%}
+{%- set msg = messages[0] -%}
+{%- set strip = run.strip_idx if msg.role == 'assistant' and not run.think else -1 -%}
+{{ a }},{{ b }},{{ c }},{{ d }},{{ e }},{{ f }},{{ g }},{{ h }},{{ k }},{{ m }},{{ p }},{{ strip }})jinja";
+
+    const text::ChatFormat fmt = text::ChatFormat::from_parts(tok, tpl, dial);
+    const nlohmann::ordered_json msgs =
+        nlohmann::ordered_json::parse(R"([{"role":"user","content":"hi"}])");
+    text::ChatOptions opts{};
+    const text::RenderedPrompt rendered = fmt.render(msgs, nlohmann::ordered_json::array(), opts);
+    SEPPIA_TEST_EQ(rendered.text, std::string("-1,-5,-2,1,3,-3,-4,1,4,9,7,-1"));
+
+    const std::string elif_tpl =
+        R"jinja({%- if false -%}no{%- elif -5 < 0 -%}yes{%- else -%}no{%- endif -%})jinja";
+    const text::ChatFormat elif_fmt = text::ChatFormat::from_parts(tok, elif_tpl, dial);
+    SEPPIA_TEST_EQ(elif_fmt.render(msgs, nlohmann::ordered_json::array(), opts).text,
+                   std::string("yes"));
+}
+
+void test_moe_spill_slots_match_memory_plan() {
+    const nc::Schedule sched = nc::parse_hybrid_pattern(nc::k_nano_pattern);
+    constexpr int k_experts = 512;
+    constexpr int k_top_k = 10;
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+    constexpr std::size_t k_mib = std::size_t{1} << 20;
+    constexpr std::size_t k_kib = std::size_t{1} << 10;
+
+    auto make_fp = [&]() {
+        gpu::ModelFootprint fp{};
+        fp.static_dense_bytes = std::size_t{5500} * k_mib;
+        fp.embed_bytes = std::size_t{1536} * k_mib;
+        fp.decode_scratch_bytes = 256 * k_mib;
+        fp.prefill_peak_bytes = 512 * k_mib;
+        fp.graph_overhead_bytes = 256 * k_mib;
+        fp.drafter_bytes = std::size_t{1800} * k_mib;
+        fp.vmm_plane_overhead_per_layer_bytes = 8 * k_mib;
+        fp.supports_nvme_experts = false;
+        fp.default_kv_format = kv::Format::int8;
+        fp.kv_by_format[static_cast<std::size_t>(kv::Format::int8)] =
+            gpu::KvFormatFootprint{.page_tokens = 16, .bytes_per_page = 64 * k_kib, .fixed_bytes = 0};
+        for (int b = 0; b < sched.num_blocks(); ++b) {
+            if (sched.blocks[static_cast<std::size_t>(b)].ffn != nc::FfnKind::moe) continue;
+            fp.moe_layers.push_back(gpu::LayerExpertFootprint{
+                .layer = b,
+                .experts = k_experts,
+                .top_k = k_top_k,
+                .expert_slab_bytes = std::size_t{3260} << 10,
+                .size_class_id = 0,
+            });
+        }
+        return fp;
+    };
+
+    gpu::DeviceSnapshot dev3090{};
+    dev3090.device_id = 0;
+    dev3090.total_vram_bytes = 24 * k_gib;
+    dev3090.cuda_free_bytes = 23 * k_gib;
+    dev3090.is_blas_prewarmed = true;
+
+    gpu::HostSnapshot host64{};
+    host64.mem = HostMemInfo{std::size_t{65704808} * 1024u, std::size_t{60824104} * 1024u,
+                             std::size_t{60824104} * 1024u, 0};
+    host64.pin_limit_bytes = default_host_pin_limit_bytes(host64.mem.total_bytes, false);
+    host64.pin_headroom_bytes = 2 * k_gib;
+
+    const gpu::ModelFootprint fp = make_fp();
+    const std::array<gpu::DeviceSnapshot, 1> devs{dev3090};
+
+    for (bool has_drafter : {false, true}) {
+        gpu::PlanRequest req{};
+        req.kv_format = kv::Format::int8;
+        req.ctx = gpu::CtxLimit{gpu::CtxMode::auto_fit, 65536};
+        req.kv_grow = true;
+        req.has_drafter = has_drafter;
+        req.max_decode_m = has_drafter ? 8 : 1;
+
+        const gpu::MemoryPlan plan = gpu::plan_memory(devs, host64, fp, req);
+        SEPPIA_TEST_CHECK(plan.is_feasible);
+        SEPPIA_TEST_EQ(plan.expert_layers.size(), static_cast<std::size_t>(sched.num_moe));
+
+        const nc::MoeSpillSlotPlan resolved =
+            nc::resolve_moe_spill_slots(plan, sched, k_experts, k_top_k);
+        SEPPIA_TEST_CHECK(resolved.is_spilled);
+        SEPPIA_TEST_EQ(resolved.floor_slots, 0);
+
+        std::size_t planned_total = 0;
+        std::size_t resolved_total = 0;
+        const int expect_fs = req.max_decode_m * k_top_k;
+        for (std::size_t i = 0; i < plan.expert_layers.size(); ++i) {
+            SEPPIA_TEST_EQ(plan.expert_layers[i].fetch_scratch_slots, expect_fs);
+            SEPPIA_TEST_EQ(resolved.layer_fetch_scratch_slots[i],
+                           plan.expert_layers[i].fetch_scratch_slots);
+            SEPPIA_TEST_CHECK(resolved.layer_fetch_scratch_slots[i] +
+                                  resolved.layer_vram_slots[i] <
+                              k_experts);
+            planned_total += static_cast<std::size_t>(plan.expert_layers[i].primary_vram_slots +
+                                                      plan.expert_layers[i].fetch_scratch_slots);
+            resolved_total += static_cast<std::size_t>(resolved.layer_vram_slots[i] +
+                                                       resolved.layer_fetch_scratch_slots[i]);
+        }
+        SEPPIA_TEST_EQ(resolved_total, planned_total);
+    }
+
+    gpu::MemoryPlan zero_lru_plan{};
+    for (int b = 0; b < sched.num_blocks(); ++b) {
+        if (sched.blocks[static_cast<std::size_t>(b)].ffn != nc::FfnKind::moe) continue;
+        zero_lru_plan.expert_layers.push_back(gpu::LayerExpertPlan{
+            .layer = b,
+            .fetch_scratch_slots = 80,
+            .primary_vram_slots = 0,
+            .ram_slots = k_experts,
+        });
+    }
+    const nc::MoeSpillSlotPlan zero_lru =
+        nc::resolve_moe_spill_slots(zero_lru_plan, sched, k_experts, k_top_k);
+    SEPPIA_TEST_CHECK(zero_lru.is_spilled);
+    SEPPIA_TEST_EQ(zero_lru.floor_slots, 0);
+    for (int i = 0; i < sched.num_moe; ++i) {
+        SEPPIA_TEST_EQ(zero_lru.layer_vram_slots[static_cast<std::size_t>(i)], 0);
+        SEPPIA_TEST_EQ(zero_lru.layer_fetch_scratch_slots[static_cast<std::size_t>(i)], 80);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -415,5 +558,7 @@ int main() {
     test_names_and_probe();
     test_nemochonk_concurrent_host_paths();
     test_tekken_chat_template_and_tool_fallback();
+    test_jinja_unary_minus_after_keywords();
+    test_moe_spill_slots_match_memory_plan();
     return 0;
 }

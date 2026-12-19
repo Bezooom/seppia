@@ -482,6 +482,8 @@ StackedProjGroup build_stacked_proj_group(
         if (j == i + 1) {
             weights::Dense w = items[static_cast<std::size_t>(i)].first;
             if (w.format == weights::DenseFormat::q8_0) {
+                SEPPIA_CHECK(w.scales != nullptr,
+                             "nemochonk::build_stacked_proj_group: q8_0 requires split scales");
                 const std::size_t elems = static_cast<std::size_t>(w.rows) *
                                           static_cast<std::size_t>(w.cols);
                 const std::size_t ds_bytes = (elems / 32) * sizeof(uint16_t);
@@ -941,66 +943,15 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     const int r_gdp = arch.num_householder;
     const int ch_gdp = gdp_channels(h_gdp, qk_gdp, v_gdp, r_gdp);
 
-    const int num_moe = arch.schedule.num_moe;
-    std::vector<int> layer_vram_slots(static_cast<std::size_t>(std::max(1, num_moe)), m.experts);
-    int min_planned = m.experts;
-    std::size_t total_planned_slots = 0;
-    bool any_spill = false;
-    for (int mi = 0; mi < num_moe; ++mi) {
-        int slots = m.experts;
-        for (const gpu::LayerExpertPlan& lep : cfg.memory_plan.expert_layers) {
-            if (lep.ram_slots > 0 && lep.primary_vram_slots > 0 &&
-                lep.primary_vram_slots < m.experts) {
-                slots = std::min(slots, lep.primary_vram_slots);
-                any_spill = true;
-            }
-        }
-        layer_vram_slots[static_cast<std::size_t>(mi)] = slots;
-        min_planned = std::min(min_planned, slots);
-        total_planned_slots += static_cast<std::size_t>(slots);
-    }
-    const bool spill_experts = any_spill && min_planned > 0 && min_planned < m.experts;
-    const int cache_fetch_slots =
-        spill_experts ? std::min(m.experts - 1, k_max_decode_m * m.top_k) : 0;
-    const int max_allowed_slots =
-        spill_experts ? std::max(0, m.experts - 1 - cache_fetch_slots) : 0;
-    const int floor_slots = spill_experts ? std::min(max_allowed_slots, m.top_k * 2) : 0;
-    if (spill_experts) {
-        static constexpr std::array<float, 28> k_miss_weights = {
-            1.412f, 1.412f, 1.412f, 1.353f, 1.324f, 1.265f, 1.059f, 1.059f, 1.059f, 1.059f,
-            1.059f, 1.059f, 0.941f, 0.941f, 0.941f, 0.941f, 0.941f, 0.941f, 0.941f, 0.941f,
-            0.824f, 0.824f, 0.824f, 0.824f, 0.735f, 0.735f, 0.735f, 0.735f,
-        };
-        if (num_moe == static_cast<int>(k_miss_weights.size())) {
-            double wsum = 0.0;
-            for (float wt : k_miss_weights) wsum += wt;
-            std::size_t assigned = 0;
-            for (int mi = 0; mi < num_moe; ++mi) {
-                const double raw =
-                    static_cast<double>(total_planned_slots) *
-                    k_miss_weights[static_cast<std::size_t>(mi)] / wsum;
-                const int s = std::clamp(static_cast<int>(std::floor(raw)), floor_slots,
-                                         max_allowed_slots);
-                layer_vram_slots[static_cast<std::size_t>(mi)] = s;
-                assigned += static_cast<std::size_t>(s);
-            }
-            for (int mi = 0; mi < num_moe && assigned < total_planned_slots; ++mi) {
-                int& s = layer_vram_slots[static_cast<std::size_t>(mi)];
-                if (s < max_allowed_slots) {
-                    ++s;
-                    ++assigned;
-                }
-            }
-        } else {
-            for (int& s : layer_vram_slots) {
-                s = std::clamp(s, floor_slots, max_allowed_slots);
-            }
-        }
-    }
+    const MoeSpillSlotPlan spill_plan =
+        resolve_moe_spill_slots(cfg.memory_plan, arch.schedule, m.experts, m.top_k);
+    const bool spill_experts = spill_plan.is_spilled;
+    bool have_cache_layer = false;
 
     auto init_spilled_expert_cache =
         [&](LayerWeights& lw, weights::Expert& exp, std::size_t w1_stride, std::size_t w2_stride,
-            int layer_slots, const std::function<void(std::byte*, std::byte*)>& fill_host) {
+            int layer_slots, int fetch_scratch_slots,
+            const std::function<void(std::byte*, std::byte*)>& fill_host) {
             const std::size_t w1_total = w1_stride * static_cast<std::size_t>(m.experts);
             const std::size_t w2_total = w2_stride * static_cast<std::size_t>(m.experts);
             const std::size_t host_bytes = w1_total + w2_total;
@@ -1017,13 +968,14 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             w->moe_host_layers++;
             w->moe_host_bytes += host_bytes;
 
-            const int clamped_slots = std::clamp(layer_slots, floor_slots, max_allowed_slots);
+            const int max_lru = std::max(0, m.experts - 1 - fetch_scratch_slots);
+            const int clamped_slots = std::clamp(layer_slots, 0, max_lru);
             const std::size_t total_slots =
-                static_cast<std::size_t>(cache_fetch_slots + clamped_slots);
+                static_cast<std::size_t>(fetch_scratch_slots + clamped_slots);
             auto make_plane = [&](std::size_t stride) -> std::byte* {
                 MoeCachePlane mp{};
                 mp.stride_bytes = stride;
-                mp.fetch_scratch_slots = cache_fetch_slots;
+                mp.fetch_scratch_slots = fetch_scratch_slots;
                 mp.max_slots = clamped_slots;
                 mp.heap = cuda::vmm_supported() ? cuda::Heap{} : cuda::Heap::make_fallback();
                 const std::size_t bytes = total_slots * stride;
@@ -1042,10 +994,10 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             std::byte* d_w1 = make_plane(w1_stride);
             std::byte* d_w2 = make_plane(w2_stride);
             const std::size_t tbytes =
-                kernels::moe::cache::bytes(m.experts, clamped_slots, cache_fetch_slots);
+                kernels::moe::cache::bytes(m.experts, clamped_slots, fetch_scratch_slots);
             void* tmem = w->heap.alloc(tbytes, model::k_align_bytes);
             lw.moe.cache =
-                kernels::moe::cache::bind(tmem, m.experts, clamped_slots, cache_fetch_slots);
+                kernels::moe::cache::bind(tmem, m.experts, clamped_slots, fetch_scratch_slots);
             lw.moe.cache.plane_count = 2;
             lw.moe.cache.planes[0] = kernels::moe::cache::Plane{h_w1, d_w1, w1_stride};
             lw.moe.cache.planes[1] = kernels::moe::cache::Plane{h_w2, d_w2, w2_stride};
@@ -1053,10 +1005,10 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             exp.w13 = d_w1;
             exp.w2 = d_w2;
             w->moe_cache_max_slots =
-                w->moe_cache_max_slots == 0 ? clamped_slots
-                                            : std::min(w->moe_cache_max_slots, clamped_slots);
+                have_cache_layer ? std::min(w->moe_cache_max_slots, clamped_slots) : clamped_slots;
+            have_cache_layer = true;
             w->moe_cache_live_slots = w->moe_cache_max_slots;
-            w->moe_cache_floor_slots = std::min(w->moe_cache_max_slots, floor_slots);
+            w->moe_cache_floor_slots = std::min(w->moe_cache_max_slots, spill_plan.floor_slots);
             w->moe_cache_slot_bytes = w1_stride + w2_stride;
         };
 
@@ -1268,7 +1220,10 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 exp.w13_format = *ef1;
                 exp.w2_format = *ef2;
 
-                if (!spill_experts) {
+                const std::size_t moe_idx = static_cast<std::size_t>(bs.moe_index);
+                const bool layer_spilled =
+                    spill_experts && spill_plan.layer_vram_slots[moe_idx] < m.experts;
+                if (!layer_spilled) {
                     void* w1_dev = w->heap.alloc(up_ti->bytes, model::k_align_bytes);
                     void* w2_dev = w->heap.alloc(dn_ti->bytes, model::k_align_bytes);
                     stream_tensor_to_dev(bundle, *up_ti, w1_dev, ctx.uploader, stream);
@@ -1279,8 +1234,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     const std::size_t w1_stride = up_ti->bytes / static_cast<std::size_t>(m.experts);
                     const std::size_t w2_stride = dn_ti->bytes / static_cast<std::size_t>(m.experts);
                     init_spilled_expert_cache(
-                        lw, exp, w1_stride, w2_stride,
-                        layer_vram_slots[static_cast<std::size_t>(bs.moe_index)],
+                        lw, exp, w1_stride, w2_stride, spill_plan.layer_vram_slots[moe_idx],
+                        spill_plan.layer_fetch_scratch_slots[moe_idx],
                         [&](std::byte* h_w1, std::byte* h_w2) {
                             bundle.read_bytes(up_ti->name, h_w1, up_ti->bytes);
                             bundle.read_bytes(dn_ti->name, h_w2, dn_ti->bytes);
@@ -1347,10 +1302,13 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                                                         arch.moe_latent_dim, arch.moe_inter_size);
                 };
 
-                if (spill_experts) {
+                const std::size_t moe_idx = static_cast<std::size_t>(bs.moe_index);
+                const bool layer_spilled =
+                    spill_experts && spill_plan.layer_vram_slots[moe_idx] < m.experts;
+                if (layer_spilled) {
                     init_spilled_expert_cache(
-                        lw, exp, w1_exp_bytes, w2_exp_bytes,
-                        layer_vram_slots[static_cast<std::size_t>(bs.moe_index)],
+                        lw, exp, w1_exp_bytes, w2_exp_bytes, spill_plan.layer_vram_slots[moe_idx],
+                        spill_plan.layer_fetch_scratch_slots[moe_idx],
                         [&](std::byte* h_w1, std::byte* h_w2) {
                             for (int e = 0; e < m.experts; ++e) {
                                 repack_expert(e, h_w1 + static_cast<std::size_t>(e) * w1_exp_bytes,

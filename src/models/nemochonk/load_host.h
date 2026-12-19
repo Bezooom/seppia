@@ -1,9 +1,23 @@
 #pragma once
 
+#include "seppia/memory_plan.h"
+#include "models/nemochonk/arch.h"
+
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace seppia::models::nemochonk {
+
+struct MoeSpillSlotPlan {
+    bool is_spilled = false;
+    int floor_slots = 0;
+    std::vector<int> layer_vram_slots;
+    std::vector<int> layer_fetch_scratch_slots;
+};
+
+MoeSpillSlotPlan resolve_moe_spill_slots(const gpu::MemoryPlan& plan, const Schedule& schedule,
+                                         int num_experts, int top_k);
 
 void reorder_updates_bf16(const uint16_t* src, uint16_t* dst, int n_heads, int num_updates,
                           int head_dim, int cols);

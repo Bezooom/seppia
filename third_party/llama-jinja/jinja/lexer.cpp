@@ -27,6 +27,11 @@ static void string_rstrip(std::string& s, const char* chars) {
     }
 }
 
+static bool is_unary_prefix_keyword(const std::string& val) {
+    return val == "if" || val == "elif" || val == "else" || val == "and" || val == "or" ||
+           val == "not" || val == "in" || val == "is" || val == "return";
+}
+
 lexer_result lexer::tokenize(const std::string& source) {
     std::vector<token> tokens;
 
@@ -233,19 +238,29 @@ lexer_result lexer::tokenize(const std::string& source) {
             if (last_token_type == token::text || last_token_type == token::eof) {
                 throw lexer_exception(std::string("unexpected character: ") + ch, source, pos);
             }
+            bool is_binary_prev = false;
             switch (last_token_type) {
-            case token::identifier:
+            case token::identifier: {
+                const bool after_dot =
+                    tokens.size() >= 2 && tokens[tokens.size() - 2].t == token::dot;
+                is_binary_prev = after_dot || !is_unary_prefix_keyword(tokens.back().value);
+                break;
+            }
             case token::numeric_literal:
             case token::string_literal:
             case token::close_paren:
             case token::close_square_bracket:
                 // Part of a binary operator
                 // a - 1, 1 - 1, true - 1, "apple" - 1, (1) - 1, a[1] - 1
-                // Continue parsing normally
+                is_binary_prev = true;
                 break;
-            default: {
+            default:
+                is_binary_prev = false;
+                break;
+            }
+            if (!is_binary_prev) {
                 // Is part of a unary operator
-                // (-1), [-1], (1 + -1), not -1, -apple
+                // (-1), [-1], (1 + -1), not -1, else -1, -apple
                 ++pos; // Consume the operator
 
                 // Check for numbers following the unary operator
@@ -254,7 +269,6 @@ lexer_result lexer::tokenize(const std::string& source) {
                 token::type t     = num.empty() ? token::unary_operator : token::numeric_literal;
                 tokens.push_back({t, value, start_pos});
                 continue;
-            }
             }
         }
 

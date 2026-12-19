@@ -221,11 +221,12 @@ void test_layer1_vram_and_host_budget() {
     SEPPIA_TEST_EQ(vram::fit_resident(20 * k_gib, blocks), 4);
 
     SEPPIA_TEST_EQ(default_host_pin_limit_bytes(64 * k_gib, true), 32 * k_gib);
-    SEPPIA_TEST_EQ(default_host_pin_limit_bytes(64 * k_gib, false),
-                   (64 * k_gib * 45) / 100);
+    SEPPIA_TEST_EQ(default_host_pin_limit_bytes(64 * k_gib, false), 48 * k_gib);
     SEPPIA_TEST_EQ(default_host_pin_limit_bytes(4 * k_gib, true), 2 * k_gib);
-    SEPPIA_TEST_EQ(default_host_pin_limit_bytes(4 * k_gib, false), (4 * k_gib * 45) / 100);
+    SEPPIA_TEST_EQ(default_host_pin_limit_bytes(4 * k_gib, false), 2 * k_gib);
     SEPPIA_TEST_EQ(default_host_pin_limit_bytes(6 * k_gib, true), 2 * k_gib);
+    SEPPIA_TEST_EQ(default_host_pin_limit_bytes(6 * k_gib, false), 2 * k_gib);
+    SEPPIA_TEST_EQ(default_host_pin_limit_bytes(16 * k_gib, false), 12 * k_gib);
 
     const HostMemInfo m64{64 * k_gib, 20 * k_gib, 20 * k_gib, 0};
     SEPPIA_TEST_EQ(vram::probe_host_budget(m64, 0, 28 * k_gib, 1 * k_gib, false, false, true),
@@ -469,7 +470,7 @@ void test_mutation_proof_and_conservation_invariants() {
 
         gpu::PlanRequest r_fixed = r_auto;
         r_fixed.kv_host_mode = tier::HostMode::fixed_bytes;
-        r_fixed.kv_host_budget_bytes = 80 * k_gib;
+        r_fixed.kv_host_budget_bytes = 100 * k_gib;
         const auto p_bad = gpu::plan_memory(devs, h128, dense, r_fixed);
         SEPPIA_TEST_CHECK(!p_bad.is_feasible);
 
@@ -1020,7 +1021,7 @@ void test_moe_host_budget_matrix() {
 
     const std::array<gpu::DeviceSnapshot, 1> devs{make_dev(0, 24, 23, false, false, true)};
     const gpu::HostSnapshot host = make_host(64, 48, false);
-    const std::size_t over_pin_cap = 40 * k_gib;
+    const std::size_t over_pin_cap = 50 * k_gib;
 
     gpu::PlanRequest base_req{};
     base_req.kv_format = kv::Format::fp8;
@@ -1099,8 +1100,7 @@ void test_low_host_ram_fail_closed() {
     req.kv_grow = true;
     req.max_decode_m = 4;
 
-    for (std::size_t ram_gib : {std::size_t{16}, std::size_t{20}, std::size_t{24},
-                                std::size_t{30}, std::size_t{34}}) {
+    for (std::size_t ram_gib : {std::size_t{12}, std::size_t{16}, std::size_t{20}}) {
         const gpu::HostSnapshot host = make_host(ram_gib, ram_gib - 2, false);
         const auto plan = gpu::plan_memory(devs, host, fp, req);
         SEPPIA_TEST_CHECK(!plan.is_feasible);
@@ -1110,7 +1110,7 @@ void test_low_host_ram_fail_closed() {
 
     gpu::ModelFootprint fp_nvme = fp;
     fp_nvme.supports_nvme_experts = true;
-    const auto ok_nvme = gpu::plan_memory(devs, make_host(24, 20, false), fp_nvme, req);
+    const auto ok_nvme = gpu::plan_memory(devs, make_host(16, 14, false), fp_nvme, req);
     assert_plan_conservation(ok_nvme, devs, fp_nvme);
     int nvme_total = 0;
     for (const auto& lp : ok_nvme.expert_layers) nvme_total += lp.nvme_slots;
@@ -1161,7 +1161,7 @@ void test_ple_io_modes_planning() {
     fp.aux_mmap_bytes = 6 * k_gib;
     const std::array<gpu::DeviceSnapshot, 1> devs{make_dev(0, 24, 22, false, false, true)};
     const gpu::HostSnapshot host_big = make_host(64, 48, false);
-    const gpu::HostSnapshot host_tight = make_host(12, 10, false);
+    const gpu::HostSnapshot host_tight = make_host(8, 6, false);
 
     gpu::PlanRequest req{};
     req.kv_format = kv::Format::k8v4;

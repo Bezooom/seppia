@@ -161,6 +161,10 @@ squared_relu_tanh_kernel(T* __restrict__ x, std::size_t count, float clamp) {
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * k_block_threads + threadIdx.x;
     if (i >= count) return;
     const float v = to_f32(x[i]);
+    if (v <= 0.0f) {
+        x[i] = from_f32<T>(0.0f);
+        return;
+    }
     const float t = clamp > 0.0f ? (clamp * tanhf(v / clamp)) : v;
     const float r = t > 0.0f ? t : 0.0f;
     x[i] = from_f32<T>(isnan(v) ? v : (r * r));
@@ -177,9 +181,13 @@ squared_relu_tanh_to_q8_1_kernel(__nv_bfloat16* __restrict__ x, int total_blocks
 
     const std::size_t off = static_cast<std::size_t>(blk) * 32u + static_cast<std::size_t>(lane);
     const float v = to_f32(x[off]);
-    const float t = clamp > 0.0f ? (clamp * tanhf(v / clamp)) : v;
-    const float r = t > 0.0f ? t : 0.0f;
-    const __nv_bfloat16 bf = __float2bfloat16_rn(isnan(v) ? v : (r * r));
+    float out_v = 0.0f;
+    if (!(v <= 0.0f)) {
+        const float t = clamp > 0.0f ? (clamp * tanhf(v / clamp)) : v;
+        const float r = t > 0.0f ? t : 0.0f;
+        out_v = isnan(v) ? v : (r * r);
+    }
+    const __nv_bfloat16 bf = __float2bfloat16_rn(out_v);
     x[off] = bf;
     const float qv = __bfloat162float(bf);
     float d = 0.0f;

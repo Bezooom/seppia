@@ -34,7 +34,9 @@ constexpr std::size_t default_host_pin_limit_bytes(std::size_t total_bytes,
     constexpr std::size_t k_os_reserve_bytes = std::size_t{4} << 30;
     const std::size_t frac_bytes =
         is_windows ? (total_bytes / 2)
-                   : ((total_bytes / 20) * 9 + ((total_bytes % 20) * 9) / 20);
+                   : (total_bytes > k_os_reserve_bytes
+                          ? ((total_bytes / 4) * 3 + ((total_bytes % 4) * 3) / 4)
+                          : (total_bytes / 2));
     return total_bytes > k_os_reserve_bytes ? std::min(frac_bytes, total_bytes - k_os_reserve_bytes)
                                             : frac_bytes;
 }

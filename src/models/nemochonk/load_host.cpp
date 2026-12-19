@@ -4,6 +4,7 @@
 #include "models/nemochonk/arch.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -315,6 +316,116 @@ void swizzle_mxfp8_scales_host(const uint8_t* linear_e8m0, uint8_t* swizzled_e8m
             swizzled_e8m0[dst_idx] = src_row[kb];
         }
     }
+}
+
+MoeSpillSlotPlan resolve_moe_spill_slots(const gpu::MemoryPlan& plan, const Schedule& schedule,
+                                         int num_experts, int top_k) {
+    MoeSpillSlotPlan out{};
+    const int num_moe = schedule.num_moe;
+    out.layer_vram_slots.assign(static_cast<std::size_t>(std::max(0, num_moe)), num_experts);
+    out.layer_fetch_scratch_slots.assign(static_cast<std::size_t>(std::max(0, num_moe)), 0);
+    if (num_moe <= 0 || num_experts <= 1 || plan.expert_layers.empty()) return out;
+
+    std::vector<int> moe_block_idx;
+    moe_block_idx.reserve(static_cast<std::size_t>(num_moe));
+    for (int b = 0; b < schedule.num_blocks(); ++b) {
+        if (schedule.blocks[static_cast<std::size_t>(b)].ffn == FfnKind::moe) {
+            moe_block_idx.push_back(b);
+        }
+    }
+    if (static_cast<int>(moe_block_idx.size()) != num_moe) return out;
+
+    std::vector<bool> layer_spilled(static_cast<std::size_t>(num_moe), false);
+    std::size_t total_planned_lru = 0;
+    int spilled_count = 0;
+    bool any_fetch_scratch = false;
+
+    for (int mi = 0; mi < num_moe; ++mi) {
+        const int block_id = moe_block_idx[static_cast<std::size_t>(mi)];
+        const gpu::LayerExpertPlan* matched = nullptr;
+        for (const gpu::LayerExpertPlan& lep : plan.expert_layers) {
+            if (lep.layer == block_id) {
+                matched = &lep;
+                break;
+            }
+        }
+        if (matched == nullptr) continue;
+        if (matched->peer_vram_slots > 0 || matched->primary_vram_slots >= num_experts) continue;
+
+        const int fs = std::clamp(matched->fetch_scratch_slots, 0, num_experts - 1);
+        const int max_lru = std::max(0, num_experts - 1 - fs);
+        const int lru = std::clamp(matched->primary_vram_slots, 0, max_lru);
+        if (lru == 0 && fs == 0) continue;
+
+        layer_spilled[static_cast<std::size_t>(mi)] = true;
+        out.layer_fetch_scratch_slots[static_cast<std::size_t>(mi)] = fs;
+        out.layer_vram_slots[static_cast<std::size_t>(mi)] = lru;
+        total_planned_lru += static_cast<std::size_t>(lru);
+        if (fs > 0) any_fetch_scratch = true;
+        ++spilled_count;
+    }
+
+    if (spilled_count == 0) return out;
+    out.is_spilled = true;
+
+    static constexpr std::array<float, 28> k_miss_weights = {
+        1.412f, 1.412f, 1.412f, 1.353f, 1.324f, 1.265f, 1.059f, 1.059f, 1.059f, 1.059f,
+        1.059f, 1.059f, 0.941f, 0.941f, 0.941f, 0.941f, 0.941f, 0.941f, 0.941f, 0.941f,
+        0.824f, 0.824f, 0.824f, 0.824f, 0.735f, 0.735f, 0.735f, 0.735f,
+    };
+
+    if (num_moe == static_cast<int>(k_miss_weights.size()) && spilled_count == num_moe) {
+        double wsum = 0.0;
+        for (float wt : k_miss_weights) wsum += wt;
+        const int desired_floor = std::max(0, top_k * 2);
+        const bool can_keep_floor =
+            desired_floor > 0 &&
+            total_planned_lru >=
+                static_cast<std::size_t>(num_moe) * static_cast<std::size_t>(desired_floor);
+        std::size_t assigned = 0;
+        for (int mi = 0; mi < num_moe; ++mi) {
+            const int max_lru = std::max(
+                0, num_experts - 1 - out.layer_fetch_scratch_slots[static_cast<std::size_t>(mi)]);
+            const int min_lru = can_keep_floor ? std::min(max_lru, desired_floor) : 0;
+            const double raw = static_cast<double>(total_planned_lru) *
+                               k_miss_weights[static_cast<std::size_t>(mi)] / wsum;
+            const int s = std::clamp(static_cast<int>(std::floor(raw)), min_lru, max_lru);
+            out.layer_vram_slots[static_cast<std::size_t>(mi)] = s;
+            assigned += static_cast<std::size_t>(s);
+        }
+        for (int mi = num_moe - 1; mi >= 0 && assigned > total_planned_lru; --mi) {
+            int& s = out.layer_vram_slots[static_cast<std::size_t>(mi)];
+            const int excess = static_cast<int>(std::min<std::size_t>(
+                assigned - total_planned_lru, static_cast<std::size_t>(s)));
+            s -= excess;
+            assigned -= static_cast<std::size_t>(excess);
+        }
+        bool progressed = true;
+        while (assigned < total_planned_lru && progressed) {
+            progressed = false;
+            for (int mi = 0; mi < num_moe && assigned < total_planned_lru; ++mi) {
+                const int max_lru = std::max(
+                    0,
+                    num_experts - 1 - out.layer_fetch_scratch_slots[static_cast<std::size_t>(mi)]);
+                int& s = out.layer_vram_slots[static_cast<std::size_t>(mi)];
+                if (s < max_lru) {
+                    ++s;
+                    ++assigned;
+                    progressed = true;
+                }
+            }
+        }
+    }
+
+    int final_min_lru = num_experts;
+    for (int mi = 0; mi < num_moe; ++mi) {
+        if (layer_spilled[static_cast<std::size_t>(mi)]) {
+            final_min_lru =
+                std::min(final_min_lru, out.layer_vram_slots[static_cast<std::size_t>(mi)]);
+        }
+    }
+    out.floor_slots = any_fetch_scratch ? 0 : std::min(final_min_lru, 1);
+    return out;
 }
 
 }  // namespace seppia::models::nemochonk
