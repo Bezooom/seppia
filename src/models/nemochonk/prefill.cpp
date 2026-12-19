@@ -38,17 +38,21 @@ std::size_t NemochonkRuntime::measure_prefill_scratch_bytes(int target) const {
     key.flags = k_step_sparse_dsa;
 
     std::size_t need = 4096;
-    const std::array<int, 3> probe_lens{t, std::min(t, 127), std::min(t, 64)};
+    const std::array<int, 4> probe_lens{t, std::min(t, 127), std::min(t, 64),
+                                        std::min(t, k_spill_max_decode_rows)};
     for (int p : probe_lens) {
         const int probe_pos0 =
             kv::is_sealed(state_->kv_fmt)
                 ? std::max(0, std::min(state_->max_ctx, 16384) - p)
                 : 0;
-        nn::Ctx m = nn::Ctx::measure();
-        const_cast<NemochonkRuntime*>(this)->emit_step_body(
-            m, key, p, probe_pos0, nullptr, nullptr, nullptr, nullptr, 1, true, false, nullptr, 0,
-            state_->dev_logits, nullptr, 0);
-        need = std::max(need, m.total_bytes());
+        for (bool sp : {false, true}) {
+            key.flags = sp ? static_cast<uint16_t>(k_step_sparse_dsa) : uint16_t{0};
+            nn::Ctx m = nn::Ctx::measure();
+            const_cast<NemochonkRuntime*>(this)->emit_step_body(
+                m, key, p, probe_pos0, nullptr, nullptr, nullptr, nullptr, 1, true, false, nullptr,
+                0, state_->dev_logits, nullptr, 0);
+            need = std::max(need, m.total_bytes());
+        }
         if (mtp_drafter_ != nullptr) {
             nn::Ctx mm = nn::Ctx::measure();
             mtp_drafter_->emit_single_step(mm, nullptr, nullptr, p, 0, nullptr, true, true, nullptr,

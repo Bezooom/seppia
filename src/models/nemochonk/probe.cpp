@@ -275,6 +275,29 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         fp.supports_cpu_miss_compute = !is_exl3 && !fp.moe_layers.empty();
     }
 
+    if (!in.model_path.empty() && !fp.moe_layers.empty() && !fp.supports_cpu_miss_compute) {
+        try {
+            const checkpoint::Bundle b(in.model_path, in.extra_weights);
+            if (b.gguf() == nullptr) {
+                bool is_exl3 = false;
+                bool has_mxfp4_scales = false;
+                for (std::string_view nm : b.names()) {
+                    if (nm.find(".experts.0.w1.trellis") != std::string_view::npos) {
+                        is_exl3 = true;
+                        break;
+                    }
+                    if (nm.find(".experts.0.w1.weight_scale") != std::string_view::npos) {
+                        has_mxfp4_scales = true;
+                    }
+                }
+                if (!is_exl3 && has_mxfp4_scales) {
+                    fp.supports_cpu_miss_compute = true;
+                }
+            }
+        } catch (...) {
+        }
+    }
+
     if (fp.moe_layers.size() == k_moe_miss_weights.size()) {
         for (std::size_t mi = 0; mi < fp.moe_layers.size(); ++mi) {
             fp.moe_layers[mi].slot_weight = k_moe_miss_weights[mi];

@@ -765,8 +765,7 @@ void NemochonkRuntime::run_latent_moe_exec(
         use_spill_moe && state_->active_spill_prefill != nullptr &&
         state_->active_spill_prefill->is_staged();
     const bool spill_decode_path =
-        use_spill_moe && !spill_staged_prefill && rows <= k_spill_max_decode_rows &&
-        (!is_prefill || !c.is_measuring());
+        use_spill_moe && !spill_staged_prefill && rows <= k_spill_max_decode_rows;
 
     nn::Tensor<const __nv_bfloat16> x_lat_view{};
     nn::Tensor<__nv_bfloat16> x_lat_buf{};
@@ -915,6 +914,7 @@ void NemochonkRuntime::run_latent_moe_exec(
             std::min(kernels::moe::k_max_decode_m, 160 / std::max(1, mshape.top_k));
         if (use_spill_moe && rows > max_mxfp4_chunk) {
             for (int r0 = 0; r0 < rows; r0 += max_mxfp4_chunk) {
+                auto csc = c.scope();
                 const int chunk = std::min(max_mxfp4_chunk, rows - r0);
                 const nn::Tensor<const __nv_bfloat16> x_slice{
                     x_lat_view.data +
@@ -1375,18 +1375,22 @@ void NemochonkRuntime::measure_and_alloc_decode_scratch() {
                                         std::min(k_spill_max_decode_rows, max_r), max_r};
     for (int r : probe_rows) {
         for (bool sp : {false, true}) {
-            StepGraphKey key{};
-            key.bucket_rows = static_cast<uint8_t>(r);
-            key.bucket_slots = static_cast<uint8_t>(std::min(r, state_->max_slots));
-            key.head_kind = StepHeadKind::dense_logits;
-            key.step_kind = r > k_max_decode_m ? StepKind::batch_decode : StepKind::linear_decode;
-            key.flags = sp ? static_cast<uint16_t>(k_step_sparse_dsa) : uint16_t{0};
-            nn::Ctx m = nn::Ctx::measure();
-            emit_step_body(m, key, r, 0, nullptr, nullptr, nullptr,
-                           r > k_max_decode_m ? state_->dev_batch_slots : nullptr,
-                           static_cast<int>(key.bucket_slots), false, false, nullptr, 0,
-                           state_->dev_logits, state_->dev_y_final, 0);
-            peak = std::max(peak, m.total_bytes());
+            for (bool paged : {false, true}) {
+                if (paged && state_->dev_batch_slots == nullptr) continue;
+                StepGraphKey key{};
+                key.bucket_rows = static_cast<uint8_t>(r);
+                key.bucket_slots = static_cast<uint8_t>(std::min(r, state_->max_slots));
+                key.head_kind = StepHeadKind::dense_logits;
+                key.step_kind =
+                    (paged || r > k_max_decode_m) ? StepKind::batch_decode : StepKind::linear_decode;
+                key.flags = sp ? static_cast<uint16_t>(k_step_sparse_dsa) : uint16_t{0};
+                nn::Ctx m = nn::Ctx::measure();
+                emit_step_body(m, key, r, 0, nullptr, nullptr, nullptr,
+                               paged ? state_->dev_batch_slots : nullptr,
+                               static_cast<int>(key.bucket_slots), false, false, nullptr, 0,
+                               state_->dev_logits, state_->dev_y_final, 0);
+                peak = std::max(peak, m.total_bytes());
+            }
         }
     }
     if (mtp_drafter_ != nullptr) {
