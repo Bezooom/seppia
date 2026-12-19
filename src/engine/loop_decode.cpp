@@ -1717,10 +1717,15 @@ void Loop::step_batched_decode() {
             const ActiveReq& active_req = *active_[decode_indices[didx]];
             const draft::SpecPolicy& slot_gate = spec_gate_.slot_policy(active_req.slot_id);
             int draft_count = proposals.counts[didx];
-            const float* slot_conf_ptr =
-                proposals.confidences.data() +
+            const std::size_t slot_conf_offset =
                 static_cast<std::size_t>(decode_index * stride_tokens);
-            if (allow_spec && draft_count > 0 && slot_gate.has_confidence_early_stop()) {
+            const float* slot_conf_ptr =
+                (allow_spec && draft_count > 0 && !proposals.confidences.empty() &&
+                 slot_conf_offset + static_cast<std::size_t>(draft_count) <=
+                     proposals.confidences.size())
+                    ? (proposals.confidences.data() + slot_conf_offset)
+                    : nullptr;
+            if (slot_conf_ptr != nullptr && slot_gate.has_confidence_early_stop()) {
                 draft_count = slot_gate.trim_draft_by_confidence(
                     std::span<const float>(slot_conf_ptr, static_cast<std::size_t>(draft_count)),
                     max_allowed_drafts[didx]);
@@ -1740,7 +1745,7 @@ void Loop::step_batched_decode() {
                 .proposed_count = draft_count,
                 .has_neural = proposals.has_neural[didx],
                 .has_suffix = proposals.has_suffix[didx],
-                .step_probs = (allow_spec && draft_count > 0) ? slot_conf_ptr : nullptr,
+                .step_probs = (draft_count > 0) ? slot_conf_ptr : nullptr,
             };
         }
 
