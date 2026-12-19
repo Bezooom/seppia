@@ -45,6 +45,7 @@ Loop::Loop(models::ModelRuntime& runtime, draft::Drafter* drafter, tier::Store* 
       ops_(std::move(ops)),
       clock_(std::move(clock)),
       batch_spec_(runtime.batch_spec()),
+      spec_gate_(config.spec_policy),
       kv_pool_(make_pool_config(batch_spec_, runtime.kv_format(), config.cache_isolation)) {
     reload_tier_index();
     if (store_ != nullptr && ops_.snapshot_pages_to_bytes != nullptr) {
@@ -357,6 +358,7 @@ void Loop::handle_control_cmds() {
             if (tier::has_tier(cmd->mask, tier::TierMask::l1_vram)) {
                 discard_pending_batch_draft();
                 release_idle_slot0();
+                spec_gate_.reset_all();
                 kv_pool_.evict_cached_above(0);
                 runtime_.reset_state();
                 runtime_.clear_caches();
@@ -550,6 +552,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     }
 
     sync_slot_pages(slot_id);
+    spec_gate_.bind_slot(slot_id, req->id);
     if (drafter_ != nullptr) drafter_->reset_slot(slot_id, runtime_.stream());
 
     const std::vector<int32_t> pen_hist =
@@ -1097,6 +1100,7 @@ void Loop::preempt_one_victim() {
     active_request_count_.store(static_cast<int>(active_.size()), std::memory_order_relaxed);
 
     (void)kv_pool_.preempt_slot(vid);
+    spec_gate_.release_slot(vid);
     reset_slot_and_drafter(vid);
     victim_ar->req->is_resumed = true;
     {
@@ -1143,6 +1147,8 @@ void Loop::finish_active(std::size_t idx, FinishReason reason, bool allow_seal) 
         store_->kind() == tier::Kind::disk) {
         (void)park_active_to_tier(*ar, false);
     }
+    spec_gate_.release_slot(ar->slot_id);
+    if (active_.empty()) has_batch_prev_step_end_ = false;
     const int kv_tokens = std::min(ar->kv_synced_tokens, static_cast<int>(ar->all_tokens.size()));
     const bool keep_idle_slot0 = allow_seal && ar->slot_id == 0 && active_.empty() &&
                                  cfg_.cache_isolation != tier::CacheIsolation::off &&
@@ -1169,6 +1175,7 @@ void Loop::fail_active(std::size_t idx, std::exception_ptr ep) {
     active_request_count_.store(static_cast<int>(active_.size()), std::memory_order_relaxed);
 
     invalidate_pending_batch_draft_slot(ar->slot_id);
+    spec_gate_.release_slot(ar->slot_id);
     kv_pool_.release_slot(ar->slot_id);
     reset_slot_and_drafter(ar->slot_id);
     {

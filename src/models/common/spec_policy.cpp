@@ -25,6 +25,45 @@ constexpr double k_batch_probe_avg_prob = 0.20;
 constexpr double k_tree_accept_prior_weight = 4.0;
 constexpr double k_tree_accept_alpha = 0.15;
 constexpr double k_tree_probe_samples = 2.0;
+constexpr double k_spec_accept_ema_alpha = 0.25;
+constexpr double k_spec_rate_ema_alpha = 0.25;
+constexpr double k_spec_depth_floor_accept = 0.35;
+
+SpecPolicyConfig sanitize_spec_policy_config(SpecPolicyConfig cfg) noexcept {
+    cfg.min_warm_rounds = std::max(1, cfg.min_warm_rounds);
+    cfg.plain_probe_rounds = std::max(0, cfg.plain_probe_rounds);
+    cfg.confirm_spec_rounds = std::max(1, cfg.confirm_spec_rounds);
+    cfg.paused_retry_rounds = std::max(0, cfg.paused_retry_rounds);
+    cfg.min_low_accept_streak = std::max(1, cfg.min_low_accept_streak);
+    cfg.min_accept_tokens =
+        std::isfinite(cfg.min_accept_tokens) ? std::max(0.0, cfg.min_accept_tokens) : 0.15;
+    cfg.probe_trigger_accept_tokens =
+        std::isfinite(cfg.probe_trigger_accept_tokens)
+            ? std::max(cfg.min_accept_tokens, cfg.probe_trigger_accept_tokens)
+            : std::max(cfg.min_accept_tokens, 0.75);
+    cfg.plain_lead_margin = (std::isfinite(cfg.plain_lead_margin) && cfg.plain_lead_margin >= 1.0)
+                                ? cfg.plain_lead_margin
+                                : 1.05;
+    cfg.plain_far_margin =
+        (std::isfinite(cfg.plain_far_margin) && cfg.plain_far_margin >= cfg.plain_lead_margin)
+            ? cfg.plain_far_margin
+            : std::max(cfg.plain_lead_margin, 1.20);
+    cfg.min_confidence = (std::isfinite(cfg.min_confidence) && cfg.min_confidence > 0.0f)
+                             ? std::min(cfg.min_confidence, 1.0f)
+                             : 0.0f;
+    cfg.min_cum_confidence =
+        (std::isfinite(cfg.min_cum_confidence) && cfg.min_cum_confidence > 0.0f)
+            ? std::min(cfg.min_cum_confidence, 1.0f)
+            : 0.0f;
+    cfg.spill_min_miss_rate = std::isfinite(cfg.spill_min_miss_rate)
+                                  ? std::clamp(cfg.spill_min_miss_rate, 0.0f, 1.0f)
+                                  : 0.05f;
+    cfg.spill_max_miss_rate =
+        std::isfinite(cfg.spill_max_miss_rate)
+            ? std::clamp(cfg.spill_max_miss_rate, cfg.spill_min_miss_rate, 1.0f)
+            : std::max(cfg.spill_min_miss_rate, 0.45f);
+    return cfg;
+}
 
 constexpr std::array<double, DraftPolicy::k_batch_tree_slots> k_tree_accept_prior = {
     1.50, 1.78, 1.98, 2.08, 2.15};
@@ -555,6 +594,351 @@ BatchWindowPlan plan_batch_window(std::span<const SlotDraftCandidate> slots, int
         models::pick_verify_bucket_rows(std::max(out.total_rows, min_bucket_rows));
     out.use_spec = true;
     return out;
+}
+
+SpecPolicy::SpecPolicy(SpecPolicyConfig cfg) noexcept { configure(cfg); }
+
+void SpecPolicy::configure(SpecPolicyConfig cfg) noexcept {
+    cfg_ = sanitize_spec_policy_config(cfg);
+    reset_request();
+}
+
+void SpecPolicy::clear_request_state() noexcept {
+    mode_ = SpecGateMode::active;
+    spec_rounds_ = 0;
+    low_accept_streak_ = 0;
+    probe_rounds_ = 0;
+    confirm_rounds_ = 0;
+    paused_rounds_ = 0;
+    rounds_since_probe_ = 0;
+    accept_ema_tokens_ = 1.0;
+    spec_tok_s_ = 0.0;
+    probe_tokens_ = 0.0;
+    probe_ms_ = 0.0;
+    confirm_tokens_ = 0.0;
+    confirm_ms_ = 0.0;
+}
+
+void SpecPolicy::reset_request() noexcept {
+    clear_request_state();
+    plain_tok_s_ = 0.0;
+}
+
+void SpecPolicy::renew_lone_request(double anchor_plain_tok_s) noexcept {
+    const double preserved_plain =
+        (std::isfinite(anchor_plain_tok_s) && anchor_plain_tok_s > 0.0) ? anchor_plain_tok_s
+                                                                        : plain_tok_s_;
+    clear_request_state();
+    plain_tok_s_ = (std::isfinite(preserved_plain) && preserved_plain > 0.0) ? preserved_plain : 0.0;
+}
+
+void SpecPolicy::observe_spill_miss_rate(float miss_frac_ema) noexcept {
+    if (!std::isfinite(miss_frac_ema) || miss_frac_ema <= 0.0f) {
+        spill_miss_rate_ = 0.0f;
+        return;
+    }
+    spill_miss_rate_ = std::min(miss_frac_ema, 1.0f);
+}
+
+void SpecPolicy::observe_spec_round(int proposed_draft_tokens, int accepted_draft_tokens,
+                                    double round_ms) noexcept {
+    if (proposed_draft_tokens <= 0) return;
+    const int accepted = std::clamp(accepted_draft_tokens, 0, proposed_draft_tokens);
+    ++spec_rounds_;
+    ++rounds_since_probe_;
+    accept_ema_tokens_ = (1.0 - k_spec_accept_ema_alpha) * accept_ema_tokens_ +
+                         k_spec_accept_ema_alpha * static_cast<double>(accepted);
+    if (accepted == 0 || accept_ema_tokens_ < cfg_.min_accept_tokens) {
+        ++low_accept_streak_;
+    } else {
+        low_accept_streak_ = 0;
+    }
+
+    const bool has_timing = std::isfinite(round_ms) && round_ms > 0.0;
+    const double emitted = static_cast<double>(1 + accepted);
+    if (has_timing) {
+        const double sample_tok_s = emitted * 1000.0 / round_ms;
+        spec_tok_s_ = (spec_tok_s_ > 0.0)
+                          ? ((1.0 - k_spec_rate_ema_alpha) * spec_tok_s_ +
+                             k_spec_rate_ema_alpha * sample_tok_s)
+                          : sample_tok_s;
+    }
+
+    if (mode_ == SpecGateMode::confirming) {
+        ++confirm_rounds_;
+        if (has_timing) {
+            confirm_tokens_ += emitted;
+            confirm_ms_ += round_ms;
+        }
+        if (confirm_rounds_ >= cfg_.confirm_spec_rounds) {
+            finish_confirm_window();
+        }
+        return;
+    }
+    if (mode_ == SpecGateMode::active) {
+        evaluate_active_gate();
+    }
+}
+
+void SpecPolicy::evaluate_active_gate() noexcept {
+    if (spec_rounds_ < cfg_.min_warm_rounds) return;
+
+    if (accept_ema_tokens_ < cfg_.min_accept_tokens &&
+        low_accept_streak_ >= cfg_.min_low_accept_streak) {
+        mode_ = SpecGateMode::paused;
+        paused_rounds_ = 0;
+        return;
+    }
+    if (spec_tok_s_ <= 0.0) return;
+
+    if (plain_tok_s_ > 0.0) {
+        const double lead = plain_tok_s_ / spec_tok_s_;
+        if (lead >= cfg_.plain_far_margin) {
+            mode_ = SpecGateMode::paused;
+            paused_rounds_ = 0;
+            return;
+        }
+        if (lead >= cfg_.plain_lead_margin && rounds_since_probe_ >= cfg_.min_warm_rounds) {
+            mode_ = SpecGateMode::confirming;
+            confirm_rounds_ = 0;
+            confirm_tokens_ = 0.0;
+            confirm_ms_ = 0.0;
+        }
+        return;
+    }
+
+    if (cfg_.plain_probe_rounds > 0 && accept_ema_tokens_ < cfg_.probe_trigger_accept_tokens &&
+        rounds_since_probe_ >= cfg_.min_warm_rounds) {
+        mode_ = SpecGateMode::plain_probe;
+        probe_rounds_ = 0;
+        probe_tokens_ = 0.0;
+        probe_ms_ = 0.0;
+    }
+}
+
+void SpecPolicy::finish_confirm_window() noexcept {
+    if (confirm_ms_ > 0.0 && confirm_tokens_ > 0.0) {
+        const double fresh_spec_tok_s = confirm_tokens_ * 1000.0 / confirm_ms_;
+        spec_tok_s_ = fresh_spec_tok_s;
+        if (plain_tok_s_ > 0.0 && (plain_tok_s_ / fresh_spec_tok_s) >= cfg_.plain_lead_margin) {
+            mode_ = SpecGateMode::paused;
+            paused_rounds_ = 0;
+            return;
+        }
+    }
+    mode_ = SpecGateMode::active;
+    rounds_since_probe_ = 0;
+}
+
+void SpecPolicy::observe_plain_round(int emitted_tokens, double round_ms) noexcept {
+    const int tokens = std::max(1, emitted_tokens);
+    const bool has_timing = std::isfinite(round_ms) && round_ms > 0.0;
+
+    if (mode_ == SpecGateMode::plain_probe) {
+        ++probe_rounds_;
+        if (has_timing) {
+            probe_tokens_ += static_cast<double>(tokens);
+            probe_ms_ += round_ms;
+        }
+        if (probe_rounds_ >= cfg_.plain_probe_rounds) {
+            finish_plain_probe();
+        }
+        return;
+    }
+
+    if (has_timing) {
+        const double sample_tok_s = static_cast<double>(tokens) * 1000.0 / round_ms;
+        plain_tok_s_ = (plain_tok_s_ > 0.0)
+                           ? ((1.0 - k_spec_rate_ema_alpha) * plain_tok_s_ +
+                              k_spec_rate_ema_alpha * sample_tok_s)
+                           : sample_tok_s;
+    }
+
+    if (mode_ == SpecGateMode::paused) {
+        ++paused_rounds_;
+        if (cfg_.paused_retry_rounds > 0 && paused_rounds_ >= cfg_.paused_retry_rounds) {
+            renew_lone_request(plain_tok_s_);
+        }
+    }
+}
+
+void SpecPolicy::finish_plain_probe() noexcept {
+    if (probe_ms_ <= 0.0 || probe_tokens_ <= 0.0) {
+        mode_ = SpecGateMode::active;
+        rounds_since_probe_ = 0;
+        return;
+    }
+    const double probe_tok_s = probe_tokens_ * 1000.0 / probe_ms_;
+    plain_tok_s_ = (plain_tok_s_ > 0.0)
+                       ? ((1.0 - k_spec_rate_ema_alpha) * plain_tok_s_ +
+                          k_spec_rate_ema_alpha * probe_tok_s)
+                       : probe_tok_s;
+    if (spec_tok_s_ <= 0.0) {
+        mode_ = SpecGateMode::active;
+        rounds_since_probe_ = 0;
+        return;
+    }
+    const double lead = probe_tok_s / spec_tok_s_;
+    if (lead >= cfg_.plain_far_margin) {
+        mode_ = SpecGateMode::paused;
+        paused_rounds_ = 0;
+    } else if (lead >= cfg_.plain_lead_margin) {
+        mode_ = SpecGateMode::confirming;
+        confirm_rounds_ = 0;
+        confirm_tokens_ = 0.0;
+        confirm_ms_ = 0.0;
+    } else {
+        mode_ = SpecGateMode::active;
+        rounds_since_probe_ = 0;
+    }
+}
+
+bool SpecPolicy::should_early_stop(float step_prob, float cumulative_prob) const noexcept {
+    if (!has_confidence_early_stop()) return false;
+    if (cfg_.min_confidence > 0.0f &&
+        (!std::isfinite(step_prob) || step_prob < cfg_.min_confidence)) {
+        return true;
+    }
+    if (cfg_.min_cum_confidence > 0.0f &&
+        (!std::isfinite(cumulative_prob) || cumulative_prob < cfg_.min_cum_confidence)) {
+        return true;
+    }
+    return false;
+}
+
+int SpecPolicy::trim_draft_by_confidence(std::span<const float> step_probs,
+                                         int max_draft_tokens) const noexcept {
+    const int limit = std::min(static_cast<int>(step_probs.size()), std::max(0, max_draft_tokens));
+    if (limit <= 0 || !has_confidence_early_stop()) return limit;
+
+    float cumulative_prob = 1.0f;
+    int kept = 0;
+    for (int i = 0; i < limit; ++i) {
+        const float prob = step_probs[static_cast<std::size_t>(i)];
+        if (!std::isfinite(prob)) break;
+        cumulative_prob *= std::clamp(prob, 0.0f, 1.0f);
+        if (should_early_stop(prob, cumulative_prob)) break;
+        ++kept;
+    }
+    return kept;
+}
+
+int SpecPolicy::choose_draft_depth(int max_draft_tokens, bool max_tokens_explicit) const noexcept {
+    if (max_draft_tokens <= 0 || !should_speculate()) return 0;
+    if (max_tokens_explicit) return max_draft_tokens;
+
+    int depth = max_draft_tokens;
+    if (spill_miss_rate_ > cfg_.spill_min_miss_rate) {
+        const float span = std::max(1e-3f, cfg_.spill_max_miss_rate - cfg_.spill_min_miss_rate);
+        const float excess = std::clamp((spill_miss_rate_ - cfg_.spill_min_miss_rate) / span, 0.0f,
+                                        1.0f);
+        const int spill_cap =
+            1 + static_cast<int>(std::floor(static_cast<double>(max_draft_tokens - 1) *
+                                            static_cast<double>(1.0f - excess)));
+        depth = std::min(depth, std::clamp(spill_cap, 1, max_draft_tokens));
+    }
+
+    if (cfg_.adaptive_depth_enabled && spec_rounds_ >= cfg_.min_warm_rounds) {
+        const int accept_cap = (accept_ema_tokens_ < k_spec_depth_floor_accept)
+                                   ? 1
+                                   : (static_cast<int>(std::floor(accept_ema_tokens_)) + 2);
+        depth = std::min(depth, std::clamp(accept_cap, 1, max_draft_tokens));
+    }
+    return std::max(1, depth);
+}
+
+BatchSpecGate::BatchSpecGate(SpecPolicyConfig cfg) noexcept { configure(cfg); }
+
+std::size_t BatchSpecGate::slot_index(int32_t slot_id) noexcept {
+    return static_cast<std::size_t>(std::clamp(slot_id, 0, models::k_max_active_slots - 1));
+}
+
+void BatchSpecGate::configure(SpecPolicyConfig cfg) noexcept {
+    cfg_ = sanitize_spec_policy_config(cfg);
+    reset_all();
+}
+
+void BatchSpecGate::reset_all() noexcept {
+    lone_req_id_ = 0;
+    lone_slot_id_ = -1;
+    lone_plain_anchor_tok_s_ = 0.0;
+    spill_miss_rate_ = 0.0f;
+    slot_req_ids_.fill(0);
+    for (SpecPolicy& policy : slots_) {
+        policy.configure(cfg_);
+    }
+}
+
+void BatchSpecGate::capture_lone_anchor(int32_t slot_id) noexcept {
+    if (slot_id < 0 || slot_id >= models::k_max_active_slots) return;
+    const std::size_t idx = static_cast<std::size_t>(slot_id);
+    if (slot_id == lone_slot_id_ && slot_req_ids_[idx] == lone_req_id_) {
+        const double measured = slots_[idx].plain_tok_s();
+        if (std::isfinite(measured) && measured > 0.0) {
+            lone_plain_anchor_tok_s_ = measured;
+        }
+    }
+}
+
+void BatchSpecGate::bind_slot(int32_t slot_id, uint64_t request_id) noexcept {
+    if (slot_id < 0 || slot_id >= models::k_max_active_slots) return;
+    const std::size_t idx = static_cast<std::size_t>(slot_id);
+    if (slot_req_ids_[idx] == request_id && request_id != 0) return;
+    capture_lone_anchor(slot_id);
+    slot_req_ids_[idx] = request_id;
+    slots_[idx].reset_request();
+    slots_[idx].observe_spill_miss_rate(spill_miss_rate_);
+}
+
+void BatchSpecGate::release_slot(int32_t slot_id) noexcept {
+    if (slot_id < 0 || slot_id >= models::k_max_active_slots) return;
+    const std::size_t idx = static_cast<std::size_t>(slot_id);
+    capture_lone_anchor(slot_id);
+    if (slot_id == lone_slot_id_) lone_slot_id_ = -1;
+    slot_req_ids_[idx] = 0;
+    slots_[idx].reset_request();
+    slots_[idx].observe_spill_miss_rate(spill_miss_rate_);
+}
+
+SpecPolicy& BatchSpecGate::lone(int32_t slot_id, uint64_t request_id) noexcept {
+    const std::size_t idx = slot_index(slot_id);
+    const int32_t clamped_slot = static_cast<int32_t>(idx);
+    if (request_id != 0 && request_id != lone_req_id_) {
+        capture_lone_anchor(lone_slot_id_);
+        slots_[idx].renew_lone_request(lone_plain_anchor_tok_s_);
+        slots_[idx].observe_spill_miss_rate(spill_miss_rate_);
+        slot_req_ids_[idx] = request_id;
+        lone_req_id_ = request_id;
+        lone_slot_id_ = clamped_slot;
+    } else {
+        if (slot_req_ids_[idx] != request_id) {
+            bind_slot(clamped_slot, request_id);
+        }
+        lone_slot_id_ = clamped_slot;
+    }
+    return slots_[idx];
+}
+
+SpecPolicy& BatchSpecGate::slot(int32_t slot_id, uint64_t request_id) noexcept {
+    const std::size_t idx = slot_index(slot_id);
+    const int32_t clamped_slot = static_cast<int32_t>(idx);
+    bind_slot(clamped_slot, request_id);
+    return slots_[idx];
+}
+
+const SpecPolicy& BatchSpecGate::slot_policy(int32_t slot_id) const noexcept {
+    return slots_[slot_index(slot_id)];
+}
+
+void BatchSpecGate::observe_spill_miss_rate(float miss_frac_ema) noexcept {
+    if (!std::isfinite(miss_frac_ema) || miss_frac_ema <= 0.0f) {
+        spill_miss_rate_ = 0.0f;
+    } else {
+        spill_miss_rate_ = std::min(miss_frac_ema, 1.0f);
+    }
+    for (SpecPolicy& policy : slots_) {
+        policy.observe_spill_miss_rate(spill_miss_rate_);
+    }
 }
 
 }  // namespace seppia::draft

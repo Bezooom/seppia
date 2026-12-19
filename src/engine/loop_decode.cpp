@@ -107,6 +107,7 @@ void Loop::release_idle_slot0() noexcept {
     if (grammar_worker_ != nullptr) grammar_worker_->cancel_slot(0);
     if (!idle_slot0_.active) return;
     idle_slot0_ = {};
+    spec_gate_.release_slot(0);
     try {
         kv_pool_.release_slot(0);
     } catch (...) {
@@ -154,6 +155,7 @@ bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
 
     kv_pool_.rebind_slot_request(0, req->id);
     sync_slot_pages(0);
+    spec_gate_.bind_slot(0, req->id);
     if (drafter_ != nullptr) {
         if (drafter_synced) drafter_->retain_slot_prefix(0, start_pos_tokens, runtime_.stream());
         else drafter_->reset_slot(0, runtime_.stream());
@@ -196,6 +198,7 @@ bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
 bool Loop::step_solo_spec(ActiveReq& active_req) {
     discard_pending_batch_draft();
     active_req.solo_spec_tried = true;
+    (void)spec_gate_.lone(active_req.slot_id, active_req.req->id);
     const int page_tokens = kv_pool_.config().page_tokens;
     int budget_tokens =
         active_req.req->max_new_tokens - static_cast<int>(active_req.req->committed_gen.size());
@@ -513,6 +516,10 @@ int Loop::batch_tree_nodes_for_slots(std::span<const std::size_t> active_indices
             ar.neural_synced_pos != ar.seq_tokens) {
             return 0;
         }
+        const draft::SpecPolicy& slot_gate = spec_gate_.slot_policy(ar.slot_id);
+        if (!slot_gate.should_speculate() || slot_gate.has_confidence_early_stop()) {
+            return 0;
+        }
         if (ar.req->sampling.logprobs || !ar.req->forced_owned.empty() ||
             ar.req->sampling.has_penalties() || !ar.req->sampling.logit_bias.empty()) {
             return 0;
@@ -795,7 +802,7 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
                                 const models::BatchResult& batch_result, bool used_spec,
                                 int batch_tree_nodes, bool record_taps, int max_neural_slots,
                                 int max_suffix_slots, int max_verify_rows, int drafter_max_tokens,
-                                int stride_tokens) {
+                                int stride_tokens, double step_round_ms) {
     struct PendingSlotEmit {
         std::size_t active_index = 0;
         int32_t slot_id = -1;
@@ -870,6 +877,9 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
         const int committed_tokens = active_req.seq_tokens - start_pos_tokens;
         emit.grammar_rejected =
             emit.keep_going && (committed_tokens < static_cast<int>(token_slice.size()));
+        draft::SpecPolicy& slot_gate = (active_decode_count == 1)
+                                           ? spec_gate_.lone(active_req.slot_id, active_req.req->id)
+                                           : spec_gate_.slot(active_req.slot_id, active_req.req->id);
         if (used_spec && slot_inputs[didx].draft_tokens > 0) {
             ++active_req.req->stats.spec_rounds;
             const int effective_accepted =
@@ -889,6 +899,9 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
             active_req.slot_accept_trials =
                 k_slot_accept_decay * active_req.slot_accept_trials +
                 static_cast<float>(tested_drafts);
+            slot_gate.observe_spec_round(proposed_drafts, accepted_drafts, step_round_ms);
+        } else if (drafter_ != nullptr && !emit.grammar_rejected && committed_tokens > 0) {
+            slot_gate.observe_plain_round(committed_tokens, step_round_ms);
         }
         active_req.req->rng_counter += static_cast<uint64_t>(committed_tokens);
         active_req.kv_synced_tokens =
@@ -1017,6 +1030,7 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
     for (ActiveReq* target : resync_targets) {
         const int32_t old_slot_id = target->slot_id;
         invalidate_pending_batch_draft_slot(old_slot_id);
+        spec_gate_.release_slot(old_slot_id);
         kv_pool_.release_slot(old_slot_id);
         reset_slot_and_drafter(old_slot_id);
 
@@ -1064,6 +1078,7 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
             runtime_.reset_slot(new_slot_id);
         }
         sync_slot_pages(new_slot_id);
+        spec_gate_.bind_slot(new_slot_id, req->id);
         if (drafter_ != nullptr) {
             drafter_->reset_slot(new_slot_id, runtime_.stream());
             if (start_pos_tokens > 0) {
@@ -1114,8 +1129,11 @@ void Loop::launch_next_batch_draft(std::span<const std::size_t> surviving_active
         for (int pos = 0; pos < surviving_decode_count; ++pos) {
             const ActiveReq& active_req = *active_[surviving_active_indices[static_cast<std::size_t>(pos)]];
             if (active_req.slot_id < 0 || active_req.slot_id >= max_suffix_slots) continue;
-            const int cap_tokens = max_slot_draft_tokens(
+            const draft::SpecPolicy& slot_gate = spec_gate_.slot_policy(active_req.slot_id);
+            if (!slot_gate.should_speculate()) continue;
+            const int raw_cap_tokens = max_slot_draft_tokens(
                 active_req, surviving_decode_count, eff_verify_cap, suffix_max_tokens);
+            const int cap_tokens = slot_gate.choose_draft_depth(raw_cap_tokens);
             if (cap_tokens <= 0) continue;
             suffix_slots.push_back(make_propose_slot(active_req, cap_tokens));
             suffix_positions.push_back(pos);
@@ -1170,11 +1188,15 @@ void Loop::launch_next_batch_draft(std::span<const std::size_t> surviving_active
             active_req.neural_synced_pos != active_req.seq_tokens) {
             continue;
         }
-        const int cap_tokens =
+        const draft::SpecPolicy& slot_gate = spec_gate_.slot_policy(active_req.slot_id);
+        if (!slot_gate.should_speculate()) continue;
+        const int raw_cap_tokens =
             tree_nodes >= 4
                 ? (tree_nodes - 1)
                 : max_slot_draft_tokens(active_req, surviving_decode_count, eff_verify_cap,
                                         drafter_max_tokens);
+        const int cap_tokens =
+            (tree_nodes >= 4) ? raw_cap_tokens : slot_gate.choose_draft_depth(raw_cap_tokens);
         if (cap_tokens <= 0) continue;
         draft::ProposeSlot ps = make_propose_slot(active_req, cap_tokens);
         if (tree_nodes >= 4) ps.want_tree = true;
@@ -1289,19 +1311,30 @@ void Loop::step_batched_decode() {
     for (int decode_index = 0; decode_index < active_decode_count; ++decode_index) {
         const auto didx = static_cast<std::size_t>(decode_index);
         const ActiveReq& active_req = *active_[decode_indices[didx]];
+        draft::SpecPolicy& slot_gate = (active_decode_count == 1)
+                                           ? spec_gate_.lone(active_req.slot_id, active_req.req->id)
+                                           : spec_gate_.slot(active_req.slot_id, active_req.req->id);
         const int cap_limit = (active_req.slot_id >= 0 && active_req.slot_id < max_suffix_slots)
                                   ? suffix_max_tokens
                                   : drafter_max_tokens;
+        const bool slot_allow_spec = allow_spec && slot_gate.should_speculate();
+        const int raw_cap_tokens =
+            slot_allow_spec
+                ? max_slot_draft_tokens(active_req, active_decode_count, max_verify_rows, cap_limit)
+                : 0;
         const int cap_tokens =
-            allow_spec ? max_slot_draft_tokens(active_req, active_decode_count, max_verify_rows,
-                                               cap_limit)
-                       : 0;
+            raw_cap_tokens > 0 ? slot_gate.choose_draft_depth(raw_cap_tokens) : 0;
         max_allowed_drafts[didx] = cap_tokens;
-        if (cap_tokens > 0 && active_req.slot_id >= 0 && active_req.slot_id < max_neural_slots) {
-            if (active_req.neural_synced_pos == active_req.seq_tokens) {
-                neural_eligible[didx] = true;
-                any_neural_eligible = true;
-            } else {
+        if (active_req.slot_id >= 0 && active_req.slot_id < max_neural_slots) {
+            if (cap_tokens > 0) {
+                if (active_req.neural_synced_pos == active_req.seq_tokens) {
+                    neural_eligible[didx] = true;
+                    any_neural_eligible = true;
+                } else {
+                    wants_reanchor = true;
+                }
+            } else if (allow_spec && slot_gate.is_probing_plain() &&
+                       active_req.neural_synced_pos == active_req.seq_tokens) {
                 wants_reanchor = true;
             }
         }
@@ -1675,31 +1708,52 @@ void Loop::step_batched_decode() {
                 perf::state().record_batch_tree(false, "slot_cap", false);
             }
         }
+        bool any_warming_candidate = false;
         std::array<draft::SlotDraftCandidate, models::k_max_active_slots> candidates{};
         for (int decode_index = 0; decode_index < active_decode_count; ++decode_index) {
             const auto didx = static_cast<std::size_t>(decode_index);
             const ActiveReq& active_req = *active_[decode_indices[didx]];
-            const int draft_count = proposals.counts[didx];
+            const draft::SpecPolicy& slot_gate = spec_gate_.slot_policy(active_req.slot_id);
+            int draft_count = proposals.counts[didx];
+            const float* slot_conf_ptr =
+                proposals.confidences.data() +
+                static_cast<std::size_t>(decode_index * stride_tokens);
+            if (allow_spec && draft_count > 0 && slot_gate.has_confidence_early_stop()) {
+                draft_count = slot_gate.trim_draft_by_confidence(
+                    std::span<const float>(slot_conf_ptr, static_cast<std::size_t>(draft_count)),
+                    max_allowed_drafts[didx]);
+                proposals.counts[didx] = draft_count;
+                if (draft_count == 0) {
+                    proposals.has_neural[didx] = false;
+                    proposals.has_suffix[didx] = false;
+                }
+            }
+            if (allow_spec && draft_count > 0 &&
+                (slot_gate.is_warming() || slot_gate.is_confirming())) {
+                any_warming_candidate = true;
+            }
             candidates[didx] = draft::SlotDraftCandidate{
                 .slot_id = active_req.slot_id,
                 .max_allowed_drafts = max_allowed_drafts[didx],
                 .proposed_count = draft_count,
                 .has_neural = proposals.has_neural[didx],
                 .has_suffix = proposals.has_suffix[didx],
-                .step_probs = (allow_spec && draft_count > 0)
-                                  ? (proposals.confidences.data() +
-                                     static_cast<std::size_t>(decode_index * stride_tokens))
-                                  : nullptr,
+                .step_probs = (allow_spec && draft_count > 0) ? slot_conf_ptr : nullptr,
             };
         }
 
+        const auto cand_span = std::span<const draft::SlotDraftCandidate>(
+            candidates.data(), static_cast<std::size_t>(active_decode_count));
         window_plan =
-            allow_spec ? draft::plan_batch_window(
-                             std::span<const draft::SlotDraftCandidate>(
-                                 candidates.data(), static_cast<std::size_t>(active_decode_count)),
-                             max_verify_rows, batch_spec_.has_offloaded_experts, 0.15f,
-                             batch_spec_.max_slots, &batch_draft_policy_)
+            allow_spec ? draft::plan_batch_window(cand_span, max_verify_rows,
+                                                  batch_spec_.has_offloaded_experts, 0.15f,
+                                                  batch_spec_.max_slots, &batch_draft_policy_)
                        : draft::BatchWindowPlan{.total_rows = active_decode_count};
+        if (allow_spec && !window_plan.use_spec && any_warming_candidate) {
+            window_plan = draft::plan_batch_window(cand_span, max_verify_rows,
+                                                   batch_spec_.has_offloaded_experts, 0.15f,
+                                                   batch_spec_.max_slots, nullptr);
+        }
 
         if (window_plan.use_spec) {
             draft_tokens_flat.reserve(static_cast<std::size_t>(
@@ -1838,10 +1892,13 @@ void Loop::step_batched_decode() {
         .allow_graph = true,
     });
     const auto step_t1 = now();
+    double gate_step_ms = 0.0;
     if (!batch_result.was_graph_capture) {
         const double exec_ms =
             std::chrono::duration<double, std::milli>(step_t1 - step_t0).count();
-        double round_ms = exec_ms + 2.5;
+        constexpr double k_min_gate_timing_ms = 0.05;
+        if (exec_ms >= k_min_gate_timing_ms) gate_step_ms = exec_ms;
+        double round_ms = (verify_bucket_rows > 0 && exec_ms >= 0.5) ? (exec_ms + 2.5) : exec_ms;
         if (has_batch_prev_step_end_) {
             const double full_ms =
                 std::chrono::duration<double, std::milli>(step_t1 - batch_prev_step_end_).count();
@@ -1849,15 +1906,18 @@ void Loop::step_batched_decode() {
                 round_ms = full_ms;
             }
         }
-        const int observed_rows = verify_bucket_rows > 0 ? verify_bucket_rows : bucket_slots;
-        batch_draft_policy_.observe_cost(observed_rows, round_ms);
+        if (round_ms >= k_min_gate_timing_ms) {
+            const int observed_rows = verify_bucket_rows > 0 ? verify_bucket_rows : bucket_slots;
+            batch_draft_policy_.observe_cost(observed_rows, round_ms);
+        }
     }
     batch_prev_step_end_ = step_t1;
     has_batch_prev_step_end_ = true;
 
     commit_batch_results(decode_indices, slot_inputs, batch_result, window_plan.use_spec,
                          used_batch_tree ? batch_tree_nodes : 0, record_taps, max_neural_slots,
-                         max_suffix_slots, max_verify_rows, drafter_max_tokens, stride_tokens);
+                         max_suffix_slots, max_verify_rows, drafter_max_tokens, stride_tokens,
+                         gate_step_ms);
 }
 
 }  // namespace seppia::engine

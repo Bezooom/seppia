@@ -140,4 +140,143 @@ BatchWindowPlan plan_batch_window(std::span<const SlotDraftCandidate> slots, int
                                   int max_slots = models::k_max_active_slots,
                                   const DraftPolicy* policy = nullptr) noexcept;
 
+inline constexpr int k_spec_min_warm_rounds = 8;
+inline constexpr int k_spec_default_plain_probe_rounds = 4;
+inline constexpr int k_spec_default_confirm_rounds = 4;
+inline constexpr int k_spec_default_paused_retry_rounds = 64;
+inline constexpr int k_spec_default_low_accept_streak = 4;
+
+enum class SpecGateMode : uint8_t {
+    active = 0,
+    plain_probe = 1,
+    confirming = 2,
+    paused = 3,
+};
+
+struct SpecPolicyConfig {
+    int min_warm_rounds = k_spec_min_warm_rounds;
+    int plain_probe_rounds = k_spec_default_plain_probe_rounds;
+    int confirm_spec_rounds = k_spec_default_confirm_rounds;
+    int paused_retry_rounds = k_spec_default_paused_retry_rounds;
+    int min_low_accept_streak = k_spec_default_low_accept_streak;
+    double min_accept_tokens = 0.15;
+    double probe_trigger_accept_tokens = 0.75;
+    double plain_lead_margin = 1.05;
+    double plain_far_margin = 1.20;
+    float min_confidence = 0.0f;
+    float min_cum_confidence = 0.0f;
+    float spill_min_miss_rate = 0.05f;
+    float spill_max_miss_rate = 0.45f;
+    bool adaptive_depth_enabled = false;
+};
+static_assert(std::is_trivially_copyable_v<SpecPolicyConfig>);
+static_assert(!std::is_polymorphic_v<SpecPolicyConfig>);
+
+class SpecPolicy {
+  public:
+    SpecPolicy() noexcept = default;
+    explicit SpecPolicy(SpecPolicyConfig cfg) noexcept;
+
+    void configure(SpecPolicyConfig cfg) noexcept;
+    const SpecPolicyConfig& config() const noexcept { return cfg_; }
+
+    void reset_request() noexcept;
+    void renew_lone_request(double anchor_plain_tok_s = 0.0) noexcept;
+
+    void observe_spill_miss_rate(float miss_frac_ema) noexcept;
+    float spill_miss_rate() const noexcept { return spill_miss_rate_; }
+
+    void observe_spec_round(int proposed_draft_tokens, int accepted_draft_tokens,
+                            double round_ms = 0.0) noexcept;
+    void observe_plain_round(int emitted_tokens = 1, double round_ms = 0.0) noexcept;
+
+    SpecGateMode mode() const noexcept { return mode_; }
+    bool is_paused() const noexcept { return mode_ == SpecGateMode::paused; }
+    bool is_probing_plain() const noexcept { return mode_ == SpecGateMode::plain_probe; }
+    bool is_confirming() const noexcept { return mode_ == SpecGateMode::confirming; }
+    bool is_warming() const noexcept {
+        return mode_ == SpecGateMode::active && spec_rounds_ < cfg_.min_warm_rounds;
+    }
+    bool should_speculate() const noexcept {
+        return mode_ == SpecGateMode::active || mode_ == SpecGateMode::confirming;
+    }
+
+    int spec_rounds() const noexcept { return spec_rounds_; }
+    int paused_rounds() const noexcept { return paused_rounds_; }
+    int low_accept_streak() const noexcept { return low_accept_streak_; }
+    double accept_ema_tokens() const noexcept { return accept_ema_tokens_; }
+    double spec_tok_s() const noexcept { return spec_tok_s_; }
+    double plain_tok_s() const noexcept { return plain_tok_s_; }
+
+    bool has_confidence_early_stop() const noexcept {
+        return cfg_.min_confidence > 0.0f || cfg_.min_cum_confidence > 0.0f;
+    }
+    bool should_early_stop(float step_prob, float cumulative_prob) const noexcept;
+    int trim_draft_by_confidence(std::span<const float> step_probs,
+                                 int max_draft_tokens) const noexcept;
+
+    int choose_draft_depth(int max_draft_tokens, bool max_tokens_explicit = false) const noexcept;
+
+  private:
+    void clear_request_state() noexcept;
+    void evaluate_active_gate() noexcept;
+    void finish_confirm_window() noexcept;
+    void finish_plain_probe() noexcept;
+
+    SpecPolicyConfig cfg_{};
+    SpecGateMode mode_ = SpecGateMode::active;
+    int spec_rounds_ = 0;
+    int low_accept_streak_ = 0;
+    int probe_rounds_ = 0;
+    int confirm_rounds_ = 0;
+    int paused_rounds_ = 0;
+    int rounds_since_probe_ = 0;
+    double accept_ema_tokens_ = 1.0;
+    double spec_tok_s_ = 0.0;
+    double plain_tok_s_ = 0.0;
+    double probe_tokens_ = 0.0;
+    double probe_ms_ = 0.0;
+    double confirm_tokens_ = 0.0;
+    double confirm_ms_ = 0.0;
+    float spill_miss_rate_ = 0.0f;
+};
+static_assert(std::is_trivially_copyable_v<SpecPolicy>);
+static_assert(!std::is_polymorphic_v<SpecPolicy>);
+
+class BatchSpecGate {
+  public:
+    BatchSpecGate() noexcept = default;
+    explicit BatchSpecGate(SpecPolicyConfig cfg) noexcept;
+
+    void configure(SpecPolicyConfig cfg) noexcept;
+    const SpecPolicyConfig& config() const noexcept { return cfg_; }
+
+    void reset_all() noexcept;
+    void bind_slot(int32_t slot_id, uint64_t request_id) noexcept;
+    void release_slot(int32_t slot_id) noexcept;
+
+    SpecPolicy& lone(int32_t slot_id, uint64_t request_id) noexcept;
+    SpecPolicy& slot(int32_t slot_id, uint64_t request_id) noexcept;
+    const SpecPolicy& slot_policy(int32_t slot_id) const noexcept;
+
+    void observe_spill_miss_rate(float miss_frac_ema) noexcept;
+    float spill_miss_rate() const noexcept { return spill_miss_rate_; }
+    double lone_plain_anchor_tok_s() const noexcept { return lone_plain_anchor_tok_s_; }
+    uint64_t lone_request_id() const noexcept { return lone_req_id_; }
+
+  private:
+    static std::size_t slot_index(int32_t slot_id) noexcept;
+    void capture_lone_anchor(int32_t slot_id) noexcept;
+
+    SpecPolicyConfig cfg_{};
+    std::array<SpecPolicy, models::k_max_active_slots> slots_{};
+    std::array<uint64_t, models::k_max_active_slots> slot_req_ids_{};
+    uint64_t lone_req_id_ = 0;
+    int32_t lone_slot_id_ = -1;
+    double lone_plain_anchor_tok_s_ = 0.0;
+    float spill_miss_rate_ = 0.0f;
+};
+static_assert(std::is_trivially_copyable_v<BatchSpecGate>);
+static_assert(!std::is_polymorphic_v<BatchSpecGate>);
+
 }  // namespace seppia::draft
