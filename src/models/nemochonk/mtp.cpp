@@ -75,6 +75,24 @@ void MtpDrafter::set_active_steps(int steps) noexcept {
     active_steps_ = std::clamp(steps, 0, max_steps_);
 }
 
+void MtpDrafter::sync_last_hidden(const uint16_t* h_dev, int token_pos, int32_t token_id,
+                                  Stream stream) {
+    if (token_pos >= 0) {
+        if (static_cast<int>(ctx_tokens_.size()) <= token_pos) {
+            ctx_tokens_.resize(static_cast<std::size_t>(token_pos + 1), 0);
+        }
+        ctx_tokens_[static_cast<std::size_t>(token_pos)] = token_id;
+        kv_pos_ = token_pos;
+    }
+    if (h_dev == nullptr) {
+        has_last_h_ = false;
+        return;
+    }
+    const std::size_t row_bytes = static_cast<std::size_t>(rt_.config().hidden) * sizeof(uint16_t);
+    CUDA_CHECK(cudaMemcpyAsync(dev_last_h_, h_dev, row_bytes, cudaMemcpyDeviceToDevice, stream));
+    has_last_h_ = true;
+}
+
 void MtpDrafter::alloc_kv_and_buffers(int max_ctx_tokens, Stream stream) {
     max_ctx_ = max_ctx_tokens;
     const ModelConfig& m = rt_.config();

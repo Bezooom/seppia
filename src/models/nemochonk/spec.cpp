@@ -7,11 +7,13 @@
 #include "kernels/common/tree_spec.h"
 #include "kernels/head/head.h"
 #include "models/common/spec_helpers.h"
+#include "models/common/spec_policy.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -133,6 +135,11 @@ SpecStats NemochonkRuntime::run_spec_decode(
     std::array<int32_t, k_max_decode_m> batch_toks{};
     std::array<int32_t, k_max_decode_m> draft_host{};
     int32_t host_count_tmp = 0;
+    draft::SpecPolicy* const spec_policy = hook != nullptr ? hook->spec_policy : nullptr;
+    auto clock_now = [&]() {
+        return (hook != nullptr && hook->clock) ? hook->clock() : std::chrono::steady_clock::now();
+    };
+    bool drafter_in_sync = true;
 
     while (stats.generated_tokens < max_new_tokens && pos < st.max_ctx) {
         if (cancel.is_requested()) {
@@ -151,13 +158,24 @@ SpecStats NemochonkRuntime::run_spec_decode(
             break;
         }
 
-        if (mtp_drafter_ != nullptr) {
-            const int target_depth = adaptive_mtp_depth(mtp_drafter_->max_tokens(), pos,
-                                                        mtp_drafter_->max_tokens_explicit());
+        const bool policy_allows_spec =
+            (spec_policy == nullptr) || spec_policy->should_speculate();
+        int max_draft = policy_allows_spec ? std::min(max_verify - 1, drafter.max_tokens()) : 0;
+        if (max_draft > 0 && spec_policy != nullptr) {
+            const bool explicit_depth =
+                (mtp_drafter_ != nullptr) && mtp_drafter_->max_tokens_explicit();
+            max_draft = spec_policy->choose_draft_depth(max_draft, explicit_depth);
+        }
+        if (max_draft > 0 && mtp_drafter_ != nullptr) {
+            const int target_depth =
+                adaptive_mtp_depth(max_draft, pos, mtp_drafter_->max_tokens_explicit());
             mtp_drafter_->set_active_steps(target_depth);
+            max_draft = std::min(max_draft, target_depth);
         }
 
-        const int max_draft = std::min(max_verify - 1, drafter.max_tokens());
+        const uint64_t captures_before = step_graph_captures_;
+        const auto round_t0 = clock_now();
+
         int k_draft = 0;
         draft::Proposal prop{};
         if (max_draft > 0) {
@@ -313,19 +331,48 @@ SpecStats NemochonkRuntime::run_spec_decode(
         const std::span<const int32_t> kept_span(emitted.data(), static_cast<std::size_t>(kept));
         modifier.commit(kept_span, s);
 
-        const std::span<const int32_t> verified_span(batch_toks.data(),
-                                                     static_cast<std::size_t>(committed));
-        drafter.finish_round(verified_span, nullptr,
-                             reinterpret_cast<const uint16_t*>(st.dev_y_final), pos, s);
-        stats.drafter_synced = (kept == committed);
+        const auto round_t1 = clock_now();
+        const bool was_graph_capture = (step_graph_captures_ != captures_before);
+        const double raw_round_ms =
+            std::chrono::duration<double, std::milli>(round_t1 - round_t0).count();
+        constexpr double k_min_gate_timing_ms = 0.05;
+        const double round_ms =
+            (!was_graph_capture && raw_round_ms >= k_min_gate_timing_ms) ? raw_round_ms : 0.0;
+
+        if (spec_policy != nullptr) {
+            if (k_draft > 0) {
+                spec_policy->observe_spec_round(k_draft, accepted_drafts, round_ms);
+            } else if (!(was_graph_capture && spec_policy->is_probing_plain())) {
+                spec_policy->observe_plain_round(committed, round_ms);
+            }
+        }
+
+        const bool next_wants_spec = (spec_policy == nullptr) || spec_policy->should_speculate();
+        if (next_wants_spec) {
+            const std::span<const int32_t> verified_span(batch_toks.data(),
+                                                         static_cast<std::size_t>(committed));
+            if (!drafter_in_sync && mtp_drafter_ != nullptr) {
+                mtp_drafter_->sync_last_hidden(reinterpret_cast<const uint16_t*>(st.dev_y_final),
+                                               pos, batch_toks[0], s);
+            } else {
+                drafter.finish_round(verified_span, nullptr,
+                                     reinterpret_cast<const uint16_t*>(st.dev_y_final), pos, s);
+            }
+            drafter_in_sync = true;
+        } else {
+            drafter_in_sync = false;
+        }
+        stats.drafter_synced = drafter_in_sync && (kept == committed);
 
         pos += committed;
         st.cur_pos = pos;
         if (!st.host_slot_pos.empty()) st.host_slot_pos[0] = pos;
         anchor = emitted[static_cast<std::size_t>(kept - 1)];
 
-        ++stats.rounds;
-        stats.accepted_tokens += accepted_drafts;
+        if (k_draft > 0) {
+            ++stats.rounds;
+            stats.accepted_tokens += accepted_drafts;
+        }
         stats.generated_tokens += kept;
 
         if (!on_tokens(kept_span)) {

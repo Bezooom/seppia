@@ -37,10 +37,6 @@ SpecPolicyConfig sanitize_spec_policy_config(SpecPolicyConfig cfg) noexcept {
     cfg.min_low_accept_streak = std::max(1, cfg.min_low_accept_streak);
     cfg.min_accept_tokens =
         std::isfinite(cfg.min_accept_tokens) ? std::max(0.0, cfg.min_accept_tokens) : 0.15;
-    cfg.probe_trigger_accept_tokens =
-        std::isfinite(cfg.probe_trigger_accept_tokens)
-            ? std::max(cfg.min_accept_tokens, cfg.probe_trigger_accept_tokens)
-            : std::max(cfg.min_accept_tokens, 0.75);
     cfg.plain_lead_margin = (std::isfinite(cfg.plain_lead_margin) && cfg.plain_lead_margin >= 1.0)
                                 ? cfg.plain_lead_margin
                                 : 1.05;
@@ -707,8 +703,7 @@ void SpecPolicy::evaluate_active_gate() noexcept {
         return;
     }
 
-    if (cfg_.plain_probe_rounds > 0 && accept_ema_tokens_ < cfg_.probe_trigger_accept_tokens &&
-        rounds_since_probe_ >= cfg_.min_warm_rounds) {
+    if (cfg_.plain_probe_rounds > 0 && rounds_since_probe_ >= cfg_.min_warm_rounds) {
         mode_ = SpecGateMode::plain_probe;
         probe_rounds_ = 0;
         probe_tokens_ = 0.0;

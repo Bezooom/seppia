@@ -287,12 +287,17 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     const float* run_step_eager(int) override { return &dummy_logit_; }
     void run_greedy_step1() override {}
     const float* decode_logits(int32_t, int) override { return &dummy_logit_; }
-    models::SpecStats run_spec_decode(const float*, int start_pos, int max_new_tokens,
-                                      const Sampling&, std::span<const int32_t> stop_ids,
-                                      draft::Drafter&,
+    models::SpecStats run_spec_decode(const float* first_logits_dev, int start_pos,
+                                      int max_new_tokens, const Sampling& sampling,
+                                      std::span<const int32_t> stop_ids, draft::Drafter& drafter,
                                       const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                                      CancelToken cancel, std::span<const int32_t>,
+                                      CancelToken cancel, std::span<const int32_t> prompt_ids,
                                       const models::SpecRoundHook* hook) override {
+        ++solo_spec_calls;
+        if (on_run_spec_decode) {
+            return on_run_spec_decode(first_logits_dev, start_pos, max_new_tokens, sampling,
+                                      stop_ids, drafter, on_tokens, cancel, prompt_ids, hook);
+        }
         models::SpecStats st{};
         auto& s0 = slot_state_[0];
         int pos = start_pos;
@@ -348,8 +353,19 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     }
 
     bool supports_logprobs() const noexcept override { return supports_logprobs_override; }
+    bool supports_paged_solo_spec() const noexcept override {
+        return supports_paged_solo_spec_override;
+    }
     bool has_vision_override = false;
     bool allow_solo_logits_override = true;
+    bool supports_paged_solo_spec_override = false;
+    int solo_spec_calls = 0;
+    std::function<models::SpecStats(const float*, int, int, const Sampling&,
+                                    std::span<const int32_t>, draft::Drafter&,
+                                    const std::function<bool(std::span<const int32_t>)>&,
+                                    CancelToken, std::span<const int32_t>,
+                                    const models::SpecRoundHook*)>
+        on_run_spec_decode;
     bool supports_logprobs_override = false;
     bool draft_prompt_pending = false;
     int draft_prompt_joins = 0;
@@ -3761,6 +3777,146 @@ void test_loop_spec_gate_noisy_probe_confirm_with_clock() {
     SEPPIA_TEST_CHECK(st.spec_accepted_tokens > 0);
 }
 
+void test_loop_solo_spec_policy_pause_and_paged_run2_renewal() {
+    models::BatchSpec spec{};
+    spec.page_tokens = 16;
+    spec.min_prefix_align_tokens = 16;
+    spec.max_slots = 4;
+    spec.recommended_max_slots = 4;
+    spec.max_kv_pages = 128;
+    spec.mapped_kv_pages = 128;
+    spec.max_neural_spec_slots = 0;
+    spec.max_suffix_spec_slots = 4;
+    spec.max_spec_verify_rows = 32;
+
+    std::atomic<int64_t> clock_us{1000000};
+    const auto base_tp = std::chrono::steady_clock::now();
+    engine::ClockFn mock_clock = [&clock_us, base_tp]() {
+        return base_tp + std::chrono::microseconds(clock_us.load(std::memory_order_acquire));
+    };
+
+    FakeBatchRuntime runtime(spec);
+    runtime.supports_paged_solo_spec_override = true;
+    runtime.init_batch_pool({4, 128, 128, 0, 32});
+
+    std::atomic<int> accepted_drafts_per_round{1};
+    std::atomic<int> last_run_plain_steps{0};
+    std::atomic<bool> saw_non_identity_pages{false};
+
+    runtime.on_prefill = [&](const models::PrefillRequest& req) {
+        for (std::size_t i = 0; i < req.page_ids.size(); ++i) {
+            if (req.page_ids[i] != static_cast<int32_t>(i)) {
+                saw_non_identity_pages.store(true, std::memory_order_release);
+                break;
+            }
+        }
+    };
+
+    runtime.on_run_spec_decode =
+        [&](const float*, int start_pos, int max_new_tokens, const Sampling&,
+            std::span<const int32_t>, draft::Drafter&,
+            const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken,
+            std::span<const int32_t>, const models::SpecRoundHook* hook) -> models::SpecStats {
+        SEPPIA_TEST_CHECK(hook != nullptr);
+        SEPPIA_TEST_CHECK(hook->spec_policy != nullptr);
+        SEPPIA_TEST_CHECK(hook->clock != nullptr);
+        draft::SpecPolicy* policy = hook->spec_policy;
+
+        models::SpecStats st{};
+        int pos = start_pos;
+        int plain_steps = 0;
+        const int32_t first_tok = 100;
+        (void)on_tokens(std::span<const int32_t>(&first_tok, 1));
+        st.generated_tokens = 1;
+
+        while (st.generated_tokens < max_new_tokens) {
+            const int rem = max_new_tokens - st.generated_tokens;
+            const int max_verify = std::min(4, rem);
+            if (hook->before_round && !hook->before_round(pos, max_verify)) break;
+
+            const bool want_spec = policy->should_speculate() && (max_verify > 1);
+            const auto t0 = hook->clock();
+            int emitted = 1;
+            int accepted_drafts = 0;
+            if (want_spec) {
+                const int k_draft = policy->choose_draft_depth(std::min(3, max_verify - 1));
+                accepted_drafts =
+                    std::min(k_draft, accepted_drafts_per_round.load(std::memory_order_acquire));
+                emitted = 1 + accepted_drafts;
+                clock_us.fetch_add(18660, std::memory_order_acq_rel);
+                const auto t1 = hook->clock();
+                const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                policy->observe_spec_round(k_draft, accepted_drafts, ms);
+                ++st.rounds;
+                st.accepted_tokens += accepted_drafts;
+            } else {
+                ++plain_steps;
+                clock_us.fetch_add(5310, std::memory_order_acq_rel);
+                const auto t1 = hook->clock();
+                const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                policy->observe_plain_round(1, ms);
+            }
+
+            std::array<int32_t, 4> toks{};
+            for (int i = 0; i < emitted; ++i) {
+                toks[static_cast<std::size_t>(i)] = 100 + ((pos + i) % 500);
+            }
+            const auto span =
+                std::span<const int32_t>(toks.data(), static_cast<std::size_t>(emitted));
+            (void)on_tokens(span);
+            pos += emitted;
+            st.generated_tokens += emitted;
+            if (hook->after_round && !hook->after_round(pos, span)) break;
+        }
+        last_run_plain_steps.store(plain_steps, std::memory_order_release);
+        st.finish = FinishReason::length;
+        return st;
+    };
+
+    PolicyTestDrafter drafter(3);
+    drafter.init_slots(0, 4, nullptr);
+    runtime.bind_drafter(&drafter);
+
+    engine::LoopConfig cfg{};
+    cfg.prefill_chunk_tokens = 64;
+    cfg.use_multi_slot_spec = true;
+    engine::Loop loop(runtime, &drafter, nullptr, cfg, {}, mock_clock);
+
+    accepted_drafts_per_round.store(1, std::memory_order_release);
+    std::vector<int32_t> prompt1(32, 11);
+    const GenerateStats st1 = loop.generate(
+        Prompt{.ids = prompt1}, 40, Sampling{.temperature = 0.0f}, {},
+        [](std::span<const int32_t>) { return true; });
+    SEPPIA_TEST_EQ(runtime.solo_spec_calls, 1);
+    SEPPIA_TEST_EQ(st1.generated_tokens, 40);
+    SEPPIA_TEST_EQ(st1.spec_rounds, draft::k_spec_min_warm_rounds);
+    SEPPIA_TEST_CHECK(last_run_plain_steps.load(std::memory_order_acquire) >
+                      draft::k_spec_default_plain_probe_rounds);
+    SEPPIA_TEST_CHECK(!saw_non_identity_pages.load(std::memory_order_acquire));
+
+    accepted_drafts_per_round.store(1, std::memory_order_release);
+    std::vector<int32_t> prompt2(32, 22);
+    const GenerateStats st2 = loop.generate(
+        Prompt{.ids = prompt2}, 40, Sampling{.temperature = 0.0f}, {},
+        [](std::span<const int32_t>) { return true; });
+    SEPPIA_TEST_CHECK(saw_non_identity_pages.load(std::memory_order_acquire));
+    SEPPIA_TEST_EQ(runtime.solo_spec_calls, 2);
+    SEPPIA_TEST_EQ(st2.generated_tokens, 40);
+    SEPPIA_TEST_EQ(st2.spec_rounds, draft::k_spec_min_warm_rounds);
+    SEPPIA_TEST_CHECK(st2.spec_accepted_tokens == draft::k_spec_min_warm_rounds);
+
+    accepted_drafts_per_round.store(3, std::memory_order_release);
+    std::vector<int32_t> prompt3(32, 33);
+    const GenerateStats st3 = loop.generate(
+        Prompt{.ids = prompt3}, 41, Sampling{.temperature = 0.0f}, {},
+        [](std::span<const int32_t>) { return true; });
+    SEPPIA_TEST_EQ(runtime.solo_spec_calls, 3);
+    SEPPIA_TEST_EQ(st3.generated_tokens, 41);
+    SEPPIA_TEST_EQ(st3.spec_rounds, 10);
+    SEPPIA_TEST_EQ(st3.spec_accepted_tokens, 30);
+    SEPPIA_TEST_EQ(last_run_plain_steps.load(std::memory_order_acquire), 0);
+}
+
 }  // namespace
 
 int main() {
@@ -3795,5 +3951,6 @@ int main() {
         test_loop_spec_gate_concurrent_slot_isolation();
         test_loop_spec_gate_confidence_early_stop_cutoff();
         test_loop_spec_gate_noisy_probe_confirm_with_clock();
+        test_loop_solo_spec_policy_pause_and_paged_run2_renewal();
     });
 }

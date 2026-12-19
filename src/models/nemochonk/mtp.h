@@ -89,6 +89,7 @@ class MtpDrafter final : public draft::Drafter {
     int active_steps() const noexcept { return active_steps_; }
     bool max_tokens_explicit() const noexcept { return max_tokens_explicit_; }
     int kv_pos() const noexcept { return kv_pos_; }
+    void sync_last_hidden(const uint16_t* h_dev, int token_pos, int32_t token_id, Stream stream);
 
     void emit_single_step(nn::Ctx& c, const int32_t* tok_dev, const __nv_bfloat16* h_in_dev,
                           int rows, int pos0, const int64_t* pos_dev, bool is_prefill,

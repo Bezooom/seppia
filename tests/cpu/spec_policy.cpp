@@ -466,6 +466,33 @@ void test_spec_policy_plain_probe_and_confirming() {
     SEPPIA_TEST_CHECK(retry_policy.should_speculate());
     SEPPIA_TEST_EQ(retry_policy.spec_rounds(), 0);
     SEPPIA_TEST_CHECK(retry_policy.plain_tok_s() > 90.0);
+
+    draft::BatchSpecGate pro6000_gate{};
+    draft::SpecPolicy& run1 = pro6000_gate.lone(0, 1);
+    for (int round = 1; round < draft::k_spec_min_warm_rounds; ++round) {
+        run1.observe_spec_round(3, (round % 4 == 0) ? 2 : 1, 18.66);
+        SEPPIA_TEST_CHECK(run1.should_speculate());
+        SEPPIA_TEST_CHECK(!run1.is_paused());
+    }
+    run1.observe_spec_round(3, 1, 18.66);
+    SEPPIA_TEST_CHECK(run1.is_probing_plain());
+    for (int i = 0; i < draft::k_spec_default_plain_probe_rounds; ++i) {
+        run1.observe_plain_round(1, 5.31);
+    }
+    SEPPIA_TEST_CHECK(run1.is_paused());
+    SEPPIA_TEST_CHECK(!run1.should_speculate());
+
+    pro6000_gate.release_slot(0);
+    SEPPIA_TEST_CHECK(pro6000_gate.lone_plain_anchor_tok_s() > 180.0);
+
+    draft::SpecPolicy& run2_code = pro6000_gate.lone(0, 2);
+    SEPPIA_TEST_EQ(run2_code.mode(), draft::SpecGateMode::active);
+    SEPPIA_TEST_EQ(run2_code.spec_rounds(), 0);
+    for (int round = 0; round < 12; ++round) {
+        run2_code.observe_spec_round(3, 3, 18.66);
+    }
+    SEPPIA_TEST_EQ(run2_code.mode(), draft::SpecGateMode::active);
+    SEPPIA_TEST_CHECK(run2_code.should_speculate());
 }
 
 void test_batch_spec_gate_lone_renewal_and_isolation() {
@@ -505,10 +532,15 @@ void test_batch_spec_gate_lone_renewal_and_isolation() {
         slot_b.observe_spec_round(4, 3, 15.0);
     }
     SEPPIA_TEST_CHECK(gate.slot_policy(0).is_paused());
-    SEPPIA_TEST_CHECK(gate.slot_policy(1).should_speculate());
+    SEPPIA_TEST_CHECK(gate.slot_policy(1).is_probing_plain());
     SEPPIA_TEST_CHECK(!gate.slot_policy(1).is_paused());
 
-    slot_b.observe_plain_round(1, 1000.0 / 50.0);
+    for (int i = 0; i < draft::k_spec_default_plain_probe_rounds; ++i) {
+        slot_b.observe_plain_round(1, 1000.0 / 50.0);
+    }
+    SEPPIA_TEST_EQ(gate.slot_policy(1).mode(), draft::SpecGateMode::active);
+    SEPPIA_TEST_CHECK(gate.slot_policy(1).should_speculate());
+    SEPPIA_TEST_CHECK(!gate.slot_policy(1).is_paused());
     gate.release_slot(1);
     SEPPIA_TEST_NEAR(gate.lone_plain_anchor_tok_s(), 120.0, 1e-6);
 

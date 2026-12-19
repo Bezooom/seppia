@@ -1256,12 +1256,14 @@ void NemochonkRuntime::measure_and_alloc_decode_scratch() {
 void NemochonkRuntime::run_or_replay_step(const StepGraphKey& key,
                                           const std::function<void(nn::Ctx&)>& emit) {
     Stream s = stream_.get();
+    const bool is_spec_metric =
+        (key.step_kind == StepKind::wide_verify || key.step_kind == StepKind::mtp_propose);
+    auto& metric = is_spec_metric ? perf::state().spec_graph : perf::state().decode_graph;
     if (!graphs_enabled_ || layer_dump_cb_) {
         nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                   state_->decode_scratch.capacity_bytes(), s);
         emit(c);
-        perf::state().decode_graph.record_off(
-            layer_dump_cb_ ? "layer_dump" : "graphs_disabled", false);
+        metric.record_off(layer_dump_cb_ ? "layer_dump" : "graphs_disabled", false);
         return;
     }
     const auto res = model::capture_or_replay(step_graphs_, key, s, [&] {
@@ -1270,13 +1272,14 @@ void NemochonkRuntime::run_or_replay_step(const StepGraphKey& key,
         emit(c);
     });
     if (res.status == model::GraphReplay::fallback) {
-        perf::state().decode_graph.record_off(res.error ? res.error : "capture_fallback", true);
+        metric.record_off(res.error ? res.error : "capture_fallback", true);
         nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                   state_->decode_scratch.capacity_bytes(), s);
         emit(c);
         return;
     }
-    model::record_graph_result(perf::state().decode_graph, res);
+    if (res.status == model::GraphReplay::captured) ++step_graph_captures_;
+    model::record_graph_result(metric, res);
 }
 
 void NemochonkRuntime::set_inputs(std::span<const int32_t> tokens, int position) {

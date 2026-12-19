@@ -160,7 +160,6 @@ struct SpecPolicyConfig {
     int paused_retry_rounds = k_spec_default_paused_retry_rounds;
     int min_low_accept_streak = k_spec_default_low_accept_streak;
     double min_accept_tokens = 0.15;
-    double probe_trigger_accept_tokens = 0.75;
     double plain_lead_margin = 1.05;
     double plain_far_margin = 1.20;
     float min_confidence = 0.0f;

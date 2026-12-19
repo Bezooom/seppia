@@ -567,7 +567,7 @@ class NemochonkRuntime final : public ModelRuntime {
 
     PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr) override;
     bool supports_logprobs() const noexcept override { return true; }
-    bool supports_paged_solo_spec() const noexcept override { return false; }
+    bool supports_paged_solo_spec() const noexcept override { return true; }
 
     SpecStats run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
                               const Sampling& sampling, std::span<const int32_t> stop_ids,
@@ -664,6 +664,7 @@ class NemochonkRuntime final : public ModelRuntime {
     bool graphs_enabled_ = true;
     std::array<int, 8> verify_widths_{1, 2, 3, 4, 5, 6, 7, 8};
     model::GraphCache<StepGraphKey, std::monostate, k_step_graph_cache_cap> step_graphs_;
+    uint64_t step_graph_captures_ = 0;
     LayerDumpCallback layer_dump_cb_;
 };
 

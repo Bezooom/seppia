@@ -198,7 +198,7 @@ bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
 bool Loop::step_solo_spec(ActiveReq& active_req) {
     discard_pending_batch_draft();
     active_req.solo_spec_tried = true;
-    (void)spec_gate_.lone(active_req.slot_id, active_req.req->id);
+    draft::SpecPolicy& solo_gate = spec_gate_.lone(active_req.slot_id, active_req.req->id);
     const int page_tokens = kv_pool_.config().page_tokens;
     int budget_tokens =
         active_req.req->max_new_tokens - static_cast<int>(active_req.req->committed_gen.size());
@@ -223,6 +223,8 @@ bool Loop::step_solo_spec(ActiveReq& active_req) {
     bool callback_cancelled = false;
     bool hit_oom_ctx = false;
     models::SpecRoundHook hook{};
+    hook.spec_policy = &solo_gate;
+    hook.clock = [this]() { return now(); };
     hook.before_round = [&](int pos_tokens, int max_verify_tokens) -> bool {
         const int needed_pages =
             math::ceil_div(pos_tokens + std::max(1, max_verify_tokens), page_tokens);
