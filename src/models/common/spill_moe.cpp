@@ -1138,11 +1138,16 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
     const bool got_mem = (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess);
     if (!got_mem) (void)cudaGetLastError();
 
-    const std::size_t want_vram = stage_total_bytes + need_scratch_bytes;
+    constexpr std::size_t k_stage_vram_headroom = std::size_t{256} << 20;
+    const std::size_t want_vram = stage_total_bytes + need_scratch_bytes + k_stage_vram_headroom;
     impl.prefill.lent_before_prefill = impl.lent_bytes;
     impl.prefill.lent_for_prefill = false;
     if (got_mem && free_vram < want_vram && !impl.is_fallback_vmm) {
-        const std::size_t deficit = want_vram - free_vram;
+        const std::size_t raw_deficit = want_vram - free_vram;
+        const std::size_t n_layers = impl.layers.size();
+        const std::size_t deficit =
+            n_layers > 2u ? ((raw_deficit * n_layers) / (n_layers - 2u) + (std::size_t{64} << 20))
+                          : raw_deficit;
         const std::size_t prev_lent = impl.lent_bytes;
         (void)impl.mutate_kv_lend(prev_lent + deficit, compute_stream, false);
         if (impl.lent_bytes > prev_lent) {
@@ -1161,9 +1166,11 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
             impl.prefill.bank_used[b] = false;
         }
         impl.prefill.miss_map_all_dev = cuda::DeviceBuffer(map_all_bytes);
-        auto pin = cuda::try_pin(map_all_bytes);
-        SEPPIA_CHECK(pin.has_value(), "SpillMoe::begin_prefill: pin exhausted for miss_map");
-        map_all_pin = std::move(*pin);
+        if (auto pin = cuda::try_pin(map_all_bytes)) {
+            map_all_pin = std::move(*pin);
+        } else {
+            map_all_pin = cuda::PinnedHost::unpinned(map_all_bytes);
+        }
     } catch (...) {
         for (int b = 0; b < 2; ++b) {
             impl.prefill.w13_buf[b] = cuda::DeviceBuffer{};

@@ -7,6 +7,7 @@
 #include "core/cuda_check.h"
 #include "core/l2_window.h"
 #include "core/math.h"
+#include "kernels/dense/dense.h"
 #include "models/common/weight_helpers.h"
 #include "models/nemochonk/kernels.h"
 #include "seppia/vram.h"
@@ -38,7 +39,11 @@ std::size_t NemochonkRuntime::measure_prefill_scratch_bytes(int target) const {
     key.flags = k_step_sparse_dsa;
 
     std::size_t need = 4096;
-    const std::array<int, 5> probe_lens{t, std::min(t, 127), std::min(t, 64), std::min(t, 63),
+    const std::array<int, 6> probe_lens{t,
+                                        std::min(t, 127),
+                                        std::min(t, 64),
+                                        std::min(t, 63),
+                                        std::min(t, kernels::dense::k_small_gemm_max_m),
                                         std::min(t, k_spill_max_decode_rows)};
     for (int p : probe_lens) {
         const int probe_pos0 =
@@ -126,7 +131,11 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
             weights_->spill_moe->settle_accepted(state_->pending_spill_settle_rows);
             state_->pending_spill_settle_rows = 0;
         }
-        spill_guard = weights_->spill_moe->begin_prefill(n_tok, 0, s);
+        const int est_chunk = std::min(n_tok, std::max(64, cfg_.profile.prefill_chunk_tokens));
+        const std::size_t est_scratch = measure_prefill_scratch_bytes(est_chunk);
+        const std::size_t cur_scratch = state_->prefill_scratch.capacity_bytes();
+        const std::size_t need_extra = est_scratch > cur_scratch ? (est_scratch - cur_scratch) : 0u;
+        spill_guard = weights_->spill_moe->begin_prefill(n_tok, need_extra, s);
         state_->active_spill_prefill = &spill_guard;
     }
 

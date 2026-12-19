@@ -30,6 +30,24 @@ __device__ __forceinline__ void bell_store_release_sys(uint32_t* ptr, uint32_t v
     asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
 }
 
+__device__ __forceinline__ void sys_store_relaxed_i32(int32_t* ptr, int32_t val) {
+    asm volatile("st.relaxed.sys.global.s32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+}
+
+__device__ __forceinline__ void sys_store_relaxed_u32(uint32_t* ptr, uint32_t val) {
+    asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+}
+
+__device__ __forceinline__ void sys_store_relaxed_f32(float* ptr, float val) {
+    asm volatile("st.relaxed.sys.global.f32 [%0], %1;" :: "l"(ptr), "f"(val) : "memory");
+}
+
+__device__ __forceinline__ float sys_load_relaxed_f32(const float* ptr) {
+    float val = 0.0f;
+    asm volatile("ld.relaxed.sys.global.f32 %0, [%1];" : "=f"(val) : "l"(ptr) : "memory");
+    return val;
+}
+
 __device__ __forceinline__ uint32_t gpu_load_acquire_u32(const uint32_t* ptr) {
     uint32_t val = 0u;
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(val) : "l"(ptr) : "memory");
@@ -120,7 +138,7 @@ moe_ring_kernel(SpillRingArgs args, uint32_t zero_opaque) {
         const int32_t e = pdl_load_dep_i32(args.ids_dev + i);
         const bool valid_e = (e >= 0 && e < args.experts);
         const int32_t slot = valid_e ? args.slot_table_dev[e] : -1;
-        args.ids_host_dev[i] = (valid_e && slot < 0) ? e : -1;
+        sys_store_relaxed_i32(args.ids_host_dev + i, (valid_e && slot < 0) ? e : -1);
     }
 
     for (int r = 0; r < args.rows; ++r) {
@@ -128,14 +146,15 @@ moe_ring_kernel(SpillRingArgs args, uint32_t zero_opaque) {
         const uint16_t* src = args.x_bf16_dev + static_cast<std::size_t>(r) * args.hidden;
         float* dst = args.x_host_dev + static_cast<std::size_t>(r) * args.hidden;
         for (int ch = tid; ch < args.hidden; ch += k_ring_threads) {
-            dst[ch] = bf16_bits_to_f32(pdl_load_gpu_relaxed_u16(src + ch));
+            sys_store_relaxed_f32(dst + ch, bf16_bits_to_f32(pdl_load_gpu_relaxed_u16(src + ch)));
         }
     }
     __syncthreads();
 
     if (tid == 0) {
-        args.bell_dev->meta = (static_cast<uint32_t>(args.rows) << 16) |
+        const uint32_t meta = (static_cast<uint32_t>(args.rows) << 16) |
                               ((static_cast<uint32_t>(args.layer) & 0xFFu) << 8) | 1u;
+        sys_store_relaxed_u32(&args.bell_dev->meta, meta);
         __threadfence_system();
         bell_store_release_sys(&args.bell_dev->ring_ticket, sh_ticket);
     }
@@ -260,8 +279,8 @@ moe_merge_kernel(SpillMergeArgs args, int warm_ctas, int ch_tiles, std::size_t s
     const int ch = (merge_block % ch_tiles) * k_merge_threads + tid;
     if (ch < args.hidden) {
         if (args.is_per_slot_output) {
-            const float val =
-                __ldcv(args.out_host_dev + static_cast<std::size_t>(target_pair) * args.hidden + ch);
+            const float val = sys_load_relaxed_f32(
+                args.out_host_dev + static_cast<std::size_t>(target_pair) * args.hidden + ch);
             const float w = pdl_load_dep_f32(args.wts_dev + target_pair);
             args.out_f32_dev[static_cast<std::size_t>(target_pair) * args.hidden + ch] = w * val;
         } else {
@@ -270,8 +289,8 @@ moe_merge_kernel(SpillMergeArgs args, int warm_ctas, int ch_tiles, std::size_t s
                 const int p = target_row * args.top_k + k;
                 const int32_t e = pdl_load_dep_i32(args.ids_dev + p);
                 if (is_off_card(e, args.experts, args.slot_table_dev)) {
-                    const float val =
-                        __ldcv(args.out_host_dev + static_cast<std::size_t>(p) * args.hidden + ch);
+                    const float val = sys_load_relaxed_f32(
+                        args.out_host_dev + static_cast<std::size_t>(p) * args.hidden + ch);
                     add = fmaf(pdl_load_dep_f32(args.wts_dev + p), val, add);
                 }
             }
