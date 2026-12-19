@@ -318,9 +318,21 @@ struct PerfGates {
     std::vector<std::pair<std::string, uint64_t>> fallback_notes;
 };
 
+struct SpillStats {
+    bool is_active = false;
+    SpillMode mode = SpillMode::gpu;
+    double hit_pct = 0.0;
+    uint64_t cpu_misses = 0;
+    uint64_t promotions = 0;
+    int crossover_tokens = 0;
+    float miss_frac_ema = 0.0f;
+};
+
 static_assert(!std::is_polymorphic_v<LoraAdapterSpec>);
 static_assert(!std::is_polymorphic_v<LoraAdapterInfo>);
 static_assert(!std::is_polymorphic_v<PerfGates>);
+static_assert(std::is_trivially_copyable_v<SpillStats>);
+static_assert(!std::is_polymorphic_v<SpillStats>);
 
 struct LiveStats {
     std::string model_id;
@@ -351,6 +363,7 @@ struct LiveStats {
     int batch_size_max = 1;
     uint64_t preemptions = 0;
     PerfGates perf_gates{};
+    SpillStats spill{};
     std::vector<LoraAdapterInfo> active_loras;
     tier::Stats parking{};
     GenerateStats last_request{};
@@ -376,6 +389,7 @@ struct Options {
     std::size_t vram_budget_bytes = 0;
     std::optional<std::size_t> vram_reserve_bytes;
     std::optional<std::size_t> moe_host_bytes;
+    SpillMode spill_mode = SpillMode::auto_pick;
     std::vector<int> peer_gpu_ids;
     std::vector<std::pair<int, std::size_t>> plan_reclaim_bytes;
     std::optional<int> kv_pool_tokens;

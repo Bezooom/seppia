@@ -60,6 +60,7 @@ StageBinding bind_stage(Ctx& c, const weights::Expert& cached, const kernels::mo
 
 struct MissContext {
     const kernels::moe::cache::Table* cache = nullptr;
+    const PrefillMissStage* prefill_stage = nullptr;
     const kernels::moe::RouteWork* miss_work = nullptr;
     const std::int32_t* miss_experts = nullptr;
     const std::int32_t* miss_exp_n = nullptr;
@@ -110,7 +111,8 @@ void dispatch_stage_with_misses(Ctx& c, const weights::Expert& experts, bool is_
                                 const kernels::moe::LaunchPolicy& policy,
                                 const kernels::moe::Shape& shape, LaunchFn&& launch_fn) {
     auto stage_scope = c.scope();
-    const bool reserve_stage = (miss != nullptr && miss->cache != nullptr);
+    const bool reserve_stage =
+        (miss != nullptr && miss->cache != nullptr && miss->prefill_stage == nullptr);
     const int stage_slots =
         reserve_stage
             ? (c.is_measuring() ? std::min(k_prefill_stage_slots, shape.experts)
@@ -133,7 +135,12 @@ void dispatch_stage_with_misses(Ctx& c, const weights::Expert& experts, bool is_
     }
     if (c.is_measuring()) return;
     launch_fn(experts, work);
-    if (miss == nullptr || !miss->active || miss->max_misses <= 0) return;
+    if (miss == nullptr || !miss->active) return;
+    if (miss->prefill_stage != nullptr) {
+        launch_fn(miss->prefill_stage->staged_experts, *miss->miss_work);
+        return;
+    }
+    if (miss->max_misses <= 0) return;
     const int batches = math::ceil_div(miss->max_misses, stage_slots);
     for (int b = 0; b < batches; ++b) {
         kernels::moe::cache::stage_batch(
@@ -282,16 +289,24 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
                              const kernels::moe::Workspace& ws,
                              const kernels::moe::cache::Table* cache,
                              std::optional<RouterScore> score,
-                             const std::uint8_t* alt_bias_mask) {
+                             const std::uint8_t* alt_bias_mask,
+                             const PrefillMissStage* prefill_miss_stage,
+                             std::int32_t* top_idx_out) {
     const gpu::Facts& f = detail::resolve_facts(self.facts);
     const gpu::Paths& p = detail::resolve_paths(self.paths);
     const int tokens = x.rows;
-    const bool use_cache = (cache != nullptr && cache->active());
+    const bool use_stage = (prefill_miss_stage != nullptr);
+    const bool use_cache = (!use_stage && cache != nullptr && cache->active());
     const bool has_lora_up = (self.lora != nullptr && self.lora->has_up());
     const bool has_lora_down = (self.lora != nullptr && self.lora->has_down());
 
     auto tmp = c.scope();
-    auto idx = c.alloc<std::int32_t>(tokens, self.shape.top_k);
+    Tensor<std::int32_t> idx_buf{};
+    std::int32_t* idx_ptr = top_idx_out;
+    if (idx_ptr == nullptr) {
+        idx_buf = c.alloc<std::int32_t>(tokens, self.shape.top_k);
+        idx_ptr = idx_buf.data;
+    }
 
     kernels::moe::Workspace route_ws = ws;
     if (route_ws.scratch == nullptr) {
@@ -319,16 +334,16 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
     if (!c.is_measuring()) {
         work = kernels::moe::bind_route_work(route_ws, tokens, self.shape);
         const RouterScore active_score = score.value_or(self.router_score);
-        kernels::moe::topk(logits, self.router_bias, tokens, idx.data, wts_out.data, work.counts,
+        kernels::moe::topk(logits, self.router_bias, tokens, idx_ptr, wts_out.data, work.counts,
                            c.stream, self.shape, active_score, self.routed_scaling_factor,
                            self.router_bias_alt, alt_bias_mask);
-        kernels::moe::route(idx.data, tokens, work, c.stream);
+        kernels::moe::route(idx_ptr, tokens, work, c.stream);
     }
 
     const auto* x_u16 = reinterpret_cast<const std::uint16_t*>(x.data);
     auto* down_u16 = reinterpret_cast<std::uint16_t*>(down_out.data);
-    const bool use_exl3_v2 =
-        !use_cache && !has_lora_up && kernels::moe::exl3_prefill_v2_supported(self.experts, self.shape);
+    const bool use_exl3_v2 = !use_stage && !use_cache && !has_lora_up &&
+                             kernels::moe::exl3_prefill_v2_supported(self.experts, self.shape);
     const kernels::moe::LaunchPolicy pol = moe_policy(f, p);
     const bool use_mxfp4_w4a8 =
         !use_exl3_v2 && !has_lora_up && !has_lora_down &&
@@ -355,7 +370,8 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
                                              c.stream);
         }
     } else {
-        const bool reserve_split = (cache != nullptr && cache->is_backed());
+        const bool reserve_cache_split = (!use_stage && cache != nullptr && cache->is_backed());
+        const bool reserve_split = use_stage || reserve_cache_split;
         kernels::moe::RouteWork hit_work = work;
         kernels::moe::RouteWork miss_work = work;
         MissContext miss_ctx{};
@@ -369,27 +385,46 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
                                std::size_t{256});
             auto hit_ws = c.alloc_ws(one_bytes);
             auto miss_ws = c.alloc_ws(one_bytes);
-            auto exp_ws =
-                c.alloc_ws(static_cast<std::size_t>(self.shape.experts + 1) * sizeof(std::int32_t));
-            miss_ctx.cache = cache;
             miss_ctx.miss_work = &miss_work;
             miss_ctx.max_tiles = max_tiles;
-            miss_ctx.active = use_cache;
-            const int unique_max = std::min(self.shape.experts, tokens * self.shape.top_k);
-            miss_ctx.max_misses =
-                std::min(unique_max, std::max(0, cache->experts - cache->min_occupied_slots));
-            if (!c.is_measuring() && use_cache) {
-                hit_work.tiles = static_cast<kernels::moe::TileDesc*>(hit_ws.data);
-                hit_work.tiles_n = reinterpret_cast<std::int32_t*>(hit_work.tiles + max_tiles);
-                miss_work.tiles = static_cast<kernels::moe::TileDesc*>(miss_ws.data);
-                miss_work.tiles_n = reinterpret_cast<std::int32_t*>(miss_work.tiles + max_tiles);
-                auto* miss_exp = static_cast<std::int32_t*>(exp_ws.data);
-                auto* miss_exp_n = miss_exp + self.shape.experts;
-                miss_ctx.miss_experts = miss_exp;
-                miss_ctx.miss_exp_n = miss_exp_n;
-                kernels::moe::cache::split_tiles(*cache, work, hit_work.tiles, hit_work.tiles_n,
-                                                 miss_work.tiles, miss_work.tiles_n, miss_exp,
-                                                 miss_exp_n, c.stream);
+            if (use_stage) {
+                const bool stage_active = (prefill_miss_stage->slot_table_dev != nullptr &&
+                                           prefill_miss_stage->miss_slot_map_dev != nullptr);
+                miss_ctx.prefill_stage = stage_active ? prefill_miss_stage : nullptr;
+                miss_ctx.active = stage_active;
+                if (!c.is_measuring() && stage_active) {
+                    hit_work.tiles = static_cast<kernels::moe::TileDesc*>(hit_ws.data);
+                    hit_work.tiles_n = reinterpret_cast<std::int32_t*>(hit_work.tiles + max_tiles);
+                    miss_work.tiles = static_cast<kernels::moe::TileDesc*>(miss_ws.data);
+                    miss_work.tiles_n =
+                        reinterpret_cast<std::int32_t*>(miss_work.tiles + max_tiles);
+                    kernels::moe::cache::split_tiles_by_slot_map(
+                        prefill_miss_stage->slot_table_dev, prefill_miss_stage->miss_slot_map_dev,
+                        self.shape.experts, work, hit_work.tiles, hit_work.tiles_n, miss_work.tiles,
+                        miss_work.tiles_n, c.stream);
+                }
+            } else {
+                auto exp_ws = c.alloc_ws(static_cast<std::size_t>(self.shape.experts + 1) *
+                                         sizeof(std::int32_t));
+                miss_ctx.cache = cache;
+                miss_ctx.active = use_cache;
+                const int unique_max = std::min(self.shape.experts, tokens * self.shape.top_k);
+                miss_ctx.max_misses =
+                    std::min(unique_max, std::max(0, cache->experts - cache->min_occupied_slots));
+                if (!c.is_measuring() && use_cache) {
+                    hit_work.tiles = static_cast<kernels::moe::TileDesc*>(hit_ws.data);
+                    hit_work.tiles_n = reinterpret_cast<std::int32_t*>(hit_work.tiles + max_tiles);
+                    miss_work.tiles = static_cast<kernels::moe::TileDesc*>(miss_ws.data);
+                    miss_work.tiles_n =
+                        reinterpret_cast<std::int32_t*>(miss_work.tiles + max_tiles);
+                    auto* miss_exp = static_cast<std::int32_t*>(exp_ws.data);
+                    auto* miss_exp_n = miss_exp + self.shape.experts;
+                    miss_ctx.miss_experts = miss_exp;
+                    miss_ctx.miss_exp_n = miss_exp_n;
+                    kernels::moe::cache::split_tiles(*cache, work, hit_work.tiles, hit_work.tiles_n,
+                                                     miss_work.tiles, miss_work.tiles_n, miss_exp,
+                                                     miss_exp_n, c.stream);
+                }
             }
         }
         const MissContext* miss_ptr = reserve_split ? &miss_ctx : nullptr;
@@ -426,7 +461,7 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
                     delta_gu = c.alloc<float2>(tokens * self.shape.top_k, self.shape.inter);
                     auto z_up = c.alloc<float>(tokens * self.shape.top_k, self.lora->max_up_rank());
                     if (!c.is_measuring()) {
-                        kernels::moe::lora_gate_up_prefill(x_u16, tokens, idx.data, work,
+                        kernels::moe::lora_gate_up_prefill(x_u16, tokens, idx_ptr, work,
                                                            *self.lora, delta_gu.data, z_up.data,
                                                            self.shape, c.stream);
                     }
@@ -455,7 +490,7 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
         auto z_down = c.alloc<float>(tokens * self.shape.top_k, r_down);
         auto z_sum = c.alloc<float>(tokens, r_down);
         if (!c.is_measuring()) {
-            kernels::moe::lora_down_prefill(act_u16, tokens, idx.data, wts_out.data, work,
+            kernels::moe::lora_down_prefill(act_u16, tokens, idx_ptr, wts_out.data, work,
                                             *self.lora, out_u16, slot_to_pos.data, z_down.data,
                                             z_sum.data, self.shape, c.stream);
         }
@@ -586,9 +621,10 @@ void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
     }
 }
 
-bool MoE::can_prefill_routed(int tokens, const kernels::moe::cache::Table* cache) const noexcept {
+bool MoE::can_prefill_routed(int tokens, const kernels::moe::cache::Table* cache,
+                             const PrefillMissStage* prefill_miss_stage) const noexcept {
     if (tokens <= 0) return false;
-    const bool use_cache = (cache != nullptr && cache->active());
+    const bool use_cache = (cache != nullptr && cache->active()) || (prefill_miss_stage != nullptr);
     const bool has_lora_up = (lora != nullptr && lora->has_up());
     const bool has_lora_down = (lora != nullptr && lora->has_down());
     if (has_lora_down) return false;
@@ -603,7 +639,9 @@ void MoE::prefill_routed(Ctx& c, Tensor<const __nv_bfloat16> x, const float* rou
                          const kernels::moe::Workspace& ws,
                          const kernels::moe::cache::Table* cache,
                          std::optional<RouterScore> score,
-                         const std::uint8_t* alt_bias_mask) const {
+                         const std::uint8_t* alt_bias_mask,
+                         const PrefillMissStage* prefill_miss_stage,
+                         std::int32_t* top_idx_out) const {
     const int tokens = x.rows;
     if (x.cols != shape.hidden || down_out.rows != tokens * shape.top_k ||
         down_out.cols != shape.hidden || wts_out.rows != tokens || wts_out.cols != shape.top_k) {
@@ -618,13 +656,15 @@ void MoE::prefill_routed(Ctx& c, Tensor<const __nv_bfloat16> x, const float* rou
         throw std::invalid_argument("MoE::prefill_routed: requires router_logits or router_w");
     }
     run_prefill_routed_impl(*this, c, x, router_logits, down_out, wts_out, {}, ws, cache, score,
-                            alt_bias_mask);
+                            alt_bias_mask, prefill_miss_stage, top_idx_out);
 }
 
 void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_logits,
                   Tensor<__nv_bfloat16> out, const kernels::moe::Workspace& ws,
                   const kernels::moe::cache::Table* cache, std::optional<RouterScore> score,
-                  const std::uint8_t* alt_bias_mask) const {
+                  const std::uint8_t* alt_bias_mask,
+                  const PrefillMissStage* prefill_miss_stage,
+                  std::int32_t* top_idx_out) const {
     if (x.cols != shape.hidden || out.rows != x.rows || out.cols != shape.hidden) {
         throw std::invalid_argument("MoE::prefill: shape mismatch");
     }
@@ -641,11 +681,11 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
     const gpu::Paths& p = detail::resolve_paths(paths);
     const int tokens = x.rows;
 
-    const bool use_cache = (cache != nullptr && cache->active());
+    const bool use_cache = (cache != nullptr && cache->active()) || (prefill_miss_stage != nullptr);
     const bool has_lora_up = (lora != nullptr && lora->has_up());
     const bool has_lora_down = (lora != nullptr && lora->has_down());
     const bool use_nvfp4_bf16tc =
-        !use_cache && !has_lora_up && !has_lora_down &&
+        !use_cache && !has_lora_up && !has_lora_down && top_idx_out == nullptr &&
         tokens <= kernels::moe::k_nvfp4_max_decode_m &&
         kernels::moe::supports_nvfp4_bf16tc_decode(experts, tokens, shape);
     if (use_nvfp4_bf16tc) {
@@ -697,7 +737,7 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
     auto wts = c.alloc<float>(tokens, shape.top_k);
     auto down_buf = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.hidden);
     run_prefill_routed_impl(*this, c, x, router_logits, down_buf, wts, out, ws, cache, score,
-                            alt_bias_mask);
+                            alt_bias_mask, prefill_miss_stage, top_idx_out);
 }
 
 }  // namespace seppia::nn

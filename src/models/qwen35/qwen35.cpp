@@ -179,6 +179,9 @@ Qwen35Runtime::Qwen35Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     tap_slot_.assign(static_cast<std::size_t>(model_.num_layers), -1);
 
     weights_ = load_weights(cfg_, model_, stream_.get());
+    if (weights_->spill_moe != nullptr) {
+        weights_->spill_moe->set_reservoir(&state_->vmm_reservoir);
+    }
 
     if (cfg_.vision_mode != gpu::VisionMode::off) {
         std::optional<std::filesystem::path> vpath = cfg_.vision_path;
@@ -211,6 +214,7 @@ Qwen35Runtime::Qwen35Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
 }
 
 Qwen35Runtime::~Qwen35Runtime() noexcept {
+    if (weights_ != nullptr && weights_->spill_moe != nullptr) weights_->spill_moe->abort();
     clear_all_graphs();
     vision_.reset();
     cuda::clear_l2_access_window(stream_.get());
@@ -240,6 +244,18 @@ Qwen35Runtime::~Qwen35Runtime() noexcept {
 
 bool Qwen35Runtime::has_native_mtp() const noexcept {
     return weights_ != nullptr && weights_->has_mtp_tensors;
+}
+
+SpillStats Qwen35Runtime::spill_stats() const noexcept {
+    if (weights_ == nullptr) return {};
+    if (weights_->spill_moe != nullptr) return weights_->spill_moe->stats(false);
+    if (!weights_->moe_cache_planes.empty()) {
+        SpillStats s{};
+        s.is_active = true;
+        s.mode = SpillMode::gpu;
+        return s;
+    }
+    return {};
 }
 
 draft::SharedWeights Qwen35Runtime::shared_drafter_weights() const noexcept {
@@ -421,6 +437,13 @@ model::GraphCaptureResult Qwen35Runtime::run_step_graph(const StepGraphKey& key,
         set_l2_window_suspended(suspend_l2);
     }
     Stream stream = stream_.get();
+    if (weights_->spill_moe != nullptr) {
+        if (state_->pending_spill_settle_rows > 0) {
+            weights_->spill_moe->settle_accepted(state_->pending_spill_settle_rows);
+            state_->pending_spill_settle_rows = 0;
+        }
+        weights_->spill_moe->begin_window(stream);
+    }
     auto emit = [&] {
         nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                   state_->decode_scratch.capacity_bytes(), stream);
@@ -444,6 +467,10 @@ model::GraphCaptureResult Qwen35Runtime::run_step_graph(const StepGraphKey& key,
             perf::state().record_batch_tree(false, off_reason, false);
         }
         emit();
+        if (weights_->spill_moe != nullptr) {
+            weights_->spill_moe->after_graph_launch(stream);
+            state_->pending_spill_settle_rows = static_cast<int>(key.bucket_rows);
+        }
         return model::GraphCaptureResult{model::GraphReplay::fallback, nullptr};
     }
     const model::GraphCaptureResult res = model::capture_or_replay(step_graphs_, key, stream, emit);
@@ -451,6 +478,10 @@ model::GraphCaptureResult Qwen35Runtime::run_step_graph(const StepGraphKey& key,
         perf::state().note("decode_graph_fallback",
                            res.error ? res.error : "qwen35: step graph capture failed");
         emit();
+    }
+    if (weights_->spill_moe != nullptr) {
+        weights_->spill_moe->after_graph_launch(stream);
+        state_->pending_spill_settle_rows = static_cast<int>(key.bucket_rows);
     }
     model::record_graph_result(metric, res);
     const bool fb = (res.status == model::GraphReplay::fallback);
@@ -621,12 +652,34 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
 
     draft::Drafter* const active_drafter = drafter != nullptr ? drafter : drafter_;
     const int chunk_cap = prefill_chunk_cap();
+    SpillMoe::PrefillGuard spill_guard;
+    struct SpillPrefillBind {
+        State* st = nullptr;
+        ~SpillPrefillBind() noexcept {
+            if (st != nullptr) st->active_spill_prefill = nullptr;
+        }
+    } spill_bind{};
+    int eff_chunk_cap = chunk_cap;
+    if (weights_->spill_moe != nullptr) {
+        if (state_->pending_spill_settle_rows > 0) {
+            weights_->spill_moe->settle_accepted(state_->pending_spill_settle_rows);
+            state_->pending_spill_settle_rows = 0;
+        }
+        spill_guard = weights_->spill_moe->begin_prefill(total, 0, stream);
+        if (spill_guard.is_staged()) {
+            state_->active_spill_prefill = &spill_guard;
+            spill_bind.st = state_.get();
+        } else {
+            eff_chunk_cap = std::min(
+                chunk_cap, std::min(k_spill_tile_nt, 128 / std::max(1, model_.top_k)));
+        }
+    }
     int done = 0;
     log::progress("prefill", "done=0 total=" + std::to_string(total));
 
     while (done < total) {
         if (req.cancel.is_requested()) return PrefillResult{nullptr, done, true};
-        const int n = std::min(chunk_cap, total - done);
+        const int n = std::min(eff_chunk_cap, total - done);
         const int pos0 = req.start_pos + done;
         const std::span<const int32_t> chunk_toks =
             sanitized.empty()
@@ -684,9 +737,16 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
             .block_table = bt,
         };
         const bool is_last = (done + n == total);
+        const bool spill_decode_chunk =
+            weights_->spill_moe != nullptr && !spill_guard.is_staged();
+        if (spill_decode_chunk) weights_->spill_moe->begin_window(stream);
         run_prefill_chunk(chunk_toks, std::span<const PrefillSlotSlice>(&slice, 1), vis_emb_dev,
                           vis_rows, mrope_dev, is_last && req.wants_logits, req.record_taps,
                           active_drafter);
+        if (spill_decode_chunk) {
+            weights_->spill_moe->after_graph_launch(stream);
+            weights_->spill_moe->settle_accepted(n);
+        }
         if (vis_emb_dev != nullptr) cuda::sync_setup(stream);
         done += n;
         log::progress("prefill",

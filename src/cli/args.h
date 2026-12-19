@@ -160,6 +160,7 @@ struct EngineFlags {
     std::string vram_reserve_mib;
     std::string moe_host_budget;
     std::string moe_host_mb;
+    std::string spill_mode;
     std::string peer_gpus;
     std::vector<std::string> plan_reclaim;
     std::vector<std::string> plan_reclaim_mib;

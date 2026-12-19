@@ -25,6 +25,7 @@ constexpr double k_batch_probe_avg_prob = 0.20;
 constexpr double k_tree_accept_prior_weight = 4.0;
 constexpr double k_tree_accept_alpha = 0.15;
 constexpr double k_tree_probe_samples = 2.0;
+constexpr double k_spill_row_slope = 0.20;
 constexpr double k_spec_accept_ema_alpha = 0.25;
 constexpr double k_spec_rate_ema_alpha = 0.25;
 constexpr double k_spec_depth_floor_accept = 0.35;
@@ -237,6 +238,7 @@ void DraftPolicy::configure(bool has_offloaded_experts) noexcept {
 
 void DraftPolicy::reset() noexcept {
     scale_ms_ = 0.0;
+    spill_miss_rate_ = 0.0f;
     round_count_ = 0;
     base_cost_.fill(0.0);
     base_samples_.fill(0.0);
@@ -274,6 +276,14 @@ bool DraftPolicy::is_unmeasured(int rows) const noexcept {
            !is_recent(rows);
 }
 
+double DraftPolicy::scaled_prior_shape(int rows) const noexcept {
+    const int clamped = std::clamp(rows, 1, k_max_rows);
+    const double base = prior_shape_[static_cast<std::size_t>(clamped)];
+    if (clamped <= 1 || spill_miss_rate_ <= 0.0f) return base;
+    return base * (1.0 + k_spill_row_slope * static_cast<double>(spill_miss_rate_) *
+                             static_cast<double>(clamped - 1));
+}
+
 double DraftPolicy::base_cost_from(int rows, bool recent_only) const noexcept {
     int lo = 0;
     int hi = 0;
@@ -288,7 +298,6 @@ double DraftPolicy::base_cost_from(int rows, bool recent_only) const noexcept {
             hi = u;
         }
     }
-    const auto ri = static_cast<std::size_t>(rows);
     if (lo > 0 && hi > 0) {
         const auto li = static_cast<std::size_t>(lo);
         const auto hii = static_cast<std::size_t>(hi);
@@ -305,11 +314,11 @@ double DraftPolicy::base_cost_from(int rows, bool recent_only) const noexcept {
     }
     if (lo > 0) {
         const auto li = static_cast<std::size_t>(lo);
-        return base_cost_[li] * prior_shape_[ri] / prior_shape_[li];
+        return base_cost_[li] * scaled_prior_shape(rows) / scaled_prior_shape(lo);
     }
     if (hi > 0) {
         const auto hii = static_cast<std::size_t>(hi);
-        return base_cost_[hii] * prior_shape_[ri] / prior_shape_[hii];
+        return base_cost_[hii] * scaled_prior_shape(rows) / scaled_prior_shape(hi);
     }
     return -1.0;
 }
@@ -322,7 +331,7 @@ double DraftPolicy::base_cost(int rows) const noexcept {
         const double est = base_cost_from(clamped, recent_only);
         if (est > 0.0) return est;
     }
-    return prior_shape_[idx];
+    return scaled_prior_shape(clamped);
 }
 
 double DraftPolicy::cost_ms(int rows) const noexcept {
@@ -337,8 +346,8 @@ int DraftPolicy::choose_solo_tree_rows(float exp_tokens_5, float exp_tokens_8,
     const double e5 = static_cast<double>(exp_tokens_5);
     const double e8 = std::max(e5, static_cast<double>(exp_tokens_8));
     if (deterministic) {
-        const double c5 = prior_shape_[static_cast<std::size_t>(k_evict_tree_rows)];
-        const double c8 = prior_shape_[static_cast<std::size_t>(k_full_tree_rows)];
+        const double c5 = scaled_prior_shape(k_evict_tree_rows);
+        const double c8 = scaled_prior_shape(k_full_tree_rows);
         return (e5 * c8 > e8 * c5 * k_evict_hysteresis) ? k_evict_tree_rows : k_full_tree_rows;
     }
     if (is_unmeasured(k_evict_tree_rows) && (e8 - e5) < k_evict_probe_delta_tokens) {
@@ -382,7 +391,7 @@ int DraftPolicy::choose_batch_tree_nodes(int active_slots, int max_nodes,
             const double acc =
                 k_tree_accept_prior[static_cast<std::size_t>(k - k_min_batch_tree_nodes)];
             const double rate =
-                (1.0 + acc) / std::max(1e-6, prior_shape_[static_cast<std::size_t>(b)]);
+                (1.0 + acc) / std::max(1e-6, scaled_prior_shape(b));
             if (rate > best_rate) {
                 best_rate = rate;
                 best_k = k;
@@ -445,10 +454,10 @@ bool DraftPolicy::should_commit_solo_cascade(float exp_tokens_8, float exp_token
     if (exp_tokens_cascade <= exp_tokens_8 + 0.5f) return false;
     const int bucket = std::clamp(cascade_bucket_rows, k_full_tree_rows + 1, k_max_rows);
     if (!deterministic && is_unmeasured(bucket)) return true;
-    const double c8 = deterministic ? prior_shape_[static_cast<std::size_t>(k_full_tree_rows)]
+    const double c8 = deterministic ? scaled_prior_shape(k_full_tree_rows)
                                     : cost_ms(k_full_tree_rows);
     const double cb =
-        deterministic ? prior_shape_[static_cast<std::size_t>(bucket)] : cost_ms(bucket);
+        deterministic ? scaled_prior_shape(bucket) : cost_ms(bucket);
     return static_cast<double>(exp_tokens_cascade) * c8 >
            static_cast<double>(exp_tokens_8) * cb;
 }
@@ -459,7 +468,7 @@ void DraftPolicy::observe_cost(int rows, double round_ms) noexcept {
     const auto idx = static_cast<std::size_t>(clamped);
     ++round_count_;
     if (scale_ms_ <= 0.0) {
-        scale_ms_ = round_ms / std::max(1e-6, prior_shape_[idx]);
+        scale_ms_ = round_ms / std::max(1e-6, scaled_prior_shape(clamped));
     }
     if (!is_recent(clamped)) {
         base_cost_[idx] = base_cost(clamped);
@@ -501,6 +510,14 @@ void DraftPolicy::observe_batch_tree_accept(int tree_nodes,
         std::max(k_tree_accept_alpha, 1.0 / (k_tree_accept_prior_weight + samples + 1.0));
     tree_accept_ema_[ti] = (1.0 - weight) * tree_accept_ema_[ti] + weight * clamped;
     tree_accept_samples_[ti] = samples + 1.0;
+}
+
+void DraftPolicy::observe_spill_miss_rate(float miss_frac_ema) noexcept {
+    if (!std::isfinite(miss_frac_ema) || miss_frac_ema <= 0.0f) {
+        spill_miss_rate_ = 0.0f;
+        return;
+    }
+    spill_miss_rate_ = std::min(miss_frac_ema, 1.0f);
 }
 
 BatchWindowPlan plan_batch_window(std::span<const SlotDraftCandidate> slots, int max_verify_rows,

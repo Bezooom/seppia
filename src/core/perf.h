@@ -214,6 +214,12 @@ struct Summary {
     double ttft_s = 0.0;
     std::size_t vram_used_bytes = 0;
     std::size_t vram_total_bytes = 0;
+    bool has_spill = false;
+    std::string_view spill_mode = "gpu";
+    double spill_hit_pct = 0.0;
+    uint64_t spill_cpu_misses = 0;
+    uint64_t spill_promotions = 0;
+    int spill_crossover_tokens = 0;
 };
 
 struct State {

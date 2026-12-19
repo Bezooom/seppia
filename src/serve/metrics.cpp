@@ -287,6 +287,30 @@ void render_perf_gates(std::string& out, const std::vector<ModelSnapshot>& snaps
                    (active ? "1\n" : "0\n");
         }
     }
+    const bool any_spill = std::any_of(snaps.begin(), snaps.end(), [](const ModelSnapshot& s) noexcept {
+        return s.live.has_value() && s.live->spill.is_active;
+    });
+    if (!any_spill) return;
+    append_header(out, "seppia_spill_hit_ratio", "Spilled-MoE GPU LRU hit ratio [0, 1].", "gauge");
+    append_header(out, "seppia_spill_cpu_misses_total", "Total spilled-MoE CPU-in-place expert misses.",
+                  "counter");
+    append_header(out, "seppia_spill_promotions_total", "Total spilled-MoE GPU LRU promotions.",
+                  "counter");
+    append_header(out, "seppia_spill_crossover_tokens",
+                  "Calibrated CPU-vs-GPU prefill crossover token count.", "gauge");
+    for (const ModelSnapshot& s : snaps) {
+        if (!s.live.has_value() || !s.live->spill.is_active) continue;
+        const std::string m = Metrics::escape_label(s.id);
+        out += "seppia_spill_hit_ratio{model=\"" + m + "\",mode=\"" +
+               std::string(name_of(s.live->spill.mode)) + "\"} ";
+        append_fmt(out, "%.4f", s.live->spill.hit_pct / 100.0);
+        out += "\nseppia_spill_cpu_misses_total{model=\"" + m + "\"} " +
+               std::to_string(s.live->spill.cpu_misses) +
+               "\nseppia_spill_promotions_total{model=\"" + m + "\"} " +
+               std::to_string(s.live->spill.promotions) +
+               "\nseppia_spill_crossover_tokens{model=\"" + m + "\"} " +
+               std::to_string(s.live->spill.crossover_tokens) + "\n";
+    }
 }
 
 void render_perf_notes(std::string& out, const std::vector<ModelSnapshot>& snaps) {

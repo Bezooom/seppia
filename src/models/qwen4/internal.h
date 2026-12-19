@@ -20,6 +20,7 @@
 #include "models/common/pruned_head.h"
 #include "models/common/spec_helpers.h"
 #include "models/common/spec_policy.h"
+#include "models/common/spill_moe.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/kernels.h"
 #include "models/qwen4/ple.h"
@@ -490,6 +491,7 @@ struct MoeWeights {
     const __nv_bfloat16* router_w = nullptr;
     weights::Expert experts{};
     kernels::moe::cache::Table cache{};
+    int spill_index = -1;
     weights::Dense shared_gate{};
     weights::Dense shared_up{};
     weights::Dense shared_down{};
@@ -514,6 +516,7 @@ struct Weights {
     cuda::PinnedHost embed_pinned;
     std::vector<cuda::PinnedHost> moe_pinned;
     std::vector<MoeCachePlane> moe_cache_planes;
+    std::unique_ptr<SpillMoe> spill_moe;
     int moe_cache_max_slots = 0;
     int moe_cache_live_slots = 0;
     int moe_cache_floor_slots = 0;
@@ -563,6 +566,8 @@ struct State {
 
     cuda::Arena kv_fixed_arena;
     cuda::VmmReservoir kv_reservoir;
+    SpillMoe::PrefillGuard* active_spill_prefill = nullptr;
+    int pending_spill_settle_rows = 0;
     cuda::DmaBatch park_dma;
     std::array<cuda::Heap, kv::k_max_full_visits> kv_k_heaps;
     std::array<cuda::Heap, kv::k_max_full_visits> kv_v_heaps;
@@ -861,6 +866,7 @@ class Qwen4Runtime final : public ModelRuntime {
                               const SpecRoundHook* hook = nullptr) override;
 
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
+    SpillStats spill_stats() const noexcept override;
     KvMemoryStats kv_memory_stats() const noexcept override {
         KvMemoryStats out{};
         if (!state_) return out;

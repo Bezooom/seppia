@@ -342,6 +342,7 @@ void test_draft_policy_batch_tree_nodes() {
     SEPPIA_TEST_EQ(flat.choose_batch_tree_nodes(4, 8, true), det_c4);
 }
 
+<<<<<<< HEAD
 void test_spec_policy_warm_hysteresis_and_reset() {
     draft::SpecPolicy policy{};
     SEPPIA_TEST_EQ(policy.config().min_warm_rounds, draft::k_spec_min_warm_rounds);
@@ -623,6 +624,40 @@ void test_spec_policy_adaptive_depth_spill_and_confidence() {
     SEPPIA_TEST_CHECK(!sanitized.has_confidence_early_stop());
 }
 
+void test_draft_policy_spill_miss_rate_guard() {
+    draft::DraftPolicy p(true);
+    SEPPIA_TEST_EQ(p.spill_miss_rate(), 0.0f);
+    const double base_ratio = p.cost_ms(8) / p.cost_ms(1);
+
+    p.observe_spill_miss_rate(0.25f);
+    SEPPIA_TEST_EQ(p.spill_miss_rate(), 0.25f);
+    const double mid_ratio = p.cost_ms(8) / p.cost_ms(1);
+    SEPPIA_TEST_CHECK(mid_ratio > base_ratio);
+
+    p.observe_spill_miss_rate(0.75f);
+    SEPPIA_TEST_EQ(p.spill_miss_rate(), 0.75f);
+    const double hi_ratio = p.cost_ms(8) / p.cost_ms(1);
+    SEPPIA_TEST_CHECK(hi_ratio > mid_ratio);
+
+    p.observe_spill_miss_rate(2.5f);
+    SEPPIA_TEST_EQ(p.spill_miss_rate(), 1.0f);
+
+    p.observe_spill_miss_rate(-0.5f);
+    SEPPIA_TEST_EQ(p.spill_miss_rate(), 0.0f);
+
+    p.observe_spill_miss_rate(std::numeric_limits<float>::quiet_NaN());
+    SEPPIA_TEST_EQ(p.spill_miss_rate(), 0.0f);
+
+    p.observe_spill_miss_rate(std::numeric_limits<float>::infinity());
+    SEPPIA_TEST_EQ(p.spill_miss_rate(), 0.0f);
+
+    p.observe_spill_miss_rate(0.5f);
+    SEPPIA_TEST_EQ(p.spill_miss_rate(), 0.5f);
+    p.reset();
+    SEPPIA_TEST_EQ(p.spill_miss_rate(), 0.0f);
+    SEPPIA_TEST_CHECK(std::abs((p.cost_ms(8) / p.cost_ms(1)) - base_ratio) < 1e-9);
+}
+
 }  // namespace
 
 int main() {
@@ -637,5 +672,6 @@ int main() {
         test_spec_policy_plain_probe_and_confirming();
         test_batch_spec_gate_lone_renewal_and_isolation();
         test_spec_policy_adaptive_depth_spill_and_confidence();
+        test_draft_policy_spill_miss_rate_guard();
     });
 }

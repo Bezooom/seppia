@@ -18,6 +18,7 @@
 #include "models/common/nvfp4_reorder.h"
 #include "models/common/stage.h"
 #include "models/common/weight_helpers.h"
+#include "nn/moe.h"
 #include "weights/repack_moe.h"
 
 #include <cuda_runtime.h>
@@ -1780,6 +1781,62 @@ void init_moe_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& mo
                      Stream stream) {
     if (w.moe_host_layers <= 0) return;
     const int experts = model.experts;
+    if (cfg.memory_plan.resolved_spill_mode == SpillMode::hybrid &&
+        cfg.memory_plan.has_spilled_experts) {
+        SpillMoeConfig scfg{};
+        scfg.device_id =
+            cfg.memory_plan.cards.empty() ? 0 : cfg.memory_plan.cards[0].device_id;
+        scfg.max_decode_rows = 32;
+        scfg.is_wddm = os::k_is_windows;
+        scfg.use_l2_prefetch = true;
+        scfg.use_side_stream = false;
+        scfg.use_vmm = cfg.kv_grow;
+        std::vector<std::size_t> spill_layer_indices;
+        const auto e_cnt = static_cast<std::size_t>(experts);
+        for (std::size_t il = 0; il < w.layers.size(); ++il) {
+            LayerWeights& lw = w.layers[il];
+            const gpu::LayerExpertPlan lp = layer_expert_plan_for(cfg.memory_plan, lw.idx, experts);
+            if (!is_layer_spilled(lp, experts) || lp.primary_vram_slots <= 0) continue;
+            const weights::Expert& ex = lw.moe.experts;
+            if (ex.w13_format != weights::ExpertFormat::mxfp4 ||
+                ex.w2_format != weights::ExpertFormat::mxfp4 ||
+                ex.w13_layout != weights::ExpertLayout::row_major ||
+                ex.w2_layout != weights::ExpertLayout::row_major) {
+                continue;
+            }
+            const std::size_t w13_tot = pinned_bytes(w.moe_pinned, ex.w13);
+            const std::size_t w2_tot = pinned_bytes(w.moe_pinned, ex.w2);
+            if (w13_tot == 0 || w2_tot == 0 || (w13_tot % e_cnt) != 0 || (w2_tot % e_cnt) != 0) {
+                continue;
+            }
+            SpillMoeLayerDesc desc{};
+            desc.layer = lw.idx;
+            desc.vram_slots = lp.primary_vram_slots;
+            desc.slot_weight = 1.0f;
+            desc.w13_stride_bytes = w13_tot / e_cnt;
+            desc.w2_stride_bytes = w2_tot / e_cnt;
+            desc.host_experts = ex;
+            desc.shape = nn::moe_shape(model, false);
+            scfg.layers.push_back(desc);
+            spill_layer_indices.push_back(il);
+        }
+        if (!scfg.layers.empty()) {
+            w.spill_moe = SpillMoe::create(scfg, cfg.facts, stream);
+            for (std::size_t si = 0; si < spill_layer_indices.size(); ++si) {
+                LayerWeights& lw = w.layers[spill_layer_indices[si]];
+                lw.moe.experts = w.spill_moe->layer_gpu_view(static_cast<int>(si));
+                lw.moe.spill_index = static_cast<int>(si);
+            }
+            char msg[224];
+            std::snprintf(msg, sizeof(msg),
+                          "qwen35: spill-moe hybrid active (%zu layers, m_cross=%d, %.2f GiB pinned host)",
+                          spill_layer_indices.size(), w.spill_moe->crossover_tokens(),
+                          static_cast<double>(cuda::PinnedHost::total_pinned_bytes()) /
+                              (k_mib_bytes * 1024.0));
+            log::info(msg);
+            return;
+        }
+    }
     int cached = 0;
     int min_lru_slots = 0;
     bool has_fetch_scratch = false;

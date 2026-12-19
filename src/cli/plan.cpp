@@ -17,6 +17,8 @@ PlanHardware probe_live_hardware(const Options& opt) {
     for (int pid : opt.peer_gpu_ids) {
         hw.devices.push_back(gpu::snapshot_device(pid, opt.device_index, false));
     }
+    const os::CpuFeatures cpu_feat = os::probe_cpu_features();
+    const os::CpuTopology cpu_topo = os::probe_cpu_topology();
     hw.host = gpu::HostSnapshot{
         .mem = os::host_mem_info(),
         .pinned_bytes = cuda::PinnedHost::total_pinned_bytes(),
@@ -25,6 +27,8 @@ PlanHardware probe_live_hardware(const Options& opt) {
         .page_bytes = os::page_size_bytes(),
         .has_pin_limit_override = os::has_host_pin_limit_override(),
         .is_windows = os::k_is_windows,
+        .supports_avx2 = cpu_feat.has_avx2,
+        .usable_physical_cores = cpu_topo.usable_physical_cores,
     };
     return hw;
 }

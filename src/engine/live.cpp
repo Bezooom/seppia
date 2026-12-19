@@ -119,6 +119,8 @@ gpu::MemoryPlan plan_engine_memory(const Options& options, bool enable_spec,
     for (int pid : options.peer_gpu_ids) {
         devices.push_back(gpu::snapshot_device(pid, options.device_index, false));
     }
+    const os::CpuFeatures cpu_feat = os::probe_cpu_features();
+    const os::CpuTopology cpu_topo = os::probe_cpu_topology();
     const gpu::HostSnapshot host{
         .mem = os::host_mem_info(),
         .pinned_bytes = cuda::PinnedHost::total_pinned_bytes(),
@@ -127,6 +129,8 @@ gpu::MemoryPlan plan_engine_memory(const Options& options, bool enable_spec,
         .page_bytes = os::page_size_bytes(),
         .has_pin_limit_override = os::has_host_pin_limit_override(),
         .is_windows = os::k_is_windows,
+        .supports_avx2 = cpu_feat.has_avx2,
+        .usable_physical_cores = cpu_topo.usable_physical_cores,
     };
 
     ResolvedOptions resolved = resolve_options(options, devices[0].facts);
@@ -224,6 +228,10 @@ class LiveEngine final : public Engine {
         if (plan.is_embed_host && !options.overrides.is_embed_host.has_value()) {
             perf::state().note_engine("auto_embed_host",
                                       "embeddings placed on pinned host RAM by memory planner");
+        }
+        if (!plan.spill_mode_fallback_reason.empty()) {
+            perf::state().note_engine("spill_mode_gpu_fallback",
+                                      plan.spill_mode_fallback_reason.c_str());
         }
 
 #ifdef NDEBUG
@@ -610,6 +618,7 @@ class LiveEngine final : public Engine {
             });
         }
         st.parking = store_ ? store_->stats() : tier::Stats{};
+        st.spill = runtime_->spill_stats();
 
         std::lock_guard lock(stats_mu_);
         cached_stats_ = std::move(st);
@@ -872,17 +881,20 @@ class LiveEngine final : public Engine {
             cached_stats_.preemptions = ls.preemptions;
         }
         if (store_) cached_stats_.parking = store_->stats();
+        if (runtime_) cached_stats_.spill = runtime_->spill_stats();
     }
 
     void finalize_request_metrics(const perf::RequestScope& perf_scope, const GenerateStats& stats) {
         refresh_vram_cache();
         std::size_t vram_used_bytes = 0;
         std::size_t vram_total_bytes = 0;
+        SpillStats spill{};
         {
             std::lock_guard lock(stats_mu_);
             cached_stats_.last_request = stats;
             vram_used_bytes = cached_stats_.vram_used_bytes;
             vram_total_bytes = cached_stats_.vram_total_bytes;
+            spill = cached_stats_.spill;
         }
         perf::emit(perf_scope, perf::Summary{
             .kv_format = kv::name_of(kv_format_),
@@ -897,6 +909,12 @@ class LiveEngine final : public Engine {
             .ttft_s = stats.ttft_s,
             .vram_used_bytes = vram_used_bytes,
             .vram_total_bytes = vram_total_bytes,
+            .has_spill = spill.is_active,
+            .spill_mode = name_of(spill.mode),
+            .spill_hit_pct = spill.hit_pct,
+            .spill_cpu_misses = spill.cpu_misses,
+            .spill_promotions = spill.promotions,
+            .spill_crossover_tokens = spill.crossover_tokens,
         });
     }
 

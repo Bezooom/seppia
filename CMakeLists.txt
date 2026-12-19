@@ -641,6 +641,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/common/draft_make.cpp
     src/models/common/exl3_load.cpp
     src/models/common/expert_tier.cpp
+    src/models/common/spill_moe.cpp
     src/models/common/hybrid_ops.cu
     src/models/common/logprob_capture.cpp
     src/models/common/qwen_vision.cpp
@@ -1037,6 +1038,7 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 tier_disk_pinned tests/l0/tier_disk_pinned.cpp seppia_tier_cuda)
     seppia_add_test(l0 core_dma_batch tests/l0/core_dma_batch.cpp seppia_core_cuda seppia_kernels_blas seppia_gpu_cuda)
     seppia_add_test(l0 models_expert_tier tests/l0/models_expert_tier.cpp seppia_models_common seppia_gpu_cuda)
+    seppia_add_test(l0 models_spill_moe tests/l0/models_spill_moe.cpp seppia_models_common seppia_nn seppia_gpu_cuda)
     seppia_add_test(l0 vmm_ram_park tests/l0/vmm_ram_park.cpp seppia_core_cuda)
     seppia_add_test(l0 vmm_elastic_kv tests/l0/vmm_elastic_kv.cpp seppia_tier_cuda seppia_gpu_cuda)
     seppia_add_test(l0 nn_primitives tests/l0/nn_primitives.cpp seppia_models_common seppia_gpu_cuda)
@@ -1104,6 +1106,7 @@ if(SEPPIA_BUILD_TESTS)
       vmm_elastic_kv
       core_dma_batch
       models_expert_tier
+      models_spill_moe
       kernels_moe_cache
       kernels_quant_matrix
       kernels_pdl_graph

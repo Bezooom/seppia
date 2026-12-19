@@ -214,6 +214,9 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     tap_slot_.assign(static_cast<std::size_t>(model_.num_layers), -1);
 
     weights_ = load_weights(cfg_, model_, stream_.get());
+    if (weights_->spill_moe != nullptr) {
+        weights_->spill_moe->set_reservoir(&state_->kv_reservoir);
+    }
     state_->has_ple = weights_->has_ple_table && model_.ple_layer_idx >= 0 &&
                       model_.ple_layer_idx < model_.num_layers &&
                       weights_->layers[static_cast<std::size_t>(model_.ple_layer_idx)].ple.valid();
@@ -254,6 +257,7 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
 }
 
 Qwen4Runtime::~Qwen4Runtime() noexcept {
+    if (weights_ != nullptr && weights_->spill_moe != nullptr) weights_->spill_moe->abort();
     if (state_) state_->ple_prefetch.shutdown();
     clear_all_graphs();
     vision_.reset();
@@ -306,6 +310,18 @@ draft::SharedWeights Qwen4Runtime::shared_drafter_weights() const noexcept {
 
 bool Qwen4Runtime::has_native_mtp() const noexcept {
     return weights_ != nullptr && weights_->has_mtp_tensors;
+}
+
+SpillStats Qwen4Runtime::spill_stats() const noexcept {
+    if (weights_ == nullptr) return {};
+    if (weights_->spill_moe != nullptr) return weights_->spill_moe->stats(false);
+    if (!weights_->moe_cache_planes.empty()) {
+        SpillStats s{};
+        s.is_active = true;
+        s.mode = SpillMode::gpu;
+        return s;
+    }
+    return {};
 }
 
 std::unique_ptr<draft::Drafter> Qwen4Runtime::make_native_drafter(
@@ -972,6 +988,14 @@ void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
                       heap_grow_delta(state_->qsa_pool_heaps[fi], b.pool);
         if (b.aux > 0) need_bytes += heap_grow_delta(state_->kv_aux_heaps[fi], b.aux);
     }
+    if (!is_initial && need_bytes > 0 && weights_->spill_moe != nullptr) {
+        const std::size_t usable_vram = vram::usable_bytes_above_floor(-1, cfg_.vram_floor_bytes);
+        if (usable_vram < need_bytes + k_kv_grow_headroom_bytes) {
+            const std::size_t deficit = (need_bytes + k_kv_grow_headroom_bytes) - usable_vram;
+            (void)weights_->spill_moe->set_kv_lend_bytes(
+                weights_->spill_moe->lent_bytes() + deficit, stream_.get());
+        }
+    }
     if (!is_initial && need_bytes > 0 && weights_->moe_cache_slot_bytes > 0 &&
         weights_->moe_cache_live_slots > weights_->moe_cache_floor_slots) {
         std::size_t usable_vram = vram::usable_bytes_above_floor(-1, cfg_.vram_floor_bytes);
@@ -1022,8 +1046,10 @@ void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
     const int prev_ctx = state_->mapped_ctx;
     cuda::sync_setup(stream_.get());
     clear_all_graphs();
-    const bool keep_for_moe = weights_->moe_cache_slot_bytes > 0 &&
-                              weights_->moe_cache_live_slots < weights_->moe_cache_max_slots;
+    const bool keep_for_moe =
+        (weights_->moe_cache_slot_bytes > 0 &&
+         weights_->moe_cache_live_slots < weights_->moe_cache_max_slots) ||
+        (weights_->spill_moe != nullptr && weights_->spill_moe->lent_bytes() > 0);
     cuda::VmmReservoir* res = keep_for_moe ? &state_->kv_reservoir : nullptr;
     for (int f = 0; f < state_->num_full; ++f) {
         const auto fi = static_cast<std::size_t>(f);
@@ -1035,6 +1061,11 @@ void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
     state_->mapped_ctx = target_tokens;
 
     if (!keep_for_moe) {
+        state_->kv_reservoir.clear();
+        return;
+    }
+    if (weights_->spill_moe != nullptr && weights_->spill_moe->lent_bytes() > 0) {
+        (void)weights_->spill_moe->set_kv_lend_bytes(0, stream_.get());
         state_->kv_reservoir.clear();
         return;
     }
@@ -1121,6 +1152,13 @@ void Qwen4Runtime::init_pruned_unembed() {
 void Qwen4Runtime::reset_state() {
     sync_pending_draft_prompt();
     flush_pending_gdn_if_needed(stream_.get());
+    if (weights_ != nullptr && weights_->spill_moe != nullptr) {
+        if (state_->pending_spill_settle_rows > 0) {
+            weights_->spill_moe->settle_accepted(state_->pending_spill_settle_rows);
+            state_->pending_spill_settle_rows = 0;
+        }
+        weights_->spill_moe->recover(stream_.get());
+    }
     if (state_->has_ple) state_->ple_prefetch.drain();
     if (state_->gdn_arena) {
         CUDA_CHECK(cudaMemsetAsync(state_->gdn_arena.data(), 0, state_->gdn_arena.capacity_bytes(),
@@ -1143,8 +1181,10 @@ void Qwen4Runtime::reset_state() {
                                    stream_.get()));
     }
     if (state_->kv_grow_active && state_->mapped_ctx > state_->init_mapped_ctx) {
-        const bool need_moe_reclaim = weights_->moe_cache_slot_bytes > 0 &&
-                                      weights_->moe_cache_live_slots < weights_->moe_cache_max_slots;
+        const bool need_moe_reclaim =
+            (weights_->moe_cache_slot_bytes > 0 &&
+             weights_->moe_cache_live_slots < weights_->moe_cache_max_slots) ||
+            (weights_->spill_moe != nullptr && weights_->spill_moe->lent_bytes() > 0);
         bool low_free_vram = false;
         if (!need_moe_reclaim) {
             std::size_t free_bytes = 0;

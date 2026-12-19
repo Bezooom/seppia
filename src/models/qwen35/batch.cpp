@@ -1078,6 +1078,12 @@ SpecStats Qwen35Runtime::run_spec_decode(
             const int32_t next_tok = out.solo_out.accept.next;
             round_gdn_commit = out.tree_commit;
             raw_acc = accepted + 1;
+            if (weights_->spill_moe != nullptr) {
+                weights_->spill_moe->settle_accepted(raw_acc);
+                state_->pending_spill_settle_rows = 0;
+                solo_draft_policy_.observe_spill_miss_rate(
+                    weights_->spill_moe->stats(false).miss_frac_ema);
+            }
             if (!supports_fast_greedy) rng_counter += static_cast<uint64_t>(raw_acc);
             for (int i = 0; i < accepted; ++i) {
                 committed[static_cast<std::size_t>(i)] = out.solo_out.emitted[i];
@@ -1163,6 +1169,12 @@ SpecStats Qwen35Runtime::run_spec_decode(
                 std::span<const int32_t>(in.tokens, static_cast<std::size_t>(m)), 0, accepted,
                 next_tok);
             raw_acc = accepted + 1;
+            if (weights_->spill_moe != nullptr) {
+                weights_->spill_moe->settle_accepted(raw_acc);
+                state_->pending_spill_settle_rows = 0;
+                solo_draft_policy_.observe_spill_miss_rate(
+                    weights_->spill_moe->stats(false).miss_frac_ema);
+            }
             if (!supports_fast_greedy) rng_counter += static_cast<uint64_t>(raw_acc);
             for (int i = 0; i < accepted; ++i) {
                 committed[static_cast<std::size_t>(i)] = in.tokens[i + 1];
@@ -1259,6 +1271,12 @@ SpecStats Qwen35Runtime::run_spec_decode(
                     std::span<const int32_t>(in.tokens, static_cast<std::size_t>(m)), 0, accepted,
                     next_tok);
                 raw_acc = accepted + 1;
+            if (weights_->spill_moe != nullptr) {
+                weights_->spill_moe->settle_accepted(raw_acc);
+                state_->pending_spill_settle_rows = 0;
+                solo_draft_policy_.observe_spill_miss_rate(
+                    weights_->spill_moe->stats(false).miss_frac_ema);
+            }
                 for (int i = 0; i < accepted; ++i) {
                     committed[static_cast<std::size_t>(i)] = in.tokens[i + 1];
                 }

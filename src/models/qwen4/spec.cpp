@@ -707,6 +707,12 @@ SpecStats Qwen4Runtime::run_spec_decode(
             const StepOutDev& out = *state_->step_io.out_host();
             accepted = std::clamp(out.solo_out.accept.accepted, 0, tree_m - 1);
             next_tok = out.solo_out.accept.next;
+            if (weights_->spill_moe != nullptr) {
+                weights_->spill_moe->settle_accepted(accepted + 1);
+                state_->pending_spill_settle_rows = 0;
+                solo_draft_policy_.observe_spill_miss_rate(
+                    weights_->spill_moe->stats(false).miss_frac_ema);
+            }
             round_gdn_commit = out.tree_commit;
             if (!use_fast_greedy) rng.counter += static_cast<uint64_t>(accepted + 1);
             batch_tokens[0] = anchor;
@@ -964,6 +970,12 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 state_->step_in_in_flight = false;
                 accepted = std::clamp(state_->host_accept_pinned->accepted, 0, k_draft);
                 next_tok = state_->host_accept_pinned->next;
+            }
+            if (weights_->spill_moe != nullptr) {
+                weights_->spill_moe->settle_accepted(accepted + 1);
+                state_->pending_spill_settle_rows = 0;
+                solo_draft_policy_.observe_spill_miss_rate(
+                    weights_->spill_moe->stats(false).miss_frac_ema);
             }
             const auto sync_now = std::chrono::steady_clock::now();
             harvest_tree_meta_after_sync();

@@ -496,6 +496,7 @@ Options options_from_env(Options base) {
     if (const std::string v = env::str("SEPPIA_MOE_HOST_BUDGET"); !v.empty()) {
         base.moe_host_bytes = parse_unit_auto_off_bytes("SEPPIA_MOE_HOST_BUDGET", v);
     }
+    apply_env_named("SEPPIA_SPILL_MODE", base.spill_mode, k_spill_mode_names);
     if (const std::string v = env::str("SEPPIA_LAYER_POLICY"); !v.empty()) {
         auto saved_dir = base.weight_overrides.quant_override_dir;
         base.weight_overrides = weights::parse_overrides(v);
@@ -848,6 +849,10 @@ gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_dr
     }
     req.vram_reserve_bytes = resolved.options.vram_reserve_bytes;
     req.moe_host_bytes = resolved.options.moe_host_bytes;
+    req.spill_mode = resolved.options.spill_mode;
+    req.has_dynamic_moe_lora = std::any_of(
+        resolved.options.loras.begin(), resolved.options.loras.end(),
+        [](const LoraAdapterSpec& l) noexcept { return l.mode == LoraMode::dynamic; });
     req.is_embed_host = resolved.options.overrides.is_embed_host;
     req.vision_mode = resolved.profile.vision_mode;
     req.has_drafter = has_drafter;

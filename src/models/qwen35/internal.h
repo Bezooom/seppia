@@ -23,6 +23,7 @@
 #include "models/common/sampler.h"
 #include "models/common/spec_helpers.h"
 #include "models/common/spec_policy.h"
+#include "models/common/spill_moe.h"
 #include "models/qwen35/arch.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
@@ -264,6 +265,7 @@ struct MoeWeights {
     weights::Dense shared_down{};
     weights::Dense shared_gate_inp{};
     kernels::moe::cache::Table cache{};
+    int spill_index = -1;
 };
 
 struct LayerWeights {
@@ -284,6 +286,7 @@ struct Weights {
     bool embed_on_host = false;
     std::vector<cuda::PinnedHost> moe_pinned;
     std::vector<MoeCachePlane> moe_cache_planes;
+    std::unique_ptr<SpillMoe> spill_moe;
     int moe_cache_max_slots = 0;
     int moe_cache_floor_slots = 0;
     int moe_cache_live_slots = 0;
@@ -462,6 +465,8 @@ struct State {
 
     cuda::DmaBatch dma_batch;
     cuda::VmmReservoir vmm_reservoir;
+    SpillMoe::PrefillGuard* active_spill_prefill = nullptr;
+    int pending_spill_settle_rows = 0;
     cuda::L2PersistPartition l2_persist_partition;
     cuda::L2WindowSpec l2_persist_spec{};
     std::size_t l2_persist_window_bytes = 0;
@@ -563,6 +568,7 @@ class Qwen35Runtime final : public ModelRuntime {
     bool wake_from_ram() override;
     void clear_caches() override;
     KvMemoryStats kv_memory_stats() const noexcept override;
+    SpillStats spill_stats() const noexcept override;
 
     const Weights& weights() const noexcept { return *weights_; }
     const RuntimeConfig& runtime_config() const noexcept { return cfg_; }

@@ -11,6 +11,7 @@
 #include "kernels/moe/nvfp4_decode.h"
 #include "models/common/weight_helpers.h"
 #include "nn/moe.h"
+#include "seppia/vram.h"
 
 #include <cuda_runtime.h>
 
@@ -827,6 +828,17 @@ int Qwen35Runtime::grow_kv_pages(int target_pages) {
     const std::size_t need_a = static_cast<std::size_t>(target_pages) * page_b.aux;
 
     const auto nf = static_cast<std::size_t>(state_->num_full);
+    if (weights_->spill_moe != nullptr && target_pages > state_->mapped_kv_pages) {
+        const std::size_t delta_pages = static_cast<std::size_t>(target_pages - state_->mapped_kv_pages);
+        const std::size_t need_bytes = nf * delta_pages * (page_b.k + page_b.v + page_b.aux);
+        const std::size_t usable_vram = vram::usable_bytes_above_floor(-1, cfg_.vram_floor_bytes);
+        constexpr std::size_t k_headroom = std::size_t{256} << 20;
+        if (usable_vram < need_bytes + k_headroom) {
+            const std::size_t deficit = (need_bytes + k_headroom) - usable_vram;
+            (void)weights_->spill_moe->set_kv_lend_bytes(
+                weights_->spill_moe->lent_bytes() + deficit, stream);
+        }
+    }
     try {
         for (std::size_t f = 0; f < nf; ++f) {
             grow_and_zero_heap(state_->k_heaps[f], state_->k_cache[f], need_k, k_chunk, stream,
@@ -881,12 +893,22 @@ int Qwen35Runtime::shrink_kv_pages(int target_pages) {
         }
     }
     state_->mapped_kv_pages = target_pages;
+    if (weights_->spill_moe != nullptr && weights_->spill_moe->lent_bytes() > 0) {
+        (void)weights_->spill_moe->set_kv_lend_bytes(0, stream);
+    }
     return state_->mapped_kv_pages;
 }
 
 void Qwen35Runtime::reset_state() {
     Stream stream = stream_.get();
     flush_pending_gdn_if_needed(stream);
+    if (weights_ != nullptr && weights_->spill_moe != nullptr) {
+        if (state_->pending_spill_settle_rows > 0) {
+            weights_->spill_moe->settle_accepted(state_->pending_spill_settle_rows);
+            state_->pending_spill_settle_rows = 0;
+        }
+        weights_->spill_moe->recover(stream);
+    }
     if (state_->gdn_arena.capacity_bytes() > 0) {
         CUDA_CHECK(cudaMemsetAsync(state_->gdn_arena.data(), 0,
                                    state_->gdn_arena.capacity_bytes(), stream));

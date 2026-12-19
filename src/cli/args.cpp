@@ -563,6 +563,9 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
                        "legacy MiB alias for --moe-host-budget (bare integer = MiB)",
                        &f.moe_host_mb);
     ap.exclusive({"--moe-host-budget", "--moe-host-mb"});
+    ap.advanced_option("--spill-mode", "{" + join_names(k_spill_mode_names) + "}",
+                       "spilled-MoE execution mode: auto, hybrid (CPU miss + GPU LRU), or gpu",
+                       &f.spill_mode, enum_choices(k_spill_mode_names));
     ap.advanced_option("--vram-reserve", "SIZE|off",
                        "explicit VRAM safety floor override (unit required, e.g. 512M, 1G)",
                        &f.vram_reserve);
@@ -823,6 +826,9 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
         opt.moe_host_bytes = parse_moe_host("--moe-host-budget", f.moe_host_budget);
     } else if (ap.given("--moe-host-mb")) {
         opt.moe_host_bytes = parse_moe_host("--moe-host-mb", f.moe_host_mb);
+    }
+    if (ap.given("--spill-mode")) {
+        opt.spill_mode = parse::named("--spill-mode", f.spill_mode, k_spill_mode_names);
     }
     if (ap.given("--peer-gpus")) opt.peer_gpu_ids = parse_peer_gpus("--peer-gpus", f.peer_gpus);
     if (ap.given("--plan-reclaim")) {

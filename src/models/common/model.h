@@ -268,6 +268,7 @@ class ModelRuntime {
     virtual bool wake_from_ram() { return false; }
     virtual void clear_caches() {}
     virtual KvMemoryStats kv_memory_stats() const noexcept { return {}; }
+    virtual SpillStats spill_stats() const noexcept { return {}; }
 };
 
 inline uint64_t resolve_seed(std::optional<uint64_t> seed) {

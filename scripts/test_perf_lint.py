@@ -31,6 +31,11 @@ def test_note_shadowing_scans_unmasked_strings() -> None:
                     'perf::state().note("moe_mma", "off");',
                     'perf::state().note("mega_graph", "off");',
                     'perf::state().note("l2_persist", "off");',
+                    'perf::state().note("spill_mode", "gpu");',
+                    'perf::state().note("spill_hit", "50%");',
+                    'perf::state().note("cpu_misses", "1");',
+                    'perf::state().note("promotions", "1");',
+                    'perf::state().note("m_cross", "128");',
                     'perf::state().note("decode_graph_error", "cudaErrorStreamCaptureUnsupported");',
                     '// perf::state().note("decode_graph", "comment_ignored");',
                 ]
@@ -39,7 +44,9 @@ def test_note_shadowing_scans_unmasked_strings() -> None:
         )
         findings = perf_lint.scan_file(bad, root=root)
         shadow = [f for f in findings if f.rule == "note-shadowing-perf-field"]
-        assert [f.line for f in shadow] == [1, 2, 3, 4, 5], f"expected lines [1..5], got {shadow}"
+        assert [f.line for f in shadow] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], (
+            f"expected lines [1..10], got {shadow}"
+        )
 
 
 def test_raw_seppia_perf_log() -> None:

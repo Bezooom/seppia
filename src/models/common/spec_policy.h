@@ -112,16 +112,20 @@ class DraftPolicy {
     void observe_cost(int rows, double round_ms) noexcept;
     void observe_chances(std::span<const float> step_probs, int accepted_drafts) noexcept;
     void observe_batch_tree_accept(int tree_nodes, double mean_accepted_drafts_per_slot) noexcept;
+    void observe_spill_miss_rate(float miss_frac_ema) noexcept;
+    float spill_miss_rate() const noexcept { return spill_miss_rate_; }
 
   private:
     static int chance_bin(float prob) noexcept;
     bool is_recent(int rows) const noexcept;
+    double scaled_prior_shape(int rows) const noexcept;
     double base_cost(int rows) const noexcept;
     double base_cost_from(int rows, bool recent_only) const noexcept;
 
     bool has_offloaded_experts_ = false;
     bool is_configured_ = false;
     double scale_ms_ = 0.0;
+    float spill_miss_rate_ = 0.0f;
     int64_t round_count_ = 0;
     std::array<double, k_max_rows + 1> prior_shape_{};
     std::array<double, k_max_rows + 1> base_cost_{};

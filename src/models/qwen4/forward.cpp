@@ -2265,6 +2265,10 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     auto tmp = c.scope();
 
     const kernels::moe::cache::Table& cache = lw.moe.cache;
+    const bool use_spill_moe = (weights_->spill_moe != nullptr && lw.moe.spill_index >= 0);
+    const bool spill_staged_prefill =
+        use_spill_moe && state_->active_spill_prefill != nullptr &&
+        state_->active_spill_prefill->is_staged();
     const bool can_s8tc =
         !is_prefill && tokens <= kernels::moe::k_s8tc_max_decode_m &&
         kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, tokens, shape);
@@ -2272,9 +2276,12 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         !is_prefill && tokens <= kernels::moe::k_nvfp4_max_decode_m &&
         kernels::moe::supports_nvfp4_bf16tc_decode(lw.moe.experts, tokens, shape);
     const bool use_prefill_moe =
-        should_use_prefill_moe(is_prefill, tokens, can_s8tc, can_nvfp4, cache.active(),
-                               cache.live_slots, cache.fetch_scratch_slots, shape.experts,
-                               shape.top_k);
+        use_spill_moe
+            ? (is_prefill && (spill_staged_prefill || c.is_measuring() ||
+                              tokens > k_spill_max_decode_rows))
+            : should_use_prefill_moe(is_prefill, tokens, can_s8tc, can_nvfp4, cache.active(),
+                                     cache.live_slots, cache.fetch_scratch_slots, shape.experts,
+                                     shape.top_k);
     const bool piggyback_gate =
         !use_prefill_moe && lw.moe.shared_gate_inp.format == weights::DenseFormat::bf16 &&
         lw.moe.shared_gate_inp.rows == 1 && lw.moe.shared_gate_inp.cols == shape.hidden &&
@@ -2303,7 +2310,8 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     nn::Tensor<__nv_bfloat16> up_act{};
     if (!use_prefill_moe) {
         top_idx = c.alloc<int32_t>(tokens, shape.top_k);
-        slot_idx = cache.is_backed() ? c.alloc<int32_t>(tokens, shape.top_k) : top_idx;
+        slot_idx =
+            (cache.is_backed() || use_spill_moe) ? c.alloc<int32_t>(tokens, shape.top_k) : top_idx;
         top_wts = c.alloc<float>(tokens, shape.top_k);
         if (!fused_s8tc && !use_sh9 && (!fused_nvfp4 || fused_nvfp4_combine)) {
             up_act = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.inter);
@@ -2427,14 +2435,20 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             kernels_q4::mask_inactive_router_rows(top_idx.data, top_wts.data, tokens, shape.top_k,
                                                   &state_->step_in_dev->active_rows, c.stream);
         }
-        if (cache.active()) {
-            const bool use_pdl = cfg_.profile.precision.paths.pdl == gpu::PdlMode::on;
+        const bool use_pdl = cfg_.profile.precision.paths.pdl == gpu::PdlMode::on;
+        if (use_spill_moe) {
+            weights_->spill_moe->record_layer_ring(lw.moe.spill_index, tokens, top_idx.data,
+                                                   slot_idx.data,
+                                                   reinterpret_cast<const uint16_t*>(x.data),
+                                                   c.stream, use_pdl);
+        } else if (cache.active()) {
             kernels::moe::cache::remap(cache, top_idx.data, tokens * shape.top_k, slot_idx.data,
                                        c.stream, use_pdl);
             kernels::moe::cache::fill(cache, cfg_.facts.sms, c.stream, use_pdl);
         }
 
-        const int32_t* const exec_idx = cache.active() ? slot_idx.data : top_idx.data;
+        const int32_t* const exec_idx =
+            (use_spill_moe || cache.active()) ? slot_idx.data : top_idx.data;
         const auto* x_u16 = reinterpret_cast<const uint16_t*>(x.data);
         const float* moe_slots_f32 = nullptr;
         const auto mpol = nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths);
@@ -2486,6 +2500,11 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                              shape, nullptr, &mws);
             kernels::moe::down(act_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, nullptr,
                                nullptr, moe_acc.data, nullptr, mws, mpol, c.stream, shape);
+            if (use_spill_moe) {
+                weights_->spill_moe->record_layer_merge(lw.moe.spill_index, tokens, top_idx.data,
+                                                        top_wts.data, moe_acc.data, false, nullptr,
+                                                        0, c.stream, use_pdl);
+            }
         }
         if (!use_sh9) {
             if (fork_shared) {
@@ -2532,11 +2551,29 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
 
     const nn::MoE moe{lw.moe.experts, lw.moe.router_w, nullptr, &cfg_.facts,
                       &cfg_.profile.precision.paths, shape};
-    const kernels::moe::cache::Table* const cache_ptr = cache.is_backed() ? &cache : nullptr;
-    if (hc_cache != nullptr && moe.can_prefill_routed(tokens, cache_ptr)) {
+    const kernels::moe::cache::Table* const cache_ptr =
+        (!use_spill_moe && cache.is_backed()) ? &cache : nullptr;
+    nn::PrefillMissStage spill_stage{};
+    const nn::PrefillMissStage* spill_stage_ptr = nullptr;
+    nn::Tensor<int32_t> spill_top_idx{};
+    if (use_spill_moe) {
+        if (!c.is_measuring() && spill_staged_prefill) {
+            spill_stage =
+                state_->active_spill_prefill->stage_layer(lw.moe.spill_index, false, c.stream);
+        }
+        spill_stage_ptr = &spill_stage;
+        spill_top_idx = c.alloc<int32_t>(tokens, shape.top_k);
+    }
+    if (hc_cache != nullptr && moe.can_prefill_routed(tokens, cache_ptr, spill_stage_ptr)) {
         auto wts = c.alloc<float>(tokens, shape.top_k);
         auto down_buf = c.alloc<__nv_bfloat16>(tokens * shape.top_k, hidden);
-        moe.prefill_routed(c, x, nullptr, down_buf, wts, {}, cache_ptr, RouterScore::softmax);
+        moe.prefill_routed(c, x, nullptr, down_buf, wts, {}, cache_ptr, RouterScore::softmax,
+                           nullptr, spill_stage_ptr,
+                           use_spill_moe ? spill_top_idx.data : nullptr);
+        if (!c.is_measuring() && spill_staged_prefill) {
+            state_->active_spill_prefill->record_pe128(lw.moe.spill_index, tokens,
+                                                       spill_top_idx.data, c.stream);
+        }
         kernels_q4::HcReadPrefillArgs ra{};
         ra.hc_state = hc_state.data;
         ra.tokens = tokens;
@@ -2552,7 +2589,12 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     }
 
     auto moe_bf16 = c.alloc<__nv_bfloat16>(tokens, hidden);
-    moe.prefill(c, x, nullptr, moe_bf16, {}, cache_ptr, RouterScore::softmax);
+    moe.prefill(c, x, nullptr, moe_bf16, {}, cache_ptr, RouterScore::softmax, nullptr,
+                spill_stage_ptr, use_spill_moe ? spill_top_idx.data : nullptr);
+    if (!c.is_measuring() && spill_staged_prefill) {
+        state_->active_spill_prefill->record_pe128(lw.moe.spill_index, tokens, spill_top_idx.data,
+                                                   c.stream);
+    }
 
     if (!c.is_measuring()) {
         kernels_q4::hc_post_combine(hc_state.data, nullptr, moe_bf16.data, shared_out.data,
@@ -3049,6 +3091,13 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
 model::GraphCaptureResult Qwen4Runtime::run_step_graph(const StepGraphKey& key, bool allow_graph,
                                                        const BatchRequest* batch_req) {
     Stream s = stream_.get();
+    if (weights_->spill_moe != nullptr) {
+        if (state_->pending_spill_settle_rows > 0) {
+            weights_->spill_moe->settle_accepted(state_->pending_spill_settle_rows);
+            state_->pending_spill_settle_rows = 0;
+        }
+        weights_->spill_moe->begin_window(s);
+    }
     if (!state_->step_io.is_mapped && state_->step_in_dev != nullptr &&
         state_->step_io.in_host() != nullptr) {
         CUDA_CHECK(cudaMemcpyAsync(state_->step_in_dev, state_->step_io.in_host(),
@@ -3097,6 +3146,10 @@ model::GraphCaptureResult Qwen4Runtime::run_step_graph(const StepGraphKey& key, 
         state_->step_io.out_host() != nullptr) {
         CUDA_CHECK(cudaMemcpyAsync(state_->step_io.out_host(), state_->step_out_dev,
                                    sizeof(StepOutDev), cudaMemcpyDeviceToHost, s));
+    }
+    if (weights_->spill_moe != nullptr) {
+        weights_->spill_moe->after_graph_launch(s);
+        state_->pending_spill_settle_rows = static_cast<int>(key.bucket_rows);
     }
     state_->step_in_in_flight = true;
     return replay;
@@ -3570,6 +3623,28 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
     }
 
     PlePrefetchGuard ple_guard{state_.get()};
+    SpillMoe::PrefillGuard spill_guard;
+    struct SpillPrefillBind {
+        State* st = nullptr;
+        ~SpillPrefillBind() noexcept {
+            if (st != nullptr) st->active_spill_prefill = nullptr;
+        }
+    } spill_bind{};
+    int eff_chunk_cap = chunk_cap;
+    if (weights_->spill_moe != nullptr) {
+        if (state_->pending_spill_settle_rows > 0) {
+            weights_->spill_moe->settle_accepted(state_->pending_spill_settle_rows);
+            state_->pending_spill_settle_rows = 0;
+        }
+        spill_guard = weights_->spill_moe->begin_prefill(total, 0, stream_.get());
+        if (spill_guard.is_staged()) {
+            state_->active_spill_prefill = &spill_guard;
+            spill_bind.st = state_.get();
+        } else {
+            eff_chunk_cap = std::min(
+                chunk_cap, std::min(k_spill_tile_nt, 128 / std::max(1, model_.top_k)));
+        }
+    }
     int prefetched_slot = -1;
     int prefetched_done = -1;
     int done = 0;
@@ -3580,7 +3655,7 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
             if (prefetched_slot >= 0) state_->ple_prefetch.cancel_pending();
             return PrefillResult{nullptr, done, true};
         }
-        const int n = std::min(chunk_cap, total - done);
+        const int n = std::min(eff_chunk_cap, total - done);
         const int pos0 = req.start_pos + done;
         if (!paged) ensure_kv_capacity(pos0 + n);
         const std::span<const int32_t> chunk_toks =
@@ -3631,6 +3706,9 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
             .wants_logits = (done + n == total && req.wants_logits),
             .logits_out = last_logits_ptr,
         };
+        const bool spill_decode_chunk =
+            weights_->spill_moe != nullptr && !spill_guard.is_staged();
+        if (spill_decode_chunk) weights_->spill_moe->begin_window(stream_.get());
         run_prefill_chunk(std::span<PrefillSlice>(&slice, 1), false, n, use_ple_async, ple_uva,
                           chunk_ple_slot, prefetch_next_ple,
                           has_images ? (mrope_thw.data() + static_cast<std::size_t>(pos0) * 3)
@@ -3638,6 +3716,10 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
                           img_spans, false, active_drafter,
                           slot_id == 0 && done + n == total && state_->aux_stream && !has_images,
                           paged);
+        if (spill_decode_chunk) {
+            weights_->spill_moe->after_graph_launch(stream_.get());
+            weights_->spill_moe->settle_accepted(n);
+        }
         last_logits_ptr = slice.logits_out;
         done += n;
         log::progress("prefill",
