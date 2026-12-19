@@ -21,6 +21,9 @@ One of the fastest LLM inference engines in the world — bare-metal C++20 &amp;
 
 `seppia` is a single-binary C++20/CUDA engine for [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (ModelOpt NVFP4, Official FP8, GGUF, Safetensors, EXL3) and [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) — no Python, no PyTorch, no external runtime stack. Prebuilt Linux and Windows releases ship for RTX 3090 (`sm_86`), RTX 4090 (`sm_89`), and Blackwell (`sm_120`/`sm_120a`), verified at `0` register spills and `0.00 MiB` VRAM leak. Sibling project: [sfumato-ai/tela](https://github.com/sfumato-ai/tela).
 
+> [!NOTE]
+> **Qwen4 fork additions:** this branch adds `thinking_temperature` / `answer_temperature` split sampling, Qwen4 expert-LoRA (`ffn_down_exps`), and launch profiles for 393K on 24 GiB GPUs and 12 GiB / 64 GB RAM hosts. See [docs/QWEN4_FORK_393K.md](docs/QWEN4_FORK_393K.md).
+
 > [!IMPORTANT]
 > **Commercial & Enterprise Licensing (`BUSL-1.1`):** Free for personal, academic, evaluation, and commercial use under **$1M** revenue/funding. Running at **>= $1M** or offering a **hosted API**? **[Book a 15-min call](https://calendly.com/lorenzo-padoan-scrapegraphai/sfumato-ai-license)** · **[enterprise@scrapegraphai.com](mailto:enterprise@scrapegraphai.com)** · [ENTERPRISE.md](ENTERPRISE.md)
 
