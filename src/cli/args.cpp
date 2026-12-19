@@ -566,6 +566,10 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.advanced_option("--spill-mode", "{" + join_names(k_spill_mode_names) + "}",
                        "spilled-MoE execution mode: auto, hybrid (CPU miss + GPU LRU), or gpu",
                        &f.spill_mode, enum_choices(k_spill_mode_names));
+    ap.advanced_toggle("--lm-head-q6", "on|off",
+                       "quantize lm_head to Q6_K at load time to reclaim VRAM for MoE experts (default: off)",
+                       &f.lm_head_q6, "on", is_toggle_token);
+    ap.alias("--no-lm-head-q6", "--lm-head-q6", "off");
     ap.advanced_option("--vram-reserve", "SIZE|off",
                        "explicit VRAM safety floor override (unit required, e.g. 512M, 1G)",
                        &f.vram_reserve);
@@ -829,6 +833,9 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
     }
     if (ap.given("--spill-mode")) {
         opt.spill_mode = parse::named("--spill-mode", f.spill_mode, k_spill_mode_names);
+    }
+    if (ap.given("--lm-head-q6")) {
+        opt.lm_head_q6 = parse_toggle_bool("--lm-head-q6", f.lm_head_q6);
     }
     if (ap.given("--peer-gpus")) opt.peer_gpu_ids = parse_peer_gpus("--peer-gpus", f.peer_gpus);
     if (ap.given("--plan-reclaim")) {

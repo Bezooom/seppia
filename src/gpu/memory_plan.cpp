@@ -794,8 +794,14 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                                 host.pin_headroom_bytes, host.has_pin_limit_override,
                                 host.is_windows, primary.is_unified_memory);
 
+    const bool use_lm_head_q6 =
+        req.lm_head_q6 && fp.lm_head_q6_bytes > 0 && fp.lm_head_q6_bytes < fp.lm_head_bytes;
+    plan.lm_head_q6 = use_lm_head_q6;
+    const std::size_t eff_lm_head_bytes = use_lm_head_q6 ? fp.lm_head_q6_bytes : fp.lm_head_bytes;
+
     const std::size_t base_static_no_embed = vram::sat_add(
-        vram::sat_add(fp.static_dense_bytes, vram::sat_add(fp.lm_head_bytes, fp.pruned_unembed_bytes)),
+        vram::sat_add(fp.static_dense_bytes,
+                      vram::sat_add(eff_lm_head_bytes, fp.pruned_unembed_bytes)),
         vram::sat_add(fp.lora_bytes,
                       vram::sat_add(req.vision_mode == VisionMode::resident ? fp.vision_bytes : 0,
                                     req.has_drafter ? fp.drafter_bytes : 0)));
@@ -1197,6 +1203,7 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
     }
     std::size_t moe_ram_rem = req.moe_host_bytes.value_or(rem_pin_cap);
     std::size_t spilled_need_bytes = 0;
+    std::size_t disjoint_need_bytes = 0;
     std::size_t nvme_deficit_bytes = 0;
     bool has_nvme_spill = false;
     for (std::size_t i = 0; i < fp.moe_layers.size(); ++i) {
@@ -1205,7 +1212,11 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
         if (lp.peer_vram_slots > 0 || lp.primary_vram_slots >= l.experts) continue;
         const std::size_t layer_full_bytes =
             vram::mul_div_floor(static_cast<std::size_t>(l.experts), l.expert_slab_bytes, 1);
+        const int off_gpu_slots = std::max(0, l.experts - lp.primary_vram_slots);
+        const std::size_t layer_disjoint_bytes =
+            vram::mul_div_floor(static_cast<std::size_t>(off_gpu_slots), l.expert_slab_bytes, 1);
         spilled_need_bytes = vram::sat_add(spilled_need_bytes, layer_full_bytes);
+        disjoint_need_bytes = vram::sat_add(disjoint_need_bytes, layer_disjoint_bytes);
         const int fit_ram =
             l.expert_slab_bytes > 0
                 ? static_cast<int>(std::min<std::size_t>(static_cast<std::size_t>(l.experts),
@@ -1224,43 +1235,64 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                 vram::mul_div_floor(static_cast<std::size_t>(lp.nvme_slots), l.expert_slab_bytes, 1));
         }
     }
-    if (has_nvme_spill && !fp.supports_nvme_experts) {
-        if (req.moe_host_bytes.has_value() && *req.moe_host_bytes == 0) {
-            plan.reject_reason =
-                "spilled MoE experts require " + format_mib(spilled_need_bytes) +
-                " MiB pinned host RAM, but --moe-host-budget is off (model does not support NVMe expert tier)";
-        } else if (req.moe_host_bytes.has_value()) {
-            plan.reject_reason =
-                "spilled MoE experts require " + format_mib(spilled_need_bytes) +
-                " MiB pinned host RAM, exceeding --moe-host-budget (" +
-                format_mib(*req.moe_host_bytes) + " MiB, deficit " +
-                format_mib(nvme_deficit_bytes) +
-                " MiB; model does not support NVMe expert tier)";
-        } else {
-            plan.reject_reason =
-                "spilled MoE experts require " + format_mib(spilled_need_bytes) +
-                " MiB pinned host RAM, exceeding remaining safe host pin budget (" +
-                format_mib(rem_pin_cap) + " MiB, deficit " + format_mib(nvme_deficit_bytes) +
-                " MiB; raise SEPPIA_HOST_PIN_LIMIT_MB or add host RAM; model does not support NVMe expert tier)";
+    if (!plan.has_spilled_experts) {
+        plan.expert_backing = ExpertBacking::none;
+    } else if (!has_nvme_spill) {
+        plan.expert_backing = ExpertBacking::pinned_ram;
+        plan.expert_disjoint_host_bytes = disjoint_need_bytes;
+    } else if (eff_spill_mode == SpillMode::hybrid && fp.supports_mmap_experts) {
+        plan.expert_ram_bytes = 0;
+        for (std::size_t i = 0; i < fp.moe_layers.size(); ++i) {
+            const LayerExpertFootprint& l = fp.moe_layers[i];
+            LayerExpertPlan& lp = plan.expert_layers[i];
+            if (lp.peer_vram_slots > 0 || lp.primary_vram_slots >= l.experts) continue;
+            lp.ram_slots = 0;
+            lp.nvme_slots = l.experts;
         }
-        return plan;
-    }
-    if (has_nvme_spill && eff_spill_mode == SpillMode::hybrid) {
-        if (req.spill_mode == SpillMode::hybrid) {
-            plan.reject_reason =
-                "requested --spill-mode hybrid does not support NVMe expert spilling (" +
-                format_mib(nvme_deficit_bytes) + " MiB expert deficit in host RAM)";
+        plan.expert_backing = ExpertBacking::file_mmap;
+        plan.expert_mmap_bytes = spilled_need_bytes;
+        plan.expert_disjoint_host_bytes = disjoint_need_bytes;
+    } else {
+        if (!fp.supports_nvme_experts) {
+            if (req.moe_host_bytes.has_value() && *req.moe_host_bytes == 0) {
+                plan.reject_reason =
+                    "spilled MoE experts require " + format_mib(spilled_need_bytes) +
+                    " MiB pinned host RAM, but --moe-host-budget is off (model does not support NVMe expert tier)";
+            } else if (req.moe_host_bytes.has_value()) {
+                plan.reject_reason =
+                    "spilled MoE experts require " + format_mib(spilled_need_bytes) +
+                    " MiB pinned host RAM, exceeding --moe-host-budget (" +
+                    format_mib(*req.moe_host_bytes) + " MiB, deficit " +
+                    format_mib(nvme_deficit_bytes) +
+                    " MiB; model does not support NVMe expert tier)";
+            } else {
+                plan.reject_reason =
+                    "spilled MoE experts require " + format_mib(spilled_need_bytes) +
+                    " MiB pinned host RAM, exceeding remaining safe host pin budget (" +
+                    format_mib(rem_pin_cap) + " MiB, deficit " + format_mib(nvme_deficit_bytes) +
+                    " MiB; raise SEPPIA_HOST_PIN_LIMIT_MB or add host RAM; model does not support NVMe expert tier)";
+            }
             return plan;
         }
-        PlanRequest gpu_req = req;
-        gpu_req.spill_mode = SpillMode::gpu;
-        MemoryPlan fallback = plan_memory(devices, host, fp, gpu_req);
-        if (fallback.has_spilled_experts) {
-            fallback.spill_mode_fallback_reason =
-                "NVMe expert tier active (" + format_mib(nvme_deficit_bytes) +
-                " MiB overflow beyond host RAM)";
+        if (eff_spill_mode == SpillMode::hybrid) {
+            if (req.spill_mode == SpillMode::hybrid) {
+                plan.reject_reason =
+                    "requested --spill-mode hybrid does not support NVMe expert spilling (" +
+                    format_mib(nvme_deficit_bytes) + " MiB expert deficit in host RAM)";
+                return plan;
+            }
+            PlanRequest gpu_req = req;
+            gpu_req.spill_mode = SpillMode::gpu;
+            MemoryPlan fallback = plan_memory(devices, host, fp, gpu_req);
+            if (fallback.has_spilled_experts) {
+                fallback.spill_mode_fallback_reason =
+                    "NVMe expert tier active (" + format_mib(nvme_deficit_bytes) +
+                    " MiB overflow beyond host RAM)";
+            }
+            return fallback;
         }
-        return fallback;
+        plan.expert_backing = ExpertBacking::pinned_ram;
+        plan.expert_disjoint_host_bytes = disjoint_need_bytes;
     }
     rem_pin_cap = vram::sat_sub(rem_pin_cap, plan.expert_ram_bytes);
 
@@ -1357,6 +1389,10 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
         j["vision_mode"] = name_of(plan.vision_mode);
         j["fitted_ctx_tokens"] = plan.fitted_ctx_tokens;
         j["expert_ram_bytes"] = plan.expert_ram_bytes;
+        j["expert_mmap_bytes"] = plan.expert_mmap_bytes;
+        j["expert_disjoint_host_bytes"] = plan.expert_disjoint_host_bytes;
+        j["expert_backing"] = name_of(plan.expert_backing);
+        j["lm_head_q6"] = plan.lm_head_q6;
         j["resolved_ple_io"] = name_of(plan.resolved_ple_io);
         j["ple_host_ram_bytes"] = plan.ple_host_ram_bytes;
         j["kv_reserved_pages"] = plan.kv_reserved_pages;
@@ -1418,15 +1454,21 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
            " dense_fp8_repack=" + (plan.dense_fp8_repack ? "on" : "off") +
            " vision=" + std::string(name_of(plan.vision_mode)) +
            " rec_max_slots=" + std::to_string(plan.recommended_max_slots);
+    if (plan.lm_head_q6) out += " lm_head_q6=on";
     if (plan.has_spilled_experts) {
-        out += " spill_mode=" + std::string(name_of(plan.resolved_spill_mode));
+        out += " spill_mode=" + std::string(name_of(plan.resolved_spill_mode)) +
+               " expert_backing=" + std::string(name_of(plan.expert_backing));
         if (!plan.spill_mode_fallback_reason.empty()) {
             out += " (" + plan.spill_mode_fallback_reason + ")";
         }
     }
     out += "\n";
-    out += "  host_ram: expert_pinned=" + format_gib(plan.expert_ram_bytes) +
-           " GiB, kv_budget=" + format_gib(plan.host_kv_budget_bytes) + " GiB";
+    out += "  host_ram: expert_pinned=" + format_gib(plan.expert_ram_bytes) + " GiB";
+    if (plan.expert_mmap_bytes > 0) {
+        out += ", expert_mmap=" + format_gib(plan.expert_mmap_bytes) +
+               " GiB (disjoint_off_gpu=" + format_gib(plan.expert_disjoint_host_bytes) + " GiB)";
+    }
+    out += ", kv_budget=" + format_gib(plan.host_kv_budget_bytes) + " GiB";
     if (plan.resolved_ple_io != PleIoPreference::auto_pick || plan.ple_host_ram_bytes > 0) {
         out += ", ple=" + format_gib(plan.ple_host_ram_bytes) + " GiB (" +
                std::string(name_of(plan.resolved_ple_io)) + ")";

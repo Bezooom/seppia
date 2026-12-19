@@ -1514,6 +1514,75 @@ void test_wave2c_hybrid_spill_mode_and_weighted_slots() {
             }
         }
     }
+
+    {
+        gpu::ModelFootprint nc_fp = make_moe_footprint(
+            28, 512, 10, std::size_t{3342336}, std::size_t{4500} * k_mib, std::size_t{1536} * k_mib);
+        nc_fp.lm_head_bytes = std::size_t{1536} * k_mib;
+        nc_fp.lm_head_q6_bytes = std::size_t{630} * k_mib;
+        nc_fp.supports_cpu_miss_compute = true;
+        nc_fp.supports_mmap_experts = true;
+
+        const std::array<gpu::DeviceSnapshot, 1> rtx4090{make_dev(0, 24, 23, false, false, true)};
+        gpu::HostSnapshot host60_cg38 = make_host(38, 34, false);
+        host60_cg38.supports_avx2 = true;
+        host60_cg38.usable_physical_cores = 16;
+
+        gpu::HostSnapshot host32 = make_host(32, 26, false);
+        host32.supports_avx2 = true;
+        host32.usable_physical_cores = 8;
+
+        gpu::HostSnapshot host128 = make_host(128, 100, false);
+        host128.supports_avx2 = true;
+        host128.usable_physical_cores = 16;
+
+        gpu::PlanRequest req{};
+        req.kv_format = kv::Format::fp8;
+        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 8192};
+        req.kv_grow = true;
+        req.spill_mode = SpillMode::hybrid;
+
+        const auto p38 = gpu::plan_memory(rtx4090, host60_cg38, nc_fp, req);
+        assert_plan_conservation(p38, rtx4090, nc_fp);
+        SEPPIA_TEST_CHECK(p38.has_spilled_experts);
+        SEPPIA_TEST_EQ(p38.resolved_spill_mode, SpillMode::hybrid);
+        SEPPIA_TEST_EQ(p38.expert_backing, gpu::ExpertBacking::file_mmap);
+        SEPPIA_TEST_EQ(p38.expert_ram_bytes, std::size_t{0});
+        SEPPIA_TEST_EQ(p38.expert_mmap_bytes, std::size_t{28} * 512u * 3342336u);
+        SEPPIA_TEST_CHECK(p38.expert_disjoint_host_bytes > 0 &&
+                          p38.expert_disjoint_host_bytes < p38.expert_mmap_bytes);
+        SEPPIA_TEST_CHECK(!p38.lm_head_q6);
+        const auto j38 = nlohmann::json::parse(gpu::format_plan(p38, true));
+        SEPPIA_TEST_EQ(j38.at("expert_backing").get<std::string>(), std::string("file_mmap"));
+        SEPPIA_TEST_EQ(j38.at("expert_mmap_bytes").get<std::size_t>(), p38.expert_mmap_bytes);
+        SEPPIA_TEST_CHECK(!j38.at("lm_head_q6").get<bool>());
+        SEPPIA_TEST_CHECK(gpu::format_plan(p38, false).find("expert_backing=file_mmap") !=
+                          std::string::npos);
+
+        const auto p32 = gpu::plan_memory(rtx4090, host32, nc_fp, req);
+        assert_plan_conservation(p32, rtx4090, nc_fp);
+        SEPPIA_TEST_EQ(p32.expert_backing, gpu::ExpertBacking::file_mmap);
+        SEPPIA_TEST_EQ(p32.expert_ram_bytes, std::size_t{0});
+
+        const auto p128 = gpu::plan_memory(rtx4090, host128, nc_fp, req);
+        assert_plan_conservation(p128, rtx4090, nc_fp);
+        SEPPIA_TEST_EQ(p128.expert_backing, gpu::ExpertBacking::pinned_ram);
+        SEPPIA_TEST_EQ(p128.expert_ram_bytes, std::size_t{28} * 512u * 3342336u);
+        SEPPIA_TEST_EQ(p128.expert_mmap_bytes, std::size_t{0});
+
+        gpu::PlanRequest req_q6 = req;
+        req_q6.lm_head_q6 = true;
+        const auto p38_q6 = gpu::plan_memory(rtx4090, host60_cg38, nc_fp, req_q6);
+        assert_plan_conservation(p38_q6, rtx4090, nc_fp);
+        SEPPIA_TEST_CHECK(p38_q6.lm_head_q6);
+        SEPPIA_TEST_EQ(p38.cards[0].static_weights_bytes - p38_q6.cards[0].static_weights_bytes,
+                       nc_fp.lm_head_bytes - nc_fp.lm_head_q6_bytes);
+        SEPPIA_TEST_CHECK(p38_q6.cards[0].expert_slots_total >=
+                          p38.cards[0].expert_slots_total + 250);
+        SEPPIA_TEST_CHECK(p38_q6.expert_disjoint_host_bytes < p38.expert_disjoint_host_bytes);
+        SEPPIA_TEST_CHECK(gpu::format_plan(p38_q6, false).find("lm_head_q6=on") !=
+                          std::string::npos);
+    }
 }
 
 }  // namespace

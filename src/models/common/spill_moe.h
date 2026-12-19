@@ -97,6 +97,7 @@ struct SpillMoeLayerDesc {
     std::size_t w2_stride_bytes = 0;
     kernels::Expert host_experts{};
     kernels::MoeShape shape{};
+    bool is_host_unpinned = false;
 };
 
 struct SpillMoeConfig {
@@ -107,6 +108,7 @@ struct SpillMoeConfig {
     bool use_vmm = true;
     LruPolicyConfig policy{};
     std::vector<SpillMoeLayerDesc> layers;
+    std::vector<std::shared_ptr<const void>> host_owners;
 };
 
 class SpillMoe {

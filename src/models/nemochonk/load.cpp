@@ -12,6 +12,7 @@
 #include "kernels/dense/dense.h"
 #include "lora/lora.h"
 #include "models/common/exl3_load.h"
+#include "models/common/qcache.h"
 #include "models/common/weight_helpers.h"
 #include "models/nemochonk/load_host.h"
 #include "models/nemochonk/names.h"
@@ -25,11 +26,15 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <exception>
+#include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -101,6 +106,138 @@ void* upload_raw_bytes(cuda::Heap& heap, const void* src, std::size_t bytes, Str
     void* dst = heap.alloc(bytes, model::k_align_bytes);
     CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream));
     return dst;
+}
+
+template <class Fn>
+void parallel_for_chunks(int total, int max_threads, Fn&& fn) {
+    if (total <= 0) return;
+    const int n_threads = std::clamp(max_threads, 1, total);
+    if (n_threads <= 1) {
+        fn(0, total);
+        return;
+    }
+    std::mutex err_mu;
+    std::exception_ptr first_err;
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<std::size_t>(n_threads - 1));
+    struct JoinGuard {
+        std::vector<std::thread>& threads;
+        ~JoinGuard() noexcept {
+            for (std::thread& th : threads) {
+                if (th.joinable()) th.join();
+            }
+        }
+    } join_guard{workers};
+    for (int t = 0; t < n_threads - 1; ++t) {
+        const int beg = static_cast<int>((static_cast<int64_t>(total) * t) / n_threads);
+        const int end = static_cast<int>((static_cast<int64_t>(total) * (t + 1)) / n_threads);
+        workers.emplace_back([&, beg, end]() noexcept {
+            try {
+                fn(beg, end);
+            } catch (...) {
+                std::lock_guard lk(err_mu);
+                if (!first_err) first_err = std::current_exception();
+            }
+        });
+    }
+    try {
+        const int beg = static_cast<int>((static_cast<int64_t>(total) * (n_threads - 1)) / n_threads);
+        fn(beg, total);
+    } catch (...) {
+        std::lock_guard lk(err_mu);
+        if (!first_err) first_err = std::current_exception();
+    }
+    for (std::thread& th : workers) th.join();
+    if (first_err) std::rethrow_exception(first_err);
+}
+
+struct alignas(4096) RepackedMxfp4Header {
+    char magic[8]{'S', 'P', 'M', 'X', 'F', 'P', '4', '\0'};
+    uint32_t version = 1;
+    uint32_t num_layers = 0;
+    uint32_t experts = 0;
+    uint32_t reserved = 0;
+    uint64_t fingerprint = 0;
+    uint64_t blocks_hash = 0;
+    uint64_t w1_stride_bytes = 0;
+    uint64_t w2_stride_bytes = 0;
+    uint64_t w2_plane_offset_bytes = 0;
+    uint64_t layer_stride_bytes = 0;
+    uint64_t total_file_bytes = 0;
+    uint8_t pad[4096 - 80]{};
+};
+static_assert(sizeof(RepackedMxfp4Header) == 4096);
+
+struct RepackedMxfp4Owner {
+    os::MappedFile file;
+    std::filesystem::path unlink_on_close;
+
+    ~RepackedMxfp4Owner() noexcept {
+        file = os::MappedFile{};
+        if (!unlink_on_close.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(unlink_on_close, ec);
+        }
+    }
+};
+
+struct AlignedBufferDeleter {
+    void operator()(std::byte* p) const noexcept { os::free_aligned(p); }
+};
+
+struct MmapAdviseEntry {
+    const os::MappedFile* w13_mapped = nullptr;
+    const std::byte* w13_base = nullptr;
+    std::size_t w13_stride = 0;
+    const os::MappedFile* w2_mapped = nullptr;
+    const std::byte* w2_base = nullptr;
+    std::size_t w2_stride = 0;
+    int vram_slots = 0;
+    int experts = 0;
+};
+
+bool has_disk_space_bytes(const std::filesystem::path& dir, std::size_t need_bytes) noexcept {
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) return false;
+    const auto sp = std::filesystem::space(dir, ec);
+    return !ec && sp.available >= need_bytes;
+}
+
+std::filesystem::path choose_repack_cache_dir(const std::filesystem::path& model_path,
+                                              std::size_t total_file_bytes) {
+    constexpr std::size_t k_disk_headroom = std::size_t{2} << 30;
+    const std::size_t need = total_file_bytes + k_disk_headroom;
+    const qcache::Config qc = qcache::config();
+    if (!qc.dir.empty() && has_disk_space_bytes(qc.dir, need)) {
+        return qc.dir;
+    }
+    std::error_code ec;
+    const std::filesystem::path model_dir =
+        std::filesystem::is_directory(model_path, ec) ? model_path : model_path.parent_path();
+    if (!model_dir.empty() && has_disk_space_bytes(model_dir, need)) {
+        return model_dir;
+    }
+    throw std::runtime_error("nemochonk::load: insufficient disk space for repacked MXFP4 mmap "
+                             "cache (need " +
+                             std::to_string((need + (std::size_t{1} << 30) - 1) >> 30) +
+                             " GiB free; set --qcache-dir to a drive with more space)");
+}
+
+bool validate_repacked_header(const os::MappedFile& mf, const RepackedMxfp4Header& want) noexcept {
+    if (mf.size() != want.total_file_bytes || mf.data() == nullptr || mf.size() < sizeof(want)) {
+        return false;
+    }
+    RepackedMxfp4Header got{};
+    std::memcpy(&got, mf.data(), sizeof(got));
+    return std::memcmp(got.magic, want.magic, sizeof(want.magic)) == 0 &&
+           got.version == want.version && got.num_layers == want.num_layers &&
+           got.experts == want.experts && got.fingerprint == want.fingerprint &&
+           got.blocks_hash == want.blocks_hash && got.w1_stride_bytes == want.w1_stride_bytes &&
+           got.w2_stride_bytes == want.w2_stride_bytes &&
+           got.w2_plane_offset_bytes == want.w2_plane_offset_bytes &&
+           got.layer_stride_bytes == want.layer_stride_bytes &&
+           got.total_file_bytes == want.total_file_bytes;
 }
 
 void stream_tensor_to_dev(const checkpoint::Bundle& bundle, const checkpoint::TensorInfo& ti,
@@ -374,6 +511,308 @@ struct LoaderContext {
         return dev;
     }
 };
+
+std::optional<weights::Dense> load_lm_head_q6(LoaderContext& ctx, cuda::Heap& heap, int vocab,
+                                              int hidden, Stream stream) {
+    if (vocab <= 0 || hidden <= 0 || (hidden % 256) != 0) return std::nullopt;
+    if (ctx.has_lora("output.weight")) return std::nullopt;
+    if (!ctx.is_gguf && !ctx.resolve_exl3_stem("output.weight").empty()) return std::nullopt;
+
+    const std::string raw_name = ctx.resolve_key("output.weight");
+    if (raw_name.empty()) return std::nullopt;
+    const checkpoint::TensorInfo* ti = ctx.bundle.find(raw_name);
+    if (ti == nullptr) return std::nullopt;
+    const bool is_supported_storage =
+        ti->storage == weights::Storage::q8_0 || ti->storage == weights::Storage::bf16 ||
+        ti->storage == weights::Storage::f16 || ti->storage == weights::Storage::f32;
+    if (!is_supported_storage) return std::nullopt;
+
+    const std::size_t row_q6_bytes = static_cast<std::size_t>(hidden / 256) * std::size_t{210};
+    const std::size_t q6_total_bytes =
+        checked_mul_bytes(static_cast<std::size_t>(vocab), row_q6_bytes, "lm_head q6_k");
+    if (ti->bytes <= q6_total_bytes) return std::nullopt;
+
+    const int n_threads = std::clamp(os::probe_cpu_topology().usable_physical_cores, 1, 16);
+    auto* dst_dev = static_cast<std::byte*>(heap.alloc(q6_total_bytes, model::k_align_bytes));
+    constexpr int k_chunk_rows = 4096;
+    std::vector<std::byte> q6_chunk(static_cast<std::size_t>(k_chunk_rows) * row_q6_bytes);
+
+    auto upload_q6_chunks = [&](auto&& pack_range) {
+        for (int r0 = 0; r0 < vocab; r0 += k_chunk_rows) {
+            const int cur = std::min(k_chunk_rows, vocab - r0);
+            pack_range(r0, cur);
+            const std::size_t chunk_bytes = static_cast<std::size_t>(cur) * row_q6_bytes;
+            CUDA_CHECK(cudaMemcpyAsync(dst_dev + static_cast<std::size_t>(r0) * row_q6_bytes,
+                                       q6_chunk.data(), chunk_bytes, cudaMemcpyHostToDevice,
+                                       stream));
+            cuda::sync_setup(stream);
+        }
+    };
+
+    if (ti->storage == weights::Storage::q8_0) {
+        const std::size_t row_q8_bytes = static_cast<std::size_t>(hidden / 32) * std::size_t{34};
+        SEPPIA_CHECK(ti->bytes == static_cast<std::size_t>(vocab) * row_q8_bytes,
+                     "nemochonk::load: q8_0 lm_head byte size mismatch");
+        std::vector<std::byte> owned_raw;
+        const std::byte* src_base = ti->data;
+        if (src_base == nullptr) {
+            owned_raw.resize(ti->bytes);
+            ctx.bundle.read_bytes(ti->name, owned_raw.data(), owned_raw.size());
+            src_base = owned_raw.data();
+        }
+        upload_q6_chunks([&](int r0, int cur) {
+            const std::byte* chunk_src = src_base + static_cast<std::size_t>(r0) * row_q8_bytes;
+            parallel_for_chunks(cur, n_threads, [&](int beg, int end) {
+                pack_q8_0_to_q6_k_host(chunk_src + static_cast<std::size_t>(beg) * row_q8_bytes,
+                                       q6_chunk.data() + static_cast<std::size_t>(beg) * row_q6_bytes,
+                                       end - beg, hidden);
+            });
+        });
+    } else if (ti->storage == weights::Storage::bf16) {
+        const std::size_t row_bf16_bytes = static_cast<std::size_t>(hidden) * sizeof(uint16_t);
+        SEPPIA_CHECK(ti->bytes == static_cast<std::size_t>(vocab) * row_bf16_bytes,
+                     "nemochonk::load: bf16 lm_head byte size mismatch");
+        std::vector<uint16_t> owned_bf16;
+        std::vector<uint16_t> aligned_chunk;
+        const uint16_t* src_base = nullptr;
+        const bool aligned_mmap =
+            ti->data != nullptr &&
+            (reinterpret_cast<std::uintptr_t>(ti->data) % alignof(uint16_t)) == 0u;
+        if (aligned_mmap) {
+            src_base = reinterpret_cast<const uint16_t*>(ti->data);
+        } else if (ti->data == nullptr) {
+            owned_bf16 = read_tensor_bf16(ctx.bundle, raw_name, vocab, hidden);
+            src_base = owned_bf16.data();
+        } else {
+            aligned_chunk.resize(static_cast<std::size_t>(k_chunk_rows) *
+                                 static_cast<std::size_t>(hidden));
+        }
+        upload_q6_chunks([&](int r0, int cur) {
+            const uint16_t* chunk_src = nullptr;
+            if (src_base != nullptr) {
+                chunk_src =
+                    src_base + static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden);
+            } else {
+                std::memcpy(aligned_chunk.data(),
+                            ti->data + static_cast<std::size_t>(r0) * row_bf16_bytes,
+                            static_cast<std::size_t>(cur) * row_bf16_bytes);
+                chunk_src = aligned_chunk.data();
+            }
+            parallel_for_chunks(cur, n_threads, [&](int beg, int end) {
+                pack_bf16_to_q6_k_host(
+                    chunk_src + static_cast<std::size_t>(beg) * static_cast<std::size_t>(hidden),
+                    q6_chunk.data() + static_cast<std::size_t>(beg) * row_q6_bytes, end - beg,
+                    hidden);
+            });
+        });
+    } else {
+        const std::size_t total_elems =
+            checked_mul_bytes(static_cast<std::size_t>(vocab), static_cast<std::size_t>(hidden),
+                              "lm_head f32 elems");
+        const std::vector<float> f32_all = read_tensor_f32(ctx.bundle, raw_name, total_elems);
+        upload_q6_chunks([&](int r0, int cur) {
+            const float* chunk_src =
+                f32_all.data() + static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden);
+            parallel_for_chunks(cur, n_threads, [&](int beg, int end) {
+                pack_f32_to_q6_k_host(
+                    chunk_src + static_cast<std::size_t>(beg) * static_cast<std::size_t>(hidden),
+                    q6_chunk.data() + static_cast<std::size_t>(beg) * row_q6_bytes, end - beg,
+                    hidden);
+            });
+        });
+    }
+
+    if (ti->mapped != nullptr && ti->data != nullptr) {
+        ti->mapped->advise_dontneed_range(ti->data, ti->bytes);
+    }
+
+    char msg[160];
+    std::snprintf(msg, sizeof(msg), "nemochonk: lm_head quantized to Q6_K (%.1f MiB -> %.1f MiB)",
+                  static_cast<double>(ti->bytes) / static_cast<double>(std::size_t{1} << 20),
+                  static_cast<double>(q6_total_bytes) / static_cast<double>(std::size_t{1} << 20));
+    log::info(msg);
+    return weights::Dense{dst_dev, nullptr, nullptr, nullptr, vocab, hidden, 0,
+                          weights::DenseFormat::q6_k};
+}
+
+std::shared_ptr<RepackedMxfp4Owner> open_or_build_repacked_mxfp4_mmap(
+    const RuntimeConfig& cfg, const LoaderContext& ctx, const std::vector<int>& spilled_blocks,
+    int num_experts, std::size_t w1_exp_bytes, std::size_t w2_exp_bytes,
+    std::size_t& out_w2_plane_off, std::size_t& out_layer_stride) {
+    constexpr std::size_t k_align = os::DirectWriter::k_align_bytes;
+    const std::size_t w1_plane_bytes =
+        checked_mul_bytes(static_cast<std::size_t>(num_experts), w1_exp_bytes, "repack w1 plane");
+    const std::size_t w2_plane_bytes =
+        checked_mul_bytes(static_cast<std::size_t>(num_experts), w2_exp_bytes, "repack w2 plane");
+    const std::size_t w1_aligned = math::align_up(w1_plane_bytes, k_align);
+    const std::size_t w2_aligned = math::align_up(w2_plane_bytes, k_align);
+    const std::size_t layer_stride = w1_aligned + w2_aligned;
+    const std::size_t total_file_bytes =
+        sizeof(RepackedMxfp4Header) +
+        checked_mul_bytes(spilled_blocks.size(), layer_stride, "repack total bytes");
+    out_w2_plane_off = w1_aligned;
+    out_layer_stride = layer_stride;
+
+    uint64_t bhash = k_fnv_offset;
+    for (int b : spilled_blocks) bhash = hash_mix(bhash, static_cast<uint64_t>(b));
+
+    RepackedMxfp4Header hdr{};
+    hdr.num_layers = static_cast<uint32_t>(spilled_blocks.size());
+    hdr.experts = static_cast<uint32_t>(num_experts);
+    hdr.fingerprint = qcache::fingerprint(cfg.model_path, cfg.extra_weights);
+    hdr.blocks_hash = bhash;
+    hdr.w1_stride_bytes = w1_exp_bytes;
+    hdr.w2_stride_bytes = w2_exp_bytes;
+    hdr.w2_plane_offset_bytes = w1_aligned;
+    hdr.layer_stride_bytes = layer_stride;
+    hdr.total_file_bytes = total_file_bytes;
+
+    const qcache::Config qc = qcache::config();
+    const std::filesystem::path cache_dir =
+        choose_repack_cache_dir(cfg.model_path, total_file_bytes);
+    const std::filesystem::path final_path =
+        cache_dir / ("moe_mxfp4_" + os::hex_u64(hdr.fingerprint) + ".bin");
+
+    if (qc.enabled) {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(final_path, ec) && !ec) {
+            try {
+                os::MappedFile existing(final_path);
+                if (validate_repacked_header(existing, hdr)) {
+                    auto owner = std::make_shared<RepackedMxfp4Owner>();
+                    owner->file = std::move(existing);
+                    char msg[192];
+                    std::snprintf(msg, sizeof(msg),
+                                  "nemochonk: repacked MXFP4 mmap cache hit (%.2f GiB)",
+                                  static_cast<double>(total_file_bytes) /
+                                      static_cast<double>(std::size_t{1} << 30));
+                    log::info(msg);
+                    return owner;
+                }
+            } catch (const std::exception&) {
+            }
+        }
+    }
+
+    const std::filesystem::path tmp_path = os::unique_temp_path(final_path);
+    const std::size_t plane_buf_bytes = std::max(w1_aligned, w2_aligned);
+    std::unique_ptr<std::byte, AlignedBufferDeleter> plane_buf(
+        static_cast<std::byte*>(os::alloc_aligned(plane_buf_bytes, k_align)));
+    const int n_threads = std::clamp(os::probe_cpu_topology().usable_physical_cores, 1, 16);
+
+    char start_msg[224];
+    std::snprintf(start_msg, sizeof(start_msg),
+                  "nemochonk: building repacked MXFP4 mmap file (%.2f GiB, %zu layers)...",
+                  static_cast<double>(total_file_bytes) /
+                      static_cast<double>(std::size_t{1} << 30),
+                  spilled_blocks.size());
+    log::info(start_msg);
+
+    struct TempFileGuard {
+        std::filesystem::path path;
+        ~TempFileGuard() noexcept {
+            if (!path.empty()) {
+                std::error_code ec;
+                std::filesystem::remove(path, ec);
+            }
+        }
+    } tmp_guard{tmp_path};
+
+    {
+        os::DirectWriter writer(tmp_path, total_file_bytes);
+        writer.write_at(0, &hdr, sizeof(hdr));
+
+        for (std::size_t si = 0; si < spilled_blocks.size(); ++si) {
+            const int b = spilled_blocks[si];
+            const std::string pfx = "blk." + std::to_string(b) + ".";
+            const std::size_t layer_base = sizeof(RepackedMxfp4Header) + si * layer_stride;
+
+            std::vector<const checkpoint::TensorInfo*> w1_tis(static_cast<std::size_t>(num_experts));
+            std::vector<const checkpoint::TensorInfo*> s1_tis(static_cast<std::size_t>(num_experts));
+            std::vector<const checkpoint::TensorInfo*> w2_tis(static_cast<std::size_t>(num_experts));
+            std::vector<const checkpoint::TensorInfo*> s2_tis(static_cast<std::size_t>(num_experts));
+            for (int e = 0; e < num_experts; ++e) {
+                const std::string ep = pfx + "experts." + std::to_string(e) + ".";
+                w1_tis[static_cast<std::size_t>(e)] = ctx.find_canonical(ep + "w1.weight");
+                s1_tis[static_cast<std::size_t>(e)] = ctx.find_canonical(ep + "w1.weight_scale");
+                w2_tis[static_cast<std::size_t>(e)] = ctx.find_canonical(ep + "w2.weight");
+                s2_tis[static_cast<std::size_t>(e)] = ctx.find_canonical(ep + "w2.weight_scale");
+                SEPPIA_CHECK(w1_tis[static_cast<std::size_t>(e)] &&
+                                 s1_tis[static_cast<std::size_t>(e)] &&
+                                 w2_tis[static_cast<std::size_t>(e)] &&
+                                 s2_tis[static_cast<std::size_t>(e)],
+                             "nemochonk::load: missing safetensors MXFP4 expert tensor");
+            }
+
+            auto repack_plane = [&](const std::vector<const checkpoint::TensorInfo*>& w_tis,
+                                    const std::vector<const checkpoint::TensorInfo*>& s_tis,
+                                    std::size_t exp_bytes, int rows, int cols,
+                                    std::size_t aligned_bytes, std::size_t file_off) {
+                parallel_for_chunks(num_experts, n_threads, [&](int beg, int end) {
+                    std::vector<uint8_t> raw_w;
+                    std::vector<uint8_t> raw_s;
+                    for (int e = beg; e < end; ++e) {
+                        const checkpoint::TensorInfo* wt = w_tis[static_cast<std::size_t>(e)];
+                        const checkpoint::TensorInfo* st = s_tis[static_cast<std::size_t>(e)];
+                        const uint8_t* w_ptr = nullptr;
+                        const uint8_t* s_ptr = nullptr;
+                        if (wt->data != nullptr && st->data != nullptr) {
+                            w_ptr = reinterpret_cast<const uint8_t*>(wt->data);
+                            s_ptr = reinterpret_cast<const uint8_t*>(st->data);
+                        } else {
+                            raw_w.resize(wt->bytes);
+                            raw_s.resize(st->bytes);
+                            ctx.bundle.read_bytes(wt->name, raw_w.data(), raw_w.size());
+                            ctx.bundle.read_bytes(st->name, raw_s.data(), raw_s.size());
+                            w_ptr = raw_w.data();
+                            s_ptr = raw_s.data();
+                        }
+                        repack_mxfp4_even_odd_to_split_half(
+                            w_ptr, s_ptr,
+                            plane_buf.get() + static_cast<std::size_t>(e) * exp_bytes, rows, cols);
+                    }
+                });
+                const std::size_t used = static_cast<std::size_t>(num_experts) * exp_bytes;
+                if (aligned_bytes > used) {
+                    std::memset(plane_buf.get() + used, 0, aligned_bytes - used);
+                }
+                writer.write_at(file_off, plane_buf.get(), aligned_bytes);
+                writer.flush_range(file_off, aligned_bytes);
+                for (int e = 0; e < num_experts; ++e) {
+                    const checkpoint::TensorInfo* wt = w_tis[static_cast<std::size_t>(e)];
+                    const checkpoint::TensorInfo* st = s_tis[static_cast<std::size_t>(e)];
+                    if (wt->mapped != nullptr && wt->data != nullptr) {
+                        wt->mapped->advise_dontneed_range(wt->data, wt->bytes);
+                    }
+                    if (st->mapped != nullptr && st->data != nullptr) {
+                        st->mapped->advise_dontneed_range(st->data, st->bytes);
+                    }
+                }
+            };
+
+            repack_plane(w1_tis, s1_tis, w1_exp_bytes, ctx.arch.moe_inter_size,
+                         ctx.arch.moe_latent_dim, w1_aligned, layer_base);
+            repack_plane(w2_tis, s2_tis, w2_exp_bytes, ctx.arch.moe_latent_dim,
+                         ctx.arch.moe_inter_size, w2_aligned, layer_base + w1_aligned);
+        }
+
+        writer.truncate_and_close(total_file_bytes);
+    }
+
+    auto owner = std::make_shared<RepackedMxfp4Owner>();
+    if (qc.enabled) {
+        os::atomic_replace(tmp_path, final_path, true);
+        tmp_guard.path.clear();
+        owner->file = os::MappedFile(final_path);
+    } else {
+        owner->unlink_on_close = tmp_path;
+        tmp_guard.path.clear();
+        owner->file = os::MappedFile(tmp_path);
+    }
+    SEPPIA_CHECK(validate_repacked_header(owner->file, hdr),
+                 "nemochonk::load: repacked MXFP4 mmap validation failed");
+    return owner;
+}
 
 std::optional<lora::Alias> resolve_lora_alias_cb(const void* ctx, std::string_view raw_key) {
     const auto* sched = static_cast<const Schedule*>(ctx);
@@ -750,7 +1189,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     const ArchConfig& arch = w->arch;
     const ModelConfig& m = arch.base;
 
-    checkpoint::Bundle bundle(cfg.model_path, cfg.extra_weights);
+    auto bundle_ptr = std::make_shared<checkpoint::Bundle>(cfg.model_path, cfg.extra_weights);
+    const checkpoint::Bundle& bundle = *bundle_ptr;
     const bool is_gguf = bundle.gguf() != nullptr;
 
     bool use_qat_mxfp8 = false;
@@ -929,8 +1369,18 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         }
     }
 
-    w->lm_head = ctx.load_dense(w->heap, "output.weight", m.vocab_size, m.hidden, false, true,
-                                nullptr, false, 0, 0, use_online_mxfp8);
+    const bool want_lm_head_q6 =
+        cfg.memory_plan.lm_head_q6 ||
+        (cfg.policy.head == weights::DenseFormat::q6_k && dense_pref != weights::DenseFormat::q6_k);
+    if (want_lm_head_q6) {
+        if (auto q6_head = load_lm_head_q6(ctx, w->heap, m.vocab_size, m.hidden, stream)) {
+            w->lm_head = *q6_head;
+        }
+    }
+    if (w->lm_head.data == nullptr) {
+        w->lm_head = ctx.load_dense(w->heap, "output.weight", m.vocab_size, m.hidden, false, true,
+                                    nullptr, false, 0, 0, use_online_mxfp8);
+    }
     w->output_norm = ctx.load_norm_f32(w->heap, "output_norm.weight", m.hidden);
     w->hc_head_read = ctx.load_wide_read(w->heap, "hc_head_read.weight");
 
@@ -979,7 +1429,116 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
 
     std::vector<SpillMoeLayerDesc> spill_descs;
     std::vector<int> spill_layer_blocks;
+    std::vector<std::shared_ptr<const void>> spill_host_owners;
+    std::vector<MmapAdviseEntry> mmap_advise_entries;
     bool noted_unpinned_host = false;
+
+    const std::size_t st_w1_exp_bytes =
+        static_cast<std::size_t>(arch.moe_inter_size) *
+        static_cast<std::size_t>(arch.moe_latent_dim / 32) * 17u;
+    const std::size_t st_w2_exp_bytes =
+        static_cast<std::size_t>(arch.moe_latent_dim) *
+        static_cast<std::size_t>(arch.moe_inter_size / 32) * 17u;
+
+    std::vector<int> planned_spilled_blocks;
+    std::size_t total_spilled_host_bytes = 0;
+    std::size_t disjoint_off_gpu_bytes = 0;
+    if (use_hybrid_spill) {
+        for (int b = 0; b < n_blocks; ++b) {
+            const BlockSpec& bs = arch.schedule.blocks[static_cast<std::size_t>(b)];
+            if (bs.ffn != FfnKind::moe) continue;
+            const std::size_t mi = static_cast<std::size_t>(bs.moe_index);
+            if (spill_plan.layer_vram_slots[mi] >= m.experts) continue;
+            planned_spilled_blocks.push_back(b);
+            std::size_t layer_total = 0;
+            std::size_t slab_bytes = 0;
+            if (is_gguf) {
+                const std::string pfx = "blk." + std::to_string(b) + ".";
+                const auto* up_ti = bundle.find(pfx + "ffn_up_exps.weight");
+                const auto* dn_ti = bundle.find(pfx + "ffn_down_exps.weight");
+                if (up_ti != nullptr && dn_ti != nullptr) {
+                    layer_total = up_ti->bytes + dn_ti->bytes;
+                    slab_bytes = layer_total / static_cast<std::size_t>(m.experts);
+                }
+            } else {
+                slab_bytes = st_w1_exp_bytes + st_w2_exp_bytes;
+                layer_total = slab_bytes * static_cast<std::size_t>(m.experts);
+            }
+            const int vram_s = std::clamp(spill_plan.layer_vram_slots[mi], 1, m.experts - 1);
+            total_spilled_host_bytes += layer_total;
+            disjoint_off_gpu_bytes +=
+                static_cast<std::size_t>(m.experts - vram_s) * slab_bytes;
+        }
+    }
+
+    constexpr std::size_t k_host_ram_floor = std::size_t{2} << 30;
+    const bool use_file_mmap_spill =
+        use_hybrid_spill && !planned_spilled_blocks.empty() &&
+        (cfg.memory_plan.expert_backing == gpu::ExpertBacking::file_mmap ||
+         !os::has_ram_headroom(total_spilled_host_bytes, k_host_ram_floor) ||
+         total_spilled_host_bytes > os::host_pin_limit_bytes());
+
+    std::shared_ptr<RepackedMxfp4Owner> repacked_st_mmap;
+    std::size_t repacked_w2_off = 0;
+    std::size_t repacked_layer_stride = 0;
+    std::size_t repacked_layer_cursor = 0;
+    std::size_t spill_mmap_total_bytes = 0;
+    if (use_file_mmap_spill && !is_gguf) {
+        repacked_st_mmap = open_or_build_repacked_mxfp4_mmap(
+            cfg, ctx, planned_spilled_blocks, m.experts, st_w1_exp_bytes, st_w2_exp_bytes,
+            repacked_w2_off, repacked_layer_stride);
+        spill_host_owners.push_back(repacked_st_mmap);
+    }
+
+    auto push_hybrid_spill_desc = [&](const LayerWeights& lw, const weights::Expert& exp,
+                                      std::size_t w1_stride, std::size_t w2_stride,
+                                      int clamped_slots, bool is_unpinned) {
+        SpillMoeLayerDesc desc{};
+        desc.layer = lw.block_idx;
+        desc.vram_slots = clamped_slots;
+        const std::size_t mi = static_cast<std::size_t>(lw.moe_index);
+        desc.slot_weight = (mi < k_moe_miss_weights.size()) ? k_moe_miss_weights[mi] : 1.0f;
+        desc.w13_stride_bytes = w1_stride;
+        desc.w2_stride_bytes = w2_stride;
+        desc.host_experts = exp;
+        desc.is_host_unpinned = is_unpinned;
+        desc.shape = kernels::MoeShape{
+            .hidden = arch.moe_latent_dim,
+            .inter = arch.moe_inter_size,
+            .experts = m.experts,
+            .top_k = m.top_k,
+            .softcap_act = false,
+            .swiglu_limit = 0.0f,
+            .act = kernels::MoeAct::squared_relu_tanh,
+            .act_clamp = arch.act_clamp,
+        };
+        spill_descs.push_back(desc);
+        spill_layer_blocks.push_back(lw.block_idx);
+    };
+
+    auto register_hybrid_mmap_layer =
+        [&](LayerWeights& lw, weights::Expert& exp, const os::MappedFile* w1_mapped,
+            const std::byte* h_w1, std::size_t w1_stride, const os::MappedFile* w2_mapped,
+            const std::byte* h_w2, std::size_t w2_stride, int layer_slots) {
+            const std::size_t w1_total = w1_stride * static_cast<std::size_t>(m.experts);
+            const std::size_t w2_total = w2_stride * static_cast<std::size_t>(m.experts);
+            exp.w13 = const_cast<std::byte*>(h_w1);
+            exp.w2 = const_cast<std::byte*>(h_w2);
+            const int clamped_slots = std::clamp(layer_slots, 1, m.experts - 1);
+            push_hybrid_spill_desc(lw, exp, w1_stride, w2_stride, clamped_slots, true);
+            mmap_advise_entries.push_back(MmapAdviseEntry{
+                .w13_mapped = w1_mapped,
+                .w13_base = h_w1,
+                .w13_stride = w1_stride,
+                .w2_mapped = w2_mapped,
+                .w2_base = h_w2,
+                .w2_stride = w2_stride,
+                .vram_slots = clamped_slots,
+                .experts = m.experts,
+            });
+            w->moe_host_layers++;
+            spill_mmap_total_bytes += w1_total + w2_total;
+        };
 
     auto init_spilled_expert_cache =
         [&](LayerWeights& lw, weights::Expert& exp, std::size_t w1_stride, std::size_t w2_stride,
@@ -988,15 +1547,16 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             const std::size_t w1_total = w1_stride * static_cast<std::size_t>(m.experts);
             const std::size_t w2_total = w2_stride * static_cast<std::size_t>(m.experts);
             const std::size_t host_bytes = w1_total + w2_total;
-            constexpr std::size_t k_host_ram_floor = std::size_t{2} << 30;
             SEPPIA_CHECK(os::has_ram_headroom(host_bytes, k_host_ram_floor),
                          "nemochonk::load: insufficient host RAM headroom for spilled experts");
             auto pin = cuda::try_pin(host_bytes, k_host_ram_floor);
             cuda::PinnedHost host_buf;
+            bool is_unpinned = false;
             if (pin.has_value()) {
                 host_buf = std::move(*pin);
             } else if (use_hybrid_spill) {
                 host_buf = cuda::PinnedHost::unpinned(host_bytes);
+                is_unpinned = true;
                 if (!noted_unpinned_host) {
                     noted_unpinned_host = true;
                     perf::state().note(
@@ -1017,26 +1577,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             if (use_hybrid_spill) {
                 exp.w13 = h_w1;
                 exp.w2 = h_w2;
-                SpillMoeLayerDesc desc{};
-                desc.layer = lw.block_idx;
-                desc.vram_slots = std::clamp(layer_slots, 1, m.experts - 1);
-                const std::size_t mi = static_cast<std::size_t>(lw.moe_index);
-                desc.slot_weight = (mi < k_moe_miss_weights.size()) ? k_moe_miss_weights[mi] : 1.0f;
-                desc.w13_stride_bytes = w1_stride;
-                desc.w2_stride_bytes = w2_stride;
-                desc.host_experts = exp;
-                desc.shape = kernels::MoeShape{
-                    .hidden = arch.moe_latent_dim,
-                    .inter = arch.moe_inter_size,
-                    .experts = m.experts,
-                    .top_k = m.top_k,
-                    .softcap_act = false,
-                    .swiglu_limit = 0.0f,
-                    .act = kernels::MoeAct::squared_relu_tanh,
-                    .act_clamp = arch.act_clamp,
-                };
-                spill_descs.push_back(desc);
-                spill_layer_blocks.push_back(lw.block_idx);
+                push_hybrid_spill_desc(lw, exp, w1_stride, w2_stride,
+                                       std::clamp(layer_slots, 1, m.experts - 1), is_unpinned);
                 return;
             }
 
@@ -1305,13 +1847,19 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 } else {
                     const std::size_t w1_stride = up_ti->bytes / static_cast<std::size_t>(m.experts);
                     const std::size_t w2_stride = dn_ti->bytes / static_cast<std::size_t>(m.experts);
-                    init_spilled_expert_cache(
-                        lw, exp, w1_stride, w2_stride, spill_plan.layer_vram_slots[moe_idx],
-                        spill_plan.layer_fetch_scratch_slots[moe_idx],
-                        [&](std::byte* h_w1, std::byte* h_w2) {
-                            bundle.read_bytes(up_ti->name, h_w1, up_ti->bytes);
-                            bundle.read_bytes(dn_ti->name, h_w2, dn_ti->bytes);
-                        });
+                    if (use_file_mmap_spill && up_ti->data != nullptr && dn_ti->data != nullptr) {
+                        register_hybrid_mmap_layer(lw, exp, up_ti->mapped, up_ti->data, w1_stride,
+                                                   dn_ti->mapped, dn_ti->data, w2_stride,
+                                                   spill_plan.layer_vram_slots[moe_idx]);
+                    } else {
+                        init_spilled_expert_cache(
+                            lw, exp, w1_stride, w2_stride, spill_plan.layer_vram_slots[moe_idx],
+                            spill_plan.layer_fetch_scratch_slots[moe_idx],
+                            [&](std::byte* h_w1, std::byte* h_w2) {
+                                bundle.read_bytes(up_ti->name, h_w1, up_ti->bytes);
+                                bundle.read_bytes(dn_ti->name, h_w2, dn_ti->bytes);
+                            });
+                    }
                 }
             } else if (!ctx.resolve_exl3_stem(pfx + "experts.0.w1.weight").empty()) {
                 if (spill_experts) {
@@ -1378,15 +1926,29 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 const bool layer_spilled =
                     spill_experts && spill_plan.layer_vram_slots[moe_idx] < m.experts;
                 if (layer_spilled) {
-                    init_spilled_expert_cache(
-                        lw, exp, w1_exp_bytes, w2_exp_bytes, spill_plan.layer_vram_slots[moe_idx],
-                        spill_plan.layer_fetch_scratch_slots[moe_idx],
-                        [&](std::byte* h_w1, std::byte* h_w2) {
-                            for (int e = 0; e < m.experts; ++e) {
-                                repack_expert(e, h_w1 + static_cast<std::size_t>(e) * w1_exp_bytes,
-                                              h_w2 + static_cast<std::size_t>(e) * w2_exp_bytes);
-                            }
-                        });
+                    if (use_file_mmap_spill && repacked_st_mmap != nullptr) {
+                        const std::size_t layer_base =
+                            sizeof(RepackedMxfp4Header) +
+                            repacked_layer_cursor * repacked_layer_stride;
+                        ++repacked_layer_cursor;
+                        const std::byte* base_ptr = repacked_st_mmap->file.data() + layer_base;
+                        register_hybrid_mmap_layer(lw, exp, &repacked_st_mmap->file, base_ptr,
+                                                   w1_exp_bytes, &repacked_st_mmap->file,
+                                                   base_ptr + repacked_w2_off, w2_exp_bytes,
+                                                   spill_plan.layer_vram_slots[moe_idx]);
+                    } else {
+                        init_spilled_expert_cache(
+                            lw, exp, w1_exp_bytes, w2_exp_bytes,
+                            spill_plan.layer_vram_slots[moe_idx],
+                            spill_plan.layer_fetch_scratch_slots[moe_idx],
+                            [&](std::byte* h_w1, std::byte* h_w2) {
+                                for (int e = 0; e < m.experts; ++e) {
+                                    repack_expert(
+                                        e, h_w1 + static_cast<std::size_t>(e) * w1_exp_bytes,
+                                        h_w2 + static_cast<std::size_t>(e) * w2_exp_bytes);
+                                }
+                            });
+                    }
                 } else {
                     const std::size_t w1_total = w1_exp_bytes * static_cast<std::size_t>(m.experts);
                     const std::size_t w2_total = w2_exp_bytes * static_cast<std::size_t>(m.experts);
@@ -1418,6 +1980,9 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     }
 
     if (use_hybrid_spill && !spill_descs.empty()) {
+        if (!mmap_advise_entries.empty() && is_gguf) {
+            spill_host_owners.push_back(bundle_ptr);
+        }
         SpillMoeConfig scfg{};
         scfg.device_id = cfg.memory_plan.cards.empty() ? 0 : cfg.memory_plan.cards[0].device_id;
         scfg.max_decode_rows = k_spill_max_decode_rows;
@@ -1425,6 +1990,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         scfg.use_l2_prefetch = true;
         scfg.use_vmm = cfg.kv_grow && cuda::vmm_supported();
         scfg.layers = std::move(spill_descs);
+        scfg.host_owners = std::move(spill_host_owners);
         w->spill_moe = SpillMoe::create(scfg, cfg.facts, stream);
         int total_vram_slots = 0;
         for (std::size_t si = 0; si < spill_layer_blocks.size(); ++si) {
@@ -1433,13 +1999,68 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             lw.moe.spill_index = static_cast<int>(si);
             total_vram_slots += w->spill_moe->live_slots(static_cast<int>(si));
         }
-        char msg[224];
-        std::snprintf(msg, sizeof(msg),
-                      "nemochonk: spill-moe hybrid active (%zu layers, %d GPU slots, m_cross=%d, %.2f GiB host)",
-                      spill_layer_blocks.size(), total_vram_slots,
-                      w->spill_moe->crossover_tokens(),
-                      static_cast<double>(w->moe_host_bytes) /
-                          static_cast<double>(std::size_t{1} << 30));
+
+        if (!mmap_advise_entries.empty()) {
+            auto advise_plane = [](const os::MappedFile* mf, const std::byte* base,
+                                   std::size_t stride, int vram_slots, int experts, bool warm) {
+                if (mf == nullptr || base == nullptr) return;
+                const std::size_t vram_bytes = static_cast<std::size_t>(vram_slots) * stride;
+                if (!warm) {
+                    mf->advise_dontneed_range(base, vram_bytes);
+                    return;
+                }
+                if (vram_slots < experts && mf->data() != nullptr) {
+                    const std::size_t off =
+                        static_cast<std::size_t>((base + vram_bytes) - mf->data());
+                    const std::size_t rem =
+                        static_cast<std::size_t>(experts - vram_slots) * stride;
+                    mf->advise_willneed(off, rem);
+                }
+            };
+            if (is_gguf) {
+                for (const auto& gf : bundle.gguf_files()) {
+                    if (gf != nullptr && gf->mapped_file() != nullptr) {
+                        gf->mapped_file()->advise_dontneed();
+                    }
+                }
+            } else {
+                for (const MmapAdviseEntry& e : mmap_advise_entries) {
+                    advise_plane(e.w13_mapped, e.w13_base, e.w13_stride, e.vram_slots, e.experts,
+                                 false);
+                    advise_plane(e.w2_mapped, e.w2_base, e.w2_stride, e.vram_slots, e.experts,
+                                 false);
+                }
+            }
+            if (os::has_ram_headroom(disjoint_off_gpu_bytes, std::size_t{4} << 30)) {
+                for (const MmapAdviseEntry& e : mmap_advise_entries) {
+                    advise_plane(e.w13_mapped, e.w13_base, e.w13_stride, e.vram_slots, e.experts,
+                                 true);
+                    advise_plane(e.w2_mapped, e.w2_base, e.w2_stride, e.vram_slots, e.experts,
+                                 true);
+                }
+            }
+        }
+
+        char msg[256];
+        if (!mmap_advise_entries.empty()) {
+            std::snprintf(
+                msg, sizeof(msg),
+                "nemochonk: spill-moe hybrid active (%zu layers, %d GPU slots, m_cross=%d, "
+                "backing=file_mmap %.2f GiB, disjoint_off_gpu=%.2f GiB)",
+                spill_layer_blocks.size(), total_vram_slots, w->spill_moe->crossover_tokens(),
+                static_cast<double>(spill_mmap_total_bytes) /
+                    static_cast<double>(std::size_t{1} << 30),
+                static_cast<double>(disjoint_off_gpu_bytes) /
+                    static_cast<double>(std::size_t{1} << 30));
+        } else {
+            std::snprintf(
+                msg, sizeof(msg),
+                "nemochonk: spill-moe hybrid active (%zu layers, %d GPU slots, m_cross=%d, "
+                "backing=pinned_ram %.2f GiB)",
+                spill_layer_blocks.size(), total_vram_slots, w->spill_moe->crossover_tokens(),
+                static_cast<double>(w->moe_host_bytes) /
+                    static_cast<double>(std::size_t{1} << 30));
+        }
         log::info(msg);
     }
 
@@ -1450,6 +2071,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
 
     cuda::sync_setup(stream);
     if (!w->heap.is_fallback()) w->heap.trim();
+    os::trim_working_set();
 
     w->resolved_policy = cfg.policy;
     w->resolved_policy.head = w->lm_head.format;

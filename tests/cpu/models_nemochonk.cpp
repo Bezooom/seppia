@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -205,6 +206,157 @@ void test_load_host_conversions() {
             const uint8_t want = (i & 1) ? 0x22u : 0x11u;
             SEPPIA_TEST_EQ(blk[1 + i], want);
         }
+    }
+    {
+        auto dequant_q6_k_ref = [](const uint8_t* src, int rows, int cols, std::vector<float>& out) {
+            out.resize(static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols));
+            const int nb = (rows * cols) / 256;
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t* blk = src + static_cast<std::size_t>(b) * 210u;
+                const uint8_t* ql = blk;
+                const uint8_t* qh = blk + 128;
+                const auto* sc = reinterpret_cast<const int8_t*>(blk + 192);
+                uint16_t d_bits = 0;
+                std::memcpy(&d_bits, blk + 208, sizeof(uint16_t));
+                const float d = seppia::f16_to_f32(d_bits);
+                float* y = out.data() + static_cast<std::size_t>(b) * 256u;
+                for (int n = 0; n < 256; n += 128) {
+                    for (int l = 0; l < 32; ++l) {
+                        const int is = l / 16;
+                        const int q1 =
+                            static_cast<int>((ql[l + 0] & 0x0Fu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
+                        const int q2 =
+                            static_cast<int>((ql[l + 32] & 0x0Fu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
+                        const int q3 =
+                            static_cast<int>((ql[l + 0] >> 4) | (((qh[l] >> 4) & 3u) << 4)) - 32;
+                        const int q4 =
+                            static_cast<int>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3u) << 4)) - 32;
+                        y[n + l + 0] = d * static_cast<float>(sc[is + 0]) * static_cast<float>(q1);
+                        y[n + l + 32] = d * static_cast<float>(sc[is + 2]) * static_cast<float>(q2);
+                        y[n + l + 64] = d * static_cast<float>(sc[is + 4]) * static_cast<float>(q3);
+                        y[n + l + 96] = d * static_cast<float>(sc[is + 6]) * static_cast<float>(q4);
+                    }
+                    ql += 64;
+                    qh += 32;
+                    sc += 8;
+                }
+            }
+        };
+
+        constexpr int k_rows = 4;
+        constexpr int k_cols = 512;
+        std::vector<float> src_f32(k_rows * k_cols, 0.0f);
+        std::vector<uint16_t> src_bf16(k_rows * k_cols, 0u);
+        for (int r = 0; r < k_rows; ++r) {
+            for (int c = 0; c < k_cols; ++c) {
+                const float v = (r == 3) ? 0.0f : std::sin(0.13f * static_cast<float>(r * k_cols + c)) *
+                                                      (0.25f + 0.75f * static_cast<float>(c % 17) / 16.0f);
+                src_f32[static_cast<std::size_t>(r * k_cols + c)] = v;
+                src_bf16[static_cast<std::size_t>(r * k_cols + c)] = seppia::f32_to_bf16(v);
+            }
+        }
+
+        const std::size_t q6_bytes = static_cast<std::size_t>(k_rows * (k_cols / 256)) * 210u;
+        std::vector<uint8_t> q6_from_f32(q6_bytes);
+        std::vector<uint8_t> q6_from_bf16(q6_bytes);
+        nc::pack_f32_to_q6_k_host(src_f32.data(), q6_from_f32.data(), k_rows, k_cols);
+        nc::pack_bf16_to_q6_k_host(src_bf16.data(), q6_from_bf16.data(), k_rows, k_cols);
+
+        std::vector<float> rt_f32;
+        std::vector<float> rt_bf16;
+        dequant_q6_k_ref(q6_from_f32.data(), k_rows, k_cols, rt_f32);
+        dequant_q6_k_ref(q6_from_bf16.data(), k_rows, k_cols, rt_bf16);
+
+        double sq_err = 0.0;
+        float max_err = 0.0f;
+        for (std::size_t i = 0; i < src_f32.size(); ++i) {
+            const float e1 = std::fabs(rt_f32[i] - src_f32[i]);
+            const float e2 = std::fabs(rt_bf16[i] - seppia::bf16_to_f32(src_bf16[i]));
+            max_err = std::max({max_err, e1, e2});
+            sq_err += static_cast<double>(e1) * static_cast<double>(e1);
+            if (i >= static_cast<std::size_t>(3 * k_cols)) {
+                SEPPIA_TEST_NEAR(rt_f32[i], 0.0f, 1e-7f);
+            }
+        }
+        const double rmse = std::sqrt(sq_err / static_cast<double>(src_f32.size()));
+        SEPPIA_TEST_CHECK(rmse < 0.015);
+        SEPPIA_TEST_CHECK(max_err < 0.06f);
+
+        const std::size_t n_q8 = static_cast<std::size_t>(k_rows * k_cols) / 32u;
+        std::vector<uint8_t> src_q8(n_q8 * 34u, 0u);
+        for (std::size_t g = 0; g < n_q8; ++g) {
+            float amax = 0.0f;
+            for (int k = 0; k < 32; ++k) amax = std::max(amax, std::fabs(src_f32[g * 32u + k]));
+            const float d = amax / 127.0f;
+            const uint16_t d_f16 = seppia::f32_to_f16(d);
+            uint8_t* dst = src_q8.data() + g * 34u;
+            std::memcpy(dst, &d_f16, sizeof(uint16_t));
+            const float inv_d = (d > 0.0f) ? (1.0f / seppia::f16_to_f32(d_f16)) : 0.0f;
+            for (int k = 0; k < 32; ++k) {
+                dst[2 + k] = static_cast<uint8_t>(static_cast<int8_t>(
+                    std::clamp(static_cast<int>(std::lrint(src_f32[g * 32u + k] * inv_d)), -127, 127)));
+            }
+        }
+        std::vector<uint8_t> q6_from_q8(q6_bytes);
+        nc::pack_q8_0_to_q6_k_host(src_q8.data(), q6_from_q8.data(), k_rows, k_cols);
+        std::vector<float> rt_q8;
+        dequant_q6_k_ref(q6_from_q8.data(), k_rows, k_cols, rt_q8);
+        double sq_err_q8 = 0.0;
+        for (std::size_t i = 0; i < src_f32.size(); ++i) {
+            const double e = static_cast<double>(rt_q8[i] - src_f32[i]);
+            sq_err_q8 += e * e;
+        }
+        SEPPIA_TEST_CHECK(std::sqrt(sq_err_q8 / static_cast<double>(src_f32.size())) < 0.02);
+
+        SEPPIA_TEST_THROWS(nc::pack_f32_to_q6_k_host(src_f32.data(), q6_from_f32.data(), 1, 128),
+                           std::invalid_argument);
+        SEPPIA_TEST_THROWS(nc::pack_bf16_to_q6_k_host(nullptr, q6_from_bf16.data(), 1, 256),
+                           std::invalid_argument);
+        SEPPIA_TEST_THROWS(nc::pack_q8_0_to_q6_k_host(src_q8.data(), nullptr, 1, 256),
+                           std::invalid_argument);
+
+        std::vector<float> nan_row(256, 0.0f);
+        nan_row[17] = std::numeric_limits<float>::quiet_NaN();
+        std::vector<uint8_t> one_blk(210u);
+        SEPPIA_TEST_THROWS(nc::pack_f32_to_q6_k_host(nan_row.data(), one_blk.data(), 1, 256),
+                           std::invalid_argument);
+        nan_row[17] = std::numeric_limits<float>::infinity();
+        SEPPIA_TEST_THROWS(nc::pack_f32_to_q6_k_host(nan_row.data(), one_blk.data(), 1, 256),
+                           std::invalid_argument);
+
+        std::vector<uint8_t> nan_q8(8u * 34u, 0u);
+        const uint16_t f16_nan = 0x7E00u;
+        std::memcpy(nan_q8.data(), &f16_nan, sizeof(uint16_t));
+        SEPPIA_TEST_THROWS(nc::pack_q8_0_to_q6_k_host(nan_q8.data(), one_blk.data(), 1, 256),
+                           std::invalid_argument);
+
+        std::vector<float> huge_row(256, 1e8f);
+        nc::pack_f32_to_q6_k_host(huge_row.data(), one_blk.data(), 1, 256);
+        std::vector<float> rt_huge;
+        dequant_q6_k_ref(one_blk.data(), 1, 256, rt_huge);
+        for (float v : rt_huge) {
+            SEPPIA_TEST_CHECK(std::isfinite(v));
+        }
+
+        std::vector<uint8_t> mt_bf16(q6_bytes, 0u);
+        std::vector<uint8_t> mt_q8(q6_bytes, 0u);
+        const std::size_t row_q6_bytes = static_cast<std::size_t>(k_cols / 256) * 210u;
+        const std::size_t row_q8_bytes = static_cast<std::size_t>(k_cols / 32) * 34u;
+        std::vector<std::thread> threads;
+        threads.reserve(k_rows);
+        for (int r = 0; r < k_rows; ++r) {
+            threads.emplace_back([&, r]() {
+                nc::pack_bf16_to_q6_k_host(
+                    src_bf16.data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(k_cols),
+                    mt_bf16.data() + static_cast<std::size_t>(r) * row_q6_bytes, 1, k_cols);
+                nc::pack_q8_0_to_q6_k_host(
+                    src_q8.data() + static_cast<std::size_t>(r) * row_q8_bytes,
+                    mt_q8.data() + static_cast<std::size_t>(r) * row_q6_bytes, 1, k_cols);
+            });
+        }
+        for (std::thread& th : threads) th.join();
+        SEPPIA_TEST_CHECK(mt_bf16 == q6_from_bf16);
+        SEPPIA_TEST_CHECK(mt_q8 == q6_from_q8);
     }
 }
 

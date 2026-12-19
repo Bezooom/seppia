@@ -48,6 +48,96 @@ uint8_t validate_qat_scale_e8m0(float s) {
     return static_cast<uint8_t>(exp);
 }
 
+constexpr int k_q6_k_block_elems = 256;
+constexpr std::size_t k_q6_k_block_bytes = 210;
+constexpr int k_q8_0_blocks_per_q6_k = 8;
+constexpr std::size_t k_q8_0_block_bytes = 34;
+constexpr float k_f16_max = 65504.0f;
+
+void quantize_q6_k_block(const float x[k_q6_k_block_elems], uint8_t* dst) {
+    float sub_scales[16];
+    float max_abs_scale = 0.0f;
+    for (int ib = 0; ib < 16; ++ib) {
+        const float* const sub = x + ib * 16;
+        float max_val = 0.0f;
+        float max_abs = 0.0f;
+        for (int k = 0; k < 16; ++k) {
+            const float v = sub[k];
+            if (!std::isfinite(v)) {
+                throw std::invalid_argument("nemochonk: non-finite weight in Q6_K quantization");
+            }
+            const float a = std::fabs(v);
+            if (a > max_abs) {
+                max_abs = a;
+                max_val = v;
+            }
+        }
+        if (max_abs < 1e-30f) {
+            sub_scales[ib] = 0.0f;
+            continue;
+        }
+        float s = -max_val / 32.0f;
+        const float inv_s = 1.0f / s;
+        float sum_lx = 0.0f;
+        float sum_l2 = 0.0f;
+        for (int k = 0; k < 16; ++k) {
+            const int l = std::clamp(static_cast<int>(std::lrint(sub[k] * inv_s)), -32, 31);
+            sum_lx += sub[k] * static_cast<float>(l);
+            sum_l2 += static_cast<float>(l * l);
+        }
+        if (sum_l2 > 0.0f) s = sum_lx / sum_l2;
+        sub_scales[ib] = s;
+        max_abs_scale = std::max(max_abs_scale, std::fabs(s));
+    }
+
+    if (max_abs_scale < 1e-30f) {
+        std::memset(dst, 0, k_q6_k_block_bytes);
+        return;
+    }
+
+    const uint16_t d_f16 = seppia::f32_to_f16(std::min(max_abs_scale / 127.0f, k_f16_max));
+    const float d = seppia::f16_to_f32(d_f16);
+    if (!std::isfinite(d) || d == 0.0f) {
+        std::memset(dst, 0, k_q6_k_block_bytes);
+        return;
+    }
+
+    std::memcpy(dst + 208, &d_f16, sizeof(uint16_t));
+    auto* const sc = reinterpret_cast<int8_t*>(dst + 192);
+    uint8_t quants[k_q6_k_block_elems];
+    const float inv_d = 1.0f / d;
+    for (int ib = 0; ib < 16; ++ib) {
+        const int ls = std::clamp(static_cast<int>(std::lrint(sub_scales[ib] * inv_d)), -127, 127);
+        sc[ib] = static_cast<int8_t>(ls);
+        const float dl = d * static_cast<float>(ls);
+        const float inv_dl = (dl != 0.0f) ? (1.0f / dl) : 0.0f;
+        const float* const sub = x + ib * 16;
+        for (int k = 0; k < 16; ++k) {
+            const int q =
+                (inv_dl != 0.0f)
+                    ? std::clamp(static_cast<int>(std::lrint(sub[k] * inv_dl)) + 32, 0, 63)
+                    : 32;
+            quants[ib * 16 + k] = static_cast<uint8_t>(q);
+        }
+    }
+
+    for (int half = 0; half < 2; ++half) {
+        const uint8_t* const lh = quants + half * 128;
+        uint8_t* const ql = dst + half * 64;
+        uint8_t* const qh = dst + 128 + half * 32;
+        for (int l = 0; l < 32; ++l) {
+            const uint8_t q1 = lh[l + 0];
+            const uint8_t q2 = lh[l + 32];
+            const uint8_t q3 = lh[l + 64];
+            const uint8_t q4 = lh[l + 96];
+            ql[l + 0] = static_cast<uint8_t>((q1 & 0x0Fu) | ((q3 & 0x0Fu) << 4));
+            ql[l + 32] = static_cast<uint8_t>((q2 & 0x0Fu) | ((q4 & 0x0Fu) << 4));
+            qh[l] = static_cast<uint8_t>(((q1 >> 4) & 3u) | (((q2 >> 4) & 3u) << 2) |
+                                         (((q3 >> 4) & 3u) << 4) | (((q4 >> 4) & 3u) << 6));
+        }
+    }
+}
+
 }  // namespace
 
 void reorder_updates_bf16(const uint16_t* src, uint16_t* dst, int n_heads, int num_updates,
@@ -259,6 +349,71 @@ void pack_bf16_to_q8_0_host(const uint16_t* w_bf16, int8_t* dst_qs, uint16_t* ds
             const int q = std::clamp(static_cast<int>(std::lrint(vals[k] * inv_d)), -127, 127);
             dst[k] = static_cast<int8_t>(q);
         }
+    }
+}
+
+void pack_f32_to_q6_k_host(const float* src, void* dst_blocks, int rows, int cols) {
+    if (src == nullptr || dst_blocks == nullptr || rows <= 0 || cols <= 0 ||
+        (cols % k_q6_k_block_elems) != 0) {
+        throw std::invalid_argument("nemochonk: invalid Q6_K host pack arguments");
+    }
+    const std::size_t blocks_per_row = static_cast<std::size_t>(cols / k_q6_k_block_elems);
+    const std::size_t total_blocks =
+        checked_mul_bytes(static_cast<std::size_t>(rows), blocks_per_row, "q6_k blocks");
+    (void)checked_mul_bytes(total_blocks, k_q6_k_block_bytes, "q6_k output bytes");
+    auto* const out = static_cast<uint8_t*>(dst_blocks);
+    for (std::size_t b = 0; b < total_blocks; ++b) {
+        quantize_q6_k_block(src + b * static_cast<std::size_t>(k_q6_k_block_elems),
+                            out + b * k_q6_k_block_bytes);
+    }
+}
+
+void pack_bf16_to_q6_k_host(const uint16_t* w_bf16, void* dst_blocks, int rows, int cols) {
+    if (w_bf16 == nullptr || dst_blocks == nullptr || rows <= 0 || cols <= 0 ||
+        (cols % k_q6_k_block_elems) != 0) {
+        throw std::invalid_argument("nemochonk: invalid BF16->Q6_K host pack arguments");
+    }
+    const std::size_t blocks_per_row = static_cast<std::size_t>(cols / k_q6_k_block_elems);
+    const std::size_t total_blocks =
+        checked_mul_bytes(static_cast<std::size_t>(rows), blocks_per_row, "q6_k blocks");
+    (void)checked_mul_bytes(total_blocks, k_q6_k_block_bytes, "q6_k output bytes");
+    auto* const out = static_cast<uint8_t*>(dst_blocks);
+    float vals[k_q6_k_block_elems];
+    for (std::size_t b = 0; b < total_blocks; ++b) {
+        const uint16_t* const in = w_bf16 + b * static_cast<std::size_t>(k_q6_k_block_elems);
+        for (int k = 0; k < k_q6_k_block_elems; ++k) vals[k] = seppia::bf16_to_f32(in[k]);
+        quantize_q6_k_block(vals, out + b * k_q6_k_block_bytes);
+    }
+}
+
+void pack_q8_0_to_q6_k_host(const void* src_q8_0, void* dst_blocks, int rows, int cols) {
+    if (src_q8_0 == nullptr || dst_blocks == nullptr || rows <= 0 || cols <= 0 ||
+        (cols % k_q6_k_block_elems) != 0) {
+        throw std::invalid_argument("nemochonk: invalid Q8_0->Q6_K host pack arguments");
+    }
+    const std::size_t blocks_per_row = static_cast<std::size_t>(cols / k_q6_k_block_elems);
+    const std::size_t total_blocks =
+        checked_mul_bytes(static_cast<std::size_t>(rows), blocks_per_row, "q6_k blocks");
+    constexpr std::size_t k_q8_0_per_q6_k_bytes =
+        static_cast<std::size_t>(k_q8_0_blocks_per_q6_k) * k_q8_0_block_bytes;
+    (void)checked_mul_bytes(total_blocks, k_q8_0_per_q6_k_bytes, "q8_0 input bytes");
+    (void)checked_mul_bytes(total_blocks, k_q6_k_block_bytes, "q6_k output bytes");
+    const auto* const in = static_cast<const uint8_t*>(src_q8_0);
+    auto* const out = static_cast<uint8_t*>(dst_blocks);
+    float vals[k_q6_k_block_elems];
+    for (std::size_t b = 0; b < total_blocks; ++b) {
+        const uint8_t* const blk8 = in + b * k_q8_0_per_q6_k_bytes;
+        for (int sub = 0; sub < k_q8_0_blocks_per_q6_k; ++sub) {
+            const uint8_t* const q8 = blk8 + static_cast<std::size_t>(sub) * k_q8_0_block_bytes;
+            uint16_t d_bits = 0;
+            std::memcpy(&d_bits, q8, sizeof(uint16_t));
+            const float d = seppia::f16_to_f32(d_bits);
+            const auto* const qs = reinterpret_cast<const int8_t*>(q8 + 2);
+            for (int k = 0; k < 32; ++k) {
+                vals[sub * 32 + k] = d * static_cast<float>(qs[k]);
+            }
+        }
+        quantize_q6_k_block(vals, out + b * k_q6_k_block_bytes);
     }
 }
 

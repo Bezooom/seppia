@@ -20,6 +20,23 @@ namespace seppia::gpu {
 inline constexpr std::size_t k_cublas_prewarm_bytes = std::size_t{180} << 20;
 inline constexpr std::size_t k_dense_fp8_repack_reserve_bytes = std::size_t{564} << 20;
 
+enum class ExpertBacking : uint8_t {
+    none = 0,
+    pinned_ram = 1,
+    file_mmap = 2,
+};
+
+inline constexpr auto k_expert_backing_names =
+    std::to_array<std::pair<std::string_view, ExpertBacking>>({
+        {"none", ExpertBacking::none},
+        {"pinned_ram", ExpertBacking::pinned_ram},
+        {"file_mmap", ExpertBacking::file_mmap},
+    });
+
+constexpr std::string_view name_of(ExpertBacking backing) noexcept {
+    return lookup_name(k_expert_backing_names, backing);
+}
+
 struct DeviceSnapshot {
     int device_id = 0;
     Facts facts{};
@@ -65,6 +82,7 @@ struct ModelFootprint {
     std::size_t static_dense_bytes = 0;
     std::size_t embed_bytes = 0;
     std::size_t lm_head_bytes = 0;
+    std::size_t lm_head_q6_bytes = 0;
     std::size_t pruned_unembed_bytes = 0;
     std::size_t vision_bytes = 0;
     std::size_t vision_dynamic_peak_bytes = 0;
@@ -88,6 +106,7 @@ struct ModelFootprint {
     bool has_gguf_quant_dense = false;
     std::size_t dense_fp8_repack_delta_bytes = 0;
     bool supports_nvme_experts = false;
+    bool supports_mmap_experts = false;
     bool supports_cpu_miss_compute = false;
 };
 
@@ -115,6 +134,7 @@ struct PlanRequest {
     std::vector<std::pair<int, std::size_t>> reclaim_bytes;
     SpillMode spill_mode = SpillMode::auto_pick;
     bool has_dynamic_moe_lora = false;
+    bool lm_head_q6 = false;
 };
 
 struct LayerExpertPlan {
@@ -151,6 +171,10 @@ struct MemoryPlan {
     std::vector<CardAllocation> cards;
     std::vector<LayerExpertPlan> expert_layers;
     std::size_t expert_ram_bytes = 0;
+    std::size_t expert_mmap_bytes = 0;
+    std::size_t expert_disjoint_host_bytes = 0;
+    ExpertBacking expert_backing = ExpertBacking::none;
+    bool lm_head_q6 = false;
     PleIoPreference resolved_ple_io = PleIoPreference::auto_pick;
     std::size_t ple_host_ram_bytes = 0;
     int kv_reserved_pages = 0;

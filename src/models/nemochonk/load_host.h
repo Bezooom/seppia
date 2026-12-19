@@ -55,6 +55,12 @@ void quantize_bf16_mxfp8(const uint16_t* w_bf16, const float* qscale_f32_or_null
 void pack_bf16_to_q8_0_host(const uint16_t* w_bf16, int8_t* dst_qs, uint16_t* dst_ds, int rows,
                             int cols);
 
+void pack_f32_to_q6_k_host(const float* src, void* dst_blocks, int rows, int cols);
+
+void pack_bf16_to_q6_k_host(const uint16_t* w_bf16, void* dst_blocks, int rows, int cols);
+
+void pack_q8_0_to_q6_k_host(const void* src_q8_0, void* dst_blocks, int rows, int cols);
+
 void dequant_f8_e4m3_to_bf16(const uint8_t* w_fp8, const float* qscale_f32, uint16_t* dst_bf16,
                              int rows, int cols);
 

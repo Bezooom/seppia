@@ -58,6 +58,7 @@ Shared by `serve`, `bench`, `ppl`, `validate`, `warmup`, and `plan`. Flags marke
 | `--moe-host-budget SIZE\|auto\|off` *(advanced)* | `SEPPIA_MOE_HOST_BUDGET` | `auto` | MoE expert bytes kept in pinned host RAM (`unit required`, `auto` fits `--vram-budget`, `off`/`none`/`0` disables; mutually exclusive with legacy MiB alias `--moe-host-mb`) |
 | `--moe-host-mb MiB\|SIZE\|auto\|off` *(advanced)* | `SEPPIA_MOE_HOST_MB` | `auto` | Legacy MiB alias for `--moe-host-budget` (bare integer = MiB, or explicit unit) |
 | `--spill-mode {auto,hybrid,gpu}` *(advanced)* | `SEPPIA_SPILL_MODE` | `auto` | Spilled-MoE execution mode: `auto` (picks `hybrid` when model/CPU support CPU-in-place miss compute, otherwise `gpu`), `hybrid` (CPU miss compute + GPU LRU), or `gpu` (GPU-only LRU cache) |
+| `--lm-head-q6 [on\|off]`, `--no-lm-head-q6` *(advanced)* | `SEPPIA_LM_HEAD_Q6` | `off` | Quantize `lm_head` (`output.weight`) to `Q6_K` at load time to reclaim VRAM for MoE expert slots when the checkpoint head is larger than `Q6_K` (`on/off/1/0/true/false`; bare `--lm-head-q6` sets `on`; `--no-lm-head-q6` aliases `off`; strictly off by default) |
 | `--peer-gpus LIST\|off` *(advanced)* | — | `off` | Comma-separated peer GPU indices for Tier-1 expert offload (e.g. `1,2`) |
 | `--plan-reclaim CARD:SIZE` *(advanced)* | — | — | Expected reclaimable VRAM per GPU for dry-run planning (`unit required`, repeatable; mutually exclusive with legacy MiB alias `--plan-reclaim-mib`) |
 | `--plan-reclaim-mib CARD:MIB` *(advanced)* | — | — | Legacy MiB alias for `--plan-reclaim` (repeatable) |
@@ -402,6 +403,7 @@ All CLI flags take precedence over environment variables. Engine environment var
 | `SEPPIA_MOE_HOST_BUDGET` | `--moe-host-budget` | `auto` | MoE expert bytes in pinned host RAM (`auto`, `off`/`none`/`0`, or size with explicit unit) |
 | `SEPPIA_MOE_HOST_MB` | `--moe-host-mb` | `auto` | Legacy MiB alias for `SEPPIA_MOE_HOST_BUDGET` (bare MiB integer, or size with unit) |
 | `SEPPIA_SPILL_MODE` | `--spill-mode` | `auto` | Spilled-MoE execution mode (`auto`, `hybrid`, or `gpu`) |
+| `SEPPIA_LM_HEAD_Q6` | `--lm-head-q6`, `--no-lm-head-q6` | `0` (off) | Boolean; quantize `lm_head` to `Q6_K` at load time to reclaim VRAM for MoE experts (`1` enables, `0` disables; strictly off by default) |
 | `SEPPIA_LAYER_POLICY` | `--layer-policy` | — | Per-layer dense weight policy override (`target:format[,...]`) |
 | `SEPPIA_QUANT_OVERRIDE_DIR` | `--quant-override-dir` | — | Directory containing GPTQ INT4 Safetensors overrides |
 | `SEPPIA_ABLATE` | `--ablate` | — | Ablation Safetensors file path |

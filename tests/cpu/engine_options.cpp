@@ -961,6 +961,28 @@ void test_cli_flag_fixes_and_subcommands() {
         SEPPIA_TEST_CHECK(resolve_options(ok, f4090).profile.drafter == draft::Kind::suffix);
     }
     {
+        test::ScopedEnv e_q6("SEPPIA_LM_HEAD_Q6", "");
+        const Options def = parse_engine_args({"seppia", "model"});
+        SEPPIA_TEST_CHECK(!def.lm_head_q6);
+        SEPPIA_TEST_CHECK(!build_plan_request(resolve_options(def, f4090), false).lm_head_q6);
+
+        const Options on = parse_engine_args({"seppia", "model", "--lm-head-q6"});
+        SEPPIA_TEST_CHECK(on.lm_head_q6);
+        const ResolvedOptions on_res = resolve_options(on, f4090);
+        SEPPIA_TEST_CHECK(on_res.weight_policy.head == weights::DenseFormat::q6_k);
+        SEPPIA_TEST_CHECK(build_plan_request(on_res, false).lm_head_q6);
+
+        const Options off = parse_engine_args({"seppia", "model", "--lm-head-q6", "--no-lm-head-q6"});
+        SEPPIA_TEST_CHECK(!off.lm_head_q6);
+        SEPPIA_TEST_CHECK(!build_plan_request(resolve_options(off, f4090), false).lm_head_q6);
+
+        const Options override_bf16 =
+            parse_engine_args({"seppia", "model", "--lm-head-q6", "--layer-policy", "head:bf16"});
+        const ResolvedOptions ov_res = resolve_options(override_bf16, f4090);
+        SEPPIA_TEST_CHECK(ov_res.weight_policy.head == weights::DenseFormat::bf16);
+        SEPPIA_TEST_CHECK(!build_plan_request(ov_res, false).lm_head_q6);
+    }
+    {
         test::ScopedEnv e_kvd("SEPPIA_KV_DISK_DIR", "");
         SEPPIA_TEST_THROWS((void)parse_engine_args({"seppia", "model", "--kv-disk-budget", "4gb"}), std::invalid_argument);
         SEPPIA_TEST_THROWS((void)parse_engine_args({"seppia", "model", "--kv-disk", "off", "--kv-disk-budget", "4gb"}),

@@ -134,8 +134,38 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
     }
 
     const ModelConfig& cfg = arch.base;
+    const bool has_fp8 =
+        in.facts.cc_major > 0
+            ? in.facts.has_fp8
+            : (in.profile.precision.kv == kv::Format::fp8 ||
+               in.profile.precision.dense == weights::DenseFormat::fp8 ||
+               in.profile.precision.dense == weights::DenseFormat::mxfp8);
+    const bool has_block_scaled =
+        in.facts.cc_major > 0
+            ? in.facts.has_block_scaled_mma
+            : (in.profile.precision.dense == weights::DenseFormat::mxfp8);
+
+    std::optional<checkpoint::Bundle> bundle_opt;
+    if (!in.model_path.empty()) {
+        std::error_code ec;
+        if (std::filesystem::exists(in.model_path, ec) && !ec) {
+            try {
+                bundle_opt.emplace(in.model_path, in.extra_weights);
+            } catch (const std::runtime_error&) {
+            }
+        }
+    }
+    const bool is_safetensors_ckpt = bundle_opt.has_value() && bundle_opt->gguf() == nullptr;
+
+    gpu::Profile probe_profile = in.profile;
+    if (is_safetensors_ckpt && !has_block_scaled &&
+        probe_profile.precision.dense != weights::DenseFormat::q8_0 &&
+        probe_profile.precision.dense != weights::DenseFormat::q6_k) {
+        probe_profile.precision.dense = weights::DenseFormat::bf16;
+    }
+
     gpu::ModelFootprint fp =
-        probe_standard_footprint(in.model_path, cfg, in.profile, in.loras, in.vision_path,
+        probe_standard_footprint(in.model_path, cfg, probe_profile, in.loras, in.vision_path,
                                  in.ple_path, in.drafter_path, in.has_drafter);
     fp.supports_nvme_experts = false;
 
@@ -148,28 +178,17 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         fp.drafter_bytes = extra_mtp_bytes;
     }
 
-    const bool has_fp8 =
-        in.facts.cc_major > 0
-            ? in.facts.has_fp8
-            : (in.profile.precision.kv == kv::Format::fp8 ||
-               in.profile.precision.dense == weights::DenseFormat::fp8 ||
-               in.profile.precision.dense == weights::DenseFormat::mxfp8);
-    const bool has_block_scaled =
-        in.facts.cc_major > 0
-            ? in.facts.has_block_scaled_mma
-            : (in.profile.precision.dense == weights::DenseFormat::mxfp8);
     const kv::Format default_kv = has_fp8 ? kv::Format::fp8 : kv::Format::int8;
     fp.default_kv_format = default_kv;
     fp.prefer_default_kv_format = true;
 
-    std::optional<checkpoint::Bundle> bundle_opt;
-    if (!in.model_path.empty()) {
-        std::error_code ec;
-        if (std::filesystem::exists(in.model_path, ec) && !ec) {
-            try {
-                bundle_opt.emplace(in.model_path, in.extra_weights);
-            } catch (const std::runtime_error&) {
-            }
+    if (cfg.hidden > 0 && (cfg.hidden % 256) == 0 && cfg.vocab_size > 0) {
+        const std::size_t q6_head_bytes = math::align_up(
+            static_cast<std::size_t>(cfg.vocab_size) * static_cast<std::size_t>(cfg.hidden / 256) *
+                std::size_t{210},
+            std::size_t{256});
+        if (fp.lm_head_bytes > q6_head_bytes) {
+            fp.lm_head_q6_bytes = q6_head_bytes;
         }
     }
 
@@ -188,7 +207,7 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         const weights::DenseFormat head_fmt =
             (has_block_scaled && in.profile.precision.dense == weights::DenseFormat::mxfp8)
                 ? weights::DenseFormat::mxfp8
-                : in.profile.precision.dense;
+                : probe_profile.precision.dense;
         const std::size_t est_pruned = models::estimate_pruned_unembed_bytes(
             cfg.vocab_size, cfg.hidden, head_storage, head_fmt, true);
         if (est_pruned > fp.pruned_unembed_bytes) fp.pruned_unembed_bytes = est_pruned;
@@ -251,7 +270,7 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
                     if (raw_l >= cfg.num_layers) {
                         if (const auto* ti = bundle_opt->find(nm); ti != nullptr) {
                             misclassified_expert_bytes +=
-                                storage_tensor_bytes(*ti, in.profile.precision.dense);
+                                storage_tensor_bytes(*ti, probe_profile.precision.dense);
                         }
                     }
                 }
@@ -300,6 +319,7 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         if (is_safetensors && !fp.moe_layers.empty()) {
             fp.supports_cpu_miss_compute = !is_exl3 && has_mxfp4_scales;
         }
+        fp.supports_mmap_experts = fp.supports_cpu_miss_compute;
     }
 
     if (fp.moe_layers.size() == k_moe_miss_weights.size()) {

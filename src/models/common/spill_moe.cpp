@@ -34,6 +34,8 @@ namespace seppia::models {
 namespace {
 
 constexpr int k_pinned_ring_slots = 4;
+constexpr int k_promo_stage_slots = 4;
+static_assert((k_promo_stage_slots & (k_promo_stage_slots - 1)) == 0);
 constexpr int k_pe128_tail_tokens = 256;
 constexpr std::size_t k_probe_h2d_bytes = std::size_t{16} << 20;
 constexpr double k_default_pcie_gbps = 12.0;
@@ -264,6 +266,11 @@ struct SpillMoe::Impl {
     std::array<bool, k_pinned_ring_slots> ring_used{};
     uint64_t ring_cursor = 0;
 
+    std::array<cuda::PinnedHost, k_promo_stage_slots> promo_stage_host;
+    std::array<cuda::Event, k_promo_stage_slots> promo_stage_ev;
+    std::array<bool, k_promo_stage_slots> promo_stage_used{};
+    uint64_t promo_stage_cursor = 0;
+
     cuda::PinnedHost h_log_all;
     bool log_in_flight = false;
 
@@ -408,7 +415,7 @@ struct SpillMoe::Impl {
     }
 
     void copy_expert_to_vram_async(const LayerRuntime& lr, int expert_id, int dst_slot,
-                                   Stream stream) const {
+                                   Stream stream) {
         const std::byte* src_w13 =
             static_cast<const std::byte*>(lr.desc.host_experts.w13) +
             static_cast<std::size_t>(expert_id) * lr.desc.w13_stride_bytes;
@@ -419,6 +426,25 @@ struct SpillMoe::Impl {
                              static_cast<std::size_t>(dst_slot) * lr.desc.w13_stride_bytes;
         std::byte* dst_w2 = static_cast<std::byte*>(lr.w2_heap.base()) +
                             static_cast<std::size_t>(dst_slot) * lr.desc.w2_stride_bytes;
+        if (lr.desc.is_host_unpinned && promo_stage_host[0]) {
+            const std::size_t slot =
+                static_cast<std::size_t>(promo_stage_cursor & (k_promo_stage_slots - 1));
+            if (promo_stage_used[slot]) {
+                cuda::sync_stage(promo_stage_ev[slot]);
+            }
+            std::byte* stage_w13 = promo_stage_host[slot].data();
+            std::byte* stage_w2 = stage_w13 + lr.desc.w13_stride_bytes;
+            std::memcpy(stage_w13, src_w13, lr.desc.w13_stride_bytes);
+            std::memcpy(stage_w2, src_w2, lr.desc.w2_stride_bytes);
+            CUDA_CHECK(cudaMemcpyAsync(dst_w13, stage_w13, lr.desc.w13_stride_bytes,
+                                       cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(dst_w2, stage_w2, lr.desc.w2_stride_bytes,
+                                       cudaMemcpyHostToDevice, stream));
+            promo_stage_ev[slot].record(stream);
+            promo_stage_used[slot] = true;
+            ++promo_stage_cursor;
+            return;
+        }
         CUDA_CHECK(cudaMemcpyAsync(dst_w13, src_w13, lr.desc.w13_stride_bytes,
                                    cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(dst_w2, src_w2, lr.desc.w2_stride_bytes,
@@ -782,6 +808,7 @@ struct SpillMoe::Impl {
 
         if (copy_stream) cuda::drain_teardown(copy_stream.get());
         if (bound_compute_stream != nullptr) cuda::drain_teardown(bound_compute_stream);
+        cfg.host_owners.clear();
     }
 };
 
@@ -942,9 +969,33 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
     impl.copy_stream = cuda::OwnedStream::create(false);
     impl.log_done_ev = cuda::Event::create();
     for (int i = 0; i < k_pinned_ring_slots; ++i) impl.ring_ev[i] = cuda::Event::create();
+    for (int i = 0; i < k_promo_stage_slots; ++i) impl.promo_stage_ev[i] = cuda::Event::create();
     for (int b = 0; b < 2; ++b) {
         impl.prefill.ready_ev[b] = cuda::Event::create();
         impl.prefill.done_ev[b] = cuda::Event::create();
+    }
+
+    std::size_t max_unpinned_slab = 0;
+    for (const SpillMoeLayerDesc& d : cfg.layers) {
+        if (d.is_host_unpinned) {
+            max_unpinned_slab = std::max(max_unpinned_slab, d.w13_stride_bytes + d.w2_stride_bytes);
+        }
+    }
+    if (max_unpinned_slab > 0) {
+        bool stage_ok = true;
+        for (int i = 0; i < k_promo_stage_slots; ++i) {
+            auto pin = cuda::try_pin(max_unpinned_slab);
+            if (!pin.has_value()) {
+                stage_ok = false;
+                break;
+            }
+            impl.promo_stage_host[i] = std::move(*pin);
+        }
+        if (!stage_ok) {
+            for (auto& p : impl.promo_stage_host) p.reset();
+            perf::state().note("spill_promo_stage_unpinned",
+                               "SpillMoe: pinned DMA staging ring unavailable; using pageable copy");
+        }
     }
 
     impl.layers.resize(cfg.layers.size());
@@ -1008,10 +1059,16 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
             lr.w2_heap.reserve(w2_bytes);
             lr.w2_heap.grow(w2_bytes, 0);
         }
-        CUDA_CHECK(cudaMemcpyAsync(lr.w13_heap.base(), d.host_experts.w13, w13_bytes,
-                                   cudaMemcpyHostToDevice, setup_stream));
-        CUDA_CHECK(cudaMemcpyAsync(lr.w2_heap.base(), d.host_experts.w2, w2_bytes,
-                                   cudaMemcpyHostToDevice, setup_stream));
+        if (d.is_host_unpinned && impl.promo_stage_host[0]) {
+            for (int s = 0; s < d.vram_slots; ++s) {
+                impl.copy_expert_to_vram_async(lr, s, s, setup_stream);
+            }
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(lr.w13_heap.base(), d.host_experts.w13, w13_bytes,
+                                       cudaMemcpyHostToDevice, setup_stream));
+            CUDA_CHECK(cudaMemcpyAsync(lr.w2_heap.base(), d.host_experts.w2, w2_bytes,
+                                       cudaMemcpyHostToDevice, setup_stream));
+        }
     }
 
     const std::size_t tab_bytes = impl.total_tab_elems * sizeof(int32_t);
